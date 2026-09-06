@@ -54,6 +54,7 @@ use tonic::{Request, Response, Status, Streaming};
 use crate::handlers::SESSION_COOKIE_NAME;
 use crate::rbac;
 use crate::rbac::Users;
+use crate::rbac::policy::mandatory_filters_for_session;
 use cookie::Cookie;
 use http_auth_basic::Credentials;
 
@@ -165,32 +166,6 @@ impl FlightService for AirServiceImpl {
         let key = extract_session_key(req.metadata())
             .map_err(|e| Status::unauthenticated(e.to_string()))?;
 
-        let ticket =
-            get_query_from_ticket(&req).map_err(|e| Status::invalid_argument(e.to_string()))?;
-        let streams = resolve_stream_names(&ticket.query).map_err(|e| {
-            error!("Failed to extract table names from SQL: {}", e);
-            Status::invalid_argument("Invalid SQL query syntax")
-        })?;
-        info!("query requested to airplane: {:?}", ticket);
-
-        // get the query session_state
-        let session_state = QUERY_SESSION.get_ctx().state();
-
-        let time_range = TimeRange::parse_human_time(&ticket.start_time, &ticket.end_time)
-            .map_err(|e| Status::internal(e.to_string()))?;
-        // create a visitor to extract the table name
-
-        let stream_name = streams
-            .first()
-            .ok_or_else(|| Status::aborted("Malformed SQL Provided, Table Name Not Found"))?
-            .to_owned();
-
-        // map payload to query
-        let query = into_query(&ticket, &session_state, time_range)
-            .await
-            .map_err(|_| Status::internal("Failed to parse query"))?;
-
-        // try authorize
         match Users.authorize(key.clone(), rbac::role::Action::Query, None, None) {
             rbac::Response::Authorized => (),
             rbac::Response::UnAuthorized => {
@@ -203,17 +178,49 @@ impl FlightService for AirServiceImpl {
             }
             rbac::Response::Suspended(_) => return Err(Status::permission_denied("Suspended")),
         }
+        let tenant_id = get_tenant_id_from_key(&key);
+
+        let ticket =
+            get_query_from_ticket(&req).map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let streams = resolve_stream_names(&ticket.query).map_err(|e| {
+            error!("Failed to extract table names from SQL: {}", e);
+            Status::invalid_argument("Invalid SQL query syntax")
+        })?;
+        info!("query requested to airplane: {:?}", ticket);
+
+        // get the query session_state
+        let mut session_state = QUERY_SESSION.get_ctx().state();
+        session_state
+            .config_mut()
+            .options_mut()
+            .catalog
+            .default_schema = tenant_id.as_deref().unwrap_or("public").to_owned();
+
+        let time_range = TimeRange::parse_human_time(&ticket.start_time, &ticket.end_time)
+            .map_err(|e| Status::internal(e.to_string()))?;
+        // create a visitor to extract the table name
+
+        let stream_name = streams
+            .first()
+            .ok_or_else(|| Status::aborted("Malformed SQL Provided, Table Name Not Found"))?
+            .to_owned();
 
         let permissions = Users.get_permissions(&key);
-
-        user_auth_for_datasets(&permissions, &streams, &None)
+        user_auth_for_datasets(&permissions, &streams, &tenant_id)
             .await
             .map_err(|_| {
                 Status::permission_denied("User Does not have permission to access this")
             })?;
+        let mandatory_filters = mandatory_filters_for_session(&key, &tenant_id, &streams)
+            .map_err(Status::permission_denied)?;
+
+        // map payload to query
+        let query = into_query(&ticket, &session_state, time_range, mandatory_filters)
+            .await
+            .map_err(|_| Status::internal("Failed to parse query"))?;
         let time = Instant::now();
 
-        let (records, _, query_admission) = execute(query, false, &None)
+        let (records, _, query_admission) = execute(query, false, &tenant_id)
             .await
             .map_err(|err| Status::internal(err.to_string()))?;
 
@@ -249,7 +256,6 @@ impl FlightService for AirServiceImpl {
         });
 
         let time = time.elapsed().as_secs_f64();
-        let tenant_id = get_tenant_id_from_key(&key);
         QUERY_EXECUTE_TIME
             .with_label_values(&[
                 &format!("flight-query-{stream_name}"),
