@@ -27,6 +27,7 @@ use actix_web::{
 
 use crate::handlers::http::modal::utils::rbac_utils::{get_metadata, put_metadata};
 use crate::rbac::map::roles;
+use crate::rbac::policy::validate_role_policy;
 use crate::rbac::role::model::{Role, RoleType, RoleUI};
 use crate::rbac::{GLOBAL_INGESTOR_ROLE, GLOBAL_QUERIER_ROLE, is_system_role, system_role};
 use crate::{
@@ -56,6 +57,10 @@ pub async fn put(
         return Err(RoleError::SuperAdminPrivilege);
     }
     let tenant_id = get_tenant_id_from_request(&req);
+
+    validate_role_policy(&role, &tenant_id)
+        .await
+        .map_err(RoleError::PolicyValidation)?;
 
     // validate the role name
     validator::user_role_name(&name).map_err(RoleError::ValidationError)?;
@@ -266,6 +271,8 @@ pub enum RoleError {
     ValidationError(#[from] UsernameValidationError),
     #[error("Cannot create a role with superadmin privilege.")]
     SuperAdminPrivilege,
+    #[error("Invalid row policy: {0}")]
+    PolicyValidation(String),
 }
 
 impl actix_web::ResponseError for RoleError {
@@ -274,6 +281,7 @@ impl actix_web::ResponseError for RoleError {
             Self::ObjectStorageError(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::RoleInUse => StatusCode::BAD_REQUEST,
             Self::SuperAdminPrivilege => StatusCode::BAD_REQUEST,
+            Self::PolicyValidation(_) => StatusCode::BAD_REQUEST,
             Self::ProtectedRole => StatusCode::BAD_REQUEST,
             Self::SystemRoleDeletion(_) | Self::SystemRolePrivilegesLocked(_) => {
                 StatusCode::BAD_REQUEST

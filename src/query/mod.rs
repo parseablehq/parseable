@@ -74,7 +74,6 @@ use self::stream_schema_provider::{
     guarded_hot_tier_table_source as default_guarded_hot_tier_table_source,
     hot_tier_stream_key as default_hot_tier_stream_key,
 };
-use crate::alerts::alert_structs::Conditions;
 use crate::alerts::alerts_utils::get_filter_string;
 use crate::catalog::Snapshot as CatalogSnapshot;
 use crate::catalog::column::{Int64Type, TypedStatistics};
@@ -87,7 +86,9 @@ use crate::hottier::{GLOBAL_HOTTIER, HotTierQueryGuard};
 use crate::metrics::increment_bytes_scanned_in_query_by_date;
 use crate::option::Mode;
 use crate::parseable::{DEFAULT_TENANT, PARSEABLE};
+use crate::rbac::policy::{MandatoryQueryFilters, validate_query_against_mandatory_filters};
 use crate::storage::{ObjectStorage, ObjectStorageProvider, ObjectStoreFormat};
+use crate::utils::Conditions;
 use crate::utils::time::{DATE_BIN_EPOCH_ANCHOR, TimeRange, count_api_bin_interval};
 
 /// Boxed record-batch stream used as the streaming half of query results.
@@ -592,6 +593,7 @@ pub struct Query {
     pub raw_logical_plan: LogicalPlan,
     pub time_range: TimeRange,
     pub filter_tag: Option<Vec<String>>,
+    pub mandatory_filters: MandatoryQueryFilters,
 }
 
 impl Query {
@@ -737,7 +739,7 @@ impl Query {
         query_admission: QueryAdmissionGuard,
     ) -> QueryResult {
         let ctx = QUERY_SESSION.get_ctx();
-        let mut logical_plan = self.final_logical_plan(tenant_id);
+        let mut logical_plan = self.final_logical_plan(tenant_id)?;
         let (hot_tier_guards, guarded_hot_tier_streams) =
             hot_tier_query_guards(&logical_plan, &self.time_range).await?;
         if !guarded_hot_tier_streams.is_empty() {
@@ -825,23 +827,27 @@ impl Query {
     ) -> Result<DataFrame, ExecuteError> {
         let df = QUERY_SESSION
             .get_ctx()
-            .execute_logical_plan(self.final_logical_plan(tenant_id))
+            .execute_logical_plan(self.final_logical_plan(tenant_id)?)
             .await?;
 
         Ok(df)
     }
 
     /// return logical plan with all time filters applied through
-    fn final_logical_plan(&self, tenant_id: &Option<String>) -> LogicalPlan {
+    fn final_logical_plan(&self, tenant_id: &Option<String>) -> Result<LogicalPlan, ExecuteError> {
+        validate_query_against_mandatory_filters(&self.raw_logical_plan, &self.mandatory_filters)
+            .map_err(ExecuteError::Unauthorized)?;
         // see https://github.com/apache/arrow-datafusion/pull/8400
         // this can be eliminated in later version of datafusion but with slight caveat
         // transform cannot modify stringified plans by itself
         // we by knowing this plan is not in the optimization procees chose to overwrite the stringified plan
 
-        match self.raw_logical_plan.clone() {
+        Ok(match self.raw_logical_plan.clone() {
             LogicalPlan::Analyze(plan) => {
+                let policy_filtered =
+                    inject_mandatory_filters(plan.input.as_ref().clone(), &self.mandatory_filters)?;
                 let transformed = transform(
-                    plan.input.as_ref().clone(),
+                    policy_filtered,
                     self.time_range.start.naive_utc(),
                     self.time_range.end.naive_utc(),
                     tenant_id,
@@ -856,8 +862,10 @@ impl Query {
                 })
             }
             LogicalPlan::Explain(plan) => {
+                let policy_filtered =
+                    inject_mandatory_filters(plan.plan.as_ref().clone(), &self.mandatory_filters)?;
                 let transformed = transform(
-                    plan.plan.as_ref().clone(),
+                    policy_filtered,
                     self.time_range.start.naive_utc(),
                     self.time_range.end.naive_utc(),
                     tenant_id,
@@ -876,19 +884,24 @@ impl Query {
                 })
             }
             x => {
+                let policy_filtered = inject_mandatory_filters(x, &self.mandatory_filters)?;
                 let transformed = transform(
-                    x,
+                    policy_filtered,
                     self.time_range.start.naive_utc(),
                     self.time_range.end.naive_utc(),
                     tenant_id,
                 );
                 default_latest_order(transformed.data)
             }
-        }
+        })
     }
 
     /// Evaluates to Some("count(*)") | Some("column_name") if the logical plan is a Projection: SELECT COUNT(*) | SELECT COUNT(*) as column_name
     pub fn is_logical_plan_count_without_filters(&self) -> Option<&String> {
+        if !self.mandatory_filters.is_empty() {
+            return None;
+        }
+
         // Check if the raw logical plan is a Projection: SELECT
         let LogicalPlan::Projection(Projection { input, expr, .. }) = &self.raw_logical_plan else {
             return None;
@@ -1408,6 +1421,27 @@ impl CountsRequest {
         Ok(())
     }
 
+    /// Build counts SQL with request-aligned bins. Used when row policies require scanning data
+    /// even though the caller did not supply count conditions.
+    pub async fn get_policy_df_sql(&self, time_column: String) -> Result<String, QueryError> {
+        let time_range = TimeRange::parse_human_time(&self.start_time, &self.end_time)?;
+        let table_ref = quote_identifier(&self.stream);
+        let time_column_ref = format!("{}.{}", table_ref, quote_identifier(&time_column));
+        let queries = self
+            .get_bounds(&time_range)?
+            .into_iter()
+            .map(|bound| {
+                let start = bound.start.naive_utc();
+                let end = bound.end.naive_utc();
+                format!(
+                    "SELECT CAST(TIMESTAMP '{start}' AS TEXT) AS _bin_start_time_, TIMESTAMP '{end}' AS _bin_end_time_, COUNT(*) AS count FROM {table_ref} WHERE {time_column_ref} >= TIMESTAMP '{start}' AND {time_column_ref} < TIMESTAMP '{end}'"
+                )
+            })
+            .join(" UNION ALL ");
+
+        Ok(format!("{queries} ORDER BY _bin_end_time_"))
+    }
+
     /// This function will get executed only if self.conditions is some
     pub async fn get_df_sql(&self, time_column: String) -> Result<String, QueryError> {
         // unwrap because we have asserted that it is some
@@ -1634,6 +1668,23 @@ fn transform(
     .expect("transform processes all plan nodes")
 }
 
+pub fn inject_mandatory_filters(
+    plan: LogicalPlan,
+    mandatory_filters: &MandatoryQueryFilters,
+) -> datafusion::error::Result<LogicalPlan> {
+    let transformed = plan.transform_up_with_subqueries(&|plan| match plan {
+        LogicalPlan::TableScan(table) => {
+            let Some(filter) = mandatory_filters.get(table.table_name.table()) else {
+                return Ok(Transformed::no(LogicalPlan::TableScan(table)));
+            };
+            let filter = Filter::try_new(filter.clone(), Arc::new(LogicalPlan::TableScan(table)))?;
+            Ok(Transformed::yes(LogicalPlan::Filter(filter)))
+        }
+        _ => Ok(Transformed::no(plan)),
+    })?;
+    Ok(transformed.data)
+}
+
 fn table_contains_any_time_filters(
     table: &datafusion::logical_expr::TableScan,
     time_partition: Option<&String>,
@@ -1723,6 +1774,8 @@ pub mod error {
         ServerBusy,
         #[error("All query execution slots are busy")]
         AdmissionTimeout,
+        #[error("{0}")]
+        Unauthorized(String),
     }
 
     impl actix_web::ResponseError for ExecuteError {
@@ -1734,6 +1787,7 @@ pub mod error {
                 ExecuteError::Timeout(_, _) => StatusCode::REQUEST_TIMEOUT,
                 ExecuteError::ServerBusy => StatusCode::SERVICE_UNAVAILABLE,
                 ExecuteError::AdmissionTimeout => StatusCode::SERVICE_UNAVAILABLE,
+                ExecuteError::Unauthorized(_) => StatusCode::FORBIDDEN,
             }
         }
 
