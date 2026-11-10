@@ -790,6 +790,14 @@ pub async fn collect_from_snapshot(
         .rev()
         .collect();
 
+    Ok(prune_manifest_files(manifest_files, filters, limit))
+}
+
+fn prune_manifest_files(
+    manifest_files: Vec<File>,
+    filters: &[Expr],
+    limit: Option<usize>,
+) -> Vec<File> {
     // One parallel pass rather than a `retain` per filter. Every
     // `can_be_pruned` call linearly scans the file's column list (hundreds of
     // entries on wide streams), so a sequential pass per filter over tens of
@@ -831,7 +839,7 @@ pub async fn collect_from_snapshot(
         }
     }
 
-    Ok(manifest_files)
+    manifest_files
 }
 
 #[async_trait::async_trait]
@@ -2011,6 +2019,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn filtered_manifest_limit_keeps_all_candidate_files() {
+        let mut mixed = time_sorted_file("mixed.parquet", 10, 0, 1);
+        mixed.num_rows = 2;
+        let mut matching = time_sorted_file("matching.parquet", 10, 2, 2);
+        matching.num_rows = 1;
+        let files = vec![mixed, matching];
+        let filter = Expr::Column("p_timestamp".into()).gt(Expr::Literal(
+            ScalarValue::TimestampMillisecond(Some(0), None),
+            None,
+        ));
+
+        // Both files can match, but the first file alone has only one matching row.
+        let selected = super::prune_manifest_files(files.clone(), &[filter], Some(2));
+        assert_eq!(
+            selected.len(),
+            2,
+            "a raw row count cannot satisfy a filtered limit"
+        );
+        assert_eq!(selected[0].file_path, "mixed.parquet");
+        assert_eq!(selected[1].file_path, "matching.parquet");
+
+        // Unfiltered scans can still stop once the file row counts cover the limit.
+        let selected = super::prune_manifest_files(files, &[], Some(2));
+        assert_eq!(selected.len(), 1);
     }
 
     fn datetime_min(year: i32, month: u32, day: u32) -> DateTime<Utc> {
