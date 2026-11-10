@@ -1385,12 +1385,14 @@ pub async fn collect_from_snapshot(
 
 fn limit_manifest_files(
     mut manifest_files: Vec<File>,
-    _filters: &[Expr],
+    filters: &[Expr],
     limit: Option<usize>,
 ) -> Vec<File> {
     // Pruning only rules out files that cannot match. Count a file towards the
     // limit only for rows its statistics prove will satisfy every filter.
-    if let Some(limit) = limit {
+    if filters.is_empty()
+        && let Some(limit) = limit
+    {
         let limit = limit as u64;
         let mut curr_limit = 0;
         let mut pos = None;
