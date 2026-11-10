@@ -1379,8 +1379,17 @@ pub async fn collect_from_snapshot(
         .rev()
         .collect();
 
-    let mut manifest_files = prune_manifest_files(manifest_files, filters, schema, state);
+    let manifest_files = prune_manifest_files(manifest_files, filters, schema, state);
+    Ok(limit_manifest_files(manifest_files, filters, limit))
+}
 
+fn limit_manifest_files(
+    mut manifest_files: Vec<File>,
+    _filters: &[Expr],
+    limit: Option<usize>,
+) -> Vec<File> {
+    // Pruning only rules out files that cannot match. Count a file towards the
+    // limit only for rows its statistics prove will satisfy every filter.
     if let Some(limit) = limit {
         let limit = limit as u64;
         let mut curr_limit = 0;
@@ -1399,7 +1408,7 @@ pub async fn collect_from_snapshot(
         }
     }
 
-    Ok(manifest_files)
+    manifest_files
 }
 
 #[async_trait::async_trait]
@@ -3243,6 +3252,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn filtered_manifest_limit_keeps_all_candidate_files() {
+        let mut mixed = time_sorted_file("mixed.parquet", 10, 0, 1);
+        mixed.num_rows = 2;
+        let mut matching = time_sorted_file("matching.parquet", 10, 2, 2);
+        matching.num_rows = 1;
+        let files = vec![mixed, matching];
+        let filter = Expr::Column("p_timestamp".into()).gt(Expr::Literal(
+            ScalarValue::TimestampMillisecond(Some(0), None),
+            None,
+        ));
+
+        // Both files can match, but the first file alone has only one matching row.
+        let selected = super::limit_manifest_files(files.clone(), &[filter], Some(2));
+        assert_eq!(
+            selected.len(),
+            2,
+            "a raw row count cannot satisfy a filtered limit"
+        );
+        assert_eq!(selected[0].file_path, "mixed.parquet");
+        assert_eq!(selected[1].file_path, "matching.parquet");
+
+        // Unfiltered scans can still stop once the file row counts cover the limit.
+        let selected = super::limit_manifest_files(files, &[], Some(2));
+        assert_eq!(selected.len(), 1);
     }
 
     fn datetime_min(year: i32, month: u32, day: u32) -> DateTime<Utc> {
