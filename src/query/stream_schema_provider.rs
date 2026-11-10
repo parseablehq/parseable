@@ -821,7 +821,11 @@ fn prune_manifest_files(
         .filter_map(|(file, reason)| reason.is_none().then_some(file))
         .collect();
 
-    if let Some(limit) = limit {
+    // Pruning only rules out files that cannot match. The remaining row counts
+    // include rows rejected by filters, so they cannot satisfy a filtered limit.
+    if filters.is_empty()
+        && let Some(limit) = limit
+    {
         let limit = limit as u64;
         let mut curr_limit = 0;
         let mut pos = None;
