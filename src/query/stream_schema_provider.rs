@@ -1390,15 +1390,13 @@ fn limit_manifest_files(
 ) -> Vec<File> {
     // Pruning only rules out files that cannot match. Count a file towards the
     // limit only for rows its statistics prove will satisfy every filter.
-    if filters.is_empty()
-        && let Some(limit) = limit
-    {
+    if let Some(limit) = limit {
         let limit = limit as u64;
-        let mut curr_limit = 0;
+        let mut curr_limit = 0_u64;
         let mut pos = None;
 
         for (index, file) in manifest_files.iter().enumerate() {
-            curr_limit += file.num_rows();
+            curr_limit = curr_limit.saturating_add(matching_rows_lower_bound(file, filters));
             if curr_limit >= limit {
                 pos = Some(index);
                 break;
@@ -1411,6 +1409,57 @@ fn limit_manifest_files(
     }
 
     manifest_files
+}
+
+fn matching_rows_lower_bound(file: &File, filters: &[Expr]) -> u64 {
+    let Some(first_filter) = filters.first() else {
+        return file.num_rows();
+    };
+    let Some(column) = file.find_matching_column(first_filter) else {
+        return 0;
+    };
+    let Some(TypedStatistics::Int(stats)) = &column.stats else {
+        return 0;
+    };
+    if column.name != DEFAULT_TIMESTAMP_KEY || stats.min > stats.max {
+        return 0;
+    }
+
+    let all_non_null_rows_match = filters.iter().all(|filter| {
+        let Expr::BinaryExpr(expr) = filter else {
+            return false;
+        };
+        let Expr::Column(column) = expr.left.as_ref() else {
+            return false;
+        };
+        if column.name != DEFAULT_TIMESTAMP_KEY {
+            return false;
+        }
+        let Expr::Literal(ScalarValue::TimestampMillisecond(Some(value), _), None) =
+            expr.right.as_ref()
+        else {
+            return false;
+        };
+        match expr.op {
+            Operator::Gt => stats.min > *value,
+            Operator::GtEq => stats.min >= *value,
+            Operator::Lt => stats.max < *value,
+            Operator::LtEq => stats.max <= *value,
+            _ => false,
+        }
+    });
+    if !all_non_null_rows_match {
+        return 0;
+    }
+
+    match column.null_count {
+        Some(null_count) => file.num_rows().saturating_sub(null_count),
+        // Older manifests omit null counts. Min/max still prove that at least
+        // one non-null value exists, or two when the bounds differ.
+        None => file
+            .num_rows()
+            .min(if stats.min == stats.max { 1 } else { 2 }),
+    }
 }
 
 #[async_trait::async_trait]
@@ -3257,30 +3306,100 @@ mod tests {
     }
 
     #[test]
-    fn filtered_manifest_limit_keeps_all_candidate_files() {
+    fn manifest_limit_counts_only_guaranteed_matches() {
         let mut mixed = time_sorted_file("mixed.parquet", 10, 0, 1);
         mixed.num_rows = 2;
         let mut matching = time_sorted_file("matching.parquet", 10, 2, 2);
         matching.num_rows = 1;
-        let files = vec![mixed, matching];
+        let mut later = time_sorted_file("later.parquet", 10, 3, 3);
+        later.num_rows = 1;
+        let mut tail = time_sorted_file("tail.parquet", 10, 4, 4);
+        tail.num_rows = 1;
+        let files = vec![mixed, matching, later, tail];
         let filter = Expr::Column("p_timestamp".into()).gt(Expr::Literal(
             ScalarValue::TimestampMillisecond(Some(0), None),
             None,
         ));
 
         // Both files can match, but the first file alone has only one matching row.
-        let selected = super::limit_manifest_files(files.clone(), &[filter], Some(2));
+        let selected = super::limit_manifest_files(files.clone(), &[filter.clone()], Some(2));
         assert_eq!(
             selected.len(),
-            2,
+            3,
             "a raw row count cannot satisfy a filtered limit"
         );
         assert_eq!(selected[0].file_path, "mixed.parquet");
         assert_eq!(selected[1].file_path, "matching.parquet");
+        assert_eq!(selected[2].file_path, "later.parquet");
+
+        // A fully matching file can still cover a small limit on its own.
+        let selected = super::limit_manifest_files(files[1..].to_vec(), &[filter.clone()], Some(1));
+        assert_eq!(selected.len(), 1);
+
+        // Nullable files and legacy statistics can establish a smaller bound.
+        for null_count in [None, Some(1)] {
+            let mut files = files[1..].to_vec();
+            files[0].num_rows = 2;
+            files[0].columns[0].null_count = null_count;
+            let selected = super::limit_manifest_files(files, &[filter.clone()], Some(2));
+            assert_eq!(selected.len(), 2);
+        }
+        let mut unknown = files[1..].to_vec();
+        unknown[0].columns[0].stats = None;
+        let selected = super::limit_manifest_files(unknown, &[filter.clone()], Some(1));
+        assert_eq!(selected.len(), 2);
+
+        // Every filter must be proven, including filters on other columns.
+        let unknown_filter =
+            Expr::Column("id".into()).eq(Expr::Literal(ScalarValue::Int32(Some(1)), None));
+        let selected =
+            super::limit_manifest_files(files.clone(), &[filter, unknown_filter], Some(1));
+        assert_eq!(selected.len(), files.len());
 
         // Unfiltered scans can still stop once the file row counts cover the limit.
         let selected = super::limit_manifest_files(files, &[], Some(2));
         assert_eq!(selected.len(), 1);
+    }
+
+    #[test]
+    fn timestamp_file_bounds_count_only_proven_matches() {
+        let mut file = time_sorted_file("bounded.parquet", 10, 10, 20);
+        file.num_rows = 4;
+        for (op, value, expected) in [
+            (Operator::Gt, 9, true),
+            (Operator::Gt, 10, false),
+            (Operator::GtEq, 10, true),
+            (Operator::GtEq, 11, false),
+            (Operator::Lt, 21, true),
+            (Operator::Lt, 20, false),
+            (Operator::LtEq, 20, true),
+            (Operator::LtEq, 19, false),
+        ] {
+            let filter = Expr::BinaryExpr(BinaryExpr::new(
+                Box::new(Expr::Column("p_timestamp".into())),
+                op,
+                Box::new(Expr::Literal(
+                    ScalarValue::TimestampMillisecond(Some(value), None),
+                    None,
+                )),
+            ));
+            assert_eq!(
+                super::matching_rows_lower_bound(&file, &[filter]),
+                if expected { 4 } else { 0 },
+                "{op:?} {value}"
+            );
+        }
+        let filter = Expr::Column("p_timestamp".into()).gt_eq(Expr::Literal(
+            ScalarValue::TimestampMillisecond(Some(10), None),
+            None,
+        ));
+        file.columns[0].null_count = None;
+        assert_eq!(
+            super::matching_rows_lower_bound(&file, &[filter.clone()]),
+            2
+        );
+        file.columns[0].null_count = Some(3);
+        assert_eq!(super::matching_rows_lower_bound(&file, &[filter]), 1);
     }
 
     fn datetime_min(year: i32, month: u32, day: u32) -> DateTime<Utc> {
