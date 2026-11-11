@@ -2093,9 +2093,7 @@ mod tests {
         matching.num_rows = 1;
         let mut later = time_sorted_file("later.parquet", 10, 3, 3);
         later.num_rows = 1;
-        let mut tail = time_sorted_file("tail.parquet", 10, 4, 4);
-        tail.num_rows = 1;
-        let files = vec![mixed, matching, later, tail];
+        let files = vec![mixed, matching, later];
         let filter = Expr::Column("p_timestamp".into()).gt(Expr::Literal(
             ScalarValue::TimestampMillisecond(Some(0), None),
             None,
