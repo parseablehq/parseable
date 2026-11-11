@@ -858,31 +858,42 @@ fn matching_rows_lower_bound(file: &File, filters: &[Expr]) -> u64 {
         return 0;
     }
 
-    let all_non_null_rows_match = filters.iter().all(|filter| {
-        let Expr::BinaryExpr(expr) = filter else {
-            return false;
+    let matches = |value| {
+        filters.iter().all(|filter| {
+            let Expr::BinaryExpr(expr) = filter else {
+                return false;
+            };
+            let Expr::Column(column) = expr.left.as_ref() else {
+                return false;
+            };
+            if column.name != DEFAULT_TIMESTAMP_KEY {
+                return false;
+            }
+            let Expr::Literal(ScalarValue::TimestampMillisecond(Some(bound), _), None) =
+                expr.right.as_ref()
+            else {
+                return false;
+            };
+            match expr.op {
+                Operator::Gt => value > *bound,
+                Operator::GtEq => value >= *bound,
+                Operator::Lt => value < *bound,
+                Operator::LtEq => value <= *bound,
+                _ => false,
+            }
+        })
+    };
+    let min_matches = matches(stats.min);
+    let max_matches = matches(stats.max);
+    if !min_matches || !max_matches {
+        return if min_matches || max_matches {
+            // A matching endpoint establishes one non-null row.
+            file.num_rows()
+                .saturating_sub(column.null_count.unwrap_or(0))
+                .min(1)
+        } else {
+            0
         };
-        let Expr::Column(column) = expr.left.as_ref() else {
-            return false;
-        };
-        if column.name != DEFAULT_TIMESTAMP_KEY {
-            return false;
-        }
-        let Expr::Literal(ScalarValue::TimestampMillisecond(Some(value), _), None) =
-            expr.right.as_ref()
-        else {
-            return false;
-        };
-        match expr.op {
-            Operator::Gt => stats.min > *value,
-            Operator::GtEq => stats.min >= *value,
-            Operator::Lt => stats.max < *value,
-            Operator::LtEq => stats.max <= *value,
-            _ => false,
-        }
-    });
-    if !all_non_null_rows_match {
-        return 0;
     }
 
     match column.null_count {
@@ -2094,12 +2105,11 @@ mod tests {
         let selected = super::prune_manifest_files(files.clone(), &[filter.clone()], Some(2));
         assert_eq!(
             selected.len(),
-            3,
+            2,
             "a raw row count cannot satisfy a filtered limit"
         );
         assert_eq!(selected[0].file_path, "mixed.parquet");
         assert_eq!(selected[1].file_path, "matching.parquet");
-        assert_eq!(selected[2].file_path, "later.parquet");
 
         // A fully matching file can still cover a small limit on its own.
         let selected = super::prune_manifest_files(files[1..].to_vec(), &[filter.clone()], Some(1));
@@ -2135,14 +2145,16 @@ mod tests {
         let mut file = time_sorted_file("bounded.parquet", 10, 10, 20);
         file.num_rows = 4;
         for (op, value, expected) in [
-            (Operator::Gt, 9, true),
-            (Operator::Gt, 10, false),
-            (Operator::GtEq, 10, true),
-            (Operator::GtEq, 11, false),
-            (Operator::Lt, 21, true),
-            (Operator::Lt, 20, false),
-            (Operator::LtEq, 20, true),
-            (Operator::LtEq, 19, false),
+            (Operator::Gt, 9, 4),
+            (Operator::Gt, 10, 1),
+            (Operator::Gt, 20, 0),
+            (Operator::GtEq, 10, 4),
+            (Operator::GtEq, 11, 1),
+            (Operator::Lt, 21, 4),
+            (Operator::Lt, 20, 1),
+            (Operator::Lt, 10, 0),
+            (Operator::LtEq, 20, 4),
+            (Operator::LtEq, 19, 1),
         ] {
             let filter = Expr::BinaryExpr(BinaryExpr::new(
                 Box::new(Expr::Column("p_timestamp".into())),
@@ -2154,7 +2166,7 @@ mod tests {
             ));
             assert_eq!(
                 super::matching_rows_lower_bound(&file, &[filter]),
-                if expected { 4 } else { 0 },
+                expected,
                 "{op:?} {value}"
             );
         }
@@ -2167,8 +2179,8 @@ mod tests {
             super::matching_rows_lower_bound(&file, &[filter.clone()]),
             2
         );
-        file.columns[0].null_count = Some(3);
-        assert_eq!(super::matching_rows_lower_bound(&file, &[filter]), 1);
+        file.columns[0].null_count = Some(2);
+        assert_eq!(super::matching_rows_lower_bound(&file, &[filter]), 2);
     }
 
     fn datetime_min(year: i32, month: u32, day: u32) -> DateTime<Utc> {
