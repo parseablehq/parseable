@@ -896,14 +896,10 @@ fn matching_rows_lower_bound(file: &File, filters: &[Expr]) -> u64 {
         };
     }
 
-    match column.null_count {
-        Some(null_count) => file.num_rows().saturating_sub(null_count),
-        // Older manifests omit null counts. Min/max still prove that at least
-        // one non-null value exists, or two when the bounds differ.
-        None => file
-            .num_rows()
-            .min(if stats.min == stats.max { 1 } else { 2 }),
-    }
+    // Ingestion fills p_timestamp for every row. Older manifests omit null counts,
+    // so a missing count does not reduce the number of matching rows.
+    file.num_rows()
+        .saturating_sub(column.null_count.unwrap_or(0))
 }
 
 #[async_trait::async_trait]
@@ -2113,13 +2109,13 @@ mod tests {
         let selected = super::prune_manifest_files(files[1..].to_vec(), &[filter.clone()], Some(1));
         assert_eq!(selected.len(), 1);
 
-        // Nullable files and legacy statistics can establish a smaller bound.
-        for null_count in [None, Some(1)] {
+        // Legacy manifests omit null counts; explicit null counts still reduce the bound.
+        for (null_count, expected) in [(None, 1), (Some(1), 2)] {
             let mut files = files[1..].to_vec();
             files[0].num_rows = 2;
             files[0].columns[0].null_count = null_count;
             let selected = super::prune_manifest_files(files, &[filter.clone()], Some(2));
-            assert_eq!(selected.len(), 2);
+            assert_eq!(selected.len(), expected);
         }
         let mut unknown = files[1..].to_vec();
         unknown[0].columns[0].stats = None;
@@ -2175,7 +2171,7 @@ mod tests {
         file.columns[0].null_count = None;
         assert_eq!(
             super::matching_rows_lower_bound(&file, &[filter.clone()]),
-            2
+            4
         );
         file.columns[0].null_count = Some(2);
         assert_eq!(super::matching_rows_lower_bound(&file, &[filter]), 2);
