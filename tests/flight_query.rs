@@ -22,7 +22,12 @@ use std::time::Duration;
 
 use arrow_array::Int64Array;
 use arrow_flight::{FlightClient, Ticket};
+use base64::Engine;
 use futures::TryStreamExt;
+use parseable::{
+    rbac::{GLOBAL_QUERIER_ROLE, user::User},
+    storage::store_metadata::CURRENT_STORAGE_METADATA_VERSION,
+};
 use reqwest::Client;
 use serde_json::json;
 
@@ -38,6 +43,31 @@ impl Drop for Server {
 #[tokio::test]
 async fn flight_query_returns_batches_and_records_execution_time() {
     let data = temp_dir::TempDir::new().unwrap();
+    let store = data.path().join("store");
+    let staging = data.path().join("staging");
+    let (mut user, password) = User::new_basic(
+        "flight-user".to_string(),
+        Some("flight-tenant".to_string()),
+        false,
+    );
+    user.roles.insert(GLOBAL_QUERIER_ROLE.to_string());
+    // Load the named user's credentials through normal startup metadata.
+    std::fs::create_dir_all(store.join(".parseable")).unwrap();
+    std::fs::write(
+        store.join(".parseable/.parseable.json"),
+        serde_json::to_vec(&json!({
+            "version": CURRENT_STORAGE_METADATA_VERSION,
+            "mode": "drive",
+            "staging": staging,
+            "storage": store,
+            "users": [user],
+            "user_groups": [],
+            "streams": [],
+            "server_mode": parseable::option::Mode::All
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     let ports: Vec<_> = (0..3)
         .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
         .collect();
@@ -48,8 +78,8 @@ async fn flight_query_returns_batches_and_records_execution_time() {
     let mut server = Server(
         Command::new(env!("CARGO_BIN_EXE_parseable"))
             .arg("local-store")
-            .env("P_FS_DIR", data.path().join("store"))
-            .env("P_STAGING_DIR", data.path().join("staging"))
+            .env("P_FS_DIR", store)
+            .env("P_STAGING_DIR", staging)
             .env("P_ADDR", format!("127.0.0.1:{http_port}"))
             .env("P_FLIGHT_PORT", flight_port.to_string())
             .env("P_GRPC_PORT", grpc_port.to_string())
@@ -109,29 +139,33 @@ async fn flight_query_returns_batches_and_records_execution_time() {
     })
     .await
     .expect("Flight server should accept connections");
-    let mut flight = FlightClient::new(channel);
-    flight
-        .add_header("authorization", "Basic YWRtaW46YWRtaW4=")
-        .unwrap();
     let ticket = json!({
         "query": "select count(*) as c from fltest",
         "startTime": "2000-01-01T00:00:00Z",
         "endTime": "2100-01-01T00:00:00Z"
     });
-    for _ in 0..2 {
-        let response = flight.do_get(Ticket::new(ticket.to_string())).await;
-        assert!(
-            response.is_ok(),
-            "Flight query failed before returning results: {:?}",
-            response.err()
-        );
-        let batches: Vec<_> = response.unwrap().try_collect().await.unwrap();
-        let count = batches[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
+    for (username, password) in [("admin", "admin"), ("flight-user", password.as_str())] {
+        let mut flight = FlightClient::new(channel.clone());
+        let credentials =
+            base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"));
+        flight
+            .add_header("authorization", &format!("Basic {credentials}"))
             .unwrap();
-        assert_eq!(count.value(0), 2);
+        for _ in 0..2 {
+            let response = flight.do_get(Ticket::new(ticket.to_string())).await;
+            assert!(
+                response.is_ok(),
+                "Flight query failed before returning results: {:?}",
+                response.err()
+            );
+            let batches: Vec<_> = response.unwrap().try_collect().await.unwrap();
+            let count = batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            assert_eq!(count.value(0), 2);
+        }
     }
     let metrics = http
         .get(format!("{base}/api/v1/metrics"))
@@ -144,13 +178,15 @@ async fn flight_query_returns_batches_and_records_execution_time() {
         .text()
         .await
         .unwrap();
-    assert!(
-        metrics.lines().any(
-            |line| line.starts_with("parseable_query_execute_time_count{")
-                && line.contains("stream=\"flight-query-fltest\"")
-                && line.contains("tenant_id=\"DEFAULT_TENANT\"")
-                && line.ends_with(" 2")
-        ),
-        "Flight execution time should be recorded with stream and tenant labels"
-    );
+    for tenant in ["flight-tenant", "DEFAULT_TENANT"] {
+        assert!(
+            metrics.lines().any(
+                |line| line.starts_with("parseable_query_execute_time_count{")
+                    && line.contains("stream=\"flight-query-fltest\"")
+                    && line.contains(&format!("tenant_id=\"{tenant}\""))
+                    && line.ends_with(" 2")
+            ),
+            "Flight execution time should be recorded for tenant {tenant}"
+        );
+    }
 }
