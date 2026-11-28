@@ -115,13 +115,16 @@ static METRIC_PARQUET_THREADPOOL: Lazy<rayon::ThreadPool> = Lazy::new(|| {
 /// runs at every minute boundary; on the global Rayon pool it competed with
 /// the HTTP ingest jobs spawned there and caused tail-latency spikes at `:00`.
 /// Nested Rayon work inside a conversion stays on this pool.
+#[cfg(test)]
+const TEST_MIN_LOG_CONVERSION_THREADS: usize = 6;
+
 static LOG_CONVERSION_THREADPOOL: Lazy<rayon::ThreadPool> = Lazy::new(|| {
     let threads = log_conversion_threads(
         std::env::var(LOG_CONVERSION_THREADS_VAR).ok().as_deref(),
         num_cpus::get(),
     );
     #[cfg(test)]
-    let threads = threads.max(6);
+    let threads = threads.max(TEST_MIN_LOG_CONVERSION_THREADS);
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .thread_name(|index| format!("log-conversion-{index}"))
@@ -4296,6 +4299,7 @@ mod tests {
                 std::env::var(LOG_CONVERSION_THREADS_VAR).ok().as_deref(),
                 num_cpus::get()
             )
+            .max(TEST_MIN_LOG_CONVERSION_THREADS)
         );
     }
 
