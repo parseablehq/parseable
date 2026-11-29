@@ -29,7 +29,7 @@ use http::header::AUTHORIZATION;
 use itertools::Itertools;
 use once_cell::sync::Lazy;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, RwLock};
+use tokio::sync::RwLock;
 use tracing::{error, trace, warn};
 use ulid::Ulid;
 use url::Url;
@@ -43,6 +43,7 @@ use crate::{
     metastore::metastore_traits::MetastoreObject,
     parseable::{DEFAULT_TENANT, PARSEABLE},
     storage::object_storage::target_json_path,
+    utils::keyed_lock::{KeyedGuard, KeyedLocks},
 };
 
 const MAX_RUNTIME_ERROR_CHARS: usize = 1024;
@@ -82,16 +83,22 @@ fn safe_delivery_error(error: reqwest::Error) -> String {
 
 pub static TARGETS: Lazy<TargetConfigs> = Lazy::new(|| TargetConfigs {
     target_configs: RwLock::new(HashMap::new()),
-    mutation_lock: AsyncMutex::new(()),
+    mutation_locks: KeyedLocks::default(),
 });
 
 #[derive(Debug)]
 pub struct TargetConfigs {
     pub target_configs: RwLock<HashMap<String, HashMap<Ulid, Target>>>,
-    /// Held by `create` from its check for an existing ID or name until the
-    /// new target is stored, so two creates on this node cannot both pass the
-    /// check. It does not order writers on other nodes.
-    mutation_lock: AsyncMutex<()>,
+    /// One lock per tenant. `create`, `update` and `delete` hold their
+    /// tenant's lock from the moment they look at the tenant's targets until
+    /// the change is in storage and in `target_configs`, so on this node none
+    /// of them acts on what another is about to change. Another tenant's
+    /// requests do not wait, and neither do readers.
+    ///
+    /// It does not order writers on other nodes: two nodes can still store
+    /// the same ID or name, and a node does not see targets another node
+    /// stored after it loaded.
+    mutation_locks: KeyedLocks<String>,
 }
 
 impl TargetConfigs {
@@ -113,11 +120,17 @@ impl TargetConfigs {
         Ok(())
     }
 
+    async fn lock_tenant(&self, tenant_id: &Option<String>) -> KeyedGuard<'_, String> {
+        self.mutation_locks
+            .lock(tenant_id.as_deref().unwrap_or(DEFAULT_TENANT).to_owned())
+            .await
+    }
+
     /// Stores a new target. `Conflict` when its tenant already has a target
     /// with this ID or this name: a create never replaces a target. Another
     /// tenant's targets are not looked at.
     pub async fn create(&self, target: Target) -> Result<(), AlertError> {
-        let _guard = self.mutation_lock.lock().await;
+        let _mutation = self.lock_tenant(&target.tenant).await;
         let tenant_id = target.tenant.as_deref().unwrap_or(DEFAULT_TENANT);
         if let Some(targets) = self.target_configs.read().await.get(tenant_id) {
             if targets.contains_key(&target.id) {
@@ -136,10 +149,37 @@ impl TargetConfigs {
                 )));
             }
         }
-        self.update(target).await
+        self.store(target).await
     }
 
+    /// Replaces a target the tenant has, under the same name. The target is
+    /// looked up again here, under the tenant's lock: the caller's own lookup
+    /// may be older than a delete of this target, or than a delete and a
+    /// create that reused its ID.
     pub async fn update(&self, target: Target) -> Result<(), AlertError> {
+        let _mutation = self.lock_tenant(&target.tenant).await;
+        let tenant_id = target.tenant.as_deref().unwrap_or(DEFAULT_TENANT);
+        match self
+            .target_configs
+            .read()
+            .await
+            .get(tenant_id)
+            .and_then(|targets| targets.get(&target.id))
+        {
+            None => return Err(AlertError::InvalidTargetID(target.id.to_string())),
+            Some(existing) if existing.name != target.name => {
+                return Err(AlertError::InvalidTargetModification(
+                    "Can't modify target name".to_string(),
+                ));
+            }
+            Some(_) => {}
+        }
+        self.store(target).await
+    }
+
+    /// Writes the target to storage, then to memory. Callers hold the
+    /// tenant's mutation lock.
+    async fn store(&self, target: Target) -> Result<(), AlertError> {
         PARSEABLE
             .metastore
             .put_target(&target, &target.tenant)
@@ -149,7 +189,6 @@ impl TargetConfigs {
         map.entry(tenant_id.to_owned())
             .or_default()
             .insert(target.id, target);
-        // map.insert(target.id, target.clone());
         Ok(())
     }
 
@@ -187,6 +226,7 @@ impl TargetConfigs {
         tenant_id: &Option<String>,
     ) -> Result<Target, AlertError> {
         let tenant = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
+        let _mutation = self.lock_tenant(tenant_id).await;
         // ensure that the target is not being used by any alert
         let guard = ALERTS.read().await;
         let alerts = if let Some(alerts) = guard.as_ref() {
@@ -200,17 +240,24 @@ impl TargetConfigs {
                 return Err(AlertError::TargetInUse);
             }
         }
-        let target = if let Some(targets) = self.target_configs.write().await.get_mut(tenant) {
-            targets
-                .remove(target_id)
-                .ok_or(AlertError::InvalidTargetID(target_id.to_string()))?
-        } else {
-            return Err(AlertError::InvalidTargetID(target_id.to_string()));
-        };
+        let target = self
+            .target_configs
+            .read()
+            .await
+            .get(tenant)
+            .and_then(|targets| targets.get(target_id))
+            .cloned()
+            .ok_or(AlertError::InvalidTargetID(target_id.to_string()))?;
+        // Storage first, memory after, both under the tenant's lock. A target
+        // that storage still has stays listed, and no create can reuse the ID
+        // while this delete of the stored object is still on its way.
         PARSEABLE
             .metastore
             .delete_target(&target, tenant_id)
             .await?;
+        if let Some(targets) = self.target_configs.write().await.get_mut(tenant) {
+            targets.remove(target_id);
+        }
         Ok(target)
     }
 }
@@ -908,7 +955,7 @@ mod tests {
     fn empty_configs() -> TargetConfigs {
         TargetConfigs {
             target_configs: RwLock::new(HashMap::new()),
-            mutation_lock: AsyncMutex::new(()),
+            mutation_locks: KeyedLocks::default(),
         }
     }
 
@@ -982,7 +1029,9 @@ mod tests {
         use actix_web::ResponseError;
         let configs = Arc::new(empty_configs());
         let original = conflict_target("original", Ulid::new(), "target-conflict-test");
-        let guard = configs.mutation_lock.lock().await;
+        let guard = configs
+            .lock_tenant(&Some("target-conflict-test".to_owned()))
+            .await;
 
         let same_id = {
             let (configs, id) = (Arc::clone(&configs), original.id);
@@ -1059,6 +1108,143 @@ mod tests {
                 .delete_target(&target, &target.tenant)
                 .await;
         }
+    }
+
+    /// One tenant's mutation in progress makes that tenant's creates wait,
+    /// not another tenant's.
+    #[tokio::test]
+    async fn a_mutation_in_progress_only_delays_its_own_tenant() {
+        crate::parseable::install_default_test_parseable();
+        let configs = empty_configs();
+        let (acme, globex) = (unique_tenant(), unique_tenant());
+        let in_progress = configs.lock_tenant(&Some(acme.clone())).await;
+
+        let other_tenant = conflict_target("pager", Ulid::new(), &globex);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            configs.create(other_tenant.clone()),
+        )
+        .await
+        .expect("another tenant's create does not wait")
+        .unwrap();
+        assert_only(&configs, &other_tenant).await;
+
+        let same_tenant = conflict_target("pager", Ulid::new(), &acme);
+        let waiting = configs.create(same_tenant.clone());
+        tokio::pin!(waiting);
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        assert!(configs.list(&same_tenant.tenant).await.unwrap().is_empty());
+        drop(in_progress);
+        waiting.await.unwrap();
+        assert_only(&configs, &same_tenant).await;
+
+        // No tenant's lock is kept once nothing uses it
+        assert_eq!(configs.mutation_locks.keys_in_use(), 0);
+        for target in [other_tenant, same_tenant] {
+            let _ = PARSEABLE
+                .metastore
+                .delete_target(&target, &target.tenant)
+                .await;
+        }
+    }
+
+    /// Update and delete take the tenant's lock too: neither acts while
+    /// another mutation of the tenant's targets is in progress.
+    #[tokio::test]
+    async fn update_and_delete_wait_for_a_mutation_in_progress() {
+        crate::parseable::install_default_test_parseable();
+        crate::alerts::get_alert_manager().await;
+        let configs = empty_configs();
+        let tenant = unique_tenant();
+        let original = conflict_target("pager", Ulid::new(), &tenant);
+        configs.create(original.clone()).await.unwrap();
+        let in_progress = configs.lock_tenant(&original.tenant).await;
+
+        let update = configs.update(original.clone());
+        let delete = configs.delete(&original.id, &original.tenant);
+        tokio::pin!(update, delete);
+        assert!(futures::poll!(update.as_mut()).is_pending());
+        assert!(futures::poll!(delete.as_mut()).is_pending());
+        assert_only(&configs, &original).await;
+
+        drop(in_progress);
+        // In the order they asked for the lock
+        update.await.unwrap();
+        assert_eq!(delete.await.unwrap().id, original.id);
+        assert!(configs.list(&original.tenant).await.unwrap().is_empty());
+    }
+
+    /// A delete in progress and a create that reuses its ID: the create waits,
+    /// so the delete cannot remove the new target's stored object.
+    #[tokio::test]
+    async fn create_reusing_the_id_of_a_delete_in_progress_stays_stored() {
+        crate::parseable::install_default_test_parseable();
+        crate::alerts::get_alert_manager().await;
+        let configs = empty_configs();
+        let tenant = unique_tenant();
+        let original = conflict_target("pager", Ulid::new(), &tenant);
+        let replacement = conflict_target("pager-again", original.id, &tenant);
+        configs.create(original.clone()).await.unwrap();
+
+        let (deleted, created) = tokio::join!(
+            configs.delete(&original.id, &original.tenant),
+            configs.create(replacement.clone()),
+        );
+
+        assert_eq!(deleted.unwrap().name, "pager");
+        created.unwrap();
+        assert_only(&configs, &replacement).await;
+        // Deleting a stored object that is not there fails, so this shows the
+        // replacement is in storage as well as in memory
+        PARSEABLE
+            .metastore
+            .delete_target(&replacement, &replacement.tenant)
+            .await
+            .expect("the new target is stored");
+    }
+
+    #[tokio::test]
+    async fn delete_keeps_a_target_that_storage_did_not_delete() {
+        crate::parseable::install_default_test_parseable();
+        crate::alerts::get_alert_manager().await;
+        let configs = empty_configs();
+        // Listed, but with no stored object to delete: the storage call fails
+        let original = conflict_target("pager", Ulid::new(), &unique_tenant());
+        insert_stored(&configs, &original).await;
+
+        configs
+            .delete(&original.id, &original.tenant)
+            .await
+            .expect_err("storage has nothing to delete");
+
+        assert_only(&configs, &original).await;
+    }
+
+    #[tokio::test]
+    async fn update_refuses_a_target_that_is_gone_or_was_renamed() {
+        use actix_web::ResponseError;
+        let configs = empty_configs();
+        let tenant = unique_tenant();
+        let original = conflict_target("pager", Ulid::new(), &tenant);
+
+        // Deleted since the caller looked it up
+        let error = configs.update(original.clone()).await.unwrap_err();
+        assert!(matches!(error, AlertError::InvalidTargetID(_)), "{error}");
+        assert!(configs.list(&original.tenant).await.unwrap().is_empty());
+
+        // Deleted, and its ID reused by a target with another name
+        let reused = conflict_target("email", original.id, &tenant);
+        insert_stored(&configs, &reused).await;
+        let error = configs.update(original.clone()).await.unwrap_err();
+        assert!(
+            matches!(error, AlertError::InvalidTargetModification(_)),
+            "{error}"
+        );
+        assert_eq!(
+            error.status_code(),
+            actix_web::http::StatusCode::BAD_REQUEST
+        );
+        assert_only(&configs, &reused).await;
     }
 
     const SECRETS: [&str; 7] = [
