@@ -37,7 +37,9 @@ use tokio::{
 use tracing::{info, trace, warn};
 
 use crate::analytics::{SYS_INFO, refresh_process_info};
-use crate::metrics::{record_disk_metrics, record_process_metrics_sample};
+use crate::metrics::{
+    record_disk_metrics, record_process_cpu_usage_cores, record_process_metrics_sample,
+};
 use crate::parseable::PARSEABLE;
 
 const PROCESS_METRICS_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
@@ -200,6 +202,9 @@ async fn sample_process_metrics() {
     .unwrap();
     if let Some((cpu_usage, memory_bytes, total_mem, cpu_limit_cores)) = process_metrics {
         record_process_metrics_sample(cpu_usage, memory_bytes, total_mem, cpu_limit_cores);
+        // The process sample is a percentage of one logical CPU, so it is
+        // above 100 when the process uses more than one.
+        record_process_cpu_usage_cores(cpu_usage / 100.0);
     }
 
     let staging_path = PARSEABLE.options.staging_dir().clone();
