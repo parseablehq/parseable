@@ -76,13 +76,16 @@ pub async fn evaluate_alert(alert: &dyn AlertTrait) -> Result<(), AlertError> {
     update_alert_state(alert, message).await
 }
 
-/// Extract time range from alert evaluation configuration
+/// Extract time range from alert evaluation configuration.
+///
+/// The window ends at `now`, so it is resolved as a row query: rows of the
+/// current minute are part of the evaluation.
 pub fn extract_time_range(eval_config: &super::EvalConfig) -> Result<TimeRange, AlertError> {
     let (start_time, end_time) = match eval_config {
         super::EvalConfig::RollingWindow(rolling_window) => (&rolling_window.eval_start, "now"),
     };
 
-    TimeRange::parse_human_time(start_time, end_time)
+    TimeRange::parse_query_time(start_time, end_time)
         .map_err(|err| AlertError::CustomError(err.to_string()))
 }
 
@@ -699,8 +702,29 @@ impl Display for ValueType {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::alerts::{WhereConfigOperator, resolve_alert_output_layout};
+    use crate::alerts::{
+        EvalConfig, RollingWindow, WhereConfigOperator, resolve_alert_output_layout,
+    };
+    use crate::utils::time::truncate_to_minute;
+    use chrono::Utc;
     use datafusion::prelude::SessionContext;
+
+    #[test]
+    fn rolling_window_covers_the_current_minute() {
+        let before = Utc::now();
+        let range = extract_time_range(&EvalConfig::RollingWindow(RollingWindow {
+            eval_start: "5m".to_string(),
+            eval_end: "now".to_string(),
+            eval_frequency: 1,
+        }))
+        .unwrap();
+
+        // Rows stamped up to the moment of evaluation are inside the window.
+        assert!(range.contains(before), "{range:?} at {before}");
+        // Five minutes back, plus the whole of the current minute.
+        assert_eq!(range.end, truncate_to_minute(range.end));
+        assert_eq!(range.end - range.start, chrono::Duration::minutes(6));
+    }
 
     const WRAPPED_AGGREGATE_QUERY: &str = r#"
         SELECT

@@ -896,25 +896,18 @@ async fn load_batches(
     let created_ms = DateTime::parse_from_rfc3339(&created_at)
         .map(|time| time.timestamp_millis().max(0))
         .unwrap_or(0);
-    let (ingestion_start, ingestion_end) = ingestion_window(
+    let (start_time, end_time) = sample_scan_bounds(
         from,
         end,
         created_ms,
         Utc::now().timestamp_millis(),
         PARSEABLE.options.promql_max_ingest_delay,
-    );
+        partitioned_by_sample,
+    )?;
     let request = Query {
         query,
-        start_time: rfc3339(if partitioned_by_sample {
-            from
-        } else {
-            ingestion_start
-        })?,
-        end_time: rfc3339(if partitioned_by_sample {
-            end.saturating_add(1)
-        } else {
-            ingestion_end
-        })?,
+        start_time,
+        end_time,
         send_null: false,
         fields: false,
         streaming: false,
@@ -941,6 +934,31 @@ async fn load_batches(
         ));
     }
     Ok(batches)
+}
+
+/// `startTime` and `endTime` of the SQL scan that reads the samples timestamped
+/// within `[from, end]`: that range itself when the dataset is partitioned by
+/// sample time, and the ingestion window otherwise.
+///
+/// The query layer resolves the pair as a row query
+/// (`TimeRange::parse_query_time`). It truncates the start to its minute and
+/// rounds an end in the current minute or later up to a minute boundary, so a
+/// window that ends at `now` scans the samples of the current minute. The SQL
+/// keeps its own sample-time predicate.
+fn sample_scan_bounds(
+    from: i64,
+    end: i64,
+    created_ms: i64,
+    now_ms: i64,
+    delay_minutes: u64,
+    partitioned_by_sample: bool,
+) -> Result<(String, String), ApiError> {
+    let (start, stop) = if partitioned_by_sample {
+        (from, end.saturating_add(1))
+    } else {
+        ingestion_window(from, end, created_ms, now_ms, delay_minutes)
+    };
+    Ok((rfc3339(start)?, rfc3339(stop)?))
 }
 
 /// Ingestion-time window `[start, end)` that holds samples timestamped within
@@ -1178,6 +1196,37 @@ mod tests {
         assert!(start < end);
         let (start, end) = ingestion_window(now + year, now + year, 0, now, 1);
         assert!(start < end);
+    }
+
+    #[test]
+    fn sample_scan_ending_now_covers_the_current_minute() {
+        use crate::utils::time::TimeRange;
+        use chrono::TimeZone;
+
+        const MIN: i64 = 60_000;
+        let now = Utc.with_ymd_and_hms(2026, 8, 26, 12, 34, 45).unwrap()
+            + chrono::Duration::milliseconds(123);
+        let now_ms = now.timestamp_millis();
+        let next_minute = Utc.with_ymd_and_hms(2026, 8, 26, 12, 35, 0).unwrap();
+
+        // A query over the last five minutes, as the query API resolves its scan:
+        // by ingestion time with and without a delay bound, and by sample time.
+        for (delay_minutes, partitioned_by_sample) in [(60, false), (0, false), (60, true)] {
+            let (start, end) = sample_scan_bounds(
+                now_ms - 5 * MIN,
+                now_ms,
+                0,
+                now_ms,
+                delay_minutes,
+                partitioned_by_sample,
+            )
+            .unwrap();
+            let range = TimeRange::parse_query_time_at(&start, &end, now).unwrap();
+
+            assert_eq!(range.end, next_minute, "{start} to {end}");
+            assert!(range.contains(now), "{start} to {end}");
+            assert!(range.contains(now - chrono::Duration::minutes(5)));
+        }
     }
 
     #[test]

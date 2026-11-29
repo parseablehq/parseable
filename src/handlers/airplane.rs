@@ -173,7 +173,7 @@ impl FlightService for AirServiceImpl {
         // get the query session_state
         let session_state = QUERY_SESSION.get_ctx().state();
 
-        let time_range = TimeRange::parse_human_time(&ticket.start_time, &ticket.end_time)
+        let time_range = TimeRange::parse_query_time(&ticket.start_time, &ticket.end_time)
             .map_err(|e| Status::internal(e.to_string()))?;
         // create a visitor to extract the table name
 

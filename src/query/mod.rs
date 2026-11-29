@@ -839,7 +839,7 @@ impl CountsRequest {
         tenant_id: &Option<String>,
     ) -> Result<Vec<CountsRecord>, QueryError> {
         self.validate_num_bins()?;
-        let time_range = TimeRange::parse_human_time(&self.start_time, &self.end_time)?;
+        let time_range = self.bin_time_range()?;
         let bounds = self.get_bounds(&time_range)?;
 
         let time_partition = PARSEABLE
@@ -854,6 +854,20 @@ impl CountsRequest {
             &all_manifest_files,
             &time_partition,
         ))
+    }
+
+    /// The range the bins are laid out over: both bounds truncated to the minute.
+    ///
+    /// This is deliberately not the range of a row query
+    /// (`TimeRange::parse_query_time`), which extends a live end to the next
+    /// minute. Bin counts and bin intervals are chosen from the length of this
+    /// range, and `("5h", "now")` has to stay 300 minutes, not 301, to keep its
+    /// one-minute bins.
+    fn bin_time_range(&self) -> Result<TimeRange, QueryError> {
+        Ok(TimeRange::parse_human_time(
+            &self.start_time,
+            &self.end_time,
+        )?)
     }
 
     /// Calculate the end time for each bin based on the number of bins
@@ -911,7 +925,10 @@ impl CountsRequest {
         // unwrap because we have asserted that it is some
         let count_conditions = self.conditions.as_ref().unwrap();
 
-        let time_range = TimeRange::parse_human_time(&self.start_time, &self.end_time)?;
+        // Only the bin interval comes from this range. The rows are selected by
+        // the range of the query that runs this SQL, which for a live end also
+        // covers the current minute.
+        let time_range = self.bin_time_range()?;
 
         let table_name = &self.stream;
         let table_ref = quote_identifier(table_name);
@@ -1665,6 +1682,209 @@ mod tests {
             assert_eq!(bounds.last().unwrap().end, range.end);
             assert!(bounds.windows(2).all(|pair| pair[0].end == pair[1].start));
         }
+    }
+
+    #[tokio::test]
+    async fn test_counts_bins_for_a_range_ending_now_do_not_include_the_live_minute() {
+        for (start, minutes, expected_bins, bin_minutes, interval) in [
+            ("5h", 300, 300, 1, "1m"),
+            ("24h", 1440, 288, 5, "5m"),
+            ("9d", 12_960, 216, 60, "1h"),
+        ] {
+            let mut request = CountsRequest {
+                stream: "logs".to_string(),
+                start_time: start.to_string(),
+                end_time: "now".to_string(),
+                num_bins: None,
+                conditions: None,
+            };
+
+            // The manifest path lays its bins over the truncated range.
+            let range = request.bin_time_range().unwrap();
+            assert_eq!(range.end - range.start, Duration::minutes(minutes));
+            let bounds = request.get_bounds(&range).unwrap();
+            assert_eq!(bounds.len(), expected_bins, "{start}");
+            assert!(
+                bounds
+                    .iter()
+                    .all(|bin| bin.end - bin.start == Duration::minutes(bin_minutes)),
+                "{start}"
+            );
+
+            // The SQL path picks its interval from the same range.
+            request.conditions = Some(CountConditions {
+                conditions: None,
+                group_by: None,
+                top_k: None,
+            });
+            let sql = request.get_df_sql("p_timestamp".to_string()).await.unwrap();
+            assert!(sql.contains(&format!("DATE_BIN('{interval}',")), "{start}");
+
+            // The row query that runs that SQL is a minute longer, which would
+            // move `5h` and `24h` to the next coarser bins.
+            let live = TimeRange::parse_query_time(&request.start_time, &request.end_time).unwrap();
+            assert_eq!(live.end - live.start, Duration::minutes(minutes + 1));
+        }
+    }
+
+    /// Rows `sql` returns from the session's stream for a request with these
+    /// bounds: resolved at `now` the way the row-query entry points resolve
+    /// them, applied as `Query::execute` applies them, and scanned by the
+    /// stream table provider.
+    async fn rows_in_query_range(
+        ctx: &datafusion::prelude::SessionContext,
+        sql: &str,
+        start_time: &str,
+        end_time: &str,
+        now: DateTime<Utc>,
+    ) -> usize {
+        let query = super::Query {
+            raw_logical_plan: ctx.state().create_logical_plan(sql).await.unwrap(),
+            time_range: TimeRange::parse_query_time_at(start_time, end_time, now).unwrap(),
+            filter_tag: None,
+        };
+        ctx.execute_logical_plan(query.final_logical_plan(&None))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap()
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum()
+    }
+
+    #[tokio::test]
+    async fn test_live_query_ranges_return_rows_staged_in_the_current_minute() {
+        use std::{collections::HashMap, sync::Arc};
+
+        use arrow_array::{ArrayRef, Int64Array, TimestampMillisecondArray};
+        use arrow_schema::{DataType, Field, Schema, TimeUnit};
+        use chrono::SecondsFormat;
+        use datafusion::catalog::SchemaProvider;
+
+        use crate::{
+            cli::Options,
+            event::DEFAULT_TIMESTAMP_KEY,
+            metadata::LogStreamMetadata,
+            parseable::PARSEABLE,
+            query::stream_schema_provider::GlobalSchemaProvider,
+            storage::{ObjectStoreFormat, StreamType},
+            utils::time::truncate_to_minute,
+        };
+
+        crate::parseable::install_default_test_parseable();
+
+        let stream_name = format!("liverange{}", ulid::Ulid::new().to_string().to_lowercase());
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new(
+                DEFAULT_TIMESTAMP_KEY,
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                true,
+            ),
+        ]));
+        // The scan reads the stream's snapshot. Nothing has been published.
+        PARSEABLE
+            .metastore
+            .put_stream_json(&ObjectStoreFormat::default(), &stream_name, &None)
+            .await
+            .unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let stream = PARSEABLE.streams.get_or_create(
+            Arc::new(Options {
+                local_staging_path: staging.path().to_path_buf(),
+                ..Default::default()
+            }),
+            stream_name.clone(),
+            LogStreamMetadata {
+                schema: schema
+                    .fields()
+                    .iter()
+                    .map(|field| (field.name().clone(), field.clone()))
+                    .collect(),
+                ..Default::default()
+            },
+            None,
+            &None,
+        );
+
+        // `now` is at least 100 ms into its minute, so that the client clock
+        // below, 10 ms behind it, is in the same minute.
+        let wall = Utc::now();
+        let minute = truncate_to_minute(wall);
+        let now = wall.max(minute + Duration::milliseconds(100));
+        let client_clock = now - Duration::milliseconds(10);
+        // Two rows of the current minute, at its first instant and just before
+        // the client's clock, and one row from the minute before last.
+        let stamps = [
+            minute,
+            client_clock - Duration::milliseconds(1),
+            minute - Duration::seconds(90),
+        ];
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+                Arc::new(TimestampMillisecondArray::from(
+                    stamps
+                        .iter()
+                        .map(DateTime::timestamp_millis)
+                        .collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap();
+        stream
+            .push(
+                "live",
+                &batch,
+                now.naive_utc(),
+                &HashMap::new(),
+                StreamType::UserDefined,
+            )
+            .unwrap();
+
+        let ctx = datafusion::prelude::SessionContext::new();
+        let table = GlobalSchemaProvider {
+            storage: PARSEABLE.storage().get_object_store(),
+            tenant_id: None,
+        }
+        .table(&stream_name)
+        .await
+        .unwrap()
+        .expect("the stream is registered");
+        ctx.register_table(stream_name.as_str(), table).unwrap();
+
+        let select = format!("SELECT * FROM {stream_name}");
+        let client_end = client_clock.to_rfc3339_opts(SecondsFormat::Millis, true);
+        let current_minute = minute.to_rfc3339();
+        for (start_time, end_time, expected) in [
+            // Live ends: every staged row is returned.
+            ("5m", "now", 3),
+            ("5m", client_end.as_str(), 3),
+            ("5m", current_minute.as_str(), 3),
+            ("5m", "now+2m", 3),
+            // Ends in the past: staging is still scanned, and its rows are cut
+            // at the bound.
+            ("10m", "now-1m", 1),
+            ("10m", "now-2m", 0),
+        ] {
+            assert_eq!(
+                rows_in_query_range(&ctx, &select, start_time, end_time, now).await,
+                expected,
+                "{start_time} to {end_time} at {now}"
+            );
+        }
+
+        // The bound is still exact for the scan, so a limit reaches it.
+        let limited = format!("{select} LIMIT 1");
+        assert_eq!(
+            rows_in_query_range(&ctx, &limited, "5m", "now", now).await,
+            1
+        );
+
+        PARSEABLE.streams.delete(&stream_name, &None);
     }
 
     #[tokio::test]

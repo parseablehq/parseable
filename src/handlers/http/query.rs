@@ -133,7 +133,7 @@ pub async fn get_records_and_fields(
     tenant_id: &Option<String>,
 ) -> Result<(Option<Vec<RecordBatch>>, Option<Vec<String>>), QueryError> {
     let time_range =
-        TimeRange::parse_human_time(&query_request.start_time, &query_request.end_time)?;
+        TimeRange::parse_query_time(&query_request.start_time, &query_request.end_time)?;
     // Parsed once: the statement that passes the read-only policy is the one
     // whose tables are authorized and the one that is planned.
     let sql = ReadOnlySql::parse(&query_request.query)?;
@@ -180,7 +180,7 @@ pub async fn get_records_and_fields_for_authorized_query(
     tenant_id: &Option<String>,
 ) -> Result<(Option<Vec<RecordBatch>>, Option<Vec<String>>), QueryError> {
     let time_range =
-        TimeRange::parse_human_time(&query_request.start_time, &query_request.end_time)?;
+        TimeRange::parse_query_time(&query_request.start_time, &query_request.end_time)?;
     let sql = ReadOnlySql::parse(&query_request.query)?;
     let tables = sql.stream_names_for_tenant(tenant_id)?;
     if tables
@@ -225,7 +225,7 @@ pub async fn query_internal(
     tenant_id: &Option<String>,
 ) -> Result<HttpResponse, QueryError> {
     let time_range =
-        TimeRange::parse_human_time(&query_request.start_time, &query_request.end_time)?;
+        TimeRange::parse_query_time(&query_request.start_time, &query_request.end_time)?;
     // Parsed once: the statement that passes the read-only policy is the one
     // whose tables are authorized and the one that is planned.
     let sql = ReadOnlySql::parse(&query_request.query)?;

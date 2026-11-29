@@ -886,8 +886,10 @@ pub fn sample_events_query(
         arguments.get("endTime").and_then(Value::as_str),
     ) {
         (Some(start), Some(end)) => {
-            let range =
-                TimeRange::parse_human_time(start, end).map_err(|error| error.to_string())?;
+            // Resolved as a row query, so an end of `now` keeps the current
+            // minute. The query API resolves the result again and leaves it as is.
+            let range = TimeRange::parse_query_time_at(start, end, reference)
+                .map_err(|error| error.to_string())?;
             (range.start, range.end)
         }
         (None, None) => {
@@ -3155,6 +3157,35 @@ mod tests {
             )
             .unwrap();
             assert_eq!(today["startTime"], "2026-10-01T00:00:00+00:00");
+        }
+    }
+
+    #[actix_web::test]
+    async fn sample_events_range_ending_now_covers_the_current_minute() {
+        let fields = ["p_timestamp".to_owned()];
+        let reference = DateTime::parse_from_rfc3339("2026-10-22T12:34:45.123Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let next_minute = DateTime::parse_from_rfc3339("2026-10-22T12:35:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        for arguments in [
+            json!({ "dataset": "logs", "startTime": "5m", "endTime": "now" }),
+            // The default range is the last hour up to the reference time.
+            json!({ "dataset": "logs" }),
+        ] {
+            let query = sample_events_query(&arguments, &fields, reference).unwrap();
+            // What the query API makes of it when the request reaches it.
+            let range = crate::utils::time::TimeRange::parse_query_time_at(
+                &query.start_time,
+                &query.end_time,
+                reference + Duration::milliseconds(20),
+            )
+            .unwrap();
+
+            assert_eq!(range.end, next_minute, "{arguments}");
+            assert!(range.contains(reference), "{arguments}");
         }
     }
 

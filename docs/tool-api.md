@@ -233,7 +233,9 @@ Context bounds are either `contextWindow` or both `contextStartTime` and
 explicit bound, is an error. If no bounds are given, the tool uses
 `contextWindow: "5 minutes"`. A window extends that duration on each side of
 `pTimestamp`, and both ends are rounded down to the minute; if they round to the
-same minute, the end is one minute after the start. Explicit bounds are used at
+same minute, the end is one minute after the start. An end in the current minute
+or later is rounded up to a minute boundary instead, so that a window around a
+row that has just arrived includes the rows after it. Explicit bounds are used at
 millisecond precision without rounding, and `pTimestamp` must be at or after
 the start and before the end. `pageSize` is 1–500, default 100.
 
@@ -283,9 +285,10 @@ detect overflow. When more than 500 rows match, the newest buckets are dropped
 and `truncated` is `true`; reduce `bucketCount`, `groupBy` or the time range to
 get the full series. `query` embeds the exact time bounds as a half-open
 predicate on the time field. The query API rounds a request's `startTime` and
-`endTime` down to the minute, so to reproduce the result, for example in a
-dashboard tile, run `query` through the query API with a time range that covers
-those bounds.
+`endTime` down to the minute, except that an `endTime` in the current minute or
+later is rounded up to a minute boundary. To reproduce the result, for example
+in a dashboard tile, run `query` through the query API with a time range that
+covers those bounds.
 
 ## Argument schema validation
 
