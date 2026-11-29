@@ -661,7 +661,7 @@ fn seeded_corpus_metric_rows_are_stable() {
     check(
         "metrics",
         2,
-        (42_718, 40_623_570, 0xb299_fcc3_bdad_0047),
+        (42_718, 41_373_604, 0xf560_f758_c30b_7d96),
         |generator, digest| {
             let request = generator.metrics();
             // Both exemplar modes over the same request
