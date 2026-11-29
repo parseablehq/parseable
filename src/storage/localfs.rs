@@ -51,9 +51,9 @@ use super::object_storage::{
 };
 
 use super::{
-    ALERTS_ROOT_DIRECTORY, ObjectStorage, ObjectStorageError, ObjectStorageProvider,
-    PARSEABLE_ROOT_DIRECTORY, STREAM_METADATA_FILE_NAME, STREAM_ROOT_DIRECTORY,
-    TOMBSTONE_ROOT_DIRECTORY,
+    ALERTS_ROOT_DIRECTORY, KEYSTONE_ROOT_DIRECTORY, ObjectStorage, ObjectStorageError,
+    ObjectStorageProvider, PARSEABLE_ROOT_DIRECTORY, STREAM_METADATA_FILE_NAME,
+    STREAM_ROOT_DIRECTORY, TARGETS_ROOT_DIRECTORY, TOMBSTONE_ROOT_DIRECTORY,
 };
 
 #[derive(Debug, Clone, clap::Args)]
@@ -817,6 +817,8 @@ impl ObjectStorage for LocalFS {
             USERS_ROOT_DIR,
             ALERTS_ROOT_DIRECTORY,
             SETTINGS_ROOT_DIRECTORY,
+            TARGETS_ROOT_DIRECTORY,
+            KEYSTONE_ROOT_DIRECTORY,
             TOMBSTONE_ROOT_DIRECTORY,
         ];
 
@@ -856,6 +858,8 @@ impl ObjectStorage for LocalFS {
             PARSEABLE_ROOT_DIRECTORY,
             ALERTS_ROOT_DIRECTORY,
             SETTINGS_ROOT_DIRECTORY,
+            TARGETS_ROOT_DIRECTORY,
+            KEYSTONE_ROOT_DIRECTORY,
             TOMBSTONE_ROOT_DIRECTORY,
         ];
 
@@ -1531,6 +1535,41 @@ fn atomic_metadata_write(path: &Path, bytes: &[u8]) -> Result<(), ObjectStorageE
         let _ = std::fs::remove_file(&temporary);
     }
     result
+}
+
+#[cfg(test)]
+mod metadata_directory_listing_tests {
+    use super::*;
+
+    /// Keystone documents live in `.keystone` at the root of the store, and
+    /// older stores can hold a root-level `.targets`. Neither has a stream
+    /// descriptor, so listing must skip them instead of failing on them.
+    #[tokio::test]
+    async fn keystone_and_targets_directories_are_not_streams() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = LocalFS::new(dir.path().to_path_buf());
+        for metadata_dir in [KEYSTONE_ROOT_DIRECTORY, TARGETS_ROOT_DIRECTORY] {
+            let path = dir.path().join(metadata_dir);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("01JD0000000000000000000000.json"), b"{}").unwrap();
+        }
+        // One real stream, with its descriptor in both the current and the
+        // old location, so both listings have something to return.
+        let stream_dir = dir.path().join("logs");
+        std::fs::create_dir_all(stream_dir.join(STREAM_ROOT_DIRECTORY)).unwrap();
+        std::fs::write(
+            stream_dir
+                .join(STREAM_ROOT_DIRECTORY)
+                .join(STREAM_METADATA_FILE_NAME),
+            b"{}",
+        )
+        .unwrap();
+        std::fs::write(stream_dir.join(STREAM_METADATA_FILE_NAME), b"{}").unwrap();
+
+        let expected = HashSet::from(["logs".to_owned()]);
+        assert_eq!(storage.list_streams().await.unwrap(), expected);
+        assert_eq!(storage.list_old_streams().await.unwrap(), expected);
+    }
 }
 
 #[cfg(test)]
