@@ -2026,10 +2026,19 @@ fn schema_conflict_still_publishes_exactly_once_and_reports_cycle_error() {
         serde_json::to_vec(&Schema::new(vec![Field::new("id", DataType::Utf8, false)])).unwrap(),
     )
     .unwrap();
+    // The staged schema files disagree with each other, not with the stream
+    // or with the group, so the group is published, and that is counted.
+    let conflicts = || {
+        metrics::STAGED_SCHEMA_CONFLICTS
+            .with_label_values(&[NAME, DEFAULT_TENANT])
+            .get()
+    };
+    let before = conflicts();
     assert!(matches!(
         stream.prepare_parquet(false, true, &None),
         Err(StagingError::Arrow(_))
     ));
+    assert!(conflicts() > before);
     assert_eq!(capture_pairs(&stream), (vec![], expected_pairs(false)));
     assert_clean_residue(&stream);
     let options = Arc::clone(&stream.options);

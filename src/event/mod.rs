@@ -186,11 +186,29 @@ impl Event {
     }
 }
 
+/// Key of the staging writer, and so of the Arrow file, a batch is appended to.
+///
+/// An Arrow IPC file declares one schema, so the key covers field names *and*
+/// types: a batch whose field has another type must not be appended to a file
+/// whose header declares the old one. Every name and type is framed, so
+/// `["ab", "c"]` and `["a", "bc"]` differ: `0xFF` never occurs in a UTF-8 name,
+/// and `DataType`'s hash is length-prefixed where it is variable.
+///
+/// The key is the first dot-separated component of a staged file name and is
+/// opaque everywhere else: discovery goes by extension and grouping by the
+/// rest of the name, so files named by an older key are still converted.
+/// Nullability, metadata and field order are not part of the key; the writer
+/// compares the exact schema before reusing a file (`Writer::push_disk_ref`).
 pub fn get_schema_key(fields: &[Arc<Field>]) -> String {
+    use std::hash::Hash;
+
     // Fields must be sorted
     let mut hasher = xxhash_rust::xxh3::Xxh3::new();
     for field in fields.iter().sorted_by_key(|v| v.name()) {
         hasher.update(field.name().as_bytes());
+        hasher.update(&[0xFF]);
+        field.data_type().hash(&mut hasher);
+        hasher.update(&[0xFE]);
     }
     let hash = hasher.digest();
     format!("{hash:x}")
@@ -492,6 +510,64 @@ mod tests {
 
     const STREAM: &str = "logs";
 
+    fn schema_key(fields: &[(&str, DataType)]) -> String {
+        let fields: Vec<Arc<Field>> = fields
+            .iter()
+            .map(|(name, data_type)| Arc::new(Field::new(*name, data_type.clone(), true)))
+            .collect();
+        super::get_schema_key(&fields)
+    }
+
+    /// Batches that cannot share an Arrow file must not share a staging key.
+    #[test]
+    fn schema_key_distinguishes_types_and_name_boundaries() {
+        // Same name, another type.
+        assert_ne!(
+            schema_key(&[("v", DataType::Float64)]),
+            schema_key(&[("v", DataType::Utf8)])
+        );
+        // Same concatenated names, split at another boundary.
+        assert_ne!(
+            schema_key(&[("ab", DataType::Utf8), ("c", DataType::Utf8)]),
+            schema_key(&[("a", DataType::Utf8), ("bc", DataType::Utf8)])
+        );
+        // The same types attached to other names.
+        assert_ne!(
+            schema_key(&[("a", DataType::Utf8), ("b", DataType::Float64)]),
+            schema_key(&[("a", DataType::Float64), ("b", DataType::Utf8)])
+        );
+        // A name is not confused with the type next to it.
+        assert_ne!(
+            schema_key(&[("a", DataType::Utf8)]),
+            schema_key(&[("a", DataType::Utf8), ("", DataType::Utf8)])
+        );
+        // Nested and parameterised types count too.
+        let list = |item: DataType| DataType::List(Arc::new(Field::new_list_field(item, true)));
+        assert_ne!(
+            schema_key(&[("l", list(DataType::Utf8))]),
+            schema_key(&[("l", list(DataType::Float64))])
+        );
+        assert_ne!(
+            schema_key(&[("t", DataType::Timestamp(TimeUnit::Millisecond, None))]),
+            schema_key(&[("t", DataType::Timestamp(TimeUnit::Second, None))])
+        );
+    }
+
+    /// The key is a function of the name/type set alone: stable across calls
+    /// and field order, and a single file-name component.
+    #[test]
+    fn schema_key_is_stable_and_order_independent() {
+        let forward = schema_key(&[("a", DataType::Utf8), ("b", DataType::Float64)]);
+        let reverse = schema_key(&[("b", DataType::Float64), ("a", DataType::Utf8)]);
+        assert_eq!(forward, reverse);
+        assert_eq!(
+            forward,
+            schema_key(&[("a", DataType::Utf8), ("b", DataType::Float64)])
+        );
+        assert!(!forward.is_empty());
+        assert!(forward.chars().all(|c| c.is_ascii_hexdigit()), "{forward}");
+    }
+
     #[test]
     fn storage_schema_merge_skips_writes_and_preserves_widening() {
         let metadata = metadata(vec![Field::new("value", DataType::Null, true)]);
@@ -579,6 +655,233 @@ mod tests {
             )
             .unwrap();
         (rb.schema(), is_first_event)
+    }
+
+    /// The batch ingestion stages for `json` sent with `headers` (custom
+    /// fields, as the `x-p-<name>` headers become) to a stream with this
+    /// metadata.
+    fn event_batch(
+        metadata: &RwLock<LogStreamMetadata>,
+        json: Value,
+        headers: &[(&str, &str)],
+    ) -> arrow_array::RecordBatch {
+        let stream_schema = metadata.read().unwrap().schema.clone();
+        let static_schema_flag = metadata.read().unwrap().static_schema_flag;
+        let headers: HashMap<String, String> = headers
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        json::Event::new(json, Utc::now())
+            .into_recordbatch(
+                &stream_schema,
+                static_schema_flag,
+                None,
+                SchemaVersion::V1,
+                &headers,
+                false,
+            )
+            .unwrap()
+            .0
+    }
+
+    /// A custom header named like a field the stream already has with another
+    /// type used to be staged as text under that name: a column contradicting
+    /// the stream's schema, which conversion could not merge with the
+    /// stream's other data. The header's value is now stored in the stream's
+    /// type when it can be, and the header field is left out of the event when
+    /// it cannot. The body's data is kept and the request is accepted either
+    /// way, on dynamic and on static-schema streams.
+    #[test]
+    fn header_named_like_a_typed_field_takes_its_type_or_is_left_out() {
+        use arrow_array::{Array, Float64Array, Int64Array, StringArray};
+
+        for static_schema in [false, true] {
+            let stream = metadata(vec![
+                p_timestamp(),
+                Field::new("level", DataType::Int64, true),
+                Field::new("ratio", DataType::Float64, true),
+                Field::new("msg", DataType::Utf8, true),
+                Field::new("env", DataType::Utf8, true),
+            ]);
+            stream.write().unwrap().static_schema_flag = static_schema;
+            let msg = |rb: &arrow_array::RecordBatch| {
+                rb.column_by_name("msg")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap()
+                    .value(0)
+                    .to_owned()
+            };
+
+            // Values the fields' types can hold are stored in those types.
+            let rb = event_batch(
+                &stream,
+                json!({"msg": "hello"}),
+                &[("level", "30"), ("ratio", "0.5"), ("env", "prod")],
+            );
+            assert_eq!(rb.num_rows(), 1);
+            assert_eq!(msg(&rb), "hello");
+            let level = rb.column_by_name("level").unwrap();
+            let level = level.as_any().downcast_ref::<Int64Array>().unwrap();
+            assert_eq!(level.value(0), 30);
+            let ratio = rb.column_by_name("ratio").unwrap();
+            let ratio = ratio.as_any().downcast_ref::<Float64Array>().unwrap();
+            assert_eq!(ratio.value(0), 0.5);
+            // A header for a text field is text, as before.
+            let env = rb.column_by_name("env").unwrap();
+            assert_eq!(env.data_type(), &DataType::Utf8);
+            assert_eq!(env.null_count(), 0);
+
+            // A value the field's type cannot hold: the header field is left
+            // out, the rest of the event is unchanged.
+            let rb = event_batch(
+                &stream,
+                json!({"msg": "hello"}),
+                &[("level", "debug"), ("ratio", "0.5")],
+            );
+            assert_eq!(rb.num_rows(), 1);
+            assert_eq!(msg(&rb), "hello");
+            assert!(rb.column_by_name("level").is_none());
+            assert!(rb.column_by_name("ratio").is_some());
+
+            // Whatever the header held, no column of the event contradicts
+            // the stream, and committing it leaves the stream's types alone.
+            for field in rb.schema().fields() {
+                let committed = &stream.read().unwrap().schema[field.name()];
+                assert_eq!(field.data_type(), committed.data_type(), "{field:?}");
+            }
+            commit_ingested_schema(STREAM, &stream, &rb.schema(), 10, false).unwrap();
+            assert_eq!(
+                stream.read().unwrap().schema["level"].data_type(),
+                &DataType::Int64
+            );
+        }
+    }
+
+    /// A header field that is left out is counted for its stream, where the
+    /// event is built for a stream; one that is applied is not.
+    #[test]
+    fn header_fields_left_out_are_counted_per_stream() {
+        use crate::{handlers::TelemetryType, parseable::DEFAULT_TENANT, storage::StreamType};
+
+        let name = "header-fields-counted";
+        let schema = metadata(vec![
+            p_timestamp(),
+            Field::new("level", DataType::Int64, true),
+            Field::new("msg", DataType::Utf8, true),
+        ])
+        .read()
+        .unwrap()
+        .schema
+        .clone();
+        let counted = || {
+            crate::metrics::HEADER_FIELDS_NOT_APPLIED
+                .with_label_values(&[name, DEFAULT_TENANT])
+                .get()
+        };
+        for (level, left_out) in [("30", 0), ("debug", 1), ("warn", 2)] {
+            let headers = HashMap::from([("level".to_string(), level.to_string())]);
+            json::Event::new(json!({"msg": "hello"}), Utc::now())
+                .into_event(
+                    name.to_string(),
+                    0,
+                    &schema,
+                    false,
+                    None,
+                    None,
+                    SchemaVersion::V1,
+                    StreamType::UserDefined,
+                    &headers,
+                    TelemetryType::Logs,
+                    &None,
+                    false,
+                )
+                .unwrap();
+            assert_eq!(counted(), left_out, "{level}");
+        }
+    }
+
+    /// The same through staging and conversion, on a static-schema stream
+    /// whose `level` is an integer: events with `level` in the body, with a
+    /// numeric `x-p-level` header and with a non-numeric one share an event
+    /// minute. On `e2d5bfa6` the header events were staged with `level` as
+    /// text next to the integer one and the conversion of that minute
+    /// panicked. Every row is now converted into one Parquet file with an
+    /// integer `level`, and nothing is quarantined.
+    #[test]
+    fn header_fields_on_a_typed_field_convert_with_the_rest_of_the_minute() {
+        use arrow_array::{Array, Int64Array};
+        use chrono::NaiveDate;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        use crate::{cli::Options, parseable::Stream, storage::StreamType};
+
+        let known = metadata(vec![
+            p_timestamp(),
+            Field::new("level", DataType::Int64, true),
+            Field::new("msg", DataType::Utf8, true),
+        ]);
+        known.write().unwrap().static_schema_flag = true;
+        let dir = temp_dir::TempDir::new().unwrap();
+        let stream = Stream::new(
+            Arc::new(Options {
+                local_staging_path: dir.path().to_path_buf(),
+                row_group_size: 1048576,
+                ..Default::default()
+            }),
+            "header-fields",
+            LogStreamMetadata {
+                schema: known.read().unwrap().schema.clone(),
+                static_schema_flag: true,
+                ..Default::default()
+            },
+            None,
+            &None,
+        );
+        let minute = NaiveDate::from_ymd_opt(2020, 1, 2)
+            .unwrap()
+            .and_hms_opt(12, 34, 30)
+            .unwrap();
+        for (body, headers) in [
+            (json!({"level": 5, "msg": "body"}), vec![]),
+            (json!({"msg": "numeric header"}), vec![("level", "7")]),
+            (json!({"msg": "text header"}), vec![("level", "debug")]),
+        ] {
+            let rb = event_batch(&known, body, &headers);
+            stream
+                .push(
+                    &super::get_schema_key(&rb.schema().fields),
+                    &rb,
+                    minute,
+                    &HashMap::new(),
+                    StreamType::UserDefined,
+                )
+                .unwrap();
+        }
+        stream.flush(true).unwrap();
+        stream
+            .convert_disk_files_to_parquet(None, None, false, true, &None)
+            .unwrap();
+
+        assert!(!stream.data_path.join("quarantine").exists());
+        let parquet_files = stream.parquet_files();
+        assert_eq!(parquet_files.len(), 1);
+        let reader = ParquetRecordBatchReaderBuilder::try_new(
+            std::fs::File::open(&parquet_files[0]).unwrap(),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let mut levels = Vec::new();
+        for batch in reader {
+            let batch = batch.unwrap();
+            let level = batch.column_by_name("level").unwrap();
+            let level = level.as_any().downcast_ref::<Int64Array>().unwrap();
+            levels.extend(level.iter());
+        }
+        levels.sort_unstable();
+        assert_eq!(levels, vec![None, Some(5), Some(7)]);
     }
 
     /// Commits `json` as ingestion would, returning whether the schema changed.
@@ -735,7 +1038,10 @@ mod tests {
 
     #[test]
     fn known_schema_event_only_adds_missing_fields() {
-        // A header named like a typed stream field is not merged with it
+        // An event's field named like a typed stream field is not merged with
+        // it. Ingestion no longer stages such a field for a custom header
+        // (see `header_named_like_a_typed_field_takes_its_type_or_is_left_out`);
+        // the commit still must not fail the event if one reaches it.
         let stream = metadata(vec![
             p_timestamp(),
             Field::new("level", DataType::Int64, true),

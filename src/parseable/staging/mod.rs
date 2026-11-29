@@ -26,7 +26,7 @@ pub mod writer;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StagingError {
-    #[error("Unable to create recordbatch stream")]
+    #[error("Unable to create recordbatch stream: {0}")]
     Arrow(#[from] arrow_schema::ArrowError),
     #[error("Could not generate parquet file")]
     Parquet(#[from] parquet::errors::ParquetError),

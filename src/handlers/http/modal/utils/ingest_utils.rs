@@ -1180,6 +1180,14 @@ fn stage_json(
             p_custom_fields,
             infer_timestamp,
         )?;
+        // This path builds its batch without `into_event`, which counts for
+        // the others.
+        crate::utils::arrow::count_custom_fields_not_applied(
+            &rb,
+            p_custom_fields,
+            stream_name,
+            tenant_id,
+        );
 
         let event = crate::event::Event {
             rb,
