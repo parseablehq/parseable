@@ -596,18 +596,20 @@ mod flight_auth_tests {
         }
         // Refused before any dataset was loaded and before the catalog changed.
         assert!(!crate::parseable::cold_load_attempted(&source));
-        // The planner session is never built for a refused statement (building
-        // it in this test process would fail), so only an existing one is read.
-        assert!(
-            !once_cell::sync::Lazy::get(&QUERY_SESSION).is_some_and(|session| {
-                session
-                    .get_ctx()
-                    .catalog("datafusion")
-                    .expect("default catalog")
-                    .schema(&schema)
-                    .is_some()
-            })
-        );
+        let catalog = QUERY_SESSION
+            .get_ctx()
+            .catalog("datafusion")
+            .expect("default catalog");
+        assert!(catalog.schema(&schema).is_none());
+        // The same check sees a schema that is created on that session.
+        let control = format!("flightcontrol{id}");
+        QUERY_SESSION
+            .get_ctx()
+            .sql(&format!("create schema \"{control}\""))
+            .await
+            .unwrap();
+        assert!(catalog.schema(&control).is_some());
+        let _ = catalog.deregister_schema(&control, true);
     }
 
     #[tokio::test]

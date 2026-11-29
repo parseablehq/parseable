@@ -109,6 +109,16 @@ pub static ADDITIONAL_PHYSICAL_OPTIMIZER_RULES: Lazy<
 pub static QUERY_SESSION_STATE: Lazy<SessionState> =
     Lazy::new(|| Query::create_session_state(PARSEABLE.storage()));
 
+fn execution_batch_size() -> usize {
+    let batch_size = PARSEABLE.options.execution_batch_size;
+    // The server options tests run with are `Options::default()`, whose batch
+    // size is zero; DataFusion refuses that. Tests plan against the real
+    // session, so give it a usable size there.
+    #[cfg(test)]
+    let batch_size = batch_size.max(1);
+    batch_size
+}
+
 /// Dedicated multi-threaded runtime to run all queries on
 pub static QUERY_RUNTIME: Lazy<Runtime> =
     Lazy::new(|| Runtime::new().expect("Runtime should be constructible"));
@@ -374,7 +384,7 @@ impl Query {
             .with_collect_statistics(true)
             //batch size has been made configurable via environment variable
             //default value is 20000
-            .with_batch_size(PARSEABLE.options.execution_batch_size)
+            .with_batch_size(execution_batch_size())
             .with_target_partitions(PARSEABLE.options.target_partitions as usize);
 
         // Pushdown filters allows DF to push the filters as far down in the plan as possible

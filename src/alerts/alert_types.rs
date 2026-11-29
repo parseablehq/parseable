@@ -39,7 +39,10 @@ use crate::{
         target::{self, NotificationConfig},
     },
     handlers::http::{
-        middleware::{CLUSTER_SECRET, CLUSTER_SECRET_HEADER},
+        middleware::{
+            CLUSTER_SECRET, CLUSTER_SECRET_HEADER, INTRA_CLUSTER_SERVICE_CALL,
+            INTRA_CLUSTER_SERVICE_HEADER,
+        },
         query::create_streams_for_distributed,
     },
     metastore::metastore_traits::MetastoreObject,
@@ -165,6 +168,41 @@ impl MetastoreObject for ThresholdAlert {
     }
 }
 
+/// Headers for the query a scheduled SQL alert sends to a querier. No user
+/// asked for this query, so it is marked as a service call and carries no
+/// user id; it runs under the tenant's stored query credential when there is
+/// one (see `query_forward_headers` for the default tenant without one).
+pub(crate) fn scheduled_query_headers(
+    cluster_secret_hash: &str,
+    tenant: &str,
+    global_query_auth: Option<&str>,
+) -> Result<actix_web::http::header::HeaderMap, AlertError> {
+    let value = |value: &str, what: &str| {
+        HeaderValue::from_str(value)
+            .map_err(|_| AlertError::CustomError(format!("{what} cannot be sent as a header")))
+    };
+    let mut map = actix_web::http::header::HeaderMap::new();
+    if let Some(header) = global_query_auth {
+        map.insert(
+            HeaderName::from_static("authorization"),
+            value(header, "stored query credential")?,
+        );
+    }
+    map.insert(
+        HeaderName::from_static(CLUSTER_SECRET_HEADER),
+        value(cluster_secret_hash, "cluster secret hash")?,
+    );
+    map.insert(
+        HeaderName::from_static("intra-cluster-tenant"),
+        value(tenant, "tenant id")?,
+    );
+    map.insert(
+        HeaderName::from_static(INTRA_CLUSTER_SERVICE_HEADER),
+        HeaderValue::from_static(INTRA_CLUSTER_SERVICE_CALL),
+    );
+    Ok(map)
+}
+
 #[async_trait]
 impl AlertTrait for ThresholdAlert {
     async fn eval_alert(&self) -> Result<Option<String>, AlertError> {
@@ -196,22 +234,11 @@ impl AlertTrait for ThresholdAlert {
 
         let tenant = self.tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
         let auth = if let Some((_, hash)) = CLUSTER_SECRET.get() {
-            let mut map = actix_web::http::header::HeaderMap::new();
-            if let Some(header) = TENANT_METADATA.get_global_query_auth(tenant) {
-                map.insert(
-                    HeaderName::from_static("authorization"),
-                    HeaderValue::from_str(&header).unwrap(),
-                );
-            }
-            map.insert(
-                HeaderName::from_static(CLUSTER_SECRET_HEADER),
-                HeaderValue::from_str(hash).unwrap(),
-            );
-            map.insert(
-                HeaderName::from_static("intra-cluster-tenant"),
-                HeaderValue::from_str(tenant).unwrap(),
-            );
-            Some(map)
+            Some(scheduled_query_headers(
+                hash,
+                tenant,
+                TENANT_METADATA.get_global_query_auth(tenant).as_deref(),
+            )?)
         } else {
             None
         };
@@ -295,6 +322,19 @@ impl AlertTrait for ThresholdAlert {
 
         if self.query_type == AlertQueryType::Promql {
             super::user_auth_for_alert_config(session_key, &self.to_alert_config()).await?;
+            // Only a caller allowed to query the dataset gets it loaded, or
+            // learns whether it exists.
+            let dataset = self.datasets.first().ok_or_else(|| {
+                AlertError::ValidationFailure("Alert should include only one dataset".into())
+            })?;
+            if !PARSEABLE
+                .check_or_load_stream(dataset, &self.tenant_id)
+                .await
+            {
+                return Err(AlertError::ValidationFailure(format!(
+                    "Invalid PromQL metrics stream: {dataset}"
+                )));
+            }
             if self.get_eval_frequency() == 0 || self.get_eval_frequency() > 1440 {
                 return Err(AlertError::ValidationFailure(
                     "PromQL evaluation frequency must be between 1 and 1440 minutes".into(),
@@ -859,5 +899,147 @@ mod persist_tests {
             Some(AlertState::NotTriggered)
         );
         assert_eq!(stored_state(&alert).await, Some(AlertState::NotTriggered));
+    }
+}
+
+/// Alert creation and modification: the caller's access to the datasets is
+/// decided before any of them is loaded, and an alert's SQL is a plain query.
+#[cfg(test)]
+mod validate_order_tests {
+    use std::sync::Arc;
+
+    use parking_lot::RwLock;
+
+    use super::*;
+    use crate::parseable::cold_load_attempted;
+    use crate::rbac::map::{
+        EphemeralSession, ROLES, Roles, SESSIONS, Sessions, TEST_SERIAL, USER_GROUPS, USERS,
+        UserGroups,
+    };
+    use crate::rbac::role::{Action, ParseableResourceType, Permission};
+
+    fn init() {
+        crate::parseable::install_default_test_parseable();
+        USERS.get_or_init(|| RwLock::new(crate::rbac::map::Users::default()));
+        SESSIONS.get_or_init(|| RwLock::new(Sessions::default()));
+        USER_GROUPS.get_or_init(|| RwLock::new(UserGroups::default()));
+        ROLES.get_or_init(|| RwLock::new(Roles::default()));
+    }
+
+    fn alert(query_type: &str, query: &str, dataset: &str) -> ThresholdAlert {
+        let config: AlertConfig = serde_json::from_value(serde_json::json!({
+            "version":"v2","id":Ulid::new(),"severity":"high","title":"Order test",
+            "queryType":query_type,"query":query,"datasets":[dataset],
+            "alertType":"threshold","thresholdConfig":{"operator":">","value":8.0},
+            "evalConfig":{"rollingWindow":{"evalStart":"5m","evalEnd":"now","evalFrequency":1}},
+            "targets":[],"notificationState":"notify","notificationConfig":{"interval":1},
+            "created":Utc::now(),"tenantId":null
+        }))
+        .unwrap();
+        ThresholdAlert::from(config)
+    }
+
+    fn session(permission: Permission) -> SessionKey {
+        SessionKey::Ephemeral(Arc::new(EphemeralSession {
+            id: Ulid::new(),
+            userid: format!("alert-author-{}", Ulid::new()).to_lowercase(),
+            tenant: DEFAULT_TENANT.to_owned(),
+            expires_at: Utc::now() + chrono::TimeDelta::minutes(5),
+            permissions: vec![permission],
+        }))
+    }
+
+    fn reader_of(stream: &str) -> SessionKey {
+        session(Permission::Resource(
+            Action::Query,
+            Some(ParseableResourceType::Stream(stream.to_owned())),
+        ))
+    }
+
+    fn admin() -> SessionKey {
+        session(Permission::Resource(
+            Action::All,
+            Some(ParseableResourceType::All),
+        ))
+    }
+
+    #[tokio::test]
+    async fn sql_alert_is_authorized_before_its_datasets_are_loaded() {
+        let _serial = TEST_SERIAL.lock().await;
+        init();
+        let id = Ulid::new().to_string().to_lowercase();
+        let granted = format!("alertgranted{id}");
+        let forbidden = format!("alertforbidden{id}");
+        let query = format!("SELECT COUNT(*) FROM \"{forbidden}\"");
+
+        let error = alert("sql", &query, &forbidden)
+            .validate(&reader_of(&granted))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("does not have access"),
+            "{error}"
+        );
+        assert!(!cold_load_attempted(&forbidden));
+        assert!(!PARSEABLE.streams.contains(&forbidden, &None));
+    }
+
+    #[tokio::test]
+    async fn sql_alert_query_must_be_a_plain_query() {
+        let _serial = TEST_SERIAL.lock().await;
+        init();
+        let stream = format!("alertstream{}", Ulid::new()).to_lowercase();
+        PARSEABLE.get_or_create_stream(&stream, &None);
+        let count = format!("SELECT COUNT(*) FROM \"{stream}\"");
+
+        let plain = alert("sql", &count, &stream).validate(&admin()).await;
+        assert!(plain.is_ok(), "{:?}", plain.err().map(|e| e.to_string()));
+        for explain in [
+            format!("EXPLAIN {count}"),
+            format!("EXPLAIN ANALYZE {count}"),
+        ] {
+            let error = alert("sql", &explain, &stream)
+                .validate(&admin())
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("plain query"), "{error}");
+        }
+        // Nor is an alert's query anything but a read.
+        let error = alert("sql", &format!("CREATE VIEW v AS {count}"), &stream)
+            .validate(&admin())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("read-only"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn promql_alert_is_authorized_before_its_dataset_is_looked_up() {
+        let _serial = TEST_SERIAL.lock().await;
+        init();
+        let id = Ulid::new().to_string().to_lowercase();
+        let granted = format!("metricsgranted{id}");
+        let forbidden = format!("metricsforbidden{id}");
+
+        // Without access, the dataset is neither loaded nor said to be missing.
+        let error = alert("promql", "up", &forbidden)
+            .validate(&reader_of(&granted))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("does not have access"),
+            "{error}"
+        );
+        assert!(!cold_load_attempted(&forbidden));
+
+        // With access, a dataset that does not exist is still refused.
+        let error = alert("promql", "up", &forbidden)
+            .validate(&admin())
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("Invalid PromQL metrics stream"),
+            "{error}"
+        );
+        assert!(cold_load_attempted(&forbidden));
     }
 }

@@ -112,6 +112,19 @@ impl ReadOnlySql {
             .collect()
     }
 
+    /// Refuses `EXPLAIN`. For SQL that is stored and scheduled rather than
+    /// run for a caller who reads the answer: an alert evaluates the value a
+    /// query returns, and `EXPLAIN` returns a plan (and with `ANALYZE` runs
+    /// the query to do it).
+    pub fn require_plain_query(self) -> Result<Self, anyhow::Error> {
+        if matches!(self.statement, DFStatement::Explain(_)) {
+            return Err(anyhow::anyhow!(
+                "an alert query must be a plain query, found EXPLAIN"
+            ));
+        }
+        Ok(self)
+    }
+
     /// Plan the statement that was authorized, and check the plan again.
     pub async fn into_logical_plan(
         self,
@@ -141,10 +154,13 @@ fn not_read_only(found: impl std::fmt::Display) -> anyhow::Error {
 /// `EXPLAIN [ANALYZE] [VERBOSE]` of one. `EXPLAIN` stays because it only
 /// describes or runs the query it wraps and the `explain_query` tool depends
 /// on it. Everything else is refused: DDL, DML, `COPY`, `SET`/`RESET`, `SHOW`
-/// and `DESCRIBE` (which name tables outside the dataset check), transaction
-/// and prepared-statement control, and any query that carries a write inside
-/// it (`SELECT ... INTO`, or a data-modifying statement as a CTE, subquery or
-/// set-operation branch).
+/// and `DESCRIBE` (which name tables outside the dataset check; a dataset's
+/// schema is served by its schema endpoint), the `TABLE name` shorthand,
+/// transaction and prepared-statement control, and any query that carries a
+/// write inside it (`SELECT ... INTO`, or a data-modifying statement as a
+/// CTE, subquery or set-operation branch).
+///
+/// SQL alerts are stricter: see [`ReadOnlySql::require_plain_query`].
 pub fn ensure_read_only_statement(statement: &DFStatement) -> Result<(), anyhow::Error> {
     let query = match statement {
         DFStatement::Statement(statement) => statement.as_ref(),
@@ -252,9 +268,10 @@ fn sql_statement_kind(statement: &SqlStatement) -> String {
 pub(crate) mod tests {
     use super::*;
 
-    /// Read shapes that work today and must keep working, including the SQL
-    /// the frontend, alerts, counts, PromQL translation, traces and the tool
-    /// executor generate.
+    /// Read shapes the policy must keep accepting, including the SQL the
+    /// frontend, alerts, counts, PromQL translation, traces and the tool
+    /// executor generate. (The policy accepts reads that name no table, such
+    /// as `select 1`; what an endpoint does with one is its own business.)
     pub(crate) const READ_SHAPES: &[&str] = &[
         "select * from logs",
         "SELECT * FROM \"my-stream\" LIMIT 100",
@@ -482,7 +499,7 @@ mod entry_point_tests {
         EphemeralSession, ROLES, Roles, SESSIONS, SessionKey, Sessions, TEST_SERIAL, USER_GROUPS,
         USERS, UserGroups,
     };
-    use crate::rbac::role::{Action, Permission};
+    use crate::rbac::role::{Action, ParseableResourceType, Permission};
     use crate::tool_executor::{bounded_tool_sql, validate_tool_sql};
     use crate::utils::{time::TimeRange, user_auth_for_query};
 
@@ -521,21 +538,30 @@ mod entry_point_tests {
         }
     }
 
-    /// The planner session, if anything built it. It is never built here: a
-    /// refused statement must not reach it, and in this test process building
-    /// it fails outright (the test server options have no batch size), so an
-    /// entry point that touched the session before refusing would panic.
-    fn planner_session() -> Option<datafusion::prelude::SessionContext> {
-        once_cell::sync::Lazy::get(&QUERY_SESSION).map(|session| session.get_ctx())
+    /// The catalog of the planner session every entry point plans against.
+    fn catalog() -> Arc<dyn datafusion::catalog::CatalogProvider> {
+        QUERY_SESSION
+            .get_ctx()
+            .catalog("datafusion")
+            .expect("default catalog")
     }
 
     fn schema_exists(schema: &str) -> bool {
-        planner_session().is_some_and(|ctx| {
-            ctx.catalog("datafusion")
-                .expect("default catalog")
-                .schema(schema)
-                .is_some()
-        })
+        catalog().schema(schema).is_some()
+    }
+
+    /// A caller who may query only `stream`.
+    fn reader_of(stream: &str) -> SessionKey {
+        SessionKey::Ephemeral(Arc::new(EphemeralSession {
+            id: Ulid::new(),
+            userid: format!("reader-{}", Ulid::new()).to_lowercase(),
+            tenant: DEFAULT_TENANT.to_owned(),
+            expires_at: Utc::now() + TimeDelta::minutes(5),
+            permissions: vec![Permission::Resource(
+                Action::Query,
+                Some(ParseableResourceType::Stream(stream.to_owned())),
+            )],
+        }))
     }
 
     /// Every production path that plans or authorizes caller-supplied SQL.
@@ -625,12 +651,139 @@ mod entry_point_tests {
         assert!(!cold_load_attempted(&source));
         assert!(!schema_exists(&schema));
         for table in [format!("v{id}"), format!("t{id}")] {
-            assert!(!planner_session().is_some_and(|ctx| ctx.table_exist(table.as_str()).unwrap()));
+            assert!(!QUERY_SESSION.get_ctx().table_exist(table.as_str()).unwrap());
         }
+        // The assertions above look at the catalog the entry points share: a
+        // write that does reach that session shows up in it.
+        let control = format!("control{id}");
+        assert!(!schema_exists(&control));
+        QUERY_SESSION
+            .get_ctx()
+            .sql(&format!("create schema \"{control}\""))
+            .await
+            .unwrap();
+        assert!(schema_exists(&control));
+        let _ = catalog().deregister_schema(&control, true);
         assert!(!std::path::Path::new(&format!("out-{id}.csv")).exists());
 
         for sql in WRITE_SHAPES {
             assert_refused_at_every_entry_point(sql).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn denied_scoped_reader_is_refused_before_any_load() {
+        let _serial = TEST_SERIAL.lock().await;
+        init();
+        let id = Ulid::new().to_string().to_lowercase();
+        let granted = format!("granted{id}");
+        let forbidden = format!("forbidden{id}");
+        let key = reader_of(&granted);
+        let time_range = TimeRange::parse_human_time(START, END).unwrap();
+
+        for sql in [
+            format!("select * from \"{forbidden}\""),
+            format!("select count(*) from \"{forbidden}\""),
+            format!("explain select * from \"{forbidden}\""),
+            format!("with c as (select * from \"{forbidden}\") select count(*) from c"),
+            format!("select 1 where exists (select 1 from \"{forbidden}\")"),
+        ] {
+            let error = query_internal(request(&sql), &key, &None)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("query_internal served: {sql}"));
+            assert!(
+                error.to_string().contains("does not have access"),
+                "{error}"
+            );
+            let error = get_records_and_fields(&request(&sql), &key, &None)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("get_records_and_fields served: {sql}"));
+            assert!(
+                error.to_string().contains("does not have access"),
+                "{error}"
+            );
+            assert!(user_auth_for_query(&key, &sql).await.is_err(), "{sql}");
+            // A dataset the caller was not authorized for is not planned
+            // either, whoever authorized the others.
+            assert!(
+                get_records_and_fields_for_authorized_query(
+                    &request(&sql),
+                    std::slice::from_ref(&granted),
+                    &None
+                )
+                .await
+                .is_err(),
+                "{sql}"
+            );
+        }
+        // The forbidden stream was never loaded, and nothing was planned.
+        assert!(!cold_load_attempted(&forbidden));
+        assert!(
+            !crate::parseable::PARSEABLE
+                .streams
+                .contains(&forbidden, &None)
+        );
+
+        // The reader's own stream is loaded for it (it does not exist here).
+        let own = format!("select * from \"{granted}\"");
+        assert!(query_internal(request(&own), &key, &None).await.is_err());
+        assert!(cold_load_attempted(&granted));
+
+        // A stored alert's query is confined the same way when it runs.
+        let foreign = format!("select count(*) from other.\"{forbidden}\"");
+        assert!(
+            execute_alert_query(None, &foreign, &time_range, &None)
+                .await
+                .is_err()
+        );
+        assert!(!cold_load_attempted(&forbidden));
+    }
+
+    #[tokio::test]
+    async fn alert_sql_is_planned_by_the_query_session_and_must_be_a_plain_query() {
+        let _serial = TEST_SERIAL.lock().await;
+        init();
+        let id = Ulid::new().to_string().to_lowercase();
+        let stream = format!("alerts{id}");
+        crate::parseable::PARSEABLE.get_or_create_stream(&stream, &None);
+        let count = format!("select count(*) from \"{stream}\"");
+
+        // The statement that was authorized is planned by the real session,
+        // against Parseable's own catalog.
+        let mut state = QUERY_SESSION.get_ctx().state();
+        state.config_mut().options_mut().catalog.default_schema = "public".to_owned();
+        let parsed = super::ReadOnlySql::parse(&count).unwrap();
+        assert_eq!(parsed.stream_names(), vec![stream.clone()]);
+        let plan = parsed.into_logical_plan(&state).await;
+        assert!(plan.is_ok(), "{:?}", plan.err());
+        let aggregates = get_number_of_agg_exprs(&count, &None).await;
+        assert!(
+            aggregates.is_ok(),
+            "{:?}",
+            aggregates.err().map(|e| e.to_string())
+        );
+
+        // EXPLAIN is a read, and the query endpoints accept it ...
+        let time_range = TimeRange::parse_human_time(START, END).unwrap();
+        for explain in [
+            format!("explain {count}"),
+            format!("explain analyze {count}"),
+        ] {
+            assert!(super::ReadOnlySql::parse(&explain).is_ok());
+            // ... but an alert's query is not an EXPLAIN, at validation or
+            // at evaluation.
+            let error = get_number_of_agg_exprs(&explain, &None)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("validation accepted: {explain}"));
+            assert!(error.to_string().contains("plain query"), "{error}");
+            let error = execute_alert_query(None, &explain, &time_range, &None)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("evaluation accepted: {explain}"));
+            assert!(error.to_string().contains("plain query"), "{error}");
         }
     }
 

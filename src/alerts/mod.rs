@@ -857,7 +857,7 @@ async fn plan_alert_sql(
     query: &str,
     tenant_id: &Option<String>,
 ) -> Result<LogicalPlan, anyhow::Error> {
-    let sql = ReadOnlySql::parse(query)?;
+    let sql = ReadOnlySql::parse(query)?.require_plain_query()?;
     sql.stream_names_for_tenant(tenant_id)?;
     let mut session_state = QUERY_SESSION.get_ctx().state();
     session_state

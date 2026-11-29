@@ -112,7 +112,7 @@ async fn execute_local_query(
     // A stored alert is caller-supplied SQL: it must be one read-only
     // statement confined to the alert's tenant before any stream is loaded,
     // and that same statement is what is planned.
-    let sql = ReadOnlySql::parse(query)?;
+    let sql = ReadOnlySql::parse(query)?.require_plain_query()?;
     let tables = sql.stream_names_for_tenant(tenant_id)?;
     let mut session_state = QUERY_SESSION.get_ctx().state();
     session_state
@@ -157,7 +157,7 @@ async fn execute_remote_query(
     // This branch plans locally before forwarding. A stored alert must be one
     // read-only statement with no foreign table reference before it reaches
     // the planner or a querier; the statement checked is the one planned.
-    let sql = ReadOnlySql::parse(query)?;
+    let sql = ReadOnlySql::parse(query)?.require_plain_query()?;
     sql.stream_names_for_tenant(tenant_id)?;
     let mut session_state = QUERY_SESSION.get_ctx().state();
     session_state
