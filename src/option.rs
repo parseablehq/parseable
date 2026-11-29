@@ -305,6 +305,15 @@ pub mod validation {
         }
     }
 
+    pub fn validate_concurrency_limit(s: &str) -> Result<usize, String> {
+        match s.parse::<usize>() {
+            Ok(limit) if limit > 0 => Ok(limit),
+            _ => {
+                Err("It should be a positive integer; 0 would stop the work it limits".to_string())
+            }
+        }
+    }
+
     pub fn validate_payload_size(s: &str) -> Result<usize, String> {
         const MIN_SIZE: usize = 100; // 100 bytes
         const MAX_SIZE: usize = 100 * 1024 * 1024; // 100 MB
@@ -340,6 +349,88 @@ mod ui_tests {
         assert!(error.contains("removed"));
         assert!(error.contains("Unset P_UI_ROOT"));
         assert!(validation::ui_root("other").is_err());
+    }
+}
+
+#[cfg(test)]
+mod sync_concurrency_option_tests {
+    use clap::{CommandFactory, FromArgMatches};
+
+    use super::validation;
+    use crate::cli::{
+        DEFAULT_MAX_CONCURRENT_OBJECT_STORE_UPLOADS, DEFAULT_MAX_CONCURRENT_STREAM_SYNCS, Options,
+    };
+
+    const OPTIONS: [(&str, &str); 2] = [
+        (
+            "--max-concurrent-object-store-uploads",
+            "P_MAX_CONCURRENT_OBJECT_STORE_UPLOADS",
+        ),
+        (
+            "--max-concurrent-stream-syncs",
+            "P_MAX_CONCURRENT_STREAM_SYNCS",
+        ),
+    ];
+
+    // Parses `args` with the env fallbacks of every argument turned off, so that P_*
+    // variables set where the tests run do not change the result
+    fn parse(args: &[&str]) -> Result<Options, clap::Error> {
+        let mut matches = Options::command()
+            .mut_args(|arg| arg.env(None::<&'static str>))
+            .try_get_matches_from(std::iter::once("parseable").chain(args.iter().copied()))?;
+        Options::from_arg_matches_mut(&mut matches)
+    }
+
+    #[test]
+    fn sync_concurrency_limits_default_and_override() {
+        let options = parse(&[]).unwrap();
+        assert_eq!(
+            options.max_concurrent_object_store_uploads,
+            DEFAULT_MAX_CONCURRENT_OBJECT_STORE_UPLOADS
+        );
+        assert_eq!(
+            options.max_concurrent_stream_syncs,
+            DEFAULT_MAX_CONCURRENT_STREAM_SYNCS
+        );
+
+        let options = parse(&[OPTIONS[0].0, "8", OPTIONS[1].0, "3"]).unwrap();
+        assert_eq!(options.max_concurrent_object_store_uploads, 8);
+        assert_eq!(options.max_concurrent_stream_syncs, 3);
+    }
+
+    #[test]
+    fn sync_concurrency_limits_reject_zero_and_non_numbers() {
+        assert_eq!(validation::validate_concurrency_limit("1"), Ok(1));
+        for invalid in ["0", "-1", "", "1.5", "many"] {
+            assert!(
+                validation::validate_concurrency_limit(invalid).is_err(),
+                "{invalid}"
+            );
+        }
+        for (flag, _) in OPTIONS {
+            let error = parse(&[flag, "0"]).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "{flag}"
+            );
+            assert!(parse(&[flag, "many"]).is_err(), "{flag}");
+        }
+    }
+
+    #[test]
+    fn sync_concurrency_limits_read_their_environment_variables() {
+        let command = Options::command();
+        for (flag, variable) in OPTIONS {
+            let argument = command
+                .get_arguments()
+                .find(|argument| argument.get_long() == flag.strip_prefix("--"))
+                .unwrap_or_else(|| panic!("{flag} is not an option"));
+            assert_eq!(
+                argument.get_env().and_then(|name| name.to_str()),
+                Some(variable)
+            );
+        }
     }
 }
 

@@ -39,6 +39,11 @@ pub const DATASET_FIELD_COUNT_LIMIT: usize = 1000;
 pub const DEFAULT_MAX_FLATTEN_ROWS_PER_EVENT: usize = 1000;
 pub const DEFAULT_MAX_FLATTEN_ROWS_PER_REQUEST: usize = 10_000;
 pub const DEFAULT_MAX_FLATTEN_BYTES_PER_REQUEST: usize = 64 * 1024 * 1024;
+// The upload default equals the number of uploads a single stream may run at once,
+// so one stream syncs as it did before these caps existed. The stream default lets
+// a 100-stream sync wave through without queueing
+pub const DEFAULT_MAX_CONCURRENT_OBJECT_STORE_UPLOADS: usize = 100;
+pub const DEFAULT_MAX_CONCURRENT_STREAM_SYNCS: usize = 100;
 const DEFAULT_PARQUET_METADATA_CACHE_SIZE: usize = 50 * 1024 * 1024; // 50 MB
 #[derive(Parser)]
 #[command(
@@ -758,6 +763,27 @@ pub struct Options {
         help = "Object store sync threshold in seconds"
     )]
     pub object_store_sync_threshold: u64,
+
+    // process-wide cap on Parquet uploads in flight; without it every stream
+    // with staged files uploads up to 100 of them at once
+    #[arg(
+        long,
+        env = "P_MAX_CONCURRENT_OBJECT_STORE_UPLOADS",
+        default_value_t = DEFAULT_MAX_CONCURRENT_OBJECT_STORE_UPLOADS,
+        value_parser = validation::validate_concurrency_limit,
+        help = "Maximum number of Parquet files uploaded to object storage at the same time, across all streams"
+    )]
+    pub max_concurrent_object_store_uploads: usize,
+
+    // process-wide cap on streams whose staged files are being synced
+    #[arg(
+        long,
+        env = "P_MAX_CONCURRENT_STREAM_SYNCS",
+        default_value_t = DEFAULT_MAX_CONCURRENT_STREAM_SYNCS,
+        value_parser = validation::validate_concurrency_limit,
+        help = "Maximum number of streams that sync their staged files to object storage at the same time"
+    )]
+    pub max_concurrent_stream_syncs: usize,
     // the oidc scope
     #[arg(
         long = "oidc-scope",

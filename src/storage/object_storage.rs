@@ -17,6 +17,9 @@
  */
 
 use crate::catalog::{self, snapshot::Snapshot};
+use crate::cli::{
+    DEFAULT_MAX_CONCURRENT_OBJECT_STORE_UPLOADS, DEFAULT_MAX_CONCURRENT_STREAM_SYNCS,
+};
 use crate::event::format::LogSource;
 use crate::event::format::LogSourceEntry;
 use crate::handlers::DatasetTag;
@@ -62,6 +65,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tracing::{Instrument, error, info, info_span, warn};
 use ulid::Ulid;
@@ -70,6 +74,112 @@ use ulid::Ulid;
 /// removed locally. These paths remain excluded from upload selection until a
 /// later cleanup attempt removes the local file.
 static UPLOADED_STAGED_FILES_PENDING_CLEANUP: Lazy<DashSet<PathBuf>> = Lazy::new(DashSet::new);
+
+/// Uploads one stream may run at the same time. This was the only bound before
+/// the process-wide budgets below existed. It stays because it keeps a stream
+/// with a large backlog from queueing all of it for the process-wide slots
+/// ahead of every other stream: at most this many of its files hold or wait
+/// for a process-wide slot, so another stream's file gets the next one freed.
+const MAX_CONCURRENT_UPLOADS_PER_STREAM: usize = 100;
+
+/// Process-wide budgets for syncing staged files to object storage, shared by
+/// the periodic, startup and shutdown passes.
+///
+/// Permits are taken in this order, outermost first. A task only waits for a
+/// permit that comes later in the list than those it holds, so the budgets
+/// cannot deadlock with each other or with the semaphores that were here
+/// before them:
+///
+/// 1. `OBJECT_STORE_SYNC_SLOT` in `sync.rs`, for a whole periodic or startup
+///    pass. The shutdown pass does not take it.
+/// 2. A stream-sync slot, for one stream's pass.
+/// 3. For one file: a slot of its stream, then a process-wide upload slot.
+///    Both are released when that upload ends.
+/// 4. `FIELD_STATS_CONCURRENCY_SEMAPHORE`, once the stream's uploads have all
+///    settled, so no upload slot is held while it is awaited.
+///
+/// Every permit is owned by the future that took it, so a pass that is
+/// dropped or aborted, as at shutdown, returns its permits.
+#[derive(Clone)]
+struct SyncLimits {
+    /// `P_MAX_CONCURRENT_STREAM_SYNCS`
+    stream_syncs: Arc<Semaphore>,
+    /// `P_MAX_CONCURRENT_OBJECT_STORE_UPLOADS`
+    uploads: Arc<Semaphore>,
+}
+
+static SYNC_LIMITS: Lazy<SyncLimits> = Lazy::new(|| {
+    SyncLimits::new(
+        PARSEABLE.options.max_concurrent_stream_syncs,
+        PARSEABLE.options.max_concurrent_object_store_uploads,
+    )
+});
+
+impl SyncLimits {
+    fn new(max_stream_syncs: usize, max_uploads: usize) -> Self {
+        // The command line rejects 0. It still reaches here from
+        // `Options::default()`, which tests and embedders build without
+        // parsing arguments, and there it means "not set".
+        let permits = |configured: usize, default: usize| {
+            let wanted = if configured == 0 { default } else { configured };
+            wanted.min(Semaphore::MAX_PERMITS)
+        };
+        Self {
+            stream_syncs: Arc::new(Semaphore::new(permits(
+                max_stream_syncs,
+                DEFAULT_MAX_CONCURRENT_STREAM_SYNCS,
+            ))),
+            uploads: Arc::new(Semaphore::new(permits(
+                max_uploads,
+                DEFAULT_MAX_CONCURRENT_OBJECT_STORE_UPLOADS,
+            ))),
+        }
+    }
+
+    /// Runs one stream's sync pass in a stream-sync slot.
+    async fn stream_sync<T>(self, sync: impl std::future::Future<Output = T>) -> T {
+        let _slot = self
+            .stream_syncs
+            .acquire_owned()
+            .await
+            .expect("stream sync semaphore is never closed");
+        sync.await
+    }
+
+    /// The upload slots for the files of one stream's sync pass.
+    fn upload_slots(&self) -> UploadSlots {
+        UploadSlots {
+            stream: Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOADS_PER_STREAM)),
+            process: self.uploads.clone(),
+        }
+    }
+}
+
+/// The two budgets a file upload runs under, see [`SyncLimits`].
+#[derive(Clone)]
+struct UploadSlots {
+    stream: Arc<Semaphore>,
+    process: Arc<Semaphore>,
+}
+
+impl UploadSlots {
+    /// Runs one file's upload once both budgets have room for it.
+    async fn upload<T>(self, upload: impl std::future::Future<Output = T>) -> T {
+        // The stream's slot comes first: a file waiting for its own stream
+        // must not occupy a place in the process-wide queue.
+        let _stream_slot = self
+            .stream
+            .acquire_owned()
+            .await
+            .expect("stream upload semaphore is never closed");
+        let _process_slot = self
+            .process
+            .acquire_owned()
+            .await
+            .expect("upload semaphore is never closed");
+        upload.await
+    }
+}
 
 /// Claims a staged Parquet for upload unless its remote upload has already
 /// succeeded and only local deletion remains pending.
@@ -1514,7 +1624,7 @@ async fn process_parquet_files(
 ) -> Result<Vec<UploadedParquetFile>, ObjectStorageError> {
     retry_pending_staged_file_cleanup();
 
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(100));
+    let upload_slots = SYNC_LIMITS.upload_slots();
     let mut join_set = JoinSet::new();
     let object_store = PARSEABLE.storage().get_object_store();
 
@@ -1558,7 +1668,7 @@ async fn process_parquet_files(
     for path in parquet_paths {
         spawn_parquet_upload_task(
             &mut join_set,
-            semaphore.clone(),
+            upload_slots.clone(),
             object_store.clone(),
             upload_context,
             stream_name,
@@ -1605,7 +1715,7 @@ async fn process_parquet_files(
 /// Spawns an individual parquet file upload task
 async fn spawn_parquet_upload_task(
     join_set: &mut JoinSet<Result<UploadResult, (PathBuf, ObjectStorageError)>>,
-    semaphore: Arc<tokio::sync::Semaphore>,
+    upload_slots: UploadSlots,
     store: Arc<dyn ObjectStorage>,
     upload_context: &UploadContext,
     stream_name: &str,
@@ -1628,12 +1738,10 @@ async fn spawn_parquet_upload_task(
     let stream_name = stream_name.to_string();
     let handle = FLUSH_AND_CONVERT_RUNTIME.handle();
     join_set.spawn_on(
-        async move {
-            let _permit = semaphore.acquire().await.expect("semaphore is not closed");
-
+        upload_slots.upload(async move {
             upload_single_parquet_file(store, path, stream_relative_path, stream_name, tenant_id)
                 .await
-        },
+        }),
         handle,
     );
 }
@@ -1943,22 +2051,28 @@ pub fn sync_all_streams(joinset: &mut JoinSet<Result<(), ObjectStorageError>>) {
             let id = tenant_id.clone();
             let span = info_span!("stream_upload", stream_name = %stream_name);
             joinset.spawn_on(
-                async move {
-                    let start = Instant::now();
-                    let result = object_store
-                        .upload_files_from_staging(&stream_name, id)
-                        .await;
-                    if let Err(ref e) = result {
-                        error!("Failed to upload files from staging for stream {stream_name}: {e}");
-                    } else {
-                        info!(
-                            "Completed object_store_sync for stream- {stream_name} in {} ms",
-                            start.elapsed().as_millis()
-                        );
-                    }
-                    result
-                }
-                .instrument(span),
+                // The time a stream waits for its slot is not part of the
+                // sync time logged below.
+                SYNC_LIMITS
+                    .clone()
+                    .stream_sync(async move {
+                        let start = Instant::now();
+                        let result = object_store
+                            .upload_files_from_staging(&stream_name, id)
+                            .await;
+                        if let Err(ref e) = result {
+                            error!(
+                                "Failed to upload files from staging for stream {stream_name}: {e}"
+                            );
+                        } else {
+                            info!(
+                                "Completed object_store_sync for stream- {stream_name} in {} ms",
+                                start.elapsed().as_millis()
+                            );
+                        }
+                        result
+                    })
+                    .instrument(span),
                 handle,
             );
         }
@@ -2398,6 +2512,159 @@ mod stream_data_path_tests {
                 "{file} is not under {date_dir}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod sync_limit_tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Counts how many pieces of work are running, and the most that ever
+    /// ran at once.
+    #[derive(Default)]
+    struct InFlight {
+        now: AtomicUsize,
+        peak: AtomicUsize,
+    }
+
+    struct Running(Arc<InFlight>);
+
+    impl InFlight {
+        fn enter(self: &Arc<Self>) -> Running {
+            let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(now, Ordering::SeqCst);
+            Running(self.clone())
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.0.now.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Many streams with several staged files each, synced the way
+    /// `sync_all_streams` and `process_parquet_files` sync them: one task per
+    /// stream in a stream-sync slot, one task per file in the upload slots.
+    #[tokio::test]
+    async fn stream_syncs_and_uploads_never_exceed_their_process_wide_caps() {
+        const STREAMS: usize = 8;
+        const FILES_PER_STREAM: usize = 6;
+        const MAX_STREAM_SYNCS: usize = 3;
+        const MAX_UPLOADS: usize = 2;
+
+        let limits = SyncLimits::new(MAX_STREAM_SYNCS, MAX_UPLOADS);
+        let syncing = Arc::new(InFlight::default());
+        let uploading = Arc::new(InFlight::default());
+        let uploaded = Arc::new(AtomicUsize::new(0));
+
+        let mut passes = JoinSet::new();
+        for _ in 0..STREAMS {
+            let upload_limits = limits.clone();
+            let syncing = syncing.clone();
+            let uploading = uploading.clone();
+            let uploaded = uploaded.clone();
+            passes.spawn(limits.clone().stream_sync(async move {
+                let _syncing = syncing.enter();
+                let upload_slots = upload_limits.upload_slots();
+                let mut files = JoinSet::new();
+                for _ in 0..FILES_PER_STREAM {
+                    let uploading = uploading.clone();
+                    let uploaded = uploaded.clone();
+                    files.spawn(upload_slots.clone().upload(async move {
+                        let _uploading = uploading.enter();
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                        uploaded.fetch_add(1, Ordering::SeqCst);
+                    }));
+                }
+                while let Some(file) = files.join_next().await {
+                    file.unwrap();
+                }
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while let Some(pass) = passes.join_next().await {
+                pass.unwrap();
+            }
+        })
+        .await
+        .expect("the sync passes must not deadlock");
+
+        assert_eq!(
+            uploaded.load(Ordering::SeqCst),
+            STREAMS * FILES_PER_STREAM,
+            "every file is uploaded"
+        );
+        // Each cap is reached, so the work did overlap, and never exceeded.
+        assert_eq!(syncing.peak.load(Ordering::SeqCst), MAX_STREAM_SYNCS);
+        assert_eq!(uploading.peak.load(Ordering::SeqCst), MAX_UPLOADS);
+        // Every permit is back.
+        assert_eq!(limits.stream_syncs.available_permits(), MAX_STREAM_SYNCS);
+        assert_eq!(limits.uploads.available_permits(), MAX_UPLOADS);
+    }
+
+    /// Without the per-stream slots, all twenty files of the backlogged
+    /// stream would be queued for the process-wide slots before the other
+    /// stream's file, which would then be uploaded last.
+    #[tokio::test]
+    async fn backlogged_stream_does_not_hold_up_another_streams_upload() {
+        const BACKLOG: usize = 20;
+        const SLOTS: usize = 2;
+
+        let limits = SyncLimits::new(SLOTS, SLOTS);
+        let backlogged = UploadSlots {
+            stream: Arc::new(Semaphore::new(SLOTS)),
+            process: limits.uploads.clone(),
+        };
+        let other = limits.upload_slots();
+        let order = Arc::new(Mutex::new(Vec::new()));
+
+        let mut uploads = JoinSet::new();
+        for _ in 0..BACKLOG {
+            let order = order.clone();
+            uploads.spawn(backlogged.clone().upload(async move {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                order.lock().unwrap().push("backlogged");
+            }));
+        }
+        // Let the backlog reach its semaphores before the other file arrives.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let late = order.clone();
+        uploads.spawn(other.upload(async move {
+            late.lock().unwrap().push("other");
+        }));
+        while let Some(upload) = uploads.join_next().await {
+            upload.unwrap();
+        }
+
+        let order = order.lock().unwrap();
+        assert_eq!(order.len(), BACKLOG + 1);
+        let position = order.iter().position(|stream| *stream == "other").unwrap();
+        // Only the backlogged uploads that held or awaited a process-wide
+        // slot when the other file arrived can finish before it.
+        assert!(position <= 2 * SLOTS, "uploaded at position {position}");
+    }
+
+    #[test]
+    fn unset_limits_use_the_defaults_and_huge_limits_are_clamped() {
+        let limits = SyncLimits::new(0, 0);
+        assert_eq!(
+            limits.stream_syncs.available_permits(),
+            DEFAULT_MAX_CONCURRENT_STREAM_SYNCS
+        );
+        assert_eq!(
+            limits.uploads.available_permits(),
+            DEFAULT_MAX_CONCURRENT_OBJECT_STORE_UPLOADS
+        );
+
+        let limits = SyncLimits::new(usize::MAX, usize::MAX);
+        assert_eq!(
+            limits.stream_syncs.available_permits(),
+            Semaphore::MAX_PERMITS
+        );
+        assert_eq!(limits.uploads.available_permits(), Semaphore::MAX_PERMITS);
     }
 }
 
