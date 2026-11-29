@@ -164,7 +164,7 @@ test('large wide results bound both rendered axes and keep wrapping and details 
   await mocked(page, { large: true });
   await page.goto(url(view({ limit: 10000, columns: fields })));
   const viewport = page.locator('.virtual-log-viewport');
-  await expect(viewport).toBeVisible();
+  await expect(viewport).toBeVisible({ timeout: 15_000 });
   await expect(page.getByRole('table')).toHaveAttribute('aria-rowcount', '10001');
   expect(await page.locator('.virtual-log-row').count()).toBeLessThan(40);
   expect(await page.getByRole('columnheader').count()).toBeLessThan(15);

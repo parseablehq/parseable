@@ -9,6 +9,17 @@ on:
 permissions:
   contents: read
 
+env:
+  # Quest is built from a fixed source commit instead of pulling the floating
+  # quay.io/parseablehq/quest:main image. Later Quest commits expect 202 from
+  # stream deletion, which this server does not return yet.
+  # Remove the pin when issue #151 is done.
+  QUEST_SOURCE_REF: f4a026eecde1badde8776ff366a743f9bbca2e67
+  QUEST_IMAGE: quest-ci:pinned
+  # Only main (push, schedule, dispatch) writes the shared BuildKit caches.
+  # Exporting mode=max cache costs minutes per run; PRs restore main's cache.
+  WRITE_BUILD_CACHE: ${{ github.ref == 'refs/heads/main' }}
+
 jobs:
   build-image:
     runs-on: ubuntu-24.04
@@ -18,7 +29,13 @@ jobs:
       - name: Prepare Linux build resources
         if: runner.os == 'Linux'
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          avail_gb=$(df --output=avail -BG / | tail -n 1 | tr -dc '0-9')
+          if [ "${avail_gb:-0}" -lt 40 ]; then
+            echo "Only ${avail_gb}G free on /; removing unused toolchains"
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          else
+            echo "${avail_gb}G free on /; skipping toolchain cleanup"
+          fi
           if sudo fallocate -l 16G /swap.build && sudo chmod 600 /swap.build \
             && sudo mkswap /swap.build && sudo swapon /swap.build; then
             echo "Added 16G swap"
@@ -38,7 +55,8 @@ jobs:
           platforms: linux/amd64
           tags: parseable-ci:${{ github.sha }}
           cache-from: type=gha,scope=parseable-integration
-          cache-to: type=gha,scope=parseable-integration,mode=max
+          # An empty cache-to adds no --cache-to flag.
+          cache-to: ${{ env.WRITE_BUILD_CACHE == 'true' && 'type=gha,scope=parseable-integration,mode=max' || '' }}
           outputs: type=docker,dest=${{ runner.temp }}/parseable-ci.tar
       - uses: actions/upload-artifact@v4
         with:
@@ -48,9 +66,49 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  # Runs beside build-image so the Quest build stays off the critical path,
+  # and both matrix jobs load one image instead of each cloning and building.
+  build-quest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch and patch the pinned Quest source
+        id: source
+        run: |
+          src="$RUNNER_TEMP/quest-src"
+          git init --quiet "$src"
+          git -C "$src" fetch --quiet --depth 1 https://github.com/parseablehq/quest.git "$QUEST_SOURCE_REF"
+          git -C "$src" checkout --quiet FETCH_HEAD
+          test "$(git -C "$src" rev-parse HEAD)" = "$QUEST_SOURCE_REF"
+          # This server returns an API key masked where upstream returns the
+          # key; see the patch for why. Drop it if Quest stops expecting the key.
+          git -C "$src" apply "$GITHUB_WORKSPACE/scripts/ci/quest-api-key-hash.patch"
+          patch_hash=$(sha256sum "$GITHUB_WORKSPACE/scripts/ci/quest-api-key-hash.patch" | cut -c1-16)
+          echo "dir=$src" >> "$GITHUB_OUTPUT"
+          echo "cache=type=gha,scope=quest-${QUEST_SOURCE_REF}-${patch_hash}" >> "$GITHUB_OUTPUT"
+      - name: Set up cached Docker builder
+        uses: docker/setup-buildx-action@v3
+      - name: Build Quest image
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ steps.source.outputs.dir }}
+          platforms: linux/amd64
+          tags: ${{ env.QUEST_IMAGE }}
+          cache-from: ${{ steps.source.outputs.cache }}
+          cache-to: ${{ env.WRITE_BUILD_CACHE == 'true' && format('{0},mode=max', steps.source.outputs.cache) || '' }}
+          outputs: type=docker,dest=${{ runner.temp }}/quest-ci.tar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quest-image
+          path: ${{ runner.temp }}/quest-ci.tar
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
   quest:
     name: Quest ${{ matrix.deployment }} (${{ inputs.full && 'full' || 'smoke' }})
-    needs: build-image
+    needs: [build-image, build-quest]
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
@@ -67,12 +125,6 @@ jobs:
       PARSEABLE_TEST_IMAGE: parseable-ci:${{ github.sha }}
       COMPOSE_FILE: ${{ matrix.compose }}
       QUEST_MODE: ${{ inputs.full && 'load' || 'smoke' }}
-      # Quest is built from a fixed source commit instead of pulling the
-      # floating quay.io/parseablehq/quest:main image. Later Quest commits
-      # expect 202 from stream deletion, which this server does not return yet.
-      # Remove the pin when issue #151 is done.
-      QUEST_SOURCE_REF: f4a026eecde1badde8776ff366a743f9bbca2e67
-      QUEST_IMAGE: quest-ci:pinned
       QUEST_PULL_POLICY: never
     steps:
       - uses: actions/checkout@v4
@@ -80,8 +132,14 @@ jobs:
         with:
           name: integration-image
           path: ${{ runner.temp }}
-      - name: Load shared integration image
-        run: docker load --input "$RUNNER_TEMP/parseable-ci.tar"
+      - uses: actions/download-artifact@v4
+        with:
+          name: quest-image
+          path: ${{ runner.temp }}
+      - name: Load shared integration and Quest images
+        run: |
+          docker load --input "$RUNNER_TEMP/parseable-ci.tar"
+          docker load --input "$RUNNER_TEMP/quest-ci.tar"
       - name: Select functional suite for PRs
         if: ${{ !inputs.full }}
         run: echo "COMPOSE_FILE=$COMPOSE_FILE:docker-compose-ci-smoke.yaml" >> "$GITHUB_ENV"
@@ -91,17 +149,6 @@ jobs:
         run: |
           docker compose up --no-build --wait --wait-timeout 180 "$SERVER"
           docker compose exec -T "$SERVER" sh -ec 'curl --fail --silent --show-error --location http://localhost:8000/next/ | grep -q "Parseable · Observability"'
-      - name: Build Quest from the pinned source commit
-        run: |
-          src="$RUNNER_TEMP/quest-src"
-          git init --quiet "$src"
-          git -C "$src" fetch --quiet --depth 1 https://github.com/parseablehq/quest.git "$QUEST_SOURCE_REF"
-          git -C "$src" checkout --quiet FETCH_HEAD
-          test "$(git -C "$src" rev-parse HEAD)" = "$QUEST_SOURCE_REF"
-          # This server returns an API key masked where upstream returns the
-          # key; see the patch for why. Drop it if Quest stops expecting the key.
-          git -C "$src" apply "$GITHUB_WORKSPACE/scripts/ci/quest-api-key-hash.patch"
-          docker build --tag "$QUEST_IMAGE" "$src"
       - name: Run Quest
         run: docker compose up --no-build --exit-code-from quest
       - name: Capture service logs

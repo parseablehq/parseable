@@ -3,7 +3,8 @@ import { defineConfig, devices } from '@playwright/test';
 export default defineConfig({
   testDir: './story-tests',
   fullyParallel: true,
-  workers: process.env.CI ? 2 : 4,
+  // ubuntu-24.04 runners have 4 vCPUs, like the other Playwright suites use.
+  workers: 4,
   // Missing baselines must fail, including in CI; updates are an explicit review step.
   updateSnapshots: 'none',
   retries: process.env.CI ? 1 : 0,

@@ -19,9 +19,9 @@ services:
       - "9000:9000"
     healthcheck:
       test: [ "CMD", "curl", "-f", "http://localhost:9000/minio/health/live" ]
-      interval: 15s
-      timeout: 20s
-      retries: 5
+      interval: 2s
+      timeout: 5s
+      retries: 40
     networks:
       - parseable-internal
   # query server
@@ -52,9 +52,9 @@ services:
       - parseable-internal
     healthcheck:
       test: [ "CMD", "curl", "-f", "http://localhost:8000/api/v1/liveness" ]
-      interval: 15s
-      timeout: 20s
-      retries: 5
+      interval: 2s
+      timeout: 5s
+      retries: 40
     depends_on:
       minio:
         condition: service_healthy
@@ -93,9 +93,9 @@ services:
       - parseable-internal
     healthcheck:
       test: [ "CMD", "curl", "-f", "http://localhost:8000/api/v1/liveness" ]
-      interval: 15s
-      timeout: 20s
-      retries: 5
+      interval: 2s
+      timeout: 5s
+      retries: 40
     depends_on:
       parseable-query:
         condition: service_healthy

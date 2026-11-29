@@ -52,10 +52,15 @@ jobs:
             command: npm run test:ui -- --shard=2/4 --workers=4
           - suite: ui-3
             command: npm run test:ui -- --shard=3/4 --workers=4
-          - suite: ui-4
-            command: npm run test:ui -- --shard=4/4 --workers=4
-          - suite: production
-            command: npm run test:prod -- --workers=4
+          # The 12-second production suite rides on the shortest UI shard.
+          # Keep it second: the UI run cleans test-results/ and playwright-report/,
+          # which would delete the prod config's own subdirectories.
+          - suite: ui-4-production
+            command: |
+              status=0
+              npm run test:ui -- --shard=4/4 --workers=4 || status=1
+              npm run test:prod -- --workers=4 || status=1
+              exit "$status"
           - suite: storybook
             command: npm run test:stories
     steps:

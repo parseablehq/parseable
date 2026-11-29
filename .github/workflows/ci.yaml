@@ -81,14 +81,17 @@ jobs:
     if: needs.changes.outputs.rust == 'true' || github.event_name != 'pull_request'
     uses: ./.github/workflows/coverage.yaml
     with:
-      coverage: ${{ github.event_name == 'push' || github.event_name == 'schedule' || inputs.full == true }}
+      # Pushes to main run the plain suite so they refresh the rust-tests-plain
+      # cache that PRs restore; coverage builds use a separate, cold cache.
+      coverage: ${{ github.event_name == 'schedule' || inputs.full == true }}
 
   integration:
     needs: changes
     if: needs.changes.outputs.integration == 'true' || github.event_name != 'pull_request'
     uses: ./.github/workflows/integration-test.yaml
     with:
-      full: ${{ github.event_name == 'push' || github.event_name == 'schedule' || inputs.full == true }}
+      # Merges run the smoke suite; nightly and manual full runs add k6 load tests.
+      full: ${{ github.event_name == 'schedule' || inputs.full == true }}
 
   ci-ok:
     name: CI passed
