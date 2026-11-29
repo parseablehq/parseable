@@ -239,10 +239,9 @@ Context bounds are either `contextWindow` or both `contextStartTime` and
 `contextEndTime`. Giving only one explicit bound, or a window together with an
 explicit bound, is an error. If no bounds are given, the tool uses
 `contextWindow: "5 minutes"`. A window extends that duration on each side of
-`pTimestamp`, and both ends are rounded down to the minute; if they round to the
-same minute, the end is one minute after the start. An end in the current minute
-or later is rounded up to a minute boundary instead, so that a window around a
-row that has just arrived includes the rows after it. Explicit bounds are used at
+`pTimestamp`; its start is rounded down to the minute and its end up to the
+next minute boundary, so the bounds always contain `pTimestamp`, and a window
+around a row that has just arrived includes the rows after it. Explicit bounds are used at
 millisecond precision without rounding, and `pTimestamp` must be at or after
 the start and before the end. The `endTime` of the returned cursor queries is the
 first minute boundary at or after the context end; their SQL carries the exact
@@ -281,7 +280,11 @@ maps exact field names to JSON scalars: strings, numbers and booleans test
 equality, and `null` tests `IS NULL`. `bucketCount`
 is 1–100, default 60. It approximates the number of `DATE_BIN` buckets over the
 dataset's time partition, or `p_timestamp` if none is configured. Buckets are
-whole seconds, sized from the exact range and aligned to `startTime`. The dataset
+whole seconds, sized from the exact range and aligned to `startTime`. A range of
+whole minutes that ends at the next minute boundary, which is what
+`resolve_time_range` returns for a range ending now, is one minute longer than
+the range that was asked for; its buckets are sized without that minute, so
+"the last hour" in 60 buckets has 60-second buckets and 61 of them. The dataset
 must have traces telemetry and contain `span_span_id` and `span_trace_id`.
 Unknown fields are rejected. `span_count` is `COUNT(DISTINCT span_span_id)` and
 `trace_count` is `COUNT(DISTINCT span_trace_id)`, so duplicate span rows are

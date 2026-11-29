@@ -381,7 +381,7 @@ pub fn oss_read_tool_specs() -> Vec<ToolSpec> {
         ToolSpec::new(
             "resolve_time_range",
             "Resolve time range",
-            "Resolve a user time expression into an absolute RFC3339 start and end time.",
+            "Resolve a user time expression into an absolute RFC3339 start and end time. A range that ends at now is returned with its end at the next minute boundary, so that it covers the current minute.",
             object_schema(
                 json!({
                     "expression": string_property("User time expression, such as `last hour` or `today`."),

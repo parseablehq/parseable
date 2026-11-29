@@ -1509,8 +1509,23 @@ async fn execute_trace_tool(
     Ok(json!({ "results": results, "errors": errors }))
 }
 
-fn time_bucket_interval(range: &TimeRange, bucket_count: u64) -> String {
-    let seconds = (range.end - range.start).num_seconds().max(1) as u64;
+/// Width of the buckets that divide `range` into about `bucket_count`.
+///
+/// A range that ends at `now` reaches a tool as whole minutes ending at the
+/// next minute boundary (`resolve_time_range` and the query API resolve it that
+/// way): its start is rounded down and its end up, which makes it one minute
+/// longer than the range that was asked for. "The last hour" in 60 buckets
+/// would then get 61-second buckets that drift off the minute. The buckets of
+/// such a range are sized from the range without that minute, so they keep the
+/// intended width and the range has one bucket more.
+fn time_bucket_interval(range: &TimeRange, bucket_count: u64, now: DateTime<Utc>) -> String {
+    let whole_minutes_to_next_boundary = range.start == truncate_to_minute(range.start)
+        && range.end == truncate_to_minute(now) + Duration::minutes(1);
+    let mut seconds = (range.end - range.start).num_seconds();
+    if whole_minutes_to_next_boundary && seconds > 60 {
+        seconds -= 60;
+    }
+    let seconds = seconds.max(1) as u64;
     format!("{} seconds", (seconds / bucket_count.max(1)).max(1))
 }
 
@@ -1729,12 +1744,13 @@ async fn execute_trace_activity_tool(
     context: OssToolContext<'_>,
 ) -> Result<Value, String> {
     let dataset = required_string(arguments, "dataset")?;
-    let range = trace_activity_range(arguments, Utc::now())?;
+    let now = Utc::now();
+    let range = trace_activity_range(arguments, now)?;
     let (fields, time_field) = trace_activity_fields(dataset, context).await?;
     let group_by = trace_activity_group_by(arguments, &fields)?;
     let clauses = trace_activity_filter_clauses(arguments, &fields)?;
     let bucket_count = bounded_integer(arguments, "bucketCount", 60, 1, 100);
-    let interval = time_bucket_interval(&range, bucket_count);
+    let interval = time_bucket_interval(&range, bucket_count, now);
     let query = trace_activity_query(dataset, &time_field, &interval, &range, &group_by, &clauses);
     let response = query::query_internal(
         trace_activity_request(&query, &range)?,
@@ -2680,7 +2696,7 @@ mod tests {
             ))
             .await
             .unwrap();
-        let interval = super::time_bucket_interval(&range, bucket_count);
+        let interval = super::time_bucket_interval(&range, bucket_count, Utc::now());
         let request = super::trace_activity_request(
             &trace_activity_query(
                 "traces",
@@ -2757,7 +2773,7 @@ mod tests {
             .register_table("traces", fixture.into_view())
             .unwrap();
         let range = trace_activity_test_range("2026-10-22T00:00:00Z", "2026-10-22T01:00:00Z");
-        let interval = super::time_bucket_interval(&range, 60);
+        let interval = super::time_bucket_interval(&range, 60, Utc::now());
         assert_eq!(interval, "60 seconds");
         let query = trace_activity_query(
             "traces",
@@ -3000,17 +3016,20 @@ mod tests {
 
     #[actix_web::test]
     async fn trace_activity_bucket_interval_is_bounded() {
+        let now = Utc::now();
         assert_eq!(
             super::time_bucket_interval(
                 &trace_activity_test_range("2026-10-22T00:00:00Z", "2026-10-22T01:00:00Z"),
-                60
+                60,
+                now
             ),
             "60 seconds"
         );
         assert_eq!(
             super::time_bucket_interval(
                 &trace_activity_test_range("2026-10-22T00:00:00Z", "2026-10-22T00:00:30Z"),
-                100
+                100,
+                now
             ),
             "1 seconds"
         );
@@ -3018,7 +3037,64 @@ mod tests {
         assert_eq!(
             super::time_bucket_interval(
                 &trace_activity_test_range("2026-10-22T00:00:10Z", "2026-10-22T00:00:50Z"),
-                4
+                4,
+                now
+            ),
+            "10 seconds"
+        );
+    }
+
+    #[actix_web::test]
+    async fn trace_activity_buckets_keep_their_width_for_a_resolved_range_ending_now() {
+        let reference: DateTime<Utc> = "2026-10-22T12:34:45.123Z".parse().unwrap();
+        // The tool is called a few seconds after the range was resolved.
+        let called = reference + Duration::seconds(5);
+
+        for (expression, bucket_count, interval) in [
+            // Whole minutes ending at the next boundary: 61 and 16 minutes long.
+            ("1h", 60, "60 seconds"),
+            ("1h to now", 60, "60 seconds"),
+            ("15m to now", 15, "60 seconds"),
+            ("15m to now", 60, "15 seconds"),
+            ("6h", 60, "360 seconds"),
+            // An exact start: the rounded end is absorbed by the division.
+            ("last 1 hour", 60, "60 seconds"),
+            ("last 15 minutes", 15, "60 seconds"),
+        ] {
+            let resolved =
+                resolve_time_range_at(&json!({ "expression": expression }), reference).unwrap();
+            let range = super::trace_activity_range(
+                &json!({
+                    "startTime": resolved["startTime"],
+                    "endTime": resolved["endTime"],
+                }),
+                called,
+            )
+            .unwrap();
+            assert_eq!(
+                super::time_bucket_interval(&range, bucket_count, called),
+                interval,
+                "{expression} in {bucket_count} buckets"
+            );
+        }
+
+        // Ranges that do not end at the next minute boundary are divided as
+        // they are: one that ended in the past, and one that ends later.
+        for (start, end) in [
+            ("2026-10-22T11:00:00Z", "2026-10-22T12:01:00Z"),
+            ("2026-10-22T12:00:00Z", "2026-10-22T13:01:00Z"),
+        ] {
+            assert_eq!(
+                super::time_bucket_interval(&trace_activity_test_range(start, end), 60, called),
+                "61 seconds"
+            );
+        }
+        // The current minute alone is not shortened to nothing.
+        assert_eq!(
+            super::time_bucket_interval(
+                &trace_activity_test_range("2026-10-22T12:34:00Z", "2026-10-22T12:35:00Z"),
+                6,
+                called
             ),
             "10 seconds"
         );

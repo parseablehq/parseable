@@ -648,6 +648,22 @@ impl Query {
     }
 
     /// Evaluates to Some("count(*)") | Some("column_name") if the logical plan is a Projection: SELECT COUNT(*) | SELECT COUNT(*) as column_name
+    ///
+    /// Currently unreachable for a query planned from SQL. DataFusion plans
+    /// `COUNT(*)` as the aggregate `count(Int64(1))` and projects it as
+    /// `count(Int64(1)) AS count(*)`, so the projected column is never named
+    /// `count(*)` and this returns `None` (pinned by
+    /// `test_manifest_count_shortcut_matches_no_query_planned_from_sql`). Every
+    /// such count is therefore executed, which is correct.
+    ///
+    /// Do not make it match again without also checking what it does not check
+    /// today, or the manifest count will answer queries it cannot answer:
+    /// - the aggregate has no `GROUP BY` (`group_expr` is empty);
+    /// - it has exactly one aggregate expression, and that is a plain
+    ///   `count(*)`/`count(1)`: not `COUNT(DISTINCT ...)`, no `FILTER (WHERE ...)`,
+    ///   and not a count of a nullable column;
+    /// - the range does not reach the staging window, which
+    ///   `manifest_count_column` already checks.
     pub fn is_logical_plan_count_without_filters(&self) -> Option<&String> {
         // Check if the raw logical plan is a Projection: SELECT
         let LogicalPlan::Projection(Projection { input, expr, .. }) = &self.raw_logical_plan else {

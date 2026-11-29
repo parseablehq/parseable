@@ -37,7 +37,7 @@ use crate::utils::actix::extract_session_key_from_req;
 use crate::utils::arrow::record_batches_to_json;
 use crate::utils::time::{
     TimeExpressionError, ceil_to_minute, parse_start_time_expression, parse_time_expression,
-    query_end_bound, truncate_to_minute,
+    truncate_to_minute,
 };
 use crate::utils::{get_tenant_id_from_request, user_auth_for_datasets};
 
@@ -378,21 +378,13 @@ fn log_context_query_end_time(context_end_time: DateTime<Utc>) -> Result<String,
         })
 }
 
+/// Minute-aligned bounds that cover the window around the anchor: the start is
+/// rounded down to its minute and the end up to the next minute boundary. The
+/// anchor is always inside them. A window that reaches into the current minute
+/// keeps the rows of that minute.
 fn log_context_window_bounds(
     anchor_timestamp: DateTime<Utc>,
     context_window: &str,
-) -> Result<(DateTime<Utc>, DateTime<Utc>), QueryError> {
-    log_context_window_bounds_at(anchor_timestamp, context_window, Utc::now())
-}
-
-/// Minute-aligned bounds of the window around the anchor. The end is resolved
-/// as the end of a row query: a window that reaches into the current minute or
-/// past it keeps the rows of that minute, and one that ends earlier is truncated
-/// to its minute as before.
-fn log_context_window_bounds_at(
-    anchor_timestamp: DateTime<Utc>,
-    context_window: &str,
-    now: DateTime<Utc>,
 ) -> Result<(DateTime<Utc>, DateTime<Utc>), QueryError> {
     let duration = humantime::parse_duration(context_window)
         .map_err(|err| QueryError::CustomError(format!("Invalid contextWindow: {err}")))?;
@@ -411,19 +403,12 @@ fn log_context_window_bounds_at(
             .checked_sub_signed(duration)
             .ok_or_else(out_of_range)?,
     );
-    let mut end = query_end_bound(
-        anchor_timestamp
-            .checked_add_signed(duration)
-            .ok_or_else(out_of_range)?,
-        now,
-    )
-    .ok_or_else(out_of_range)?;
-
-    if start >= end {
-        end = start
-            .checked_add_signed(chrono::Duration::minutes(1))
-            .ok_or_else(out_of_range)?;
-    }
+    // Truncating the end could put it at or before the anchor: a 10 s window
+    // around 10:20:05 would end at 10:20:00.
+    let end = anchor_timestamp
+        .checked_add_signed(duration)
+        .and_then(ceil_to_minute)
+        .ok_or_else(out_of_range)?;
 
     Ok((start, end))
 }
@@ -1234,39 +1219,52 @@ mod tests {
     }
 
     #[test]
-    fn log_context_window_bounds_apply_window_and_truncate_to_minute() {
+    fn log_context_window_bounds_cover_the_window_in_whole_minutes() {
         let (start, end) = log_context_window_bounds(anchor_timestamp(), "1m").unwrap();
         assert_eq!(format_log_context_api_time(start), "2026-06-17T10:14:00Z");
-        assert_eq!(format_log_context_api_time(end), "2026-06-17T10:16:00Z");
+        assert_eq!(format_log_context_api_time(end), "2026-06-17T10:17:00Z");
 
         let (start, end) = log_context_window_bounds(anchor_timestamp(), "5s").unwrap();
+        assert_eq!(format_log_context_api_time(start), "2026-06-17T10:15:00Z");
+        assert_eq!(format_log_context_api_time(end), "2026-06-17T10:16:00Z");
+
+        // A window that ends exactly on a minute boundary ends there.
+        let anchor = parse_log_context_timestamp("2026-06-17T10:15:30Z").unwrap();
+        let (start, end) = log_context_window_bounds(anchor, "30s").unwrap();
         assert_eq!(format_log_context_api_time(start), "2026-06-17T10:15:00Z");
         assert_eq!(format_log_context_api_time(end), "2026-06-17T10:16:00Z");
     }
 
     #[test]
-    fn log_context_window_reaching_the_current_minute_keeps_its_rows() {
-        // The anchor is a row that arrived 35 seconds ago.
-        let anchor = anchor_timestamp();
-        let now = anchor + chrono::Duration::seconds(35);
-
-        // The window ends in the current minute, 5 seconds back.
-        let (start, end) = log_context_window_bounds_at(anchor, "30s", now).unwrap();
-        assert_eq!(format_log_context_api_time(start), "2026-06-17T10:15:00Z");
-        assert_eq!(format_log_context_api_time(end), "2026-06-17T10:17:00Z");
-        validate_log_context_anchor_in_bounds(anchor, start, end).unwrap();
-        assert!(now < end);
-
-        // The window ends after the current minute.
-        let (start, end) = log_context_window_bounds_at(anchor, "5m", now).unwrap();
-        assert_eq!(format_log_context_api_time(start), "2026-06-17T10:10:00Z");
-        assert_eq!(format_log_context_api_time(end), "2026-06-17T10:21:00Z");
-
-        // The same windows once they are in the past are truncated as before.
-        let later = anchor + chrono::Duration::hours(1);
-        let (start, end) = log_context_window_bounds_at(anchor, "5m", later).unwrap();
-        assert_eq!(format_log_context_api_time(start), "2026-06-17T10:10:00Z");
-        assert_eq!(format_log_context_api_time(end), "2026-06-17T10:20:00Z");
+    fn log_context_window_always_contains_its_anchor() {
+        // The end used to be truncated to its minute, which for these windows
+        // is at or before the anchor, and the request was refused.
+        for (anchor, window, expected_start, expected_end) in [
+            (
+                "2026-06-17T10:20:05Z",
+                "10s",
+                "2026-06-17T10:19:00Z",
+                "2026-06-17T10:21:00Z",
+            ),
+            (
+                "2026-06-17T10:15:10Z",
+                "30s",
+                "2026-06-17T10:14:00Z",
+                "2026-06-17T10:16:00Z",
+            ),
+            (
+                "2026-06-17T10:15:42.123Z",
+                "5m",
+                "2026-06-17T10:10:00Z",
+                "2026-06-17T10:21:00Z",
+            ),
+        ] {
+            let anchor = parse_log_context_timestamp(anchor).unwrap();
+            let (start, end) = log_context_window_bounds(anchor, window).unwrap();
+            assert_eq!(format_log_context_api_time(start), expected_start);
+            assert_eq!(format_log_context_api_time(end), expected_end);
+            validate_log_context_anchor_in_bounds(anchor, start, end).unwrap();
+        }
     }
 
     #[test]
@@ -1300,7 +1298,7 @@ mod tests {
         }
 
         // A context end on a minute boundary is sent as it is.
-        let (_, end) = log_context_window_bounds_at(anchor, "1m", now).unwrap();
+        let (_, end) = log_context_window_bounds(anchor, "1m").unwrap();
         assert_eq!(
             log_context_query_end_time(end).unwrap(),
             format_log_context_api_time(end)
