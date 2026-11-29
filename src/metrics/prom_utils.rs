@@ -20,11 +20,13 @@ use crate::INTRA_CLUSTER_CLIENT;
 use crate::handlers::http::base_path_without_preceding_slash;
 use crate::handlers::http::ingest::PostError;
 use crate::handlers::http::modal::Metadata;
+use crate::metrics::{METRICS_REGISTRY, encode_registry};
 use crate::option::Mode;
 use crate::parseable::PARSEABLE;
 use chrono::NaiveDateTime;
 use chrono::Utc;
 use http::header;
+use prometheus::Registry;
 use prometheus_parse::Sample as PromSample;
 use prometheus_parse::Value as PromValue;
 use serde::Serialize;
@@ -33,6 +35,30 @@ use serde_json::Value as JsonValue;
 use tracing::error;
 use tracing::warn;
 use url::Url;
+
+/// Parses the Prometheus text format, as served by a node's `/metrics`.
+pub fn parse_prometheus_text(text: &str) -> Result<Vec<PromSample>, PostError> {
+    let lines = text
+        .lines()
+        .map(|line| Ok::<_, std::io::Error>(line.to_owned()));
+    prometheus_parse::Scrape::parse(lines)
+        .map(|scrape| scrape.samples)
+        .map_err(|err| PostError::CustomError(err.to_string()))
+}
+
+/// This node's own samples, without a request to its own address (which fails
+/// when the node serves TLS). The registry is encoded and parsed exactly as a
+/// scrape of `/metrics` would be, so names, labels and values match what
+/// other nodes report over HTTP.
+pub fn local_prometheus_samples() -> Result<Vec<PromSample>, PostError> {
+    registry_samples(&METRICS_REGISTRY)
+}
+
+fn registry_samples(registry: &Registry) -> Result<Vec<PromSample>, PostError> {
+    let buffer = encode_registry(registry).map_err(|e| PostError::CustomError(e.to_string()))?;
+    let text = String::from_utf8(buffer).map_err(|e| PostError::CustomError(e.to_string()))?;
+    parse_prometheus_text(&text)
+}
 
 #[derive(Debug, Serialize, Clone)]
 pub struct Metrics {
@@ -166,6 +192,36 @@ impl Metrics {
         samples: Vec<PromSample>,
         metadata: &T,
     ) -> Result<Self, PostError> {
+        let (commit_id, staging) =
+            Self::from_about_api_response(metadata)
+                .await
+                .map_err(|err| {
+                    error!("Fatal: failed to get server info: {:?}", err);
+                    PostError::Invalid(err.into())
+                })?;
+        Ok(Self::from_samples_with_about(
+            samples, metadata, commit_id, staging,
+        ))
+    }
+
+    /// Same as `from_prometheus_samples`, for the node itself: commit and
+    /// staging are read in-process, as its `/about` reports them, instead of
+    /// through a request to its own address.
+    pub fn from_local_prometheus_samples<T: Metadata>(
+        samples: Vec<PromSample>,
+        metadata: &T,
+    ) -> Self {
+        let commit_id = crate::about::current().commit_hash;
+        let staging = PARSEABLE.options.staging_dir().display().to_string();
+        Self::from_samples_with_about(samples, metadata, commit_id, staging)
+    }
+
+    fn from_samples_with_about<T: Metadata>(
+        samples: Vec<PromSample>,
+        metadata: &T,
+        commit_id: String,
+        staging: String,
+    ) -> Self {
         let mut prom_dress = Metrics::new(
             metadata.domain_name().to_string(),
             metadata.node_type().to_string(),
@@ -221,18 +277,10 @@ impl Metrics {
                 }
             }
         }
-        let (commit_id, staging) =
-            Self::from_about_api_response(metadata)
-                .await
-                .map_err(|err| {
-                    error!("Fatal: failed to get server info: {:?}", err);
-                    PostError::Invalid(err.into())
-                })?;
-
         prom_dress.commit = commit_id;
         prom_dress.staging = staging;
 
-        Ok(prom_dress)
+        prom_dress
     }
 
     pub async fn from_about_api_response<T: Metadata>(
@@ -280,5 +328,192 @@ impl Metrics {
     #[allow(unused)]
     pub fn to_json(&self) -> Result<JsonValue, JsonError> {
         serde_json::to_value(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use actix_web::{App, HttpResponse, test as actix_test, web};
+    use actix_web_prometheus::PrometheusMetricsBuilder;
+    use ulid::Ulid;
+
+    use super::*;
+    use crate::handlers::http::modal::{NodeMetadata, NodeType};
+    use crate::metrics::{
+        DELETED_EVENTS_STORAGE_SIZE, EVENTS_DELETED, EVENTS_DELETED_SIZE, EVENTS_INGESTED,
+        EVENTS_INGESTED_SIZE, EVENTS_STORAGE_SIZE_DATE, LIFETIME_EVENTS_INGESTED,
+        LIFETIME_EVENTS_INGESTED_SIZE, LIFETIME_EVENTS_STORAGE_SIZE, METRICS_NAMESPACE,
+        QUERY_EXECUTE_TIME, STAGING_FILES, STORAGE_SIZE, custom_metrics,
+    };
+
+    const METRICS_ENDPOINT: &str = "/api/v1/metrics";
+
+    fn of_stream(samples: Vec<PromSample>, stream: &str) -> Vec<PromSample> {
+        samples
+            .into_iter()
+            .filter(|sample| sample.labels.get("stream") == Some(stream))
+            .collect()
+    }
+
+    /// Name, sorted labels and typed value of a sample.
+    type SampleShape = (String, Vec<(String, String)>, String);
+
+    /// The samples in a stable order. The parse timestamp is left out: it is
+    /// when the text was parsed.
+    fn shape(samples: &[PromSample]) -> Vec<SampleShape> {
+        let mut shape: Vec<_> = samples
+            .iter()
+            .map(|sample| {
+                let mut labels: Vec<_> = sample
+                    .labels
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect();
+                labels.sort();
+                (sample.metric.clone(), labels, format!("{:?}", sample.value))
+            })
+            .collect();
+        shape.sort();
+        shape
+    }
+
+    fn without_event_time(metrics: &Metrics) -> JsonValue {
+        let mut json = metrics.to_json().unwrap();
+        json.as_object_mut().unwrap().remove("event_time");
+        json
+    }
+
+    /// The registry read in-process must give what a scrape of the node's
+    /// `/metrics` gives, since the two feed the same cluster-metrics entry.
+    /// The endpoint is wired as `build_metrics_handler` wires it, on a registry
+    /// of its own that holds the server's real collectors.
+    #[actix_web::test]
+    async fn local_samples_match_a_scrape_of_the_metrics_endpoint() {
+        crate::parseable::install_default_test_parseable();
+        let registry = Registry::new();
+        custom_metrics(&registry);
+        #[cfg(target_os = "linux")]
+        registry
+            .register(Box::new(
+                prometheus::process_collector::ProcessCollector::for_self(),
+            ))
+            .unwrap();
+        let endpoint = PrometheusMetricsBuilder::new(METRICS_NAMESPACE)
+            .registry(registry.clone())
+            .endpoint(METRICS_ENDPOINT)
+            .build()
+            .unwrap();
+
+        // Two tenants of one stream nobody else writes: gauges with and
+        // without a `type` label, a counter and a histogram.
+        let stream = format!("self-metrics-{}", Ulid::new());
+        let stream = stream.as_str();
+        for (tenant, events) in [("tenant-a", 3), ("tenant-b", 4)] {
+            for gauge in [
+                &EVENTS_INGESTED,
+                &EVENTS_INGESTED_SIZE,
+                &LIFETIME_EVENTS_INGESTED,
+                &LIFETIME_EVENTS_INGESTED_SIZE,
+                &EVENTS_DELETED,
+                &EVENTS_DELETED_SIZE,
+            ] {
+                gauge
+                    .with_label_values(&[stream, "json", tenant])
+                    .set(events);
+            }
+            STAGING_FILES.with_label_values(&[stream, tenant]).set(2);
+            for (kind, bytes) in [("staging", 10 * events), ("data", 100 * events)] {
+                STORAGE_SIZE
+                    .with_label_values(&[kind, stream, "json", tenant])
+                    .set(bytes);
+            }
+            for gauge in [&LIFETIME_EVENTS_STORAGE_SIZE, &DELETED_EVENTS_STORAGE_SIZE] {
+                gauge
+                    .with_label_values(&["data", stream, "json", tenant])
+                    .set(1000 * events);
+            }
+            EVENTS_STORAGE_SIZE_DATE
+                .with_label_values(&["data", stream, "json", "2026-11-28", tenant])
+                .inc_by(5);
+            QUERY_EXECUTE_TIME
+                .with_label_values(&[stream, tenant])
+                .observe(0.3);
+        }
+
+        let app = actix_test::init_service(
+            App::new()
+                .wrap(endpoint)
+                .route(METRICS_ENDPOINT, web::get().to(HttpResponse::Ok)),
+        )
+        .await;
+        let request = actix_test::TestRequest::get()
+            .uri(METRICS_ENDPOINT)
+            .to_request();
+        let body = actix_test::read_body(actix_test::call_service(&app, request).await).await;
+        let scraped = parse_prometheus_text(std::str::from_utf8(&body).unwrap()).unwrap();
+        let local = registry_samples(&registry).unwrap();
+
+        // A value every node reports that is not tied to a stream.
+        #[cfg(target_os = "linux")]
+        for samples in [&scraped, &local] {
+            assert!(samples.iter().any(|sample| {
+                sample.metric == "process_resident_memory_bytes"
+                    && matches!(sample.value, PromValue::Gauge(_))
+            }));
+        }
+
+        let scraped = of_stream(scraped, stream);
+        let local = of_stream(local, stream);
+        let scraped_shape = shape(&scraped);
+        assert_eq!(shape(&local), scraped_shape);
+        for kind in ["Gauge(", "Counter(", "Histogram("] {
+            assert!(
+                scraped_shape
+                    .iter()
+                    .any(|(_, _, value)| value.starts_with(kind)),
+                "no {kind} sample in the scrape"
+            );
+        }
+        for tenant in ["tenant-a", "tenant-b"] {
+            let tenant_label = ("tenant_id".to_owned(), tenant.to_owned());
+            assert!(scraped_shape.iter().any(|(metric, labels, _)| {
+                metric == "parseable_events_ingested" && labels.contains(&tenant_label)
+            }));
+        }
+
+        // The same samples make the same cluster-metrics entry.
+        let node = NodeMetadata::new(
+            "8000".to_owned(),
+            "https://querier.example:8000/".to_owned(),
+            "bucket".to_owned(),
+            "admin",
+            "admin",
+            "querier-id".to_owned(),
+            "8002".to_owned(),
+            None,
+            NodeType::Querier,
+        );
+        let from_scrape = Metrics::from_samples_with_about(
+            scraped,
+            &node,
+            crate::about::current().commit_hash,
+            PARSEABLE.options.staging_dir().display().to_string(),
+        );
+        let from_local = Metrics::from_local_prometheus_samples(local, &node);
+        assert_eq!(
+            without_event_time(&from_local),
+            without_event_time(&from_scrape)
+        );
+        // Tenants are summed, as they are for nodes scraped over HTTP.
+        assert_eq!(from_local.address, "https://querier.example:8000/");
+        assert_eq!(from_local.node_type, "querier");
+        assert_eq!(from_local.parseable_events_ingested, 7.0);
+        assert_eq!(from_local.parseable_lifetime_events_ingested_size, 7.0);
+        assert_eq!(from_local.parseable_deleted_events_ingested, 7.0);
+        assert_eq!(from_local.parseable_staging_files, 4.0);
+        assert_eq!(from_local.parseable_storage_size.staging, 70.0);
+        assert_eq!(from_local.parseable_storage_size.data, 700.0);
+        assert_eq!(from_local.parseable_lifetime_storage_size.data, 7000.0);
+        assert_eq!(from_local.parseable_deleted_storage_size.data, 7000.0);
     }
 }
