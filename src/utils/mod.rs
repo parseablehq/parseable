@@ -31,7 +31,7 @@ use crate::handlers::TENANT_ID;
 use crate::handlers::http::middleware::{CLUSTER_SECRET, CLUSTER_SECRET_HEADER};
 use crate::handlers::http::rbac::RBACError;
 use crate::parseable::{DEFAULT_TENANT, PARSEABLE};
-use crate::query::resolve_stream_names;
+use crate::query::resolve_stream_names_for_tenant;
 use crate::rbac::Users;
 use crate::rbac::map::{SessionKey, sessions};
 use crate::rbac::role::{Action, ParseableResourceType, Permission};
@@ -172,10 +172,10 @@ pub async fn user_auth_for_query(
     session_key: &SessionKey,
     query: &str,
 ) -> Result<(), actix_web::error::Error> {
-    let tables = resolve_stream_names(query).map_err(|e| {
+    let tenant_id = get_tenant_id_from_key(session_key);
+    let tables = resolve_stream_names_for_tenant(query, &tenant_id).map_err(|e| {
         actix_web::error::ErrorBadRequest(format!("Failed to extract table names: {e}"))
     })?;
-    let tenant_id = get_tenant_id_from_key(session_key);
     let permissions = Users.get_permissions(session_key);
     user_auth_for_datasets(&permissions, &tables, &tenant_id).await
 }
@@ -224,20 +224,7 @@ pub async fn user_auth_for_datasets(
                 Permission::Resource(Action::Query, None) => {
                     authorized = true;
                 }
-                Permission::Resource(action, Some(ParseableResourceType::All))
-                    if ![
-                        Action::All,
-                        Action::PutUser,
-                        Action::PutRole,
-                        Action::DeleteUser,
-                        Action::DeleteRole,
-                        Action::ModifyUserGroup,
-                        Action::CreateUserGroup,
-                        Action::DeleteUserGroup,
-                        Action::DeleteNode,
-                    ]
-                    .contains(action) =>
-                {
+                Permission::Resource(Action::Query, Some(ParseableResourceType::All)) => {
                     authorized = true;
                 }
                 _ => (),
@@ -252,6 +239,51 @@ pub async fn user_auth_for_datasets(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod dataset_authorization_tests {
+    use super::user_auth_for_datasets;
+    use crate::rbac::role::{
+        Action, ParseableResourceType, Permission, RoleBuilder, model::DefaultPrivilege,
+    };
+
+    #[tokio::test]
+    async fn all_datasets_ingestion_permission_does_not_grant_query_access() {
+        let permissions = [Permission::Resource(
+            Action::Ingest,
+            Some(ParseableResourceType::All),
+        )];
+
+        let result =
+            user_auth_for_datasets(&permissions, &["unrelated-stream".to_owned()], &None).await;
+
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn all_datasets_ingestor_role_cannot_query() {
+        let permissions = RoleBuilder::from(&DefaultPrivilege::Ingestor {
+            resource: Some(ParseableResourceType::All),
+        })
+        .build();
+
+        let result = user_auth_for_datasets(&permissions, &["any-stream".to_owned()], &None).await;
+
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn all_datasets_query_permission_grants_query_access() {
+        let permissions = [Permission::Resource(
+            Action::Query,
+            Some(ParseableResourceType::All),
+        )];
+
+        let result = user_auth_for_datasets(&permissions, &["any-stream".to_owned()], &None).await;
+
+        assert!(result.is_ok());
+    }
 }
 
 pub fn is_admin(req: &HttpRequest) -> Result<bool, anyhow::Error> {

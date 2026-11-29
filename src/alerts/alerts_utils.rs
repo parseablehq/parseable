@@ -39,7 +39,7 @@ use crate::{
     },
     option::Mode,
     parseable::PARSEABLE,
-    query::{QUERY_SESSION, execute, resolve_stream_names},
+    query::{QUERY_SESSION, execute, resolve_stream_names_for_tenant},
     tenants::TENANT_METADATA,
     utils::time::TimeRange,
 };
@@ -95,7 +95,12 @@ pub async fn execute_alert_query(
 ) -> Result<AlertQueryResult, AlertError> {
     match PARSEABLE.options.mode {
         Mode::All | Mode::Query => execute_local_query(query, time_range, tenant_id).await,
-        Mode::Prism => execute_remote_query(auth_token, query, time_range, tenant_id).await,
+        Mode::Prism => {
+            // The remote branch plans locally before forwarding; a stored
+            // alert must not reach the planner with a foreign table reference.
+            resolve_stream_names_for_tenant(query, tenant_id)?;
+            execute_remote_query(auth_token, query, time_range, tenant_id).await
+        }
         _ => Err(AlertError::CustomError(format!(
             "Unsupported mode '{:?}' for alert evaluation",
             PARSEABLE.options.mode
@@ -115,7 +120,7 @@ async fn execute_local_query(
         .options_mut()
         .catalog
         .default_schema = tenant_id.as_deref().unwrap_or("public").to_owned();
-    let tables = resolve_stream_names(query)?;
+    let tables = resolve_stream_names_for_tenant(query, tenant_id)?;
     create_streams_for_distributed(tables.clone(), tenant_id)
         .await
         .map_err(|err| AlertError::CustomError(format!("Failed to create streams: {err}")))?;

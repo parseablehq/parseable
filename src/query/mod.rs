@@ -27,6 +27,7 @@ use chrono::NaiveDateTime;
 use chrono::{DateTime, Duration, Utc};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::SchemaProvider;
+use datafusion::common::TableReference;
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::error::DataFusionError;
 use datafusion::execution::disk_manager::DiskManager;
@@ -1010,18 +1011,52 @@ pub struct CountsResponse {
     pub records: Vec<CountsRecord>,
 }
 
-pub fn resolve_stream_names(sql: &str) -> Result<Vec<String>, anyhow::Error> {
+fn table_references(sql: &str) -> Result<Vec<TableReference>, anyhow::Error> {
     let normalized_sql = sql.replace('`', "\"");
     let dialect = &PostgreSqlDialect {};
     let statement = DFParser::parse_sql_with_dialect(&normalized_sql, dialect)?
         .pop_back()
         .ok_or(anyhow::anyhow!("Failed to parse sql"))?;
     let (table_refs, _) = resolve_table_references(&statement, true)?;
-    let mut tables = Vec::new();
-    for table in table_refs {
-        tables.push(table.table().to_string());
-    }
-    Ok(tables)
+    Ok(table_refs)
+}
+
+pub fn resolve_stream_names(sql: &str) -> Result<Vec<String>, anyhow::Error> {
+    Ok(table_references(sql)?
+        .iter()
+        .map(|table| table.table().to_string())
+        .collect())
+}
+
+/// Catalog every stream table is registered in.
+const STREAM_CATALOG: &str = "datafusion";
+/// Schema of the default tenant.
+const DEFAULT_TENANT_SCHEMA: &str = "public";
+
+/// Table names referenced by `sql`, for a caller confined to one tenant.
+///
+/// Each tenant is a schema in one shared catalog, and access is decided on the
+/// bare table name inside the caller's tenant. A reference qualified with
+/// another schema or catalog would pass that check and still be planned
+/// against the other tenant's table, so it is rejected here, before planning.
+pub fn resolve_stream_names_for_tenant(
+    sql: &str,
+    tenant_id: &Option<String>,
+) -> Result<Vec<String>, anyhow::Error> {
+    let own_schema = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT_SCHEMA);
+    table_references(sql)?
+        .iter()
+        .map(|table| {
+            let foreign_catalog = table.catalog().is_some_and(|c| c != STREAM_CATALOG);
+            let foreign_schema = table.schema().is_some_and(|s| s != own_schema);
+            if foreign_catalog || foreign_schema {
+                return Err(anyhow::anyhow!(
+                    "table reference `{table}` is outside the caller's namespace"
+                ));
+            }
+            Ok(table.table().to_string())
+        })
+        .collect()
 }
 
 pub async fn get_manifest_list(
@@ -1872,3 +1907,57 @@ mod tests {
 }
 
 mod small_file_cache;
+
+#[cfg(test)]
+mod tenant_table_scope_tests {
+    use super::{resolve_stream_names, resolve_stream_names_for_tenant};
+
+    #[test]
+    fn unqualified_and_own_schema_references_are_accepted() {
+        let tenant = Some("acme".to_owned());
+        assert_eq!(
+            resolve_stream_names_for_tenant("select * from logs", &tenant).unwrap(),
+            vec!["logs"]
+        );
+        assert_eq!(
+            resolve_stream_names_for_tenant("select * from acme.logs", &tenant).unwrap(),
+            vec!["logs"]
+        );
+        assert_eq!(
+            resolve_stream_names_for_tenant("select * from datafusion.acme.logs", &tenant).unwrap(),
+            vec!["logs"]
+        );
+        assert_eq!(
+            resolve_stream_names_for_tenant("select * from public.logs", &None).unwrap(),
+            vec!["logs"]
+        );
+    }
+
+    #[test]
+    fn another_tenants_schema_is_rejected_before_planning() {
+        let tenant = Some("acme".to_owned());
+        // The bare-name resolver sees only `logs`, which is why it cannot be
+        // the authorization input for a tenant-confined caller.
+        assert_eq!(
+            resolve_stream_names("select * from other.logs").unwrap(),
+            vec!["logs"]
+        );
+        for sql in [
+            "select * from other.logs",
+            "select * from \"other\".\"logs\"",
+            "select * from public.logs",
+            "select * from datafusion.other.logs",
+            "select * from othercatalog.acme.logs",
+            "select a.x from logs a join other.logs b on a.x = b.x",
+            "select * from logs where x in (select x from other.logs)",
+            "with c as (select * from other.logs) select * from c",
+        ] {
+            assert!(
+                resolve_stream_names_for_tenant(sql, &tenant).is_err(),
+                "accepted: {sql}"
+            );
+        }
+        // The default tenant cannot reach into a named tenant either.
+        assert!(resolve_stream_names_for_tenant("select * from acme.logs", &None).is_err());
+    }
+}

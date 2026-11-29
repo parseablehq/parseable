@@ -49,7 +49,7 @@ use crate::event::{DEFAULT_TIMESTAMP_KEY, commit_schema};
 use crate::metrics::{QUERY_EXECUTE_TIME, increment_query_calls_by_date};
 use crate::parseable::{DEFAULT_TENANT, PARSEABLE, StreamNotFound};
 use crate::query::error::ExecuteError;
-use crate::query::resolve_stream_names;
+use crate::query::resolve_stream_names_for_tenant;
 use crate::query::{CountsRecord, CountsRequest, QUERY_SESSION, Query as LogicalQuery, execute};
 use crate::rbac::Users;
 use crate::response::QueryResponse;
@@ -134,7 +134,7 @@ pub async fn get_records_and_fields(
     let mut session_state = QUERY_SESSION.get_ctx().state();
     let time_range =
         TimeRange::parse_human_time(&query_request.start_time, &query_request.end_time)?;
-    let tables = resolve_stream_names(&query_request.query)?;
+    let tables = resolve_stream_names_for_tenant(&query_request.query, tenant_id)?;
     // check or load streams in memory
     create_streams_for_distributed(tables.clone(), tenant_id).await?;
 
@@ -174,7 +174,7 @@ pub async fn get_records_and_fields_for_authorized_query(
     let mut session_state = QUERY_SESSION.get_ctx().state();
     let time_range =
         TimeRange::parse_human_time(&query_request.start_time, &query_request.end_time)?;
-    let tables = resolve_stream_names(&query_request.query)?;
+    let tables = resolve_stream_names_for_tenant(&query_request.query, tenant_id)?;
     if tables
         .iter()
         .any(|table| !authorized_tables.contains(table))
@@ -216,7 +216,7 @@ pub async fn query_internal(
     let mut session_state = QUERY_SESSION.get_ctx().state();
     let time_range =
         TimeRange::parse_human_time(&query_request.start_time, &query_request.end_time)?;
-    let tables = resolve_stream_names(&query_request.query)?;
+    let tables = resolve_stream_names_for_tenant(&query_request.query, tenant_id)?;
     // check or load streams in memory
     create_streams_for_distributed(tables.clone(), tenant_id).await?;
     session_state

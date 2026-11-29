@@ -242,15 +242,25 @@ impl Users {
         let Some((userid, tenant_id)) = self.get_userid_from_session(session) else {
             return permissions.into_iter().collect_vec();
         };
+        self.extend_with_group_permissions(&mut permissions, &userid, &tenant_id);
+        permissions.into_iter().collect_vec()
+    }
 
-        let user_groups = self.get_user_groups(&userid, &Some(tenant_id.clone()));
+    /// Adds the grants `userid` inherits from its groups in `tenant_id`.
+    pub fn extend_with_group_permissions(
+        &self,
+        permissions: &mut Vec<Permission>,
+        userid: &str,
+        tenant_id: &str,
+    ) {
+        let user_groups = self.get_user_groups(userid, &Some(tenant_id.to_owned()));
         for group in user_groups {
-            if let Some(groups) = read_user_groups().get(&tenant_id)
+            if let Some(groups) = read_user_groups().get(tenant_id)
                 && let Some(group) = groups.get(&group)
             {
                 let group_roles = &group.roles;
                 for role in group_roles {
-                    if let Some(roles) = roles().get(&tenant_id)
+                    if let Some(roles) = roles().get(tenant_id)
                         && let Some(privilege_list) = roles.get(role)
                     {
                         for privelege in privilege_list.privileges() {
@@ -260,7 +270,6 @@ impl Users {
                 }
             }
         }
-        permissions.into_iter().collect_vec()
     }
 
     /// A request-local session exists for as long as it has not expired.

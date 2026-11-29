@@ -110,6 +110,9 @@ impl RoleBuilder {
     pub fn build(self) -> Vec<Permission> {
         let mut perms = Vec::new();
         for action in self.actions {
+            if !action_applies_to_resource(action, self.resource_type.as_ref()) {
+                continue;
+            }
             let perm = match action {
                 Action::Login
                 | Action::Metrics
@@ -124,15 +127,9 @@ impl RoleBuilder {
                 | Action::GetRole
                 | Action::DeleteRole
                 | Action::ListRole
-                | Action::CreateStream
-                | Action::DeleteStream
-                | Action::GetStreamInfo
                 | Action::ListCluster
                 | Action::ListClusterMetrics
                 | Action::DeleteNode
-                | Action::PutHotTierEnabled
-                | Action::GetHotTierEnabled
-                | Action::DeleteHotTierEnabled
                 | Action::ListDashboard
                 | Action::GetDashboard
                 | Action::CreateDashboard
@@ -157,12 +154,18 @@ impl RoleBuilder {
                 | Action::GetLLM
                 | Action::ListLLM
                 | Action::Ingest
+                | Action::CreateStream
+                | Action::DeleteStream
+                | Action::GetStreamInfo
                 | Action::ListStream
                 | Action::GetSchema
                 | Action::DetectSchema
                 | Action::GetStats
                 | Action::GetRetention
                 | Action::PutRetention
+                | Action::PutHotTierEnabled
+                | Action::GetHotTierEnabled
+                | Action::DeleteHotTierEnabled
                 | Action::All
                 | Action::SuperAdmin => Permission::Resource(action, self.resource_type.clone()),
             };
@@ -170,6 +173,33 @@ impl RoleBuilder {
         }
         perms.push(Permission::SelfUser);
         perms
+    }
+}
+
+fn action_applies_to_resource(
+    action: Action,
+    resource_type: Option<&ParseableResourceType>,
+) -> bool {
+    match resource_type {
+        Some(ParseableResourceType::Llm(_)) => matches!(
+            action,
+            Action::Login
+                | Action::GetAbout
+                | Action::GetLLM
+                | Action::QueryLLM
+                | Action::ListLLM
+                | Action::GetUserRoles
+                | Action::PatchUser
+        ),
+        Some(ParseableResourceType::Stream(_)) => !matches!(
+            action,
+            Action::AddLLM
+                | Action::DeleteLLM
+                | Action::GetLLM
+                | Action::QueryLLM
+                | Action::ListLLM
+        ),
+        Some(ParseableResourceType::All) | None => true,
     }
 }
 
@@ -472,5 +502,79 @@ mod saved_filter_permission_tests {
         }
         let permissions = RoleBuilder::from(&DefaultPrivilege::Ingestor { resource: None }).build();
         assert!(!permissions.contains(&Permission::Unit(Action::UpdateFilter)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Action, ParseableResourceType, Permission, RoleBuilder};
+    use crate::rbac::role::model::DefaultPrivilege;
+
+    #[test]
+    fn llm_reader_does_not_receive_stream_or_alert_permissions() {
+        let resource = ParseableResourceType::Llm("*".to_owned());
+        let permissions = RoleBuilder::from(&DefaultPrivilege::Reader {
+            resource: Some(resource.clone()),
+        })
+        .build();
+
+        assert!(permissions.contains(&Permission::Resource(Action::QueryLLM, Some(resource))));
+        assert!(!permissions.iter().any(|permission| matches!(
+            permission,
+            Permission::Resource(Action::Query | Action::GetStreamInfo, _)
+                | Permission::Unit(Action::GetStreamInfo | Action::GetAlert)
+        )));
+    }
+
+    #[test]
+    fn stream_reader_keeps_stream_permissions_resource_scoped() {
+        let resource = ParseableResourceType::Stream("logs".to_owned());
+        let permissions = RoleBuilder::from(&DefaultPrivilege::Reader {
+            resource: Some(resource.clone()),
+        })
+        .build();
+
+        assert!(permissions.contains(&Permission::Resource(Action::Query, Some(resource.clone()))));
+        assert!(permissions.contains(&Permission::Resource(Action::GetStreamInfo, Some(resource))));
+        assert!(!permissions.iter().any(|permission| matches!(
+            permission,
+            Permission::Resource(Action::GetLLM | Action::QueryLLM | Action::ListLLM, _)
+        )));
+    }
+
+    #[test]
+    fn llm_writer_and_stream_writer_keep_permissions_scoped() {
+        let llm = ParseableResourceType::Llm("openai".to_owned());
+        let llm_perms = RoleBuilder::from(&DefaultPrivilege::Writer {
+            resource: Some(llm.clone()),
+        })
+        .build();
+        assert!(llm_perms.contains(&Permission::Resource(Action::QueryLLM, Some(llm))));
+        assert!(!llm_perms.iter().any(|permission| matches!(
+            permission,
+            Permission::Resource(Action::Query | Action::Ingest | Action::GetStreamInfo, _)
+                | Permission::Unit(Action::PutAlert | Action::GetAlert | Action::DeleteAlert)
+        )));
+
+        let stream = ParseableResourceType::Stream("logs".to_owned());
+        let stream_perms = RoleBuilder::from(&DefaultPrivilege::Writer {
+            resource: Some(stream.clone()),
+        })
+        .build();
+        assert!(stream_perms.contains(&Permission::Resource(
+            Action::PutHotTierEnabled,
+            Some(stream)
+        )));
+        assert!(!stream_perms.iter().any(|permission| matches!(
+            permission,
+            Permission::Resource(
+                Action::AddLLM
+                    | Action::DeleteLLM
+                    | Action::GetLLM
+                    | Action::QueryLLM
+                    | Action::ListLLM,
+                _
+            )
+        )));
     }
 }

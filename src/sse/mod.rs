@@ -184,7 +184,7 @@ pub async fn register_sse_client(
     req: HttpRequest,
 ) -> Result<Sse<InfallibleStream<ReceiverStream<sse::Event>>>, actix_web::Error> {
     let tenant_id = get_tenant_id_from_request(&req)?;
-    let session = extract_session_key_from_req(&req).unwrap();
+    let session = extract_session_key_from_req(&req)?;
     let sessionid = match session {
         SessionKey::SessionId(ulid) => ulid,
         SessionKey::Ephemeral(session) => session.id,
@@ -243,4 +243,23 @@ pub struct ControlPlaneEvent {
 #[serde(rename_all = "camelCase")]
 pub struct Consent {
     pub given: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::register_sse_client;
+    use actix_web::{http::StatusCode, test::TestRequest};
+
+    #[tokio::test]
+    async fn register_sse_client_returns_unauthorized_without_credentials() {
+        let req = TestRequest::default().to_http_request();
+        let err = match register_sse_client(req).await {
+            Ok(_) => panic!("missing auth must not register an SSE client"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err.as_response_error().status_code(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
 }
