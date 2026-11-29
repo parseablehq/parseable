@@ -6,7 +6,7 @@ A staged Arrow file can declare, for a field, a type that the stream's schema do
 
 The decision is made per file, when its conversion group is converted:
 
-- A file with a field whose type does not agree with the stream's field of that name. For a field the stream does not have yet, the type conversion has already staged for upload counts.
+- A file with a field whose type does not agree with the stream's field of that name. For a field the stream does not have yet, the type conversion has already staged for upload counts: the `.schema` file in the stream's staging directory, and what conversion staged last if the uploader has taken that file since.
 - Where neither has the field and the staged files of the minute disagree about it: every file that carries the field. Files without it are not involved.
 - A file whose batches cannot be read under the schema the rest of the group merges to, such as a struct column with other children.
 
@@ -32,6 +32,24 @@ There is no size limit and no automatic clean-up. Deleting the stream removes it
 - `parseable_staging_quarantine_files{stream,tenant_id}` and `parseable_staging_quarantine_bytes{stream,tenant_id}`: what the directory holds now. They are set from the directory at start-up and after every move.
 - `parseable_staging_quarantined_files` and `parseable_staging_quarantined_rows` (same labels): moves made since the process started.
 
+## After a restart
+
+A field that conversion staged for upload and that was not uploaded before the process stopped is part of the stream's schema again at start-up: the staged `.schema` file is read with the stored schema, and for a field both have the stored type is kept. Staged files left by the stopped process are judged against that schema, so a file that agrees with what was staged is converted and one that contradicts it is quarantined, whichever is found first. An event that then gives such a field another type is handled by ingest like any other type conflict.
+
+## When the staged schema itself is the problem
+
+One case is not quarantined. If the schema of a conversion group cannot be added to the schema staged for upload, and no file of the group contradicts the stream's schema, the fault is not in the group: the staged `.schema` gives a field another type than the stream has, or the `.schema` files in the directory do not merge with each other. Setting the group aside would set aside everything the stream converts from then on, so the group is published, as before this change.
+
+This server does not get a single node into that state with data it staged itself. It can be reached when another ingestor's type for a field was stored first and this node restarts with its own type still staged, or when a `.schema` file was left in that state by other means.
+
+Every time it happens:
+
+- an error log line: `Schema staged for upload contradicts stream <stream>: field <field>: the schema staged for upload has <type>, the stream and the files being converted have <type>. Publishing <file> …`;
+- `parseable_staging_staged_schema_conflicts{stream,tenant_id}` is incremented, once per conversion group;
+- the conversion cycle reports the error, and the staged schema cannot be uploaded until the `.schema` file is corrected or removed.
+
+Treat a non-zero value as something to resolve: until then the stream's staged schema is not uploaded, and Parquet files of both types may exist for the field.
+
 ## What to do with the files
 
 To recover the rows, read the files, cast or rename the conflicting column to what the stream's schema has, and send the rows through the ingest API. Moving a file back into the staging root only gets it quarantined again unless the stream's schema has changed to match it.
@@ -45,6 +63,24 @@ An `X-P-<name>` request header adds the field `<name>` to every record of the re
 When the stream already has a field of the header's name with a type text does not merge into:
 
 - if the header's value can be represented in that type (`X-P-Level: 30` for a numeric `level`, `true` for a boolean, a timestamp for a timestamp), it is stored in that type;
-- otherwise the header field is not applied to the request's records, and `parseable_ingest_header_fields_not_applied` is incremented.
+- otherwise the header field is not applied to the request's records, and `parseable_ingest_header_fields_not_applied{stream,tenant_id}` is incremented, once per field and per batch of records built from the request.
 
 The body's data is kept and the request is accepted in both cases. Nothing is renamed. The same applies to the generated `p_` fields.
+
+The type is chosen from the stream's schema as the request found it. A request that adds a field while another request is giving the same new field another type can still stage a file that is quarantined later; the window is the handling of one request.
+
+## Upgrading
+
+A version without this change stored every header field as text, also on a stream whose field of that name has another type, and published such files as they were. Files that version staged and did not convert are judged by the rules above after the upgrade: a file with a text header column on a typed field is quarantined, whether or not its values would have fitted the field.
+
+An orderly shutdown converts everything in staging, so this only concerns a node that is upgraded after the old version crashed or was killed, or that had conversion failing. It happens once, in the first conversion cycles after the upgrade, and only for streams that received such headers.
+
+What you see:
+
+- the error log line under "How to notice", with `field <name>: the stream's schema has <type>, this file has Utf8` for each file;
+- `parseable_staging_quarantined_files{stream,tenant_id}` and `parseable_staging_quarantined_rows` rising right after the upgrade and not afterwards; `parseable_staging_quarantine_files` and `parseable_staging_quarantine_bytes` showing what is held;
+- the rows of those files missing from query results.
+
+To recover the rows, read each file under `quarantine/<group>/`, cast the header column to the stream's type where the values fit (or drop it, or rename it), and send the rows through the ingest API. They are stored with the time of re-ingestion unless the stream has a time partition field of its own. Then delete the group directory.
+
+To avoid it, stop the old version in an orderly way before upgrading and check that the stream's staging directory holds no `*.arrows` or `*.part` files and no `processing_*` directories.

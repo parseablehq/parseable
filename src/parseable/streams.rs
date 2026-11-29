@@ -3001,14 +3001,16 @@ impl Stream {
                             return Err(err);
                         }
                         // No file of this group is at odds with the stream or
-                        // with what is staged for it: the staged schema files
-                        // disagree with the stream's own schema or with each
-                        // other. That is not this group's conflict; as on
-                        // main it is reported for the cycle and does not
-                        // prevent publication.
-                        error!(
-                            "Schema conflict while converting {}: {err}",
-                            parquet_path.display()
+                        // with what is staged for it: the staged schema
+                        // disagrees with the stream's own schema, or the
+                        // staged schema files with each other. That is not
+                        // this group's conflict; as on main it is reported
+                        // for the cycle and does not prevent publication.
+                        self.report_staged_schema_conflict(
+                            &parquet_path,
+                            &merged_schema,
+                            &err,
+                            tenant_id,
                         );
                         schema_error = Some(err);
                     }
@@ -3490,24 +3492,51 @@ impl Stream {
     }
 
     pub fn updated_schema(&self, current_schema: Schema) -> Schema {
+        // The schema this node staged for upload and did not get to upload
+        // before it stopped is part of the stream's schema: conversion has
+        // published files under it. Without it a field staged that way would
+        // be unknown after the restart, and the first event to carry it could
+        // commit another type for it. A field the stored schema already has
+        // keeps the stored type.
+        let mut stored: HashMap<String, Arc<Field>> = current_schema
+            .fields()
+            .iter()
+            .map(|field| (field.name().clone(), Arc::clone(field)))
+            .collect();
+        let mut schema = current_schema;
+        if let Some(staged) = self.staged_schema() {
+            let reserved: Vec<Arc<Field>> = staged
+                .fields()
+                .iter()
+                .filter(|field| !stored.contains_key(field.name()))
+                .cloned()
+                .collect();
+            if !reserved.is_empty() {
+                stored.extend(
+                    reserved
+                        .iter()
+                        .map(|field| (field.name().clone(), Arc::clone(field))),
+                );
+                let mut fields = schema.fields().to_vec();
+                fields.extend(reserved);
+                schema = Schema::new_with_metadata(fields, schema.metadata().clone());
+            }
+        }
+
         let staging_files = self.arrow_files();
         let record_reader = MergedReverseRecordReader::try_new(&staging_files);
         if record_reader.readers.is_empty() {
-            return current_schema;
+            return schema;
         }
 
         // Called while a stream is loaded at start-up, so a conflict among the
         // staged files, or between one of them and the stored schema, must not
         // panic. The files are judged as conversion will judge them, against
-        // the stored schema, and only those it will convert are learned from:
+        // the stored schema and what this node staged for it (above), and
+        // only those it will convert are learned from:
         // a file that will be quarantined must not decide a field's type, or
         // healthy files would be quarantined after it. The result does not
         // depend on the order of the files.
-        let stored: HashMap<String, Arc<Field>> = current_schema
-            .fields()
-            .iter()
-            .map(|field| (field.name().clone(), Arc::clone(field)))
-            .collect();
         let file_schemas = record_reader.file_schemas();
         let verdicts = schema_quarantine::judge_files(
             &schema_quarantine::ReferenceSchema {
@@ -3516,7 +3545,6 @@ impl Stream {
             },
             &file_schemas,
         );
-        let mut schema = current_schema;
         for (file_schema, verdict) in file_schemas.iter().zip(verdicts) {
             if let Some(conflict) = verdict {
                 warn!(
@@ -7246,6 +7274,194 @@ mod tests {
             staged.field_with_name("v").unwrap().data_type(),
             &DataType::Int64
         );
+    }
+
+    /// The process stops after conversion staged a new field `v: Int64` and
+    /// before that schema is uploaded, so the stored schema has no `v`. At
+    /// start-up the schema this node staged is part of the stream's schema
+    /// again. A client that then sends `v` as text is handled by ingest like
+    /// any type conflict (a sibling column), where `v: Utf8` used to be
+    /// committed to memory and files of both types were published. This goes
+    /// through `updated_schema` and the steps `Event::process` takes.
+    #[test]
+    fn a_field_staged_before_a_restart_keeps_its_type_when_ingest_sends_another() {
+        use crate::event::{
+            commit_ingested_schema,
+            format::{EventFormat, json},
+            get_schema_key,
+        };
+
+        let name = "restart-reservation";
+        let dir = TempDir::new().unwrap();
+        let staging = value_stream_named(&dir, name);
+        let now = conversion_now();
+        push_column(&staging, "numbers", "v", int_values(vec![1, 2]), now);
+        staging.flush(true).unwrap();
+        staging
+            .convert_disk_files_to_parquet(None, None, false, true, &None)
+            .unwrap();
+        assert_eq!(staging.schema_files().len(), 1);
+        drop(staging);
+
+        // Restart. The stored schema, which never got `v`, is all that
+        // start-up is given.
+        let staging = value_stream_named(&dir, name);
+        let loaded = staging.updated_schema(Schema::empty());
+        assert_eq!(
+            loaded.field_with_name("v").unwrap().data_type(),
+            &DataType::Int64
+        );
+        staging.metadata.write().unwrap().schema = loaded
+            .fields()
+            .iter()
+            .map(|field| (field.name().clone(), Arc::clone(field)))
+            .collect();
+
+        // A client sends `v` as text.
+        let (rb, is_first_event) = json::Event::new(serde_json::json!({"v": "abc"}), Utc::now())
+            .into_recordbatch(
+                &staging.get_schema_raw(),
+                false,
+                None,
+                SchemaVersion::V1,
+                &HashMap::new(),
+                false,
+            )
+            .unwrap();
+        assert!(rb.column_by_name("v").is_none());
+        assert!(rb.column_by_name("v_utf8").is_some());
+        commit_ingested_schema(
+            name,
+            &staging.metadata,
+            &rb.schema(),
+            usize::MAX,
+            is_first_event,
+        )
+        .unwrap();
+        staging
+            .stage_schema_file(staging.get_schema().as_ref().clone())
+            .unwrap();
+        let next = now + TimeDelta::minutes(1);
+        staging
+            .push(
+                &get_schema_key(&rb.schema().fields),
+                &rb,
+                next.naive_utc(),
+                &HashMap::new(),
+                StreamType::UserDefined,
+            )
+            .unwrap();
+        staging.flush(true).unwrap();
+        staging
+            .convert_disk_files_to_parquet(None, None, false, true, &None)
+            .unwrap();
+
+        assert_eq!(staged_parquet_rows(&staging), vec![1, 2]);
+        assert!(quarantined_files(&staging).is_empty());
+        let staged = Schema::try_merge(staging.get_schemas_if_present().unwrap()).unwrap();
+        assert_eq!(
+            staged.field_with_name("v").unwrap().data_type(),
+            &DataType::Int64
+        );
+        assert_eq!(
+            staged.field_with_name("v_utf8").unwrap().data_type(),
+            &DataType::Utf8
+        );
+        assert_eq!(
+            metrics::STAGED_SCHEMA_CONFLICTS
+                .with_label_values(&[name, DEFAULT_TENANT])
+                .get(),
+            0
+        );
+    }
+
+    /// The other side of the same restart: files left in staging are judged
+    /// against the schema staged before it. A file that agrees with it (in a
+    /// processing directory) is converted at start-up; a file that gives the
+    /// field another type (sealed in the root, as an older binary could leave
+    /// one) decides nothing at start-up and is quarantined when its turn
+    /// comes. Start-up used to learn the root file's type and then set the
+    /// agreeing file aside.
+    #[test]
+    fn startup_judges_staged_files_against_the_schema_staged_before_the_restart() {
+        let name = "restart-leftovers";
+        let dir = TempDir::new().unwrap();
+        let staging = value_stream_named(&dir, name);
+        let now = conversion_now();
+        push_column(&staging, "numbers", "v", int_values(vec![1, 2]), now);
+        staging.flush(true).unwrap();
+        staging
+            .convert_disk_files_to_parquet(None, None, false, true, &None)
+            .unwrap();
+        // More numbers, left in a processing directory by the crash.
+        let next = now + TimeDelta::minutes(1);
+        push_column(&staging, "numbers", "v", int_values(vec![3, 4, 5]), next);
+        staging.flush(true).unwrap();
+        let crashed = staging.data_path.join("processing_crashed");
+        fs::create_dir_all(&crashed).unwrap();
+        for file in staging.arrow_files() {
+            fs::rename(&file, crashed.join(file.file_name().unwrap())).unwrap();
+        }
+        // Text for the same field, sealed in the root.
+        let later = now + TimeDelta::minutes(2);
+        push_column(&staging, "text", "v", text_values(vec!["a"]), later);
+        staging.flush(true).unwrap();
+        assert_eq!(staging.arrow_files().len(), 1);
+        drop(staging);
+
+        let staging = value_stream_named(&dir, name);
+        let loaded = staging.updated_schema(Schema::empty());
+        assert_eq!(
+            loaded.field_with_name("v").unwrap().data_type(),
+            &DataType::Int64
+        );
+        staging.metadata.write().unwrap().schema = loaded
+            .fields()
+            .iter()
+            .map(|field| (field.name().clone(), Arc::clone(field)))
+            .collect();
+        staging
+            .prepare_startup_sync(None)
+            .unwrap()
+            .execute()
+            .unwrap();
+        assert_eq!(staged_parquet_rows(&staging), vec![2, 3]);
+        assert!(quarantined_files(&staging).is_empty());
+
+        staging.prepare_parquet(false, true, &None).unwrap();
+        assert_eq!(staged_parquet_rows(&staging), vec![2, 3]);
+        assert_eq!(quarantined_rows(&staging), vec![1]);
+    }
+
+    /// Staging a schema is checked against the copy conversion keeps of what
+    /// it staged last as well as against the file, which the uploader may
+    /// have removed since. A file contradicting that copy is set aside before
+    /// anything is written, like one contradicting the file; it used to fail
+    /// the staging, find nothing on disk to disagree with, and be published.
+    #[test]
+    fn a_file_contradicting_the_schema_staged_last_is_quarantined_without_the_file() {
+        let dir = TempDir::new().unwrap();
+        let staging = value_stream_named(&dir, "quarantine-cached");
+        let now = conversion_now();
+        push_column(&staging, "numbers", "v", int_values(vec![1, 2]), now);
+        staging.flush(true).unwrap();
+        staging
+            .convert_disk_files_to_parquet(None, None, false, true, &None)
+            .unwrap();
+        // The uploader took the staged schema file without the stream's
+        // schema learning the field.
+        for path in staging.schema_files() {
+            fs::remove_file(path).unwrap();
+        }
+
+        let next = now + TimeDelta::minutes(1);
+        push_column(&staging, "text", "v", text_values(vec!["a"]), next);
+        staging.flush(true).unwrap();
+        staging
+            .convert_disk_files_to_parquet(None, None, false, true, &None)
+            .unwrap();
+        assert_eq!(staged_parquet_rows(&staging), vec![2]);
+        assert_eq!(quarantined_rows(&staging), vec![1]);
     }
 
     /// Two groups can pass the check together and then stage one new field

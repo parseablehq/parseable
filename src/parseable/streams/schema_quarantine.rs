@@ -271,14 +271,7 @@ impl Stream {
         files: &[PathBuf],
         schemas: &[Arc<Schema>],
     ) -> Vec<(PathBuf, SchemaConflict)> {
-        // What conversion has staged for upload and the stream may not have
-        // yet. A static schema is never staged. Staged files that cannot be
-        // read or merged with each other decide nothing.
-        let staged = (!self.get_static_schema_flag())
-            .then(|| self.get_schemas_if_present().ok())
-            .flatten()
-            .filter(|schemas| !schemas.is_empty())
-            .and_then(|schemas| Schema::try_merge(schemas).ok());
+        let staged = self.staged_schema();
         let metadata = self.metadata.read().expect(LOCK_EXPECT);
         let reference = ReferenceSchema {
             stream: &metadata.schema,
@@ -289,6 +282,83 @@ impl Stream {
             .zip(judge_files(&reference, schemas))
             .filter_map(|(file, verdict)| Some((file.clone(), verdict?)))
             .collect()
+    }
+
+    /// The schemas this node has staged for upload: the `.schema` files in the
+    /// staging directory and the copy conversion keeps of what it staged last.
+    /// The copy matters after the uploader has removed the file: staging a
+    /// new schema is checked against both. Nothing for a static schema, which
+    /// is never staged.
+    fn staged_schemas(&self) -> Vec<Schema> {
+        if self.get_static_schema_flag() {
+            return Vec::new();
+        }
+        let mut schemas = self.get_schemas_if_present().unwrap_or_default();
+        let cached = self
+            .schema_writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        schemas.extend(cached);
+        schemas
+    }
+
+    /// `staged_schemas` as one schema: what conversion has staged for upload
+    /// and the stream may not have yet. `None` when nothing is staged, or when
+    /// the staged schemas cannot be merged with each other and so decide
+    /// nothing.
+    pub(super) fn staged_schema(&self) -> Option<Schema> {
+        Some(self.staged_schemas())
+            .filter(|schemas| !schemas.is_empty())
+            .and_then(|schemas| Schema::try_merge(schemas).ok())
+    }
+
+    /// Reports a conversion group that is published although its schema could
+    /// not be staged for upload, and says why if a field explains it.
+    ///
+    /// This is the one case where a staging conflict does not stop
+    /// publication: no file of the group conflicts with the stream's schema
+    /// or with what is staged for a field the stream lacks, so the schema
+    /// staged on this node is at odds with the stream's own schema, or the
+    /// staged schemas with each other. Setting the group aside would set
+    /// aside everything the stream converts from then on, so it is published
+    /// as before this change. The staged schema cannot be uploaded while this
+    /// lasts, which is why every occurrence is logged and counted.
+    pub(super) fn report_staged_schema_conflict(
+        &self,
+        parquet_path: &Path,
+        merged: &Schema,
+        err: &StagingError,
+        tenant_id: &Option<String>,
+    ) {
+        let disagreement = self.staged_schemas().iter().find_map(|staged| {
+            merged.fields().iter().find_map(|field| {
+                let staged = staged.field_with_name(field.name()).ok()?;
+                (!agrees(staged, field)).then(|| {
+                    format!(
+                        "field {}: the schema staged for upload has {}, the stream and the files being converted have {}",
+                        field.name(),
+                        staged.data_type(),
+                        field.data_type()
+                    )
+                })
+            })
+        });
+        metrics::STAGED_SCHEMA_CONFLICTS
+            .with_label_values(&[
+                self.stream_name.as_str(),
+                tenant_id.as_deref().unwrap_or(DEFAULT_TENANT),
+            ])
+            .inc();
+        error!(
+            "Schema staged for upload contradicts stream {}: {}. Publishing {} as the files agree with the stream's schema; the staged schema in {} cannot be uploaded until this is resolved ({err})",
+            self.stream_name,
+            disagreement.unwrap_or_else(|| {
+                "the staged schema files do not agree with each other".to_owned()
+            }),
+            parquet_path.display(),
+            self.data_path.display()
+        );
     }
 
     /// Sets sealed Arrow files in schema conflict aside: moves each,
