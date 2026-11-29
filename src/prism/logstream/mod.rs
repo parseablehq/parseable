@@ -35,7 +35,6 @@ use crate::{
         query::{QueryError, update_schema_when_distributed},
     },
     hottier::HotTierError,
-    option::Mode,
     parseable::{PARSEABLE, StreamNotFound},
     query::{CountsRequest, CountsResponse, error::ExecuteError},
     rbac::{Users, map::SessionKey, role::Action},
@@ -108,13 +107,14 @@ async fn get_stats(
     let stats = stats::get_current_stats(stream_name, "json", tenant_id)
         .ok_or_else(|| StreamNotFound(stream_name.to_owned()))?;
 
-    // Standalone mode keeps every stat locally. Ingestor stream metadata found
-    // in the store was left by a distributed deployment that used it before,
-    // and must not be added to this node's totals.
-    let ingestor_stats = if PARSEABLE.options.mode != Mode::All
-        && PARSEABLE
-            .get_stream(stream_name, tenant_id)
-            .is_ok_and(|stream| stream.get_stream_type() == StreamType::UserDefined)
+    // Rows that ingestors uploaded are counted in the ingestors' stream
+    // metadata in the store, not in this node's counters. A standalone node
+    // on a store that ingestors wrote to before keeps reporting those totals
+    // for the data that is still there. Reading them touches storage only:
+    // no node is looked up or contacted.
+    let ingestor_stats = if PARSEABLE
+        .get_stream(stream_name, tenant_id)
+        .is_ok_and(|stream| stream.get_stream_type() == StreamType::UserDefined)
     {
         Some(fetch_stats_from_ingestors(stream_name, tenant_id).await?)
     } else {
@@ -415,15 +415,23 @@ impl actix_web::ResponseError for PrismLogstreamError {
 
 #[cfg(test)]
 mod standalone_stats_tests {
+    use std::sync::atomic::Ordering;
+
     use relative_path::RelativePathBuf;
 
     use super::*;
+    use crate::handlers::http::cluster::stale_live_ingestor;
+    use crate::handlers::http::modal::query::querier_logstream::get_stats_internal;
+    use crate::option::Mode;
     use crate::parseable::DEFAULT_TENANT;
     use crate::stats::{FullStats, Stats};
     use crate::storage::{ObjectStoreFormat, STREAM_ROOT_DIRECTORY};
 
+    /// A store that ingestors wrote to holds their totals in their stream
+    /// metadata. A standalone node started on it reports them on every stats
+    /// path, from storage alone.
     #[tokio::test]
-    async fn standalone_stats_ignore_stale_ingestor_stream_metadata() {
+    async fn standalone_stats_keep_stored_ingestor_totals_without_contacting_a_node() {
         crate::parseable::install_default_test_parseable();
         assert_eq!(PARSEABLE.options.mode, Mode::All);
 
@@ -446,49 +454,51 @@ mod standalone_stats_tests {
             .await
             .unwrap();
 
-        // The stream metadata an ingestor of an earlier distributed
-        // deployment left in the store.
-        let stale_stats = Stats {
+        // What the retired deployment left: an ingestor's stream metadata
+        // with its totals, and its node record, whose address still answers.
+        let stored_totals = Stats {
             events: 7,
             ingestion: 70,
             storage: 700,
         };
-        let stale = ObjectStoreFormat {
+        let ingestor_metadata = ObjectStoreFormat {
             stats: FullStats {
-                lifetime_stats: stale_stats,
-                current_stats: stale_stats,
+                lifetime_stats: stored_totals,
+                current_stats: stored_totals,
                 deleted_stats: Stats::default(),
             },
             ..ObjectStoreFormat::default()
         };
         store
             .put_object(
-                &metadata_path(".ingestor.stale-node.stream.json"),
-                serde_json::to_vec(&stale).unwrap().into(),
+                &metadata_path(".ingestor.retired-node.stream.json"),
+                serde_json::to_vec(&ingestor_metadata).unwrap().into(),
                 &None,
             )
             .await
             .unwrap();
+        let (node, contacts) = stale_live_ingestor().await;
 
-        // What a distributed node reading the same store would add.
-        let from_ingestors = fetch_stats_from_ingestors(&stream_name, &None).await;
-        let stats = get_stats(&stream_name, &None).await;
+        let prism = get_stats(&stream_name, &None).await;
+        let tool = get_stats_internal(&stream_name, &None, None).await;
 
+        let _ = store.delete_object(&node.file_path(), &None).await;
         let _ = store.delete_stream(&stream_name, &None).await;
         if let Some(streams) = PARSEABLE.streams.write().unwrap().get_mut(DEFAULT_TENANT) {
             streams.remove(&stream_name);
         }
 
-        assert_eq!(
-            from_ingestors.unwrap()[0].ingestion.count,
-            7,
-            "the stale record must be in the store for this test to mean anything"
-        );
-        let stats = stats.unwrap();
-        assert_eq!(stats.ingestion.count, 0);
-        assert_eq!(stats.ingestion.lifetime_count, 0);
-        assert_eq!(stats.storage.size, 0);
-        assert_eq!(stats.storage.lifetime_size, 0);
+        let prism = prism.unwrap();
+        assert_eq!(prism.ingestion.count, 7);
+        assert_eq!(prism.ingestion.lifetime_count, 7);
+        assert_eq!(prism.storage.size, 700);
+        assert_eq!(prism.storage.lifetime_size, 700);
+        // The dataset stats tool reports the same totals.
+        let tool = tool.unwrap();
+        assert_eq!(tool["ingestion"]["count"], 7);
+        assert_eq!(tool["ingestion"]["lifetime_count"], 7);
+        assert_eq!(tool["storage"]["size"], 700);
+        assert_eq!(contacts.load(Ordering::SeqCst), 0);
     }
 }
 

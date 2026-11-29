@@ -926,7 +926,10 @@ pub fn fetch_daily_stats(
     Ok(stats)
 }
 
-/// get the cumulative stats from all ingestors
+/// Returns the cumulative stats of a stream's ingestors, from the stream
+/// metadata each ingestor keeps in the store. No node is contacted, so the
+/// totals of ingestors that no longer run are included, which is what a
+/// standalone node on a store that ingestors wrote to before relies on.
 pub async fn fetch_stats_from_ingestors(
     stream_name: &str,
     tenant_id: &Option<String>,
@@ -2169,6 +2172,10 @@ pub async fn send_query_request(
     }
 }
 
+// Shared with the stats tests, which need the same retired node.
+#[cfg(test)]
+pub(crate) use standalone_isolation_tests::stale_live_ingestor;
+
 #[cfg(test)]
 mod standalone_isolation_tests {
     use super::*;
@@ -2179,7 +2186,7 @@ mod standalone_isolation_tests {
     /// behind. Its address is a local listener that answers every request
     /// with `200 OK`, so the node passes a liveness check, and that counts
     /// the connections it receives.
-    async fn stale_live_ingestor() -> (NodeMetadata, Arc<AtomicUsize>) {
+    pub(crate) async fn stale_live_ingestor() -> (NodeMetadata, Arc<AtomicUsize>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let contacts = Arc::new(AtomicUsize::new(0));
