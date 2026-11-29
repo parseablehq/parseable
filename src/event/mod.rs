@@ -734,8 +734,7 @@ mod tests {
             assert_eq!(env.null_count(), 0);
 
             // A value the field's type cannot hold: the header field is left
-            // out and counted, the rest of the event is unchanged.
-            let not_applied = crate::metrics::HEADER_FIELDS_NOT_APPLIED.get();
+            // out, the rest of the event is unchanged.
             let rb = event_batch(
                 &stream,
                 json!({"msg": "hello"}),
@@ -745,7 +744,6 @@ mod tests {
             assert_eq!(msg(&rb), "hello");
             assert!(rb.column_by_name("level").is_none());
             assert!(rb.column_by_name("ratio").is_some());
-            assert!(crate::metrics::HEADER_FIELDS_NOT_APPLIED.get() > not_applied);
 
             // Whatever the header held, no column of the event contradicts
             // the stream, and committing it leaves the stream's types alone.
@@ -758,6 +756,49 @@ mod tests {
                 stream.read().unwrap().schema["level"].data_type(),
                 &DataType::Int64
             );
+        }
+    }
+
+    /// A header field that is left out is counted for its stream, where the
+    /// event is built for a stream; one that is applied is not.
+    #[test]
+    fn header_fields_left_out_are_counted_per_stream() {
+        use crate::{handlers::TelemetryType, parseable::DEFAULT_TENANT, storage::StreamType};
+
+        let name = "header-fields-counted";
+        let schema = metadata(vec![
+            p_timestamp(),
+            Field::new("level", DataType::Int64, true),
+            Field::new("msg", DataType::Utf8, true),
+        ])
+        .read()
+        .unwrap()
+        .schema
+        .clone();
+        let counted = || {
+            crate::metrics::HEADER_FIELDS_NOT_APPLIED
+                .with_label_values(&[name, DEFAULT_TENANT])
+                .get()
+        };
+        for (level, left_out) in [("30", 0), ("debug", 1), ("warn", 2)] {
+            let headers = HashMap::from([("level".to_string(), level.to_string())]);
+            json::Event::new(json!({"msg": "hello"}), Utc::now())
+                .into_event(
+                    name.to_string(),
+                    0,
+                    &schema,
+                    false,
+                    None,
+                    None,
+                    SchemaVersion::V1,
+                    StreamType::UserDefined,
+                    &headers,
+                    TelemetryType::Logs,
+                    &None,
+                    false,
+                )
+                .unwrap();
+            assert_eq!(counted(), left_out, "{level}");
         }
     }
 

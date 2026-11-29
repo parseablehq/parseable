@@ -108,9 +108,9 @@ pub fn get_timestamp_array(p_timestamp: DateTime<Utc>, size: usize) -> Timestamp
 /// name as text. A staged column that contradicts the stream's schema cannot
 /// be converted with the rest of the stream's data. So the value is stored in
 /// the stream's type when it can be represented in it (`x-p-level: 30`), and
-/// otherwise the custom field is left out of this event and counted in
-/// `HEADER_FIELDS_NOT_APPLIED`. The body's data is unaffected either way, and
-/// the request is not rejected.
+/// otherwise the custom field is left out of this event (the caller counts
+/// it with `count_custom_fields_not_applied`). The body's data is unaffected
+/// either way, and the request is not rejected.
 pub fn add_parseable_fields(
     rb: RecordBatch,
     p_timestamp: DateTime<Utc>,
@@ -155,8 +155,8 @@ pub fn add_parseable_fields(
         let value = p_custom_fields.get(key).unwrap();
         let text = Field::new(key, DataType::Utf8, true);
         let typed = stream_schema.get(key).filter(|existing| {
-            let mut merged = Field::clone(existing);
-            existing.data_type() != &DataType::Utf8 && merged.try_merge(&text).is_err()
+            existing.data_type() != &DataType::Utf8
+                && Field::clone(existing).try_merge(&text).is_err()
         });
         let (field, column) = match typed {
             // The usual case: the stream has no such field, or has it as text.
@@ -168,10 +168,9 @@ pub fn add_parseable_fields(
             ),
             Some(existing) => match custom_field_value_as(value, existing.data_type(), row_count) {
                 Some(column) => (Field::new(key, existing.data_type().clone(), true), column),
-                None => {
-                    crate::metrics::HEADER_FIELDS_NOT_APPLIED.inc();
-                    continue;
-                }
+                // Counted by `count_custom_fields_not_applied`, where the
+                // stream is known.
+                None => continue,
             },
         };
         fields.push(field);
@@ -182,6 +181,32 @@ pub fn add_parseable_fields(
     // Create the new schema and batch
     let new_schema = Arc::new(Schema::new(fields));
     RecordBatch::try_new(new_schema, columns)
+}
+
+/// Counts, per stream, the custom fields `add_parseable_fields` left out of
+/// `rb`: those of `p_custom_fields` the batch has no column for. A custom
+/// field is otherwise always a column, its own or the body's of that name.
+pub fn count_custom_fields_not_applied(
+    rb: &RecordBatch,
+    p_custom_fields: &HashMap<String, String>,
+    stream_name: &str,
+    tenant_id: &Option<String>,
+) {
+    let schema = rb.schema_ref();
+    let not_applied = p_custom_fields
+        .keys()
+        .filter(|key| schema.fields().find(key).is_none())
+        .count();
+    if not_applied > 0 {
+        crate::metrics::HEADER_FIELDS_NOT_APPLIED
+            .with_label_values(&[
+                stream_name,
+                tenant_id
+                    .as_deref()
+                    .unwrap_or(crate::parseable::DEFAULT_TENANT),
+            ])
+            .inc_by(not_applied as u64);
+    }
 }
 
 /// A column of `rows` copies of a custom field's text `value` in `data_type`,

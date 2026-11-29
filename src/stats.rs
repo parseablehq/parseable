@@ -29,7 +29,7 @@ use crate::metrics::{
     DELETED_EVENTS_STORAGE_SIZE, EVENTS_DELETED, EVENTS_DELETED_SIZE, EVENTS_INGESTED,
     EVENTS_INGESTED_DATE, EVENTS_INGESTED_SIZE, EVENTS_INGESTED_SIZE_DATE,
     EVENTS_STORAGE_SIZE_DATE, LIFETIME_EVENTS_INGESTED, LIFETIME_EVENTS_INGESTED_SIZE,
-    LIFETIME_EVENTS_STORAGE_SIZE, STORAGE_SIZE,
+    LIFETIME_EVENTS_STORAGE_SIZE, STAGING_QUARANTINE_BYTES, STAGING_QUARANTINE_FILES, STORAGE_SIZE,
 };
 use crate::option::Mode;
 use crate::parseable::{DEFAULT_TENANT, PARSEABLE};
@@ -205,6 +205,12 @@ pub fn delete_stats(
     remove_label_values(&LIFETIME_EVENTS_INGESTED, &event_labels);
     remove_label_values(&LIFETIME_EVENTS_INGESTED_SIZE, &event_labels);
     remove_label_values(&LIFETIME_EVENTS_STORAGE_SIZE, &storage_size_labels);
+
+    // What the stream's quarantine directory held went with the stream's
+    // staging directory. A stream that never had any has no such labels.
+    let quarantine_labels = [stream_name, tenant_id.as_deref().unwrap_or(DEFAULT_TENANT)];
+    let _ = STAGING_QUARANTINE_FILES.remove_label_values(&quarantine_labels);
+    let _ = STAGING_QUARANTINE_BYTES.remove_label_values(&quarantine_labels);
 
     delete_with_label_prefix(&EVENTS_INGESTED_DATE, &event_labels);
     delete_with_label_prefix(&EVENTS_INGESTED_SIZE_DATE, &event_labels);

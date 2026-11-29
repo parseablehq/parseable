@@ -345,6 +345,12 @@ impl Event {
                         p_custom_fields,
                         storage_schema,
                     )?;
+                    crate::utils::arrow::count_custom_fields_not_applied(
+                        &rb,
+                        p_custom_fields,
+                        stream_name,
+                        tenant_id,
+                    );
                     super::Event {
                         rb,
                         is_first_event: false,
@@ -476,6 +482,12 @@ impl EventFormat for Event {
             p_custom_fields,
             infer_timestamp,
         )?;
+        crate::utils::arrow::count_custom_fields_not_applied(
+            &rb,
+            p_custom_fields,
+            &stream_name,
+            tenant_id,
+        );
 
         Ok(super::Event {
             rb,

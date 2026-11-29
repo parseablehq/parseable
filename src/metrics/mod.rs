@@ -29,8 +29,7 @@ use actix_web_prometheus::{PrometheusMetrics, PrometheusMetricsBuilder};
 use error::MetricsError;
 use once_cell::sync::Lazy;
 use prometheus::{
-    Gauge, GaugeVec, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGaugeVec, Opts,
-    Registry,
+    Gauge, GaugeVec, HistogramOpts, HistogramVec, IntCounterVec, IntGaugeVec, Opts, Registry,
     core::{Atomic, AtomicF64},
 };
 
@@ -248,13 +247,30 @@ pub static STAGING_QUARANTINE_BYTES: Lazy<IntGaugeVec> = Lazy::new(|| {
 
 /// Custom header fields left out of an event because the stream already has
 /// a field of that name whose type cannot hold the header's value.
-pub static HEADER_FIELDS_NOT_APPLIED: Lazy<IntCounter> = Lazy::new(|| {
-    IntCounter::with_opts(
+pub static HEADER_FIELDS_NOT_APPLIED: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
         Opts::new(
             "ingest_header_fields_not_applied",
             "Custom header fields not applied because the stream's field of that name has another type",
         )
         .namespace(METRICS_NAMESPACE),
+        &["stream", "tenant_id"],
+    )
+    .expect("metric can be created")
+});
+
+/// Conversion groups published although their schema could not be staged for
+/// upload: the files agree with the stream's schema, and the schema staged on
+/// this node does not. The staged schema cannot be uploaded until that is
+/// resolved, so every occurrence is counted and logged.
+pub static STAGED_SCHEMA_CONFLICTS: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "staging_staged_schema_conflicts",
+            "Conversion groups published while the schema staged for upload contradicts the stream's schema",
+        )
+        .namespace(METRICS_NAMESPACE),
+        &["stream", "tenant_id"],
     )
     .expect("metric can be created")
 });
@@ -973,6 +989,9 @@ fn custom_metrics(registry: &Registry) {
         .expect("metric can be registered");
     registry
         .register(Box::new(HEADER_FIELDS_NOT_APPLIED.clone()))
+        .expect("metric can be registered");
+    registry
+        .register(Box::new(STAGED_SCHEMA_CONFLICTS.clone()))
         .expect("metric can be registered");
     registry
         .register(Box::new(DISK_USED_BYTES.clone()))
