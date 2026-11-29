@@ -106,7 +106,8 @@ pub async fn shutdown_local_sync_flush_and_convert() {
     }
 }
 
-use crate::alerts::alert_enums::AlertTask;
+use crate::alerts::alert_enums::{AlertKey, AlertTask, alert_key};
+use crate::alerts::alert_traits::AlertTrait;
 use crate::alerts::alerts_utils;
 use crate::metrics::{CONVERSION_TASK_DURATION, OBJECT_STORE_SYNC_DURATION};
 use crate::parseable::PARSEABLE;
@@ -472,72 +473,7 @@ pub async fn alert_runtime(mut rx: mpsc::Receiver<AlertTask>) -> Result<(), anyh
 
     // this is the select! loop which will keep waiting for the alert task to finish or get cancelled
     while let Some(task) = rx.recv().await {
-        match task {
-            AlertTask::Create(alert) => {
-                // check if the alert already exists
-                if alert_tasks.contains_key(alert.get_id()) {
-                    error!("Alert with id {} already exists", alert.get_id());
-                    continue;
-                }
-
-                let alert = alert.clone_box();
-                let id = *alert.get_id();
-                let handle = tokio::spawn(async move {
-                    let mut retry_counter = 0;
-                    loop {
-                        let sleep_duration = match alerts_utils::evaluate_alert(&*alert).await {
-                            Ok(_) => {
-                                retry_counter = 0;
-                                alert.get_eval_frequency()
-                            }
-                            Err(err) => {
-                                let retry_delay = if alert.get_query_type()
-                                    == crate::alerts::AlertQueryType::Promql
-                                {
-                                    alert.get_eval_frequency()
-                                } else {
-                                    1
-                                };
-                                warn!(
-                                    "Error while evaluation- {}\nRetrying after sleeping for {} minute(s)",
-                                    err, retry_delay
-                                );
-                                retry_counter += 1;
-
-                                if retry_counter > 3
-                                    && alert.get_query_type()
-                                        != crate::alerts::AlertQueryType::Promql
-                                {
-                                    error!(
-                                        "Alert with id {} failed to evaluate after 3 retries with err- {}",
-                                        id, err
-                                    );
-                                    break;
-                                }
-                                retry_delay
-                            }
-                        };
-                        tokio::time::sleep(Duration::from_secs(sleep_duration * 60)).await;
-                    }
-                });
-
-                // store the handle in the map, since it is not awaited, it will keep on running
-                alert_tasks.insert(id, handle);
-            }
-            AlertTask::Delete(ulid) => {
-                // check if the alert exists
-                if let Some(handle) = alert_tasks.remove(&ulid) {
-                    // cancel the task
-                    handle.abort();
-                    trace!("Alert with id {} deleted from evaluation tasks list", ulid);
-                } else {
-                    error!(
-                        "Alert with id {} does not exist in evaluation tasks list",
-                        ulid
-                    );
-                }
-            }
-        }
+        apply_alert_task(&mut alert_tasks, task, spawn_alert_evaluation);
     }
     Ok(())
 }
@@ -565,5 +501,215 @@ mod tests {
             parse_test_fast_sync_secs(Some("59")),
             Some(Duration::from_secs(59))
         );
+    }
+}
+
+/// Starts or cancels the evaluation task of one alert. Tasks are kept by
+/// tenant and alert ID. An alert ID is only unique within a tenant (a create
+/// request may supply it), so two tenants' alerts with one ID each get a task,
+/// and cancelling one tenant's never touches the other's. `spawn` starts the
+/// evaluation loop of an alert that has no task yet.
+fn apply_alert_task(
+    alert_tasks: &mut HashMap<AlertKey, task::JoinHandle<()>>,
+    task: AlertTask,
+    spawn: impl FnOnce(Box<dyn AlertTrait>) -> task::JoinHandle<()>,
+) {
+    match task {
+        AlertTask::Create(alert) => {
+            let key = alert_key(*alert.get_id(), alert.get_tenant_id());
+            // check if the alert already exists
+            if alert_tasks.contains_key(&key) {
+                error!("Alert with id {} already exists", alert.get_id());
+                return;
+            }
+
+            // store the handle in the map, since it is not awaited, it will keep on running
+            alert_tasks.insert(key, spawn(alert));
+        }
+        AlertTask::Delete(ulid, tenant) => {
+            // check if the alert exists
+            if let Some(handle) = alert_tasks.remove(&(tenant, ulid)) {
+                // cancel the task
+                handle.abort();
+                trace!("Alert with id {} deleted from evaluation tasks list", ulid);
+            } else {
+                error!(
+                    "Alert with id {} does not exist in evaluation tasks list",
+                    ulid
+                );
+            }
+        }
+    }
+}
+
+/// Evaluates `alert` every evaluation interval until the task is aborted.
+fn spawn_alert_evaluation(alert: Box<dyn AlertTrait>) -> task::JoinHandle<()> {
+    let id = *alert.get_id();
+    tokio::spawn(async move {
+        let mut retry_counter = 0;
+        loop {
+            let sleep_duration = match alerts_utils::evaluate_alert(&*alert).await {
+                Ok(_) => {
+                    retry_counter = 0;
+                    alert.get_eval_frequency()
+                }
+                Err(err) => {
+                    let retry_delay =
+                        if alert.get_query_type() == crate::alerts::AlertQueryType::Promql {
+                            alert.get_eval_frequency()
+                        } else {
+                            1
+                        };
+                    warn!(
+                        "Error while evaluation- {}\nRetrying after sleeping for {} minute(s)",
+                        err, retry_delay
+                    );
+                    retry_counter += 1;
+
+                    if retry_counter > 3
+                        && alert.get_query_type() != crate::alerts::AlertQueryType::Promql
+                    {
+                        error!(
+                            "Alert with id {} failed to evaluate after 3 retries with err- {}",
+                            id, err
+                        );
+                        break;
+                    }
+                    retry_delay
+                }
+            };
+            tokio::time::sleep(Duration::from_secs(sleep_duration * 60)).await;
+        }
+    })
+}
+
+#[cfg(test)]
+mod alert_task_tests {
+    use ulid::Ulid;
+
+    use super::*;
+    use crate::alerts::alert_structs::AlertConfig;
+    use crate::alerts::alert_types::ThresholdAlert;
+
+    fn alert(id: Ulid, tenant: Option<&str>) -> Box<dyn AlertTrait> {
+        let mut config: AlertConfig = serde_json::from_value(serde_json::json!({
+            "version": "v2", "id": id, "severity": "high", "title": "Errors",
+            "queryType": "code", "query": "SELECT COUNT(*) FROM logs", "datasets": ["logs"],
+            "alertType": "threshold",
+            "thresholdConfig": {"operator": ">", "value": 1.0},
+            "evalConfig": {"rollingWindow": {"evalStart": "5m", "evalEnd": "now", "evalFrequency": 1}},
+            "targets": [], "notificationState": "notify", "notificationConfig": {"interval": 1},
+            "created": chrono::Utc::now()
+        }))
+        .unwrap();
+        config.tenant_id = tenant.map(str::to_owned);
+        Box::new(ThresholdAlert::from(config))
+    }
+
+    /// A stand-in for an evaluation loop: runs until aborted.
+    fn never_ending(_alert: Box<dyn AlertTrait>) -> task::JoinHandle<()> {
+        tokio::spawn(std::future::pending())
+    }
+
+    async fn cancelled(handle: &task::AbortHandle) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !handle.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a deleted alert's task is cancelled");
+    }
+
+    #[tokio::test]
+    async fn tenants_with_the_same_alert_id_each_get_a_task() {
+        let id = Ulid::new();
+        let mut tasks = HashMap::new();
+
+        apply_alert_task(
+            &mut tasks,
+            AlertTask::Create(alert(id, Some("acme"))),
+            never_ending,
+        );
+        apply_alert_task(
+            &mut tasks,
+            AlertTask::Create(alert(id, Some("globex"))),
+            never_ending,
+        );
+        apply_alert_task(&mut tasks, AlertTask::Create(alert(id, None)), never_ending);
+
+        let mut keys: Vec<_> = tasks.keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                (crate::parseable::DEFAULT_TENANT.to_owned(), id),
+                ("acme".to_owned(), id),
+                ("globex".to_owned(), id),
+            ]
+        );
+
+        // A second task for an alert that already has one is not started
+        apply_alert_task(
+            &mut tasks,
+            AlertTask::Create(alert(id, Some("acme"))),
+            |_| panic!("an alert is only scheduled once"),
+        );
+        assert_eq!(tasks.len(), 3);
+        for (_, handle) in tasks {
+            handle.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn deleting_a_task_leaves_the_same_id_in_another_tenant_running() {
+        let id = Ulid::new();
+        let mut tasks = HashMap::new();
+        apply_alert_task(
+            &mut tasks,
+            AlertTask::Create(alert(id, Some("acme"))),
+            never_ending,
+        );
+        apply_alert_task(
+            &mut tasks,
+            AlertTask::Create(alert(id, Some("globex"))),
+            never_ending,
+        );
+        let handle = |tasks: &HashMap<AlertKey, task::JoinHandle<()>>, tenant: &str| {
+            tasks.get(&(tenant.to_owned(), id)).unwrap().abort_handle()
+        };
+        let (acme, globex) = (handle(&tasks, "acme"), handle(&tasks, "globex"));
+
+        apply_alert_task(
+            &mut tasks,
+            AlertTask::Delete(id, "globex".to_owned()),
+            never_ending,
+        );
+
+        cancelled(&globex).await;
+        assert_eq!(tasks.len(), 1);
+        assert!(
+            !acme.is_finished(),
+            "the other tenant's alert was cancelled"
+        );
+
+        // Deleting it again, or an ID the tenant does not have, changes nothing
+        for task in [
+            AlertTask::Delete(id, "globex".to_owned()),
+            AlertTask::Delete(Ulid::new(), "acme".to_owned()),
+        ] {
+            apply_alert_task(&mut tasks, task, never_ending);
+        }
+        assert_eq!(tasks.len(), 1);
+        tokio::task::yield_now().await;
+        assert!(!acme.is_finished());
+
+        apply_alert_task(
+            &mut tasks,
+            AlertTask::Delete(id, "acme".to_owned()),
+            never_ending,
+        );
+        assert!(tasks.is_empty());
+        cancelled(&acme).await;
     }
 }

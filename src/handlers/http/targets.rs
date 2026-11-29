@@ -49,9 +49,9 @@ pub async fn post_internal(
 ) -> Result<serde_json::Value, AlertError> {
     target.tenant.clone_from(tenant_id);
     target.validate_outbound_policy().await?;
-    // should check for duplicacy and liveness (??)
-    // add to the map
-    TARGETS.update(target.clone()).await?;
+    // A create never replaces a target: an ID or a name the tenant already
+    // uses is a conflict.
+    TARGETS.create(target.clone()).await?;
 
     Ok(serde_json::to_value(target.mask())?)
 }
@@ -223,6 +223,84 @@ mod tests {
             "Target domain is denied by outbound policy"
         );
         assert!(!response.to_string().contains(denied_domain));
+    }
+
+    #[actix_web::test]
+    async fn post_rejects_a_target_id_or_name_the_tenant_already_has() {
+        crate::parseable::install_default_test_parseable();
+        let (tenant, other_tenant) = (
+            format!("targets-handler-test-{}", Ulid::new()),
+            format!("targets-handler-test-{}", Ulid::new()),
+        );
+        // Loopback is only reachable where an operator allows it
+        for tenant in [&tenant, &other_tenant] {
+            ALERT_TARGET_POLICY.write().await.insert(
+                tenant.clone(),
+                AlertTargetPolicyConfig {
+                    allow_private: true,
+                    allowed_cidrs: vec!["127.0.0.1/32".into()],
+                    ..Default::default()
+                },
+            );
+        }
+        let app = test::init_service(App::new().route("/targets", web::post().to(post))).await;
+        let id = Ulid::new();
+        let body = |name: &str, id: Option<Ulid>, path: &str| {
+            let mut body = json!({
+                "name": name,
+                "type": "webhook",
+                "endpoint": format!("http://127.0.0.1:9/{path}"),
+            });
+            if let Some(id) = id {
+                body["id"] = json!(id);
+            }
+            body
+        };
+
+        let mut statuses = Vec::new();
+        for (tenant, body) in [
+            // The first target with this ID and name
+            (&tenant, body("pager", Some(id), "first")),
+            // The same ID under another name, and the same name under another
+            // ID or a generated one, must not replace it
+            (&tenant, body("other-name", Some(id), "same-id")),
+            (&tenant, body("pager", Some(Ulid::new()), "same-name")),
+            (&tenant, body("pager", None, "same-name-generated-id")),
+            // Another tenant may use both
+            (&other_tenant, body("pager", Some(id), "other-tenant")),
+            // And a new ID and name are accepted
+            (&tenant, body("email", None, "second")),
+        ] {
+            let request = test::TestRequest::post()
+                .uri("/targets")
+                .insert_header(("x-p-tenant", tenant.clone()))
+                .set_json(&body)
+                .to_request();
+            statuses.push(test::call_service(&app, request).await.status().as_u16());
+        }
+
+        let stored = TARGETS.list(&Some(tenant.clone())).await.unwrap();
+        let other_stored = TARGETS.list(&Some(other_tenant.clone())).await.unwrap();
+        for tenant in [&tenant, &other_tenant] {
+            for target in TARGETS.list(&Some(tenant.clone())).await.unwrap() {
+                let _ = TARGETS.delete(&target.id, &target.tenant).await;
+            }
+            TARGETS.target_configs.write().await.remove(tenant);
+            ALERT_TARGET_POLICY.write().await.remove(tenant);
+        }
+
+        assert_eq!(statuses, [200, 409, 409, 409, 200, 200]);
+        let first = stored.iter().find(|target| target.id == id).unwrap();
+        assert_eq!(first.name, "pager");
+        assert!(
+            serde_json::to_string(first).unwrap().contains("/first"),
+            "the first target was replaced"
+        );
+        let mut names: Vec<_> = stored.iter().map(|target| target.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["email", "pager"]);
+        assert_eq!(other_stored.len(), 1);
+        assert_eq!(other_stored[0].id, id);
     }
 
     #[actix_web::test]

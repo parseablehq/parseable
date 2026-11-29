@@ -29,7 +29,7 @@ use http::header::AUTHORIZATION;
 use itertools::Itertools;
 use once_cell::sync::Lazy;
 use serde_json::{Value, json};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex as AsyncMutex, RwLock};
 use tracing::{error, trace, warn};
 use ulid::Ulid;
 use url::Url;
@@ -82,11 +82,16 @@ fn safe_delivery_error(error: reqwest::Error) -> String {
 
 pub static TARGETS: Lazy<TargetConfigs> = Lazy::new(|| TargetConfigs {
     target_configs: RwLock::new(HashMap::new()),
+    mutation_lock: AsyncMutex::new(()),
 });
 
 #[derive(Debug)]
 pub struct TargetConfigs {
     pub target_configs: RwLock<HashMap<String, HashMap<Ulid, Target>>>,
+    /// Held by `create` from its check for an existing ID or name until the
+    /// new target is stored, so two creates on this node cannot both pass the
+    /// check. It does not order writers on other nodes.
+    mutation_lock: AsyncMutex<()>,
 }
 
 impl TargetConfigs {
@@ -106,6 +111,32 @@ impl TargetConfigs {
         }
 
         Ok(())
+    }
+
+    /// Stores a new target. `Conflict` when its tenant already has a target
+    /// with this ID or this name: a create never replaces a target. Another
+    /// tenant's targets are not looked at.
+    pub async fn create(&self, target: Target) -> Result<(), AlertError> {
+        let _guard = self.mutation_lock.lock().await;
+        let tenant_id = target.tenant.as_deref().unwrap_or(DEFAULT_TENANT);
+        if let Some(targets) = self.target_configs.read().await.get(tenant_id) {
+            if targets.contains_key(&target.id) {
+                return Err(AlertError::Conflict(format!(
+                    "Target ID {} already exists",
+                    target.id
+                )));
+            }
+            if targets
+                .values()
+                .any(|existing| existing.name == target.name)
+            {
+                return Err(AlertError::Conflict(format!(
+                    "Target name {:?} already exists",
+                    target.name
+                )));
+            }
+        }
+        self.update(target).await
     }
 
     pub async fn update(&self, target: Target) -> Result<(), AlertError> {
@@ -860,6 +891,175 @@ mod tests {
         AlertInfo, DeploymentInfo, NotificationState,
         outbound_http_policy::{ALERT_TARGET_POLICY, AlertTargetPolicyConfig},
     };
+
+    fn conflict_target(name: &str, id: Ulid, tenant: &str) -> Target {
+        Target {
+            name: name.to_owned(),
+            id,
+            tenant: Some(tenant.to_owned()),
+            target: TargetType::Other(OtherWebHook {
+                endpoint: "https://example.com/hook".parse().unwrap(),
+                headers: HashMap::new(),
+                skip_tls_check: false,
+            }),
+        }
+    }
+
+    fn empty_configs() -> TargetConfigs {
+        TargetConfigs {
+            target_configs: RwLock::new(HashMap::new()),
+            mutation_lock: AsyncMutex::new(()),
+        }
+    }
+
+    async fn insert_stored(configs: &TargetConfigs, target: &Target) {
+        configs
+            .target_configs
+            .write()
+            .await
+            .entry(target.tenant.clone().unwrap())
+            .or_default()
+            .insert(target.id, target.clone());
+    }
+
+    async fn assert_only(configs: &TargetConfigs, original: &Target) {
+        let targets = configs.list(&original.tenant).await.unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].id, original.id);
+        assert_eq!(targets[0].name, original.name);
+        assert_eq!(targets[0].target, original.target);
+    }
+
+    #[tokio::test]
+    async fn create_rejects_duplicate_id_without_changing_original() {
+        use actix_web::ResponseError;
+        let configs = empty_configs();
+        let original = conflict_target("original", Ulid::new(), "target-conflict-test");
+        insert_stored(&configs, &original).await;
+
+        let error = configs
+            .create(conflict_target(
+                "different",
+                original.id,
+                "target-conflict-test",
+            ))
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.status_code(), actix_web::http::StatusCode::CONFLICT);
+        assert_eq!(
+            error.to_string(),
+            format!("Target ID {} already exists", original.id)
+        );
+        assert_only(&configs, &original).await;
+    }
+
+    #[tokio::test]
+    async fn create_rejects_duplicate_name_without_changing_original() {
+        use actix_web::ResponseError;
+        let configs = empty_configs();
+        let original = conflict_target("original", Ulid::new(), "target-conflict-test");
+        insert_stored(&configs, &original).await;
+
+        let error = configs
+            .create(conflict_target(
+                "original",
+                Ulid::new(),
+                "target-conflict-test",
+            ))
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.status_code(), actix_web::http::StatusCode::CONFLICT);
+        assert_eq!(error.to_string(), "Target name \"original\" already exists");
+        assert_only(&configs, &original).await;
+    }
+
+    /// Both creates wait for the mutation in progress and then see what it
+    /// stored: the check is not made before the lock is held.
+    #[tokio::test]
+    async fn concurrent_creates_recheck_after_a_target_is_saved() {
+        use actix_web::ResponseError;
+        let configs = Arc::new(empty_configs());
+        let original = conflict_target("original", Ulid::new(), "target-conflict-test");
+        let guard = configs.mutation_lock.lock().await;
+
+        let same_id = {
+            let (configs, id) = (Arc::clone(&configs), original.id);
+            tokio::spawn(async move {
+                // The error itself cannot leave the task: it is not `Send`
+                configs
+                    .create(conflict_target("different", id, "target-conflict-test"))
+                    .await
+                    .map_err(|error| error.status_code())
+            })
+        };
+        let same_name = {
+            let configs = Arc::clone(&configs);
+            tokio::spawn(async move {
+                configs
+                    .create(conflict_target(
+                        "original",
+                        Ulid::new(),
+                        "target-conflict-test",
+                    ))
+                    .await
+                    .map_err(|error| error.status_code())
+            })
+        };
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!same_id.is_finished() && !same_name.is_finished());
+
+        insert_stored(&configs, &original).await;
+        drop(guard);
+
+        for create in [same_id, same_name] {
+            assert_eq!(
+                create.await.unwrap(),
+                Err(actix_web::http::StatusCode::CONFLICT)
+            );
+        }
+        assert_only(&configs, &original).await;
+    }
+
+    #[tokio::test]
+    async fn create_stores_a_new_target_and_keeps_tenants_apart() {
+        crate::parseable::install_default_test_parseable();
+        let configs = empty_configs();
+        let (acme, globex) = (unique_tenant(), unique_tenant());
+        let original = conflict_target("pager", Ulid::new(), &acme);
+
+        configs.create(original.clone()).await.unwrap();
+        assert_only(&configs, &original).await;
+
+        // The same ID and name in another tenant is another target
+        let other = conflict_target("pager", original.id, &globex);
+        configs.create(other.clone()).await.unwrap();
+        assert_only(&configs, &other).await;
+        assert_only(&configs, &original).await;
+
+        // A different ID and name in the first tenant is accepted too
+        configs
+            .create(conflict_target("email", Ulid::new(), &acme))
+            .await
+            .unwrap();
+        assert_eq!(configs.list(&original.tenant).await.unwrap().len(), 2);
+
+        for target in configs
+            .list(&original.tenant)
+            .await
+            .unwrap()
+            .into_iter()
+            .chain([other])
+        {
+            let _ = PARSEABLE
+                .metastore
+                .delete_target(&target, &target.tenant)
+                .await;
+        }
+    }
 
     const SECRETS: [&str; 7] = [
         "SECRET-USERINFO",

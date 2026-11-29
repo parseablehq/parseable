@@ -26,7 +26,7 @@ use crate::{
             AlertConfig, AlertConfigResponse, AlertRequest, AlertStateEntry,
             NotificationStateRequest,
         },
-        alert_traits::AlertTrait,
+        alert_traits::{AlertManagerTrait, AlertTrait},
         alert_types::ThresholdAlert,
         target::Retry,
         user_auth_for_alert_config,
@@ -47,6 +47,30 @@ use ulid::Ulid;
 const RESERVED_PARAMS: [&str; 3] = ["tags", "offset", "limit"];
 const MAX_LIMIT: usize = 1000;
 const DEFAULT_LIMIT: usize = 100;
+
+/// Held by the requests that create, replace or delete an alert, from their
+/// start, so that on this node the answer to "does the tenant already have
+/// this ID" still holds when the new alert is stored. It is taken before an
+/// alert's lifecycle lock and before `ALERTS`.
+///
+/// It only orders the writers of this process. Two nodes that both accept
+/// alert requests can still store one ID twice, the later write replacing the
+/// earlier: that needs a conditional write in the metastore.
+pub static ALERT_MUTATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// `Conflict` when the tenant already has an alert with this ID.
+async fn reject_existing_alert_id(
+    alerts: &dyn AlertManagerTrait,
+    alert_id: Ulid,
+    tenant_id: &Option<String>,
+) -> Result<(), AlertError> {
+    if alerts.get_alert_by_id(alert_id, tenant_id).await.is_ok() {
+        return Err(AlertError::Conflict(format!(
+            "Alert ID {alert_id} already exists"
+        )));
+    }
+    Ok(())
+}
 
 /// Query parameters for listing alerts
 struct ListQueryParams {
@@ -273,6 +297,7 @@ pub async fn post_internal(
     session_key: &SessionKey,
     tenant_id: &Option<String>,
 ) -> Result<AlertConfigResponse, AlertError> {
+    let _mutation_guard = ALERT_MUTATION_LOCK.lock().await;
     let mut alert: AlertConfig = alert.into(tenant_id.clone()).await?;
     crate::alerts::promql_alerts::capture_identity(&mut alert, session_key)?;
 
@@ -324,6 +349,11 @@ pub async fn post_internal(
     } else {
         return Err(AlertError::CustomError("No AlertManager set".into()));
     };
+
+    // The request may name its own ID. It must not replace an alert the
+    // tenant already has: that alert may be one the caller cannot even see.
+    // Another tenant's alert with the same ID is a different alert.
+    reject_existing_alert_id(&**alerts, *alert.get_id(), tenant_id).await?;
 
     // validate the incoming alert query
     // does the user have access to these tables or not?
@@ -387,8 +417,9 @@ pub async fn get_internal(
 pub async fn delete(req: HttpRequest, alert_id: Path<Ulid>) -> Result<impl Responder, AlertError> {
     let session_key = extract_session_key_from_req(&req)?;
     let alert_id = alert_id.into_inner();
-    let _lifecycle = crate::alerts::promql_alerts::lock_lifecycle(alert_id).await;
     let tenant_id = get_tenant_id_from_request(&req)?;
+    let _mutation_guard = ALERT_MUTATION_LOCK.lock().await;
+    let _lifecycle = crate::alerts::promql_alerts::lock_lifecycle(alert_id, &tenant_id).await;
     let guard = ALERTS.write().await;
     let alerts = if let Some(alerts) = guard.as_ref() {
         alerts
@@ -418,8 +449,8 @@ pub async fn delete(req: HttpRequest, alert_id: Path<Ulid>) -> Result<impl Respo
     alerts.delete(alert_id, &tenant_id).await?;
 
     // delete the scheduled task
-    alerts.delete_task(alert_id).await?;
-    crate::alerts::promql_alerts::forget_lifecycle(alert_id);
+    alerts.delete_task(alert_id, &tenant_id).await?;
+    crate::alerts::promql_alerts::forget_lifecycle(alert_id, &tenant_id);
     crate::alerts::alert_types::forget_persisted_alert(alert_id, &tenant_id);
 
     Ok(format!("Deleted alert with ID- {alert_id}"))
@@ -435,8 +466,8 @@ pub async fn update_notification_state(
 ) -> Result<impl Responder, AlertError> {
     let session_key = extract_session_key_from_req(&req)?;
     let alert_id = alert_id.into_inner();
-    let _lifecycle = crate::alerts::promql_alerts::lock_lifecycle(alert_id).await;
     let tenant_id = get_tenant_id_from_request(&req)?;
+    let _lifecycle = crate::alerts::promql_alerts::lock_lifecycle(alert_id, &tenant_id).await;
     let new_notification_state = match new_notification_state.state.as_str() {
         "notify" => NotificationState::Notify,
         "indefinite" => NotificationState::Mute("indefinite".into()),
@@ -505,7 +536,7 @@ pub async fn disable_alert_internal(
     alert_id: Ulid,
     tenant_id: &Option<String>,
 ) -> Result<AlertConfigResponse, AlertError> {
-    let _lifecycle = crate::alerts::promql_alerts::lock_lifecycle(alert_id).await;
+    let _lifecycle = crate::alerts::promql_alerts::lock_lifecycle(alert_id, tenant_id).await;
     let guard = ALERTS.write().await;
     let alerts = if let Some(alerts) = guard.as_ref() {
         alerts
@@ -547,7 +578,7 @@ pub async fn enable_alert_internal(
     alert_id: Ulid,
     tenant_id: &Option<String>,
 ) -> Result<AlertConfigResponse, AlertError> {
-    let _lifecycle = crate::alerts::promql_alerts::lock_lifecycle(alert_id).await;
+    let _lifecycle = crate::alerts::promql_alerts::lock_lifecycle(alert_id, tenant_id).await;
     let guard = ALERTS.write().await;
     let alerts = if let Some(alerts) = guard.as_ref() {
         alerts
@@ -591,8 +622,9 @@ pub async fn modify_alert(
 ) -> Result<impl Responder, AlertError> {
     let session_key = extract_session_key_from_req(&req)?;
     let alert_id = alert_id.into_inner();
-    let _lifecycle = crate::alerts::promql_alerts::lock_lifecycle(alert_id).await;
     let tenant_id = get_tenant_id_from_request(&req)?;
+    let _mutation_guard = ALERT_MUTATION_LOCK.lock().await;
+    let _lifecycle = crate::alerts::promql_alerts::lock_lifecycle(alert_id, &tenant_id).await;
     // Get alerts manager reference without holding the global lock
     let alerts = {
         let guard = ALERTS.read().await;
@@ -670,7 +702,7 @@ pub async fn modify_alert(
 
     let is_disabled = new_alert.get_state().eq(&AlertState::Disabled);
     // Now perform the atomic operations
-    alerts.delete_task(alert_id).await?;
+    alerts.delete_task(alert_id, &tenant_id).await?;
     alerts.delete(alert_id, &tenant_id).await?;
     alerts.update(&*new_alert).await;
 
@@ -702,7 +734,7 @@ pub async fn evaluate_alert_internal(
     alert_id: Ulid,
     tenant_id: &Option<String>,
 ) -> Result<AlertConfigResponse, AlertError> {
-    let _lifecycle = crate::alerts::promql_alerts::lock_lifecycle(alert_id).await;
+    let _lifecycle = crate::alerts::promql_alerts::lock_lifecycle(alert_id, tenant_id).await;
     let guard = ALERTS.write().await;
     let alerts = if let Some(alerts) = guard.as_ref() {
         alerts
@@ -717,7 +749,7 @@ pub async fn evaluate_alert_internal(
     let config = alert.to_alert_config().to_response();
 
     // remove task
-    alerts.delete_task(alert_id).await?;
+    alerts.delete_task(alert_id, tenant_id).await?;
 
     // add the task back again so that it evaluates right now
     alerts.start_task(alert).await?;
@@ -739,4 +771,140 @@ pub async fn list_tags_internal(tenant_id: &Option<String>) -> Result<Vec<String
         return Err(AlertError::CustomError("No AlertManager set".into()));
     };
     Ok(alerts.list_tags(tenant_id).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use actix_web::{ResponseError, http::StatusCode};
+
+    use super::*;
+    use crate::alerts::get_alert_manager;
+
+    fn request(id: Option<Ulid>, title: &str) -> AlertRequest {
+        let mut request = serde_json::json!({
+            "severity": "high",
+            "title": title,
+            "alertType": "threshold",
+            "queryType": "code",
+            "query": "SELECT COUNT(*) FROM \"alert-id-test-logs\"",
+            "thresholdConfig": {"operator": ">", "value": 1.0},
+            "evalConfig": {
+                "rollingWindow": {
+                    "evalStart": "10 minutes",
+                    "evalEnd": "now",
+                    "evalFrequency": 10
+                }
+            },
+            "targets": [],
+            "notificationConfig": {"interval": 1}
+        });
+        if let Some(id) = id {
+            request["id"] = serde_json::json!(id);
+        }
+        serde_json::from_value(request).unwrap()
+    }
+
+    fn tenant() -> Option<String> {
+        Some(format!("alert-id-test-{}", Ulid::new()))
+    }
+
+    /// A session without any permission: a create that gets as far as checking
+    /// the caller's access to the query's datasets ends there.
+    fn session() -> SessionKey {
+        use crate::rbac::map::{ROLES, SESSIONS, Sessions, USER_GROUPS, USERS, UserGroups, Users};
+        crate::parseable::install_default_test_parseable();
+        USERS.get_or_init(|| parking_lot::RwLock::new(Users::default()));
+        SESSIONS.get_or_init(|| parking_lot::RwLock::new(Sessions::default()));
+        USER_GROUPS.get_or_init(|| parking_lot::RwLock::new(UserGroups::default()));
+        ROLES.get_or_init(|| parking_lot::RwLock::new(HashMap::new()));
+        SessionKey::SessionId(Ulid::new())
+    }
+
+    /// Puts an alert in the alert manager, as a completed create leaves it.
+    async fn existing(id: Ulid, title: &str, tenant: &Option<String>) {
+        let config = request(Some(id), title).into(tenant.clone()).await.unwrap();
+        get_alert_manager()
+            .await
+            .update(&ThresholdAlert::from(config))
+            .await;
+    }
+
+    async fn title_of(id: Ulid, tenant: &Option<String>) -> Option<String> {
+        get_alert_manager()
+            .await
+            .get_alert_by_id(id, tenant)
+            .await
+            .ok()
+            .map(|alert| alert.get_title().to_owned())
+    }
+
+    #[tokio::test]
+    async fn create_rejects_an_alert_id_the_tenant_already_has() {
+        let (session, tenant, id) = (session(), tenant(), Ulid::new());
+        existing(id, "Original", &tenant).await;
+
+        let error = post_internal(request(Some(id), "Replacement"), &session, &tenant)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, AlertError::Conflict(_)), "{error}");
+        assert_eq!(error.status_code(), StatusCode::CONFLICT);
+        assert_eq!(error.to_string(), format!("Alert ID {id} already exists"));
+        assert_eq!(title_of(id, &tenant).await.as_deref(), Some("Original"));
+    }
+
+    #[tokio::test]
+    async fn create_with_an_unused_or_generated_id_is_not_a_conflict() {
+        let (session, tenant, id) = (session(), tenant(), Ulid::new());
+        existing(id, "Original", &tenant).await;
+
+        // Each gets past the ID check and stops where this caller, who has no
+        // access to the dataset, is refused: nothing is created.
+        let other_tenant = self::tenant();
+        for (request, tenant) in [
+            // Another tenant may use the same ID
+            (request(Some(id), "Same ID elsewhere"), &other_tenant),
+            // A new ID in the same tenant
+            (request(Some(Ulid::new()), "New ID"), &tenant),
+            // No ID: one is generated
+            (request(None, "Generated ID"), &tenant),
+        ] {
+            let title = request.title.clone();
+            let created_id = request.id;
+            let error = post_internal(request, &session, tenant).await.unwrap_err();
+            assert!(
+                !matches!(error, AlertError::Conflict(_)),
+                "{title}: {error}"
+            );
+            assert_ne!(error.status_code(), StatusCode::CONFLICT, "{title}");
+            assert_eq!(title_of(created_id, tenant).await, None, "{title}");
+        }
+        assert_eq!(title_of(id, &tenant).await.as_deref(), Some("Original"));
+    }
+
+    /// The ID check is made under the mutation lock: a create that was waiting
+    /// while another request stored the same ID sees that alert.
+    #[tokio::test]
+    async fn create_rechecks_the_id_after_waiting_for_another_mutation() {
+        let (session, tenant, id) = (session(), tenant(), Ulid::new());
+        let mutation = ALERT_MUTATION_LOCK.lock().await;
+
+        let create = post_internal(request(Some(id), "Replacement"), &session, &tenant);
+        tokio::pin!(create);
+        assert!(
+            futures::poll!(create.as_mut()).is_pending(),
+            "the create did not wait for the lock"
+        );
+        existing(id, "Original", &tenant).await;
+        drop(mutation);
+
+        let error = tokio::time::timeout(Duration::from_secs(30), create)
+            .await
+            .expect("the create ends once the lock is free")
+            .unwrap_err();
+        assert!(matches!(error, AlertError::Conflict(_)), "{error}");
+        assert_eq!(title_of(id, &tenant).await.as_deref(), Some("Original"));
+    }
 }

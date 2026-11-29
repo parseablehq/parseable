@@ -2,6 +2,7 @@
 use crate::{
     alerts::{
         AlertConfig, AlertError, AlertQueryType, AlertState, NotificationState,
+        alert_enums::{AlertKey, alert_key},
         alert_structs::DeploymentInfo,
         alert_types::ThresholdAlert,
         alerts_utils::evaluate_condition,
@@ -33,22 +34,29 @@ use ulid::Ulid;
 /// deliveries without the lock can tell that the alert changed meanwhile and
 /// must not write back stale state. Evaluations never hold a lock across a
 /// query or a delivery, so a slow rule cannot stall other alerts or tenants.
-static LIFECYCLES: Lazy<DashMap<Ulid, Arc<Mutex<u64>>>> = Lazy::new(DashMap::new);
+///
+/// Locks are kept by tenant and alert ID: an alert ID is only unique within a
+/// tenant, and one tenant's changes must neither wait for nor invalidate the
+/// evaluation of another tenant's alert that has the same ID.
+static LIFECYCLES: Lazy<DashMap<AlertKey, Arc<Mutex<u64>>>> = Lazy::new(DashMap::new);
 
-fn lifecycle(id: Ulid) -> Arc<Mutex<u64>> {
-    LIFECYCLES.entry(id).or_default().clone()
+fn lifecycle(id: Ulid, tenant_id: &Option<String>) -> Arc<Mutex<u64>> {
+    LIFECYCLES
+        .entry(alert_key(id, tenant_id))
+        .or_default()
+        .clone()
 }
 
 /// Lock an alert for a change. Hold the guard until the change is persisted.
-pub async fn lock_lifecycle(id: Ulid) -> OwnedMutexGuard<u64> {
-    let mut guard = lifecycle(id).lock_owned().await;
+pub async fn lock_lifecycle(id: Ulid, tenant_id: &Option<String>) -> OwnedMutexGuard<u64> {
+    let mut guard = lifecycle(id, tenant_id).lock_owned().await;
     *guard += 1;
     guard
 }
 
 /// Drop a deleted alert's lock. Call this while still holding its guard.
-pub fn forget_lifecycle(id: Ulid) {
-    LIFECYCLES.remove(&id);
+pub fn forget_lifecycle(id: Ulid, tenant_id: &Option<String>) {
+    LIFECYCLES.remove(&alert_key(id, tenant_id));
 }
 
 const MAX_INSTANCES: usize = 1000;
@@ -478,7 +486,7 @@ fn delivery_round_result(
 }
 
 pub async fn evaluate(id: Ulid, tenant_id: &Option<String>) -> Result<(), AlertError> {
-    let lifecycle = lifecycle(id);
+    let lifecycle = lifecycle(id, tenant_id);
     let manager = super::get_alert_manager().await;
     let (config, generation) = {
         let generation = lifecycle.lock().await;
@@ -966,17 +974,49 @@ mod tests {
     #[tokio::test]
     async fn lifecycle_locks_are_per_alert_and_count_changes() {
         let (held_id, other_id) = (Ulid::new(), Ulid::new());
-        let held = lock_lifecycle(held_id).await;
+        let held = lock_lifecycle(held_id, &None).await;
         // A change to one alert must not wait for another alert's lock.
-        let other =
-            tokio::time::timeout(std::time::Duration::from_secs(1), lock_lifecycle(other_id))
-                .await
-                .expect("an unrelated alert's lock should be free");
+        let other = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            lock_lifecycle(other_id, &None),
+        )
+        .await
+        .expect("an unrelated alert's lock should be free");
         assert_eq!((*held, *other), (1, 1));
         drop(held);
-        assert_eq!(*lock_lifecycle(held_id).await, 2);
-        forget_lifecycle(held_id);
-        forget_lifecycle(other_id);
+        assert_eq!(*lock_lifecycle(held_id, &None).await, 2);
+        forget_lifecycle(held_id, &None);
+        forget_lifecycle(other_id, &None);
+    }
+    #[tokio::test]
+    async fn lifecycle_locks_are_per_tenant_for_the_same_alert_id() {
+        let id = Ulid::new();
+        let (acme, globex) = (Some("acme".to_owned()), Some("globex".to_owned()));
+        let held = lock_lifecycle(id, &acme).await;
+        // Another tenant's alert with the same ID has its own lock and its
+        // own change count, so an evaluation of it is not invalidated.
+        let other = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            lock_lifecycle(id, &globex),
+        )
+        .await
+        .expect("another tenant's alert must not wait for this one");
+        assert_eq!((*held, *other), (1, 1));
+        // A request without a tenant is for the default tenant, a third one
+        let default =
+            tokio::time::timeout(std::time::Duration::from_secs(1), lock_lifecycle(id, &None))
+                .await
+                .expect("the default tenant's alert must not wait either");
+        assert_eq!(*default, 1);
+        drop((held, other, default));
+
+        // Forgetting one tenant's lock (its alert was deleted) keeps the other's count
+        forget_lifecycle(id, &acme);
+        assert_eq!(*lock_lifecycle(id, &globex).await, 2);
+        assert_eq!(*lock_lifecycle(id, &acme).await, 1);
+        for tenant in [&acme, &globex, &None] {
+            forget_lifecycle(id, tenant);
+        }
     }
     #[test]
     fn duplicate_labels_leave_instance_state_unchanged() {

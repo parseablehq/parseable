@@ -283,6 +283,11 @@ impl Default for RollingWindow {
 #[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct AlertRequest {
+    /// The ID a created alert gets, for callers that keep their own (an
+    /// import, or a definition managed as code). Generated when left out.
+    /// Ignored by an update, which keeps the ID in its path.
+    #[serde(default = "Ulid::new")]
+    pub id: Ulid,
     #[serde(default = "Severity::default")]
     pub severity: Severity,
     pub title: String,
@@ -365,7 +370,7 @@ impl AlertRequest {
 
         let config = AlertConfig {
             version: AlertVersion::from(CURRENT_ALERTS_VERSION),
-            id: Ulid::new(),
+            id: self.id,
             severity: self.severity,
             title: self.title,
             query: self.query,
@@ -1197,6 +1202,58 @@ pub(crate) mod tests {
             "datasets": datasets
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn alert_request_uses_supplied_id() {
+        let id = ulid::Ulid::new();
+        let mut payload = serde_json::to_value(alert_request(
+            "code",
+            "SELECT COUNT(*) FROM \"logs-a\"",
+            &[],
+        ))
+        .unwrap();
+        payload["id"] = serde_json::json!(id);
+        payload["team"] = serde_json::json!("platform");
+
+        let request: AlertRequest = serde_json::from_value(payload).unwrap();
+        let config = request.into(None).await.unwrap();
+
+        assert_eq!(config.id, id);
+        // The ID is a field of the request, not one of its extra fields
+        let extra = config.other_fields.expect("the extra field is kept");
+        assert_eq!(extra.keys().collect::<Vec<_>>(), ["team"]);
+    }
+
+    #[tokio::test]
+    async fn alert_request_without_id_gets_a_new_one_each_time() {
+        let request = || alert_request("code", "SELECT COUNT(*) FROM \"logs-a\"", &[]);
+        let (first, second) = (request(), request());
+        assert_ne!(first.id, second.id);
+        let id = first.id;
+        assert_eq!(first.into(None).await.unwrap().id, id);
+    }
+
+    #[test]
+    fn alert_request_rejects_an_id_that_is_not_a_ulid() {
+        for id in [
+            "",
+            "not-a-ulid",
+            "../../etc/passwd",
+            "01ARZ3NDEKTSV4RRFFQ69G5FA",
+        ] {
+            let mut payload = serde_json::to_value(alert_request(
+                "code",
+                "SELECT COUNT(*) FROM \"logs-a\"",
+                &[],
+            ))
+            .unwrap();
+            payload["id"] = serde_json::json!(id);
+            assert!(
+                serde_json::from_value::<AlertRequest>(payload).is_err(),
+                "{id:?}"
+            );
+        }
     }
 
     #[tokio::test]
