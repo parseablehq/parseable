@@ -256,6 +256,17 @@ kafka = [
     "aws-config",
 ]
 
+# Optimize hot parsing/serialization dependencies in dev & test profiles (kept
+# identical across dev and test so cargo test + cargo build reuse one dep graph).
+[profile.dev.package.prost]
+opt-level = 2
+
+[profile.dev.package.serde_json]
+opt-level = 2
+
+[profile.dev.package.arrow-json]
+opt-level = 2
+
 [profile.release-lto]
 inherits = "release"
 lto = "fat"

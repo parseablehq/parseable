@@ -24,6 +24,9 @@ jobs:
   build-image:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      NEXT_ASSETS_PATH: ${{ github.workspace }}/frontend/dist
     steps:
       - uses: actions/checkout@v4
       - name: Prepare Linux build resources
@@ -38,26 +41,46 @@ jobs:
           fi
           if sudo fallocate -l 16G /swap.build && sudo chmod 600 /swap.build \
             && sudo mkswap /swap.build && sudo swapon /swap.build; then
-            echo "Added 16G swap"
+            echo "CARGO_BUILD_JOBS=4" >> "$GITHUB_ENV"
+            echo "Added 16G swap (CARGO_BUILD_JOBS=4)"
           else
             sudo rm -f /swap.build
-            echo "::warning title=Swap::Could not add swap; continuing without it"
+            echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
+            echo "::warning title=Swap::Could not add swap; continuing with CARGO_BUILD_JOBS=2"
           fi
           free -h
           df -h /
-      - name: Set up cached Docker builder
-        uses: docker/setup-buildx-action@v3
-      - name: Build integration image once
-        uses: docker/build-push-action@v6
+      # Build parseable natively on ubuntu-24.04 with rust-cache instead of
+      # exporting multi-GB BuildKit builder layers, then package the stripped
+      # binary into a matching ubuntu:24.04 runtime image (identical glibc 2.39).
+      - uses: ./.github/actions/setup-rust-ci
         with:
-          context: .
-          file: Dockerfile.debug
-          platforms: linux/amd64
-          tags: parseable-ci:${{ github.sha }}
-          cache-from: type=gha,scope=parseable-integration
-          # An empty cache-to adds no --cache-to flag.
-          cache-to: ${{ env.WRITE_BUILD_CACHE == 'true' && 'type=gha,scope=parseable-integration,mode=max' || '' }}
-          outputs: type=docker,dest=${{ runner.temp }}/parseable-ci.tar
+          cache-key: rust-integration
+          tools: ''
+          build-frontend: 'true'
+          install-kafka-deps: 'false'
+      - name: Build integration binary
+        run: |
+          cargo build --locked
+          strip --strip-debug target/debug/parseable
+          ls -lh target/debug/parseable
+      - name: Package integration image
+        run: |
+          ctx="$RUNNER_TEMP/parseable-img"
+          mkdir -p "$ctx"
+          cp target/debug/parseable "$ctx/parseable"
+          cat > "$ctx/Dockerfile" <<'DOCKERFILE'
+          FROM docker.io/ubuntu:24.04
+          RUN apt-get update \
+              && apt-get install -y --no-install-recommends ca-certificates curl \
+              && rm -rf /var/lib/apt/lists/*
+          WORKDIR /parseable
+          COPY parseable /usr/bin/parseable
+          CMD ["/usr/bin/parseable"]
+          DOCKERFILE
+          docker build --tag "parseable-ci:${GITHUB_SHA}" "$ctx"
+          docker save --output "$RUNNER_TEMP/parseable-ci.tar" "parseable-ci:${GITHUB_SHA}"
+          ls -lh "$RUNNER_TEMP/parseable-ci.tar"
       - uses: actions/upload-artifact@v4
         with:
           name: integration-image

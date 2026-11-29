@@ -27,13 +27,14 @@ jobs:
             echo "Only ${avail_gb}G free on /; removing unused preinstalled toolchains"
             sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
           fi
-          echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
           if sudo fallocate -l 16G /swap.build && sudo chmod 600 /swap.build \
             && sudo mkswap /swap.build && sudo swapon /swap.build; then
-            echo "Added 16G swap"
+            echo "CARGO_BUILD_JOBS=4" >> "$GITHUB_ENV"
+            echo "Added 16G swap (CARGO_BUILD_JOBS=4)"
           else
             sudo rm -f /swap.build
-            echo "::warning title=Swap::Could not add swap; continuing without it"
+            echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
+            echo "::warning title=Swap::Could not add swap; continuing with CARGO_BUILD_JOBS=2"
           fi
           free -h
           df -h /
@@ -67,13 +68,14 @@ jobs:
             echo "Only ${avail_gb}G free on /; removing unused preinstalled toolchains"
             sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
           fi
-          echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
           if sudo fallocate -l 16G /swap.build && sudo chmod 600 /swap.build \
             && sudo mkswap /swap.build && sudo swapon /swap.build; then
-            echo "Added 16G swap"
+            echo "CARGO_BUILD_JOBS=4" >> "$GITHUB_ENV"
+            echo "Added 16G swap (CARGO_BUILD_JOBS=4)"
           else
             sudo rm -f /swap.build
-            echo "::warning title=Swap::Could not add swap; continuing without it"
+            echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
+            echo "::warning title=Swap::Could not add swap; continuing with CARGO_BUILD_JOBS=2"
           fi
           free -h
           df -h /
@@ -92,6 +94,9 @@ jobs:
         run: cargo llvm-cov clean --workspace
       - name: Test with Kafka feature and coverage
         if: inputs.coverage
+        env:
+          # Exercise full 10 MiB OTLP payload tests on nightly/manual full runs.
+          P_FULL_OTEL_TESTS: '1'
         run: cargo llvm-cov nextest --locked --features kafka --no-report
       - name: Generate coverage report
         if: inputs.coverage

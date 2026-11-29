@@ -502,6 +502,8 @@ pub struct Stream {
     lifecycle_hook: Mutex<Option<LifecycleHook>>,
     #[cfg(test)]
     conversion_clock: Mutex<Option<SystemTime>>,
+    #[cfg(test)]
+    file_creation_times: Mutex<HashMap<PathBuf, SystemTime>>,
 }
 
 /// Test-only pause points in the part lifecycle, for forcing interleavings.
@@ -1045,6 +1047,8 @@ impl Stream {
             #[cfg(test)]
             conversion_clock: Mutex::new(None),
             #[cfg(test)]
+            file_creation_times: Mutex::new(HashMap::new()),
+            #[cfg(test)]
             conversion_hook: Mutex::new(None),
         })
     }
@@ -1545,6 +1549,16 @@ impl Stream {
     }
 
     /// Returns arrow files for conversion, filtering by time and removing invalid files.
+    fn arrow_file_creation_time(&self, path: &Path) -> Option<SystemTime> {
+        #[cfg(test)]
+        if let Some(created) = self.file_creation_times.lock().unwrap().get(path).copied() {
+            return Some(created);
+        }
+        path.metadata()
+            .ok()
+            .and_then(|meta| meta.created().or_else(|_| meta.modified()).ok())
+    }
+
     fn fetch_arrow_files_for_conversion(
         &self,
         exclude: SystemTime,
@@ -1555,13 +1569,10 @@ impl Stream {
             root_arrows.map_or_else(|| self.arrow_files(), Self::order_arrow_files);
         if !shutdown_signal {
             arrow_files.retain(|path| {
-                path.metadata()
-                    .ok()
-                    .and_then(|meta| meta.created().or_else(|_| meta.modified()).ok())
-                    .is_some_and(|creation| {
-                        // Compare if creation time is actually from previous minute
-                        minute_from_system_time(creation) < minute_from_system_time(exclude)
-                    })
+                self.arrow_file_creation_time(path).is_some_and(|creation| {
+                    // Compare if creation time is actually from previous minute
+                    minute_from_system_time(creation) < minute_from_system_time(exclude)
+                })
             });
         }
         arrow_files
@@ -4260,7 +4271,6 @@ mod tests {
     use chrono::{NaiveDate, TimeDelta, Utc};
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use temp_dir::TempDir;
-    use tokio::time::sleep;
 
     use super::*;
 
@@ -6037,6 +6047,10 @@ mod tests {
             .checked_sub_signed(TimeDelta::minutes(mins))
             .unwrap()
             .naive_utc();
+        write_log_at(staging, schema, time);
+    }
+
+    fn write_log_at(staging: &StreamRef, schema: &Schema, time: NaiveDateTime) {
         let batch = RecordBatch::try_new(
             Arc::new(schema.clone()),
             vec![
@@ -7082,16 +7096,34 @@ mod tests {
             Field::new("value", DataType::Utf8, false),
         ]);
 
-        // 2 logs in the previous minutes
-        for i in 0..2 {
-            write_log(&staging, &schema, i);
+        // 2 logs in distinct previous minutes, 1 in the current minute.
+        // Anchor all three timestamps to a single base instant and assign
+        // deterministic creation times instead of sleeping 60s across a
+        // wall-clock minute rollover.
+        let base_time = Utc::now();
+        for i in [2, 1] {
+            write_log_at(
+                &staging,
+                &schema,
+                base_time
+                    .checked_sub_signed(TimeDelta::minutes(i))
+                    .unwrap()
+                    .naive_utc(),
+            );
         }
-        sleep(Duration::from_secs(60)).await;
+        let older_files = staging.arrow_files();
+        assert_eq!(older_files.len(), 2);
 
-        write_log(&staging, &schema, 0);
+        write_log_at(&staging, &schema, base_time.naive_utc());
 
         // verify the arrow files exist in staging
-        assert_eq!(staging.arrow_files().len(), 3);
+        let all_files = staging.arrow_files();
+        assert_eq!(all_files.len(), 3);
+        let current_file = all_files
+            .iter()
+            .find(|path| !older_files.contains(path))
+            .expect("current-minute arrow file")
+            .clone();
         drop(staging);
 
         // Start with a fresh staging
@@ -7102,6 +7134,18 @@ mod tests {
             None,
             &None,
         );
+        let now = SystemTime::now();
+        *staging.conversion_clock.lock().unwrap() = Some(now);
+        {
+            let mut times = staging.file_creation_times.lock().unwrap();
+            for (idx, path) in older_files.iter().enumerate() {
+                times.insert(
+                    path.clone(),
+                    now - Duration::from_secs(60 * (idx as u64 + 1)),
+                );
+            }
+            times.insert(current_file.clone(), now);
+        }
         let result = staging
             .convert_disk_files_to_parquet(None, None, false, false, &None)
             .unwrap();
@@ -7110,9 +7154,9 @@ mod tests {
         let result_schema = result.unwrap();
         assert_eq!(result_schema.fields().len(), 3);
 
-        // Verify parquet files were created and the arrow file left
+        // Verify parquet files were created and only the current-minute arrow file remains
         assert_eq!(staging.parquet_files().len(), 2);
-        assert_eq!(staging.arrow_files().len(), 1);
+        assert_eq!(staging.arrow_files(), vec![current_file]);
     }
 
     fn create_test_file(dir: &TempDir, filename: &str) -> PathBuf {
