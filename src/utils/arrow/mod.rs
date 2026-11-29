@@ -32,7 +32,7 @@ pub mod batch_adapter;
 pub mod flight;
 
 use anyhow::Result;
-pub use batch_adapter::{adapt_batch, try_adapt_batch};
+pub use batch_adapter::{adapt_batch, try_adapt_batch, widens_losslessly};
 use serde_json::{Map, Value};
 
 use crate::event::DEFAULT_TIMESTAMP_KEY;

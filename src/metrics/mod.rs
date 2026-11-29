@@ -29,7 +29,8 @@ use actix_web_prometheus::{PrometheusMetrics, PrometheusMetricsBuilder};
 use error::MetricsError;
 use once_cell::sync::Lazy;
 use prometheus::{
-    Gauge, GaugeVec, HistogramOpts, HistogramVec, IntCounterVec, IntGaugeVec, Opts, Registry,
+    Gauge, GaugeVec, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGaugeVec, Opts,
+    Registry,
     core::{Atomic, AtomicF64},
 };
 
@@ -212,6 +213,48 @@ pub static STAGING_QUARANTINED_ROWS: Lazy<IntCounterVec> = Lazy::new(|| {
         )
         .namespace(METRICS_NAMESPACE),
         &["stream", "tenant_id"],
+    )
+    .expect("metric can be created")
+});
+
+/// Arrow files a stream's quarantine directory holds now. Set from the
+/// directory at start-up and after every move, so it survives restarts and
+/// follows what an operator removes; the counters above only count moves
+/// made by this process.
+pub static STAGING_QUARANTINE_FILES: Lazy<IntGaugeVec> = Lazy::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "staging_quarantine_files",
+            "Staging files held in quarantine for a schema conflict",
+        )
+        .namespace(METRICS_NAMESPACE),
+        &["stream", "tenant_id"],
+    )
+    .expect("metric can be created")
+});
+
+/// Size of the files counted by `STAGING_QUARANTINE_FILES`.
+pub static STAGING_QUARANTINE_BYTES: Lazy<IntGaugeVec> = Lazy::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "staging_quarantine_bytes",
+            "Size of the staging files held in quarantine for a schema conflict",
+        )
+        .namespace(METRICS_NAMESPACE),
+        &["stream", "tenant_id"],
+    )
+    .expect("metric can be created")
+});
+
+/// Custom header fields left out of an event because the stream already has
+/// a field of that name whose type cannot hold the header's value.
+pub static HEADER_FIELDS_NOT_APPLIED: Lazy<IntCounter> = Lazy::new(|| {
+    IntCounter::with_opts(
+        Opts::new(
+            "ingest_header_fields_not_applied",
+            "Custom header fields not applied because the stream's field of that name has another type",
+        )
+        .namespace(METRICS_NAMESPACE),
     )
     .expect("metric can be created")
 });
@@ -921,6 +964,15 @@ fn custom_metrics(registry: &Registry) {
         .expect("metric can be registered");
     registry
         .register(Box::new(STAGING_QUARANTINED_ROWS.clone()))
+        .expect("metric can be registered");
+    registry
+        .register(Box::new(STAGING_QUARANTINE_FILES.clone()))
+        .expect("metric can be registered");
+    registry
+        .register(Box::new(STAGING_QUARANTINE_BYTES.clone()))
+        .expect("metric can be registered");
+    registry
+        .register(Box::new(HEADER_FIELDS_NOT_APPLIED.clone()))
         .expect("metric can be registered");
     registry
         .register(Box::new(DISK_USED_BYTES.clone()))

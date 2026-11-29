@@ -16,29 +16,32 @@
  *
  */
 
-//! Sealed staging files whose schema conflicts with each other or with the
-//! stream are set aside instead of converted.
+//! Sealed staging files whose schema conflicts with the stream, or with each
+//! other, are set aside instead of converted.
 //!
-//! A conversion group in conflict cannot become a Parquet file the stream's
-//! schema describes. Converting it anyway used to panic, or published a file
-//! that queries then failed on and staged a schema that could not be
-//! uploaded. Nothing here tries to repair such a group: its Arrow files are
-//! moved, unchanged, into `quarantine/` under the stream's staging directory,
-//! where conversion, upload and start-up recovery never look, and an operator
-//! decides what to do with them.
+//! Such a file cannot become part of a Parquet file the stream's schema
+//! describes. Converting it anyway used to panic, or published a file that
+//! queries then failed on and staged a schema that could not be uploaded.
+//! Nothing here tries to repair it: the file is moved, unchanged, into
+//! `quarantine/` under the stream's staging directory, where conversion,
+//! upload and start-up recovery never look, and an operator decides what to
+//! do with it. The decision is made per file, so the other files of the same
+//! event minute are converted as usual.
 
-use super::conversion_journal::sync_directory;
+use super::conversion_journal::{JournalFault, sync_directory};
 use super::*;
+use crate::utils::arrow::widens_losslessly;
 
 /// Directory under a stream's staging directory that holds quarantined files,
-/// one subdirectory per quarantined group. Its name does not start with
-/// `processing_`, and nothing lists the staging directory recursively, so
-/// conversion, upload and start-up recovery do not see its contents.
+/// one subdirectory per conversion group that had any. Its name does not
+/// start with `processing_`, and nothing lists the staging directory
+/// recursively, so conversion, upload and start-up recovery do not see its
+/// contents.
 pub(super) const QUARANTINE_DIR: &str = "quarantine";
 
-/// Why a group of sealed Arrow files cannot be converted: the field in the
-/// way and the two types (or the missing nullability) that disagree.
-#[derive(Debug, PartialEq, Eq)]
+/// Why a sealed Arrow file cannot be converted: the field in the way and the
+/// two types (or the missing nullability) that disagree.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SchemaConflict {
     pub(super) field: String,
     pub(super) detail: String,
@@ -50,115 +53,196 @@ impl std::fmt::Display for SchemaConflict {
     }
 }
 
-/// Finds what keeps the files of one conversion group from becoming a Parquet
-/// file the stream's schema describes, if anything does.
-///
-/// `files` are the schemas of the group's sealed Arrow files, `merged` their
-/// union as conversion computed it, and `stream` the stream's committed
-/// schema. The group is in conflict when
-///
-/// 1. the files cannot be merged: two give one field incompatible types;
-/// 2. the merged schema contradicts the stream: a field has a type that cannot
-///    merge with the stream's field of that name. This is the case of a single
-///    file, or of a chunk of a minute, that agrees with itself only;
-/// 3. a file's batches cannot be presented under the merged schema: its column
-///    has another type than the merged field (merging widened something
-///    inside a nested type, such as a list item's nullability), or the file
-///    lacks a field the merged schema does not allow to be null.
-///
-/// Types are compared the way Arrow merges schemas, so differences a merge
-/// absorbs (top-level nullability, a null-typed column, extra struct
-/// children) are not conflicts with the stream.
-pub(super) fn find_schema_conflict(
-    stream: &HashMap<String, Arc<Field>>,
-    files: &[Arc<Schema>],
-    merged: &Result<Schema, ArrowError>,
-) -> Option<SchemaConflict> {
-    let merged = match merged {
-        Ok(merged) => merged,
-        Err(err) => return Some(conflict_between_files(files, err)),
-    };
+/// The schema staged files are judged against: the stream's committed schema
+/// and, for a field the stream does not have yet, the schema conversion has
+/// already staged for upload. The second part makes two groups that introduce
+/// one field with different types agree on who came first, whether they are
+/// converted in one cycle or on either side of a restart.
+pub(super) struct ReferenceSchema<'a> {
+    pub(super) stream: &'a HashMap<String, Arc<Field>>,
+    pub(super) staged: Option<&'a Schema>,
+}
 
-    for field in merged.fields() {
-        if let Some(committed) = stream.get(field.name())
-            && committed.data_type() != field.data_type()
-            && committed.as_ref().clone().try_merge(field).is_err()
-        {
-            return Some(SchemaConflict {
+impl ReferenceSchema<'_> {
+    fn field(&self, name: &str) -> Option<&Field> {
+        if let Some(field) = self.stream.get(name) {
+            return Some(field.as_ref());
+        }
+        self.staged?.field_with_name(name).ok()
+    }
+}
+
+/// Whether a staged `field` can stand under the reference `committed` field
+/// of the same name: the same type, or one Arrow's schema merge absorbs
+/// (top-level nullability, a null-typed column, nullability inside a nested
+/// type, extra struct children).
+fn agrees(committed: &Field, field: &Field) -> bool {
+    committed.data_type() == field.data_type() || committed.clone().try_merge(field).is_ok()
+}
+
+/// Decides, for the sealed Arrow files of one conversion group, which cannot
+/// be converted. `files` are their schemas; the result has, per file, the
+/// conflict that sets it aside, or `None` for a file to convert.
+///
+/// A. A file is set aside when one of its fields has a type that does not
+///    agree with the reference field of that name. This is judged per file,
+///    so it does not depend on the other files or on their order.
+/// B. Among the files left, where the reference has no such field yet: if the
+///    files that carry a field do not all agree on it, every file that
+///    carries it is set aside. Nothing says which type is right, and the
+///    files without the field are not involved.
+/// C. Among the files left: a file is set aside when its batches cannot be
+///    presented under the schema the files merge to: a column whose type
+///    differs from the merged field by more than a lossless widening (a
+///    struct with other children, for example), or a column it lacks and the
+///    merged schema does not allow to be null. This is the condition under
+///    which the conversion reader would fail.
+///
+/// The verdict of A depends on the file and the reference alone. B and C
+/// depend on the set of files but not on their order, except where two
+/// struct columns list the same children in another order (C keeps the
+/// layout of the first file in `files` order, which callers pass sorted).
+pub(super) fn judge_files(
+    reference: &ReferenceSchema<'_>,
+    files: &[Arc<Schema>],
+) -> Vec<Option<SchemaConflict>> {
+    let mut verdicts: Vec<Option<SchemaConflict>> = vec![None; files.len()];
+
+    // A: against the reference.
+    for (verdict, file) in verdicts.iter_mut().zip(files) {
+        *verdict = file.fields().iter().find_map(|field| {
+            let committed = reference.field(field.name())?;
+            (!agrees(committed, field)).then(|| SchemaConflict {
                 field: field.name().clone(),
                 detail: format!(
-                    "the stream's schema has {}, the staged files have {}",
+                    "the stream's schema has {}, this file has {}",
                     committed.data_type(),
                     field.data_type()
                 ),
+            })
+        });
+    }
+
+    // B: fields the files left do not agree on among themselves.
+    let mut unions: HashMap<&str, Field> = HashMap::new();
+    let mut disputed: HashMap<&str, String> = HashMap::new();
+    for (_, file) in remaining(&verdicts, files) {
+        for field in file.fields() {
+            match unions.get_mut(field.name().as_str()) {
+                Some(union) => {
+                    // Merge into a copy: a refused merge may have changed it.
+                    let mut merged = union.clone();
+                    if merged.try_merge(field).is_ok() {
+                        *union = merged;
+                    } else {
+                        disputed.entry(field.name().as_str()).or_insert_with(|| {
+                            format!(
+                                "the stream has no such field yet and the staged files give it {} and {}",
+                                union.data_type(),
+                                field.data_type()
+                            )
+                        });
+                    }
+                }
+                None => {
+                    unions.insert(field.name().as_str(), field.as_ref().clone());
+                }
+            }
+        }
+    }
+    if !disputed.is_empty() {
+        for (verdict, file) in verdicts.iter_mut().zip(files) {
+            if verdict.is_some() {
+                continue;
+            }
+            *verdict = file.fields().iter().find_map(|field| {
+                let detail = disputed.get(field.name().as_str())?;
+                Some(SchemaConflict {
+                    field: field.name().clone(),
+                    detail: detail.clone(),
+                })
             });
         }
     }
 
-    for file in files {
-        if file.fields() == merged.fields() {
-            continue;
-        }
-        let own: HashMap<&str, &Field> = file
-            .fields()
-            .iter()
-            .rev()
-            .map(|field| (field.name().as_str(), field.as_ref()))
-            .collect();
-        for field in merged.fields() {
-            match own.get(field.name().as_str()) {
-                Some(own) if own.data_type() != field.data_type() => {
-                    return Some(SchemaConflict {
-                        field: field.name().clone(),
-                        detail: format!(
-                            "a staged file has {}, which cannot be read as the merged {}",
-                            own.data_type(),
-                            field.data_type()
-                        ),
+    // C: files whose batches cannot be presented under what the rest merge
+    // to. Setting one aside changes that schema, so repeat until none is.
+    loop {
+        let left: Vec<(usize, &Arc<Schema>)> = remaining(&verdicts, files).collect();
+        let merged = match Schema::try_merge(left.iter().map(|(_, file)| file.as_ref().clone())) {
+            Ok(merged) => merged,
+            Err(err) => {
+                // No field explains it (B removed those), such as schema
+                // metadata that cannot be merged: none of them can be judged.
+                for (index, _) in left {
+                    verdicts[index] = Some(SchemaConflict {
+                        field: "(schema)".to_owned(),
+                        detail: err.to_string(),
                     });
                 }
-                None if !field.is_nullable() => {
-                    return Some(SchemaConflict {
-                        field: field.name().clone(),
-                        detail: format!(
-                            "a staged file has no such column and {} does not allow nulls",
-                            field.data_type()
-                        ),
-                    });
-                }
-                _ => {}
+                break;
+            }
+        };
+        let mut changed = false;
+        for (index, file) in left {
+            if file.fields() == merged.fields() {
+                continue;
+            }
+            if let Some(conflict) = unpresentable(file, &merged) {
+                verdicts[index] = Some(conflict);
+                changed = true;
             }
         }
+        if !changed {
+            break;
+        }
     }
-    None
+    verdicts
 }
 
-/// Names the field two files disagree on, for a merge Arrow refused.
-fn conflict_between_files(files: &[Arc<Schema>], err: &ArrowError) -> SchemaConflict {
-    let mut seen: HashMap<&str, Field> = HashMap::new();
-    for file in files {
-        for field in file.fields() {
-            match seen.get_mut(field.name().as_str()) {
-                Some(union) => {
-                    let before = union.data_type().clone();
-                    if union.try_merge(field).is_err() {
-                        return SchemaConflict {
-                            field: field.name().clone(),
-                            detail: format!("staged files have {before} and {}", field.data_type()),
-                        };
-                    }
-                }
-                None => {
-                    seen.insert(field.name().as_str(), field.as_ref().clone());
-                }
+/// The files without a verdict yet, with their index.
+fn remaining<'f>(
+    verdicts: &[Option<SchemaConflict>],
+    files: &'f [Arc<Schema>],
+) -> impl Iterator<Item = (usize, &'f Arc<Schema>)> {
+    files
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| verdicts[*index].is_none())
+}
+
+/// Why the batches of `file` cannot be presented under `merged`, if they
+/// cannot (rule C of `judge_files`).
+fn unpresentable(file: &Schema, merged: &Schema) -> Option<SchemaConflict> {
+    // The first column of a name, as the conversion readers resolve it.
+    let own: HashMap<&str, &Field> = file
+        .fields()
+        .iter()
+        .rev()
+        .map(|field| (field.name().as_str(), field.as_ref()))
+        .collect();
+    merged.fields().iter().find_map(|field| {
+        match own.get(field.name().as_str()) {
+            Some(own) if !widens_losslessly(own.data_type(), field.data_type()) => {
+                Some(SchemaConflict {
+                    field: field.name().clone(),
+                    detail: format!(
+                        "this file has {}, which cannot be read as the {} the staged files merge to",
+                        own.data_type(),
+                        field.data_type()
+                    ),
+                })
             }
+            None if !field.is_nullable() => Some(SchemaConflict {
+                field: field.name().clone(),
+                detail: format!(
+                    "this file has no such column and the {} of the other staged files does not allow nulls",
+                    field.data_type()
+                ),
+            }),
+            _ => None,
         }
-    }
-    // No single field explains it, such as conflicting schema metadata.
-    SchemaConflict {
-        field: "(schema)".to_owned(),
-        detail: err.to_string(),
-    }
+    })
 }
 
 /// Rows in the complete batches of a sealed Arrow file, for the quarantine
@@ -174,37 +258,62 @@ fn sealed_arrow_rows(path: &Path) -> u64 {
 }
 
 impl Stream {
-    /// The directory quarantined groups of this stream are moved to.
+    /// The directory quarantined files of this stream are moved to.
     pub(super) fn quarantine_dir(&self) -> PathBuf {
         self.data_path.join(QUARANTINE_DIR)
     }
 
-    /// Sets a conversion group in schema conflict aside: moves its sealed
-    /// Arrow files, unchanged, from their processing directories into a new
-    /// subdirectory of `quarantine/` named after the Parquet file the group
-    /// would have become, and releases the rows queries were served from
-    /// memory for those files.
+    /// The sealed Arrow files of one conversion group that cannot be
+    /// converted, with the conflict that sets each aside (`judge_files`).
+    /// `files` and `schemas` are parallel and in file order.
+    pub(super) fn conflicting_arrow_files(
+        &self,
+        files: &[PathBuf],
+        schemas: &[Arc<Schema>],
+    ) -> Vec<(PathBuf, SchemaConflict)> {
+        // What conversion has staged for upload and the stream may not have
+        // yet. A static schema is never staged. Staged files that cannot be
+        // read or merged with each other decide nothing.
+        let staged = (!self.get_static_schema_flag())
+            .then(|| self.get_schemas_if_present().ok())
+            .flatten()
+            .filter(|schemas| !schemas.is_empty())
+            .and_then(|schemas| Schema::try_merge(schemas).ok());
+        let metadata = self.metadata.read().expect(LOCK_EXPECT);
+        let reference = ReferenceSchema {
+            stream: &metadata.schema,
+            staged: staged.as_ref(),
+        };
+        files
+            .iter()
+            .zip(judge_files(&reference, schemas))
+            .filter_map(|(file, verdict)| Some((file.clone(), verdict?)))
+            .collect()
+    }
+
+    /// Sets sealed Arrow files in schema conflict aside: moves each,
+    /// unchanged, from its processing directory into the subdirectory of
+    /// `quarantine/` named after the Parquet file its group would have
+    /// become, and releases the rows queries were served from memory for it.
     ///
-    /// Nothing is written for the group: no Parquet part, no journal, no
-    /// staged schema, nothing in the stream's schema. It is not retried; the
-    /// files stay where they are put until an operator deals with them.
+    /// Nothing is written on their account: no Parquet part, no journal, no
+    /// staged schema, nothing in the stream's schema. They are not retried;
+    /// they stay where they are put until an operator deals with them.
     ///
-    /// Each file moves with one rename, so at any moment, and after a crash at
-    /// any point, a file is either still in its processing directory or in
+    /// Each file moves with one rename, so at any moment, and after a crash
+    /// at any point, a file is either still in its processing directory or in
     /// quarantine, never in both and never gone. A crash part-way leaves the
-    /// files not yet moved in staging: the next conversion judges them again
-    /// as the group they then form, and quarantines or converts them. The
-    /// caller holds the conversion claim on the processing directories, and
-    /// no journal names these files (`check_conversion_sources`), so nothing
-    /// else touches them meanwhile.
+    /// files not yet moved in staging, and the next conversion judges them
+    /// again (`judge_files`). The caller holds the conversion claim on the
+    /// processing directories, and no journal names these files
+    /// (`check_conversion_sources`), so nothing else touches them meanwhile.
     ///
     /// On an error some files may already be quarantined; those are accounted
-    /// for as such, and the error is returned so the rest are retried.
-    pub(super) fn quarantine_arrow_group(
+    /// for as such, and the error is returned so the group is retried.
+    pub(super) fn quarantine_arrow_files(
         &self,
         parquet_path: &Path,
-        arrow_files: &[PathBuf],
-        conflict: &SchemaConflict,
+        conflicts: &[(PathBuf, SchemaConflict)],
         tenant_id: &Option<String>,
     ) -> Result<(), StagingError> {
         let group = parquet_path.file_stem().unwrap_or(parquet_path.as_os_str());
@@ -218,8 +327,8 @@ impl Stream {
         })();
         if let Err(err) = prepared {
             error!(
-                "Cannot quarantine {} Arrow files of stream {} in schema conflict ({conflict}): cannot create {}: {err}; retaining them",
-                arrow_files.len(),
+                "Cannot quarantine {} Arrow files of stream {} in schema conflict: cannot create {}: {err}; retaining them",
+                conflicts.len(),
                 self.stream_name,
                 incident.display()
             );
@@ -227,19 +336,24 @@ impl Stream {
         }
         self.conversion_phase(ConversionPhase::QuarantinePrepared);
 
-        let mut moved = Vec::with_capacity(arrow_files.len());
+        // (where it was, where it is now, why)
+        let mut moved: Vec<(&PathBuf, PathBuf, &SchemaConflict)> =
+            Vec::with_capacity(conflicts.len());
         let mut rows = 0;
         let mut bytes = 0;
         let mut failure = None;
-        for (ordinal, source) in arrow_files.iter().enumerate() {
+        for (ordinal, (source, conflict)) in conflicts.iter().enumerate() {
             // Counted before the move so a failed move leaves no trace.
             let source_rows = sealed_arrow_rows(source);
             let source_bytes = source.metadata().map(|meta| meta.len()).unwrap_or(0);
-            match Self::move_to_quarantine(source, &incident) {
+            let destination = self
+                .fail_journal_io(JournalFault::QuarantineMove)
+                .and_then(|()| Self::move_to_quarantine(source, &incident));
+            match destination {
                 Ok(destination) => {
                     rows += source_rows;
                     bytes += source_bytes;
-                    moved.push((source.clone(), destination));
+                    moved.push((source, destination, conflict));
                     self.conversion_phase(ConversionPhase::QuarantineMoved {
                         source: source.as_path(),
                         ordinal,
@@ -252,7 +366,10 @@ impl Stream {
             }
         }
 
-        let moved_sources: Vec<PathBuf> = moved.iter().map(|(source, _)| source.clone()).collect();
+        let moved_sources: Vec<PathBuf> = moved
+            .iter()
+            .map(|(source, _, _)| (*source).clone())
+            .collect();
         // The rows of the moved files are in no Parquet file and never will be
         // through conversion: stop serving them from memory. Rows staged with
         // a type the stream does not have would otherwise fail every query
@@ -265,7 +382,10 @@ impl Stream {
             self.release_pending(&moved_sources);
         }
         let tenant = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
-        if !moved.is_empty() {
+        if moved.is_empty() {
+            // Nothing moved: leave no empty directory behind.
+            let _ = fs::remove_dir(&incident);
+        } else {
             metrics::STAGING_QUARANTINED_FILES
                 .with_label_values(&[self.stream_name.as_str(), tenant])
                 .inc_by(moved.len() as u64);
@@ -275,36 +395,47 @@ impl Stream {
             metrics::STORAGE_SIZE
                 .with_label_values(&["staging", &self.stream_name, ARROW_FILE_EXTENSION, tenant])
                 .sub(bytes as i64);
+            error!(
+                "Schema conflict in staged data of stream {}: quarantined {} Arrow files ({rows} rows) in {}; they are not converted, uploaded or retried: {}",
+                self.stream_name,
+                moved.len(),
+                incident.display(),
+                moved
+                    .iter()
+                    .map(|(_, destination, conflict)| format!(
+                        "{} ({conflict})",
+                        destination
+                            .file_name()
+                            .map(|name| name.to_string_lossy())
+                            .unwrap_or_default()
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            Self::describe_quarantine(&incident, &self.stream_name, &moved);
         }
-        error!(
-            "Schema conflict in staged data of stream {}: {conflict}. Quarantined {} of {} Arrow files ({rows} rows) in {}; they are not converted, uploaded or retried: {:?}",
-            self.stream_name,
-            moved.len(),
-            arrow_files.len(),
-            incident.display(),
-            moved
-                .iter()
-                .map(|(_, destination)| destination.display().to_string())
-                .collect::<Vec<_>>()
-        );
-        Self::describe_quarantine(&incident, &self.stream_name, conflict, &moved);
 
         // Make the moves durable: the destination first, then every source
         // directory, then drop the processing directories this emptied.
-        let synced = sync_directory(&incident).and_then(|()| {
-            moved_sources
-                .iter()
-                .filter_map(|source| source.parent())
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .try_for_each(sync_directory)
-        });
+        let synced = if moved.is_empty() {
+            Ok(())
+        } else {
+            sync_directory(&incident).and_then(|()| {
+                moved_sources
+                    .iter()
+                    .filter_map(|source| source.parent())
+                    .collect::<HashSet<_>>()
+                    .into_iter()
+                    .try_for_each(sync_directory)
+            })
+        };
         self.remove_emptied_processing_dirs(&moved_sources);
+        self.refresh_quarantine_gauges(tenant_id);
         self.conversion_phase(ConversionPhase::QuarantineFinished);
 
         if let Some(err) = failure {
             error!(
-                "Could not quarantine every Arrow file of stream {} for {}: {err}; the rest are retained",
+                "Could not quarantine every conflicting Arrow file of stream {} for {}: {err}; the rest are retained",
                 self.stream_name,
                 parquet_path.display()
             );
@@ -312,6 +443,44 @@ impl Stream {
         }
         synced?;
         Ok(())
+    }
+
+    /// Sets the gauges of what this stream's quarantine directory holds from
+    /// the directory itself: at start-up, and after every move. Files an
+    /// operator removes are reflected the next time either happens.
+    pub(super) fn refresh_quarantine_gauges(&self, tenant_id: &Option<String>) {
+        let mut files = 0;
+        let mut bytes = 0;
+        for incident in fs::read_dir(self.quarantine_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            for entry in fs::read_dir(incident.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let path = entry.path();
+                if path
+                    .extension()
+                    .is_some_and(|ext| ext == ARROW_FILE_EXTENSION)
+                {
+                    files += 1;
+                    bytes += entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+                }
+            }
+        }
+        let labels = [
+            self.stream_name.as_str(),
+            tenant_id.as_deref().unwrap_or(DEFAULT_TENANT),
+        ];
+        metrics::STAGING_QUARANTINE_FILES
+            .with_label_values(&labels)
+            .set(files);
+        metrics::STAGING_QUARANTINE_BYTES
+            .with_label_values(&labels)
+            .set(bytes as i64);
     }
 
     /// Moves one sealed file into `incident` with a single rename and returns
@@ -340,15 +509,19 @@ impl Stream {
     fn describe_quarantine(
         incident: &Path,
         stream_name: &str,
-        conflict: &SchemaConflict,
-        moved: &[(PathBuf, PathBuf)],
+        moved: &[(&PathBuf, PathBuf, &SchemaConflict)],
     ) {
         let mut note = format!(
-            "Stream: {stream_name}\nSchema conflict: {conflict}\n\nThese are sealed staging files (Arrow IPC streams) that could not be converted to Parquet because of the conflict above. The server does not read this directory.\n\nFiles, with the staging path each was moved from:\n"
+            "Stream: {stream_name}
+
+These are sealed staging files (Arrow IPC streams) that could not be converted to Parquet because their schema conflicts with the stream's or with other staged files. The server does not read this directory.
+
+File, schema conflict, staging path it was moved from:
+"
         );
-        for (source, destination) in moved {
+        for (source, destination, conflict) in moved {
             note.push_str(&format!(
-                "{}\t{}\n",
+                "{}\t{conflict}\t{}\n",
                 destination
                     .file_name()
                     .map(|name| name.to_string_lossy())

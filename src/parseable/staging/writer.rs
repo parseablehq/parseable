@@ -417,9 +417,10 @@ impl DiskWriter {
     }
 
     /// Whether batches of `schema` can be appended to this writer's file: only
-    /// when it is exactly the schema the file was opened with. A shared `Arc`
-    /// matches at once; otherwise this compares field by field, which is cheap
-    /// next to encoding the batch.
+    /// when it is exactly the schema the file was opened with. Ingestion
+    /// builds a schema per event, so this compares field by field on every
+    /// batch: linear in the fields, with no per-row work, and cheap next to
+    /// encoding the batch.
     fn has_schema(&self, schema: &SchemaRef) -> bool {
         self.schema == *schema
     }

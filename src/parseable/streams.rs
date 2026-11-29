@@ -2891,10 +2891,10 @@ impl Stream {
         )?;
         // Metrics sort every output row group explicitly, so reading their IPC
         // streams forward avoids reverse seeks and a full-column row reversal.
-        let record_reader =
+        let mut record_reader =
             ConversionRecordReader::for_stream(&arrow_files, self.is_otel_metrics());
         self.remove_invalid_arrow_files(record_reader.invalid_files(), tenant_id);
-        let readable_arrow_files = record_reader.readable_files().to_vec();
+        let mut readable_arrow_files = record_reader.readable_files().to_vec();
         if record_reader.reader_count() == 0 {
             return Ok(None);
         }
@@ -2904,30 +2904,29 @@ impl Stream {
             sources: readable_arrow_files.clone(),
         });
 
-        // A group whose files conflict with each other or with the stream's
-        // schema cannot become a Parquet file the stream describes. It is set
-        // aside whole, before anything is written for it; the other groups of
-        // the cycle are unaffected.
-        let merged_schema = record_reader.merged_schema();
-        let conflict = {
-            let metadata = self.metadata.read().expect(LOCK_EXPECT);
-            schema_quarantine::find_schema_conflict(
-                &metadata.schema,
-                &record_reader.file_schemas(),
-                &merged_schema,
-            )
-        };
-        if let Some(conflict) = conflict {
+        // A file whose schema conflicts with the stream's, or with the other
+        // files of the group over a field the stream does not have yet, cannot
+        // be part of a Parquet file the stream describes. Such files are set
+        // aside before anything is written; the rest of the group is
+        // converted as usual, and so are the other groups of the cycle.
+        let mut file_schemas = record_reader.file_schemas();
+        let conflicts = self.conflicting_arrow_files(&readable_arrow_files, &file_schemas);
+        if !conflicts.is_empty() {
             drop(record_reader);
-            self.quarantine_arrow_group(
-                &parquet_path,
-                &readable_arrow_files,
-                &conflict,
-                tenant_id,
-            )?;
-            return Ok(None);
+            self.quarantine_arrow_files(&parquet_path, &conflicts, tenant_id)?;
+            readable_arrow_files.retain(|file| !conflicts.iter().any(|(moved, _)| moved == file));
+            if readable_arrow_files.is_empty() {
+                return Ok(None);
+            }
+            record_reader =
+                ConversionRecordReader::for_stream(&readable_arrow_files, self.is_otel_metrics());
+            readable_arrow_files = record_reader.readable_files().to_vec();
+            if record_reader.reader_count() == 0 {
+                return Ok(None);
+            }
+            file_schemas = record_reader.file_schemas();
         }
-        let merged_schema = merged_schema?;
+        let merged_schema = record_reader.merged_schema()?;
         let cluster_key = if self.is_otel_metrics() {
             None
         } else {
@@ -2982,6 +2981,8 @@ impl Stream {
         };
 
         let mut schema_error = None;
+        // Files found in conflict only when the schema was staged.
+        let mut staging_conflicts = Vec::new();
         let journal_result = (|| {
             self.fail_journal_io(conversion_journal::JournalFault::PartSync)?;
             File::open(&part_path)?.sync_all()?;
@@ -2990,8 +2991,21 @@ impl Stream {
                 match self.stage_conversion_schema(merged_schema.clone()) {
                     Ok(()) => {}
                     Err(err @ StagingError::Arrow(_)) => {
-                        // As on main, schema conflicts are reported for the cycle
-                        // but do not prevent this group's publication.
+                        // The staged schema changed since the files were
+                        // judged: another group of this cycle staged a field
+                        // first, with another type. A group that now holds
+                        // conflicting files must not be published.
+                        staging_conflicts =
+                            self.conflicting_arrow_files(&readable_arrow_files, &file_schemas);
+                        if !staging_conflicts.is_empty() {
+                            return Err(err);
+                        }
+                        // No file of this group is at odds with the stream or
+                        // with what is staged for it: the staged schema files
+                        // disagree with the stream's own schema or with each
+                        // other. That is not this group's conflict; as on
+                        // main it is reported for the cycle and does not
+                        // prevent publication.
                         error!(
                             "Schema conflict while converting {}: {err}",
                             parquet_path.display()
@@ -3011,6 +3025,15 @@ impl Stream {
                 // Before J, intact sources can rebuild T. An install that
                 // failed after its rename already owns T: the guard retains it.
                 Self::remove_partial_parquet_file(&part_path);
+                if !staging_conflicts.is_empty() {
+                    // Nothing was published. Set the conflicting files aside;
+                    // the rest of the group is retained and converted by the
+                    // retry, as after any failed attempt.
+                    self.quarantine_arrow_files(&parquet_path, &staging_conflicts, tenant_id)?;
+                    if staging_conflicts.len() == readable_arrow_files.len() {
+                        return Ok(None);
+                    }
+                }
                 return Err(err);
             }
         };
@@ -3473,17 +3496,39 @@ impl Stream {
             return current_schema;
         }
 
-        // Called while a stream is loaded at startup, so a conflict among the
+        // Called while a stream is loaded at start-up, so a conflict among the
         // staged files, or between one of them and the stored schema, must not
-        // panic. A conflicting file is left out and the fields of the others
-        // are still learned; conversion deals with the conflict when it
-        // reaches that file.
+        // panic. The files are judged as conversion will judge them, against
+        // the stored schema, and only those it will convert are learned from:
+        // a file that will be quarantined must not decide a field's type, or
+        // healthy files would be quarantined after it. The result does not
+        // depend on the order of the files.
+        let stored: HashMap<String, Arc<Field>> = current_schema
+            .fields()
+            .iter()
+            .map(|field| (field.name().clone(), Arc::clone(field)))
+            .collect();
+        let file_schemas = record_reader.file_schemas();
+        let verdicts = schema_quarantine::judge_files(
+            &schema_quarantine::ReferenceSchema {
+                stream: &stored,
+                staged: None,
+            },
+            &file_schemas,
+        );
         let mut schema = current_schema;
-        for file_schema in record_reader.file_schemas() {
+        for (file_schema, verdict) in file_schemas.iter().zip(verdicts) {
+            if let Some(conflict) = verdict {
+                warn!(
+                    "A staged Arrow file of stream {} conflicts with its schema ({conflict}); not learning fields from it",
+                    self.stream_name
+                );
+                continue;
+            }
             match Schema::try_merge([schema.clone(), file_schema.as_ref().clone()]) {
                 Ok(merged) => schema = merged,
                 Err(err) => warn!(
-                    "A staged Arrow file of stream {} conflicts with its schema; leaving that file's fields out for now: {err}",
+                    "A staged Arrow file of stream {} cannot be merged into its schema; leaving that file's fields out for now: {err}",
                     self.stream_name
                 ),
             }
@@ -4034,6 +4079,8 @@ impl Stream {
         self.defer_unowned_inprocess_dirs();
         let _ = self.resolve_conversion_journals(&tenant_id);
         self.recover_orphan_part_files();
+        // Report what earlier runs left in quarantine.
+        self.refresh_quarantine_gauges(&tenant_id);
         #[cfg(test)]
         self.lifecycle_phase(LifecyclePhase::StartupRecovered);
 
@@ -6564,9 +6611,74 @@ mod tests {
         )
     }
 
-    /// Stages, for a stream whose committed schema has `v: Int64`, two files
-    /// of one event minute that give `v` incompatible types (two numbers, one
-    /// text) and a three-number file of the next minute.
+    /// The `(quarantined files, bytes)` the gauges report for the stream.
+    fn quarantine_gauges(staging: &Stream) -> (i64, i64) {
+        let labels = [staging.stream_name.as_str(), DEFAULT_TENANT];
+        (
+            metrics::STAGING_QUARANTINE_FILES
+                .with_label_values(&labels)
+                .get(),
+            metrics::STAGING_QUARANTINE_BYTES
+                .with_label_values(&labels)
+                .get(),
+        )
+    }
+
+    /// Stages `values` as a column named `name`, with the timestamp, in a file
+    /// of its own for the event time `time`.
+    fn push_column(
+        staging: &Stream,
+        schema_key: &str,
+        name: &str,
+        values: ArrayRef,
+        time: DateTime<Utc>,
+    ) {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                DEFAULT_TIMESTAMP_KEY,
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                true,
+            ),
+            Field::new(name, values.data_type().clone(), true),
+        ]));
+        let times = vec![time.timestamp_millis(); values.len()];
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(TimestampMillisecondArray::from(times)), values],
+        )
+        .unwrap();
+        staging
+            .push(
+                schema_key,
+                &batch,
+                time.naive_utc(),
+                &HashMap::new(),
+                StreamType::UserDefined,
+            )
+            .unwrap();
+    }
+
+    /// The row counts of the staged Parquet files, sorted.
+    fn staged_parquet_rows(staging: &Stream) -> Vec<usize> {
+        let mut rows = staging
+            .parquet_files()
+            .into_iter()
+            .map(|path| {
+                ParquetRecordBatchReaderBuilder::try_new(File::open(path).unwrap())
+                    .unwrap()
+                    .build()
+                    .unwrap()
+                    .map(|batch| batch.unwrap().num_rows())
+                    .sum::<usize>()
+            })
+            .collect::<Vec<_>>();
+        rows.sort_unstable();
+        rows
+    }
+
+    /// Stages, for a stream whose committed schema has `v: Int64`: in one
+    /// event minute a file of two numbers and a file of one text value, which
+    /// contradicts the stream; in the next minute a file of three numbers.
     fn stage_incompatible_minute(staging: &Stream) {
         let now = conversion_now();
         push_values(staging, "numbers", int_values(vec![1, 2]), false, now);
@@ -6577,9 +6689,10 @@ mod tests {
         assert_eq!(staging.arrow_files().len(), 3);
     }
 
-    /// What must hold once a conflicting group has been dealt with: nothing of
-    /// it is left in staging or published, nothing waits for a retry, and
-    /// nothing was staged or committed to the schema on its account.
+    /// What must hold once conversion has dealt with a conflict: nothing is
+    /// left in staging but Parquet, nothing waits for a retry, the published
+    /// files hold `v: Int64` only, and nothing was staged or committed to the
+    /// schema on account of what was set aside.
     fn assert_only_mergeable_data_was_converted(staging: &Stream, converted: &[(DataType, usize)]) {
         assert_eq!(staged_value_files(staging), converted);
         assert!(staging.arrow_files().is_empty());
@@ -6605,14 +6718,15 @@ mod tests {
         }
     }
 
-    /// Two sealed files of one event minute give `v` incompatible types. On
-    /// `e2d5bfa6` merging them panicked the conversion. The group is now set
-    /// aside: both files move to `quarantine/` unchanged, no Parquet file,
-    /// staged schema or schema change results from them, the rows they held in
-    /// memory are released so queries on the stream's recent window work
-    /// again, and the other group of the same cycle is converted.
+    /// One file of an event minute contradicts the stream's schema. On
+    /// `e2d5bfa6` merging it with the others panicked the conversion. Now
+    /// that file alone moves to `quarantine/`, unchanged: no Parquet file,
+    /// staged schema or schema change results from it, and the rows it held
+    /// in memory are released so queries on the stream's recent window work
+    /// again. The other file of the same minute and the next minute are
+    /// converted in the same cycle.
     #[test]
-    fn conflicting_arrow_files_are_quarantined_and_other_groups_convert() {
+    fn a_conflicting_file_is_quarantined_and_the_rest_of_its_minute_converts() {
         let dir = TempDir::new().unwrap();
         let staging = value_stream_committed(&dir, "quarantine-files", DataType::Int64);
         stage_incompatible_minute(&staging);
@@ -6632,47 +6746,38 @@ mod tests {
         let converted = staging
             .convert_disk_files_to_parquet(None, None, false, true, &None)
             .unwrap()
-            .expect("the next minute is converted");
+            .expect("both minutes are converted");
         assert_eq!(
             converted.field_with_name("v").unwrap().data_type(),
             &DataType::Int64
         );
-        assert_only_mergeable_data_was_converted(&staging, &[(DataType::Int64, 3)]);
+        assert_only_mergeable_data_was_converted(
+            &staging,
+            &[(DataType::Int64, 2), (DataType::Int64, 3)],
+        );
 
-        // Both files of the conflicting minute are in one quarantine
-        // directory, readable as they were sealed, with a note.
+        // Only the text file is in quarantine, readable as it was sealed,
+        // with a note beside it; counters and gauges say so.
         let quarantined = quarantined_files(&staging);
-        assert_eq!(quarantined_rows(&staging), vec![1, 2]);
+        assert_eq!(quarantined_rows(&staging), vec![1]);
         let incident = quarantined[0].0.parent().unwrap();
-        assert_eq!(quarantined[1].0.parent().unwrap(), incident);
         let note = fs::read_to_string(incident.join("CONFLICT.txt")).unwrap();
         assert!(
-            note.contains("quarantine-files") && note.contains("field v"),
+            note.contains("quarantine-files")
+                && note.contains("field v")
+                && note.contains("Int64")
+                && note.contains("Utf8"),
             "{note}"
         );
-        assert_eq!(quarantine_counters(&staging), (2, 3));
+        assert_eq!(quarantine_counters(&staging), (1, 1));
+        let bytes = quarantined[0].0.metadata().unwrap().len() as i64;
+        assert_eq!(quarantine_gauges(&staging), (1, bytes));
 
         // A query capturing the stream's staging now succeeds and sees the
-        // other rows: nothing left in memory, three rows in staged Parquet.
-        let (memory, parquet_rows) = staging
-            .capture_staging(&table, |dir| {
-                fs::read_dir(dir)
-                    .unwrap()
-                    .map(|entry| entry.unwrap().path())
-                    .filter(|path| path.extension().is_some_and(|ext| ext == "parquet"))
-                    .map(|path| {
-                        ParquetRecordBatchReaderBuilder::try_new(File::open(path).unwrap())
-                            .unwrap()
-                            .build()
-                            .unwrap()
-                            .map(|batch| batch.unwrap().num_rows())
-                            .sum::<usize>()
-                    })
-                    .sum::<usize>()
-            })
-            .unwrap();
+        // other rows: nothing left in memory, five rows in staged Parquet.
+        let (memory, _) = staging.capture_staging(&table, |_| ()).unwrap();
         assert!(memory.is_empty());
-        assert_eq!(parquet_rows, 3);
+        assert_eq!(staged_parquet_rows(&staging), vec![2, 3]);
 
         // Nothing is retried, and nothing is quarantined twice.
         assert!(
@@ -6681,15 +6786,14 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(quarantine_counters(&staging), (2, 3));
+        assert_eq!(quarantine_counters(&staging), (1, 1));
         assert_eq!(quarantined_files(&staging), quarantined);
     }
 
     /// A single file agrees with itself, so it merges, but its `v: Utf8`
     /// contradicts the stream's `v: Int64`. On `e2d5bfa6` it was published as
     /// a Parquet file the stream's schema does not describe. It is
-    /// quarantined like a conflict between files; rows in memory that do fit
-    /// the stream stay served.
+    /// quarantined; rows in memory that do fit the stream stay served.
     #[test]
     fn a_file_contradicting_the_stream_schema_is_quarantined() {
         let dir = TempDir::new().unwrap();
@@ -6710,20 +6814,47 @@ mod tests {
         assert!(staging.recordbatches_cloned(&table).unwrap().is_empty());
     }
 
-    /// Two files give `v` the same list type except that one allows null
-    /// items. Arrow merges them by widening the item, and the file with the
-    /// narrower item can then not be presented under the merged schema: on
-    /// `e2d5bfa6` the reader panicked on it. The group is quarantined.
+    /// The stream does not have `v` yet and two files of one minute give it
+    /// incompatible types. Nothing says which is right, so both are set
+    /// aside; a third file of the same minute that does not carry `v` is not
+    /// involved and is converted. On `e2d5bfa6` the merge panicked.
     #[test]
-    fn files_whose_merged_nested_type_fits_neither_are_quarantined() {
+    fn files_disputing_a_new_field_are_quarantined_and_files_without_it_convert() {
+        let dir = TempDir::new().unwrap();
+        let staging = value_stream_named(&dir, "quarantine-disputed");
+        let now = conversion_now();
+        push_column(&staging, "numbers", "v", int_values(vec![1, 2]), now);
+        push_column(&staging, "text", "v", text_values(vec!["a"]), now);
+        push_column(&staging, "other", "w", int_values(vec![7, 8, 9, 10]), now);
+        staging.flush(true).unwrap();
+        assert_eq!(staging.arrow_files().len(), 3);
+
+        staging
+            .convert_disk_files_to_parquet(None, None, false, true, &None)
+            .unwrap();
+        assert_eq!(staged_parquet_rows(&staging), vec![4]);
+        assert!(staging.inprocess_arrow_files().is_empty());
+        assert_eq!(quarantined_rows(&staging), vec![1, 2]);
+        assert_eq!(quarantine_counters(&staging), (2, 3));
+        // The disputed field reached neither the staged nor the stream schema.
+        let staged = Schema::try_merge(staging.get_schemas_if_present().unwrap()).unwrap();
+        assert!(staged.field_with_name("v").is_err());
+        assert!(staged.field_with_name("w").is_ok());
+    }
+
+    /// Differences Arrow widens without loss are not conflicts. Two files of
+    /// one minute give `v` the same list type except that one allows null
+    /// items: on `e2d5bfa6` the reader panicked presenting the narrower file
+    /// under the merged schema. Both are converted now, also when the
+    /// stream's committed schema has the wider type, and nothing is
+    /// quarantined.
+    #[test]
+    fn files_differing_only_in_nested_nullability_are_converted_together() {
         use arrow_array::ListArray;
         use arrow_array::types::Int64Type;
 
-        let dir = TempDir::new().unwrap();
-        let staging = value_stream_named(&dir, "quarantine-nested");
-        let now = conversion_now();
-        let lists = |item_nullable: bool| -> ArrayRef {
-            let list = ListArray::from_iter_primitive::<Int64Type, _, _>([Some([Some(1)])]);
+        let lists = |item_nullable: bool, value: i64| -> ArrayRef {
+            let list = ListArray::from_iter_primitive::<Int64Type, _, _>([Some([Some(value)])]);
             let (_, offsets, values, nulls) = list.into_parts();
             Arc::new(ListArray::new(
                 Arc::new(Field::new("item", DataType::Int64, item_nullable)),
@@ -6732,27 +6863,78 @@ mod tests {
                 nulls,
             ))
         };
-        push_values(&staging, "strict", lists(false), true, now);
-        push_values(&staging, "loose", lists(true), true, now);
-        let next = now + TimeDelta::minutes(1);
-        push_values(&staging, "numbers", int_values(vec![3, 4, 5]), false, next);
+        for committed in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let name = format!("nested-benign-{committed}");
+            let staging = if committed {
+                value_stream_committed(&dir, &name, lists(true, 0).data_type().clone())
+            } else {
+                value_stream_named(&dir, &name)
+            };
+            let now = conversion_now();
+            push_values(&staging, "strict", lists(false, 1), true, now);
+            push_values(&staging, "loose", lists(true, 2), true, now);
+            staging.flush(true).unwrap();
+            assert_eq!(staging.arrow_files().len(), 2);
+
+            staging
+                .convert_disk_files_to_parquet(None, None, false, true, &None)
+                .unwrap()
+                .expect("the minute is converted");
+            assert_eq!(staged_parquet_rows(&staging), vec![2], "{name}");
+            assert!(quarantined_files(&staging).is_empty(), "{name}");
+            assert!(staging.inprocess_arrow_files().is_empty(), "{name}");
+        }
+    }
+
+    /// A nested difference that is not a widening is a conflict. Two files of
+    /// one minute give `v` struct types with different children: the merged
+    /// type has both, and the batches of a file with one child cannot be
+    /// presented under it. On `e2d5bfa6` the reader panicked. The files that
+    /// cannot be presented are set aside; a file that has the merged type is
+    /// converted.
+    #[test]
+    fn a_file_whose_struct_lacks_children_of_the_merged_type_is_quarantined() {
+        use arrow_array::StructArray;
+
+        let dir = TempDir::new().unwrap();
+        let staging = value_stream_named(&dir, "nested-struct");
+        let now = conversion_now();
+        let structs = |children: &[&str]| -> ArrayRef {
+            Arc::new(StructArray::from(
+                children
+                    .iter()
+                    .map(|name| {
+                        (
+                            Arc::new(Field::new(*name, DataType::Int64, true)),
+                            int_values(vec![1]),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            ))
+        };
+        push_values(&staging, "a", structs(&["a"]), true, now);
+        push_values(&staging, "ab", structs(&["a", "b"]), true, now);
         staging.flush(true).unwrap();
-        assert_eq!(staging.arrow_files().len(), 3);
 
         staging
             .convert_disk_files_to_parquet(None, None, false, true, &None)
             .unwrap();
-        assert_eq!(staged_value_files(&staging), vec![(DataType::Int64, 3)]);
-        assert!(staging.inprocess_arrow_files().is_empty());
-        assert_eq!(quarantined_rows(&staging), vec![1, 1]);
-        assert_eq!(quarantine_counters(&staging), (2, 2));
+        assert_eq!(staged_parquet_rows(&staging), vec![1]);
+        assert_eq!(quarantined_rows(&staging), vec![1]);
+        let quarantined = quarantined_files(&staging);
+        let name = quarantined[0].0.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("a."), "{name}");
     }
 
-    /// A crash at every step of moving a group into quarantine: before any
-    /// file has moved, after the first, after the last, and after the move
-    /// has been completed and synced. After a restart every file of the group
-    /// is in exactly one place, and ends up quarantined; none is lost,
-    /// duplicated or published, and the other group is converted once.
+    /// A crash at every step of moving conflicting files into quarantine:
+    /// before any file has moved, after the first, after the last, and after
+    /// the move has been completed and synced. Two files contradict the
+    /// stream and one of the same minute agrees with it, and the files are
+    /// named so that the agreeing one sorts first, in the middle or last:
+    /// whichever file moved first, after a restart both contradicting files
+    /// are quarantined, the agreeing one and the next minute are converted
+    /// exactly once, and no file is lost, duplicated or published.
     #[test]
     fn crash_at_each_step_of_quarantine_keeps_every_file_exactly_once() {
         #[derive(Clone, Copy, Debug)]
@@ -6767,59 +6949,182 @@ mod tests {
             Step::Moved(1),
             Step::Finished,
         ] {
-            let dir = TempDir::new().unwrap();
-            let name = format!("quarantine-crash-{step:?}");
-            let staging = value_stream_committed(&dir, &name, DataType::Int64);
-            stage_incompatible_minute(&staging);
-            set_conversion_hook(&staging, move |phase| {
-                let reached = match (step, phase) {
-                    (Step::Prepared, ConversionPhase::QuarantinePrepared) => true,
-                    (Step::Moved(at), ConversionPhase::QuarantineMoved { ordinal, .. }) => {
-                        at == ordinal
-                    }
-                    (Step::Finished, ConversionPhase::QuarantineFinished) => true,
-                    _ => false,
+            for healthy_key in ["a-numbers", "n-numbers", "z-numbers"] {
+                let dir = TempDir::new().unwrap();
+                let name = format!("quarantine-crash-{step:?}-{healthy_key}");
+                let stage = |staging: &Stream| {
+                    let now = conversion_now();
+                    push_values(staging, healthy_key, int_values(vec![1, 2]), false, now);
+                    push_values(staging, "b-text", text_values(vec!["a"]), false, now);
+                    let more = text_values(vec!["b", "c", "d"]);
+                    push_values(staging, "y-text", more, false, now);
+                    let next = now + TimeDelta::minutes(1);
+                    push_values(
+                        staging,
+                        "numbers",
+                        int_values(vec![3, 4, 5, 6]),
+                        false,
+                        next,
+                    );
+                    staging.flush(true).unwrap();
+                    assert_eq!(staging.arrow_files().len(), 4);
                 };
-                if reached {
+                let staging = value_stream_committed(&dir, &name, DataType::Int64);
+                stage(&staging);
+                set_conversion_hook(&staging, move |phase| {
+                    let reached = match (step, phase) {
+                        (Step::Prepared, ConversionPhase::QuarantinePrepared) => true,
+                        (Step::Moved(at), ConversionPhase::QuarantineMoved { ordinal, .. }) => {
+                            at == ordinal
+                        }
+                        (Step::Finished, ConversionPhase::QuarantineFinished) => true,
+                        _ => false,
+                    };
+                    if reached {
+                        panic!("crash while quarantining");
+                    }
+                });
+                let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    staging.convert_disk_files_to_parquet(None, None, false, true, &None)
+                }));
+                assert!(crashed.is_err(), "{name}");
+                // Right after the crash each of the four files is in exactly
+                // one place: staging, quarantine, or (the next minute's, if
+                // its conversion had finished) published.
+                let in_staging =
+                    staging.inprocess_arrow_files().len() + staging.arrow_files().len();
+                let in_quarantine = quarantined_files(&staging).len();
+                let published = staging.parquet_files().len();
+                assert_eq!(in_staging + in_quarantine + published, 4, "{name}");
+                let expected_in_quarantine = match step {
+                    Step::Prepared => 0,
+                    Step::Moved(at) => at + 1,
+                    Step::Finished => 2,
+                };
+                assert_eq!(in_quarantine, expected_in_quarantine, "{name}");
+                drop(staging);
+
+                // Restart: start-up conversion, then a periodic cycle.
+                let staging = value_stream_committed(&dir, &name, DataType::Int64);
+                staging
+                    .prepare_startup_sync(None)
+                    .unwrap()
+                    .execute()
+                    .unwrap();
+                staging.prepare_parquet(false, false, &None).unwrap();
+                assert_only_mergeable_data_was_converted(
+                    &staging,
+                    &[(DataType::Int64, 2), (DataType::Int64, 4)],
+                );
+                assert_eq!(quarantined_rows(&staging), vec![1, 3], "{name}");
+            }
+        }
+    }
+
+    /// The one case where a crash changes the outcome: files that dispute a
+    /// field the stream does not have. Both are to be set aside; after a
+    /// crash between the two moves the one left in staging has nothing to
+    /// disagree with any more and is converted, and the field gets its type.
+    /// Whichever file moved first, every row is in exactly one place.
+    #[test]
+    fn crash_between_moves_of_a_disputed_field_converts_the_file_left_behind() {
+        for (first, second) in [("a-numbers", "b-text"), ("a-text", "b-numbers")] {
+            let dir = TempDir::new().unwrap();
+            let name = format!("quarantine-disputed-crash-{first}");
+            let stage = |staging: &Stream, key: &str| {
+                let values = if key.ends_with("numbers") {
+                    int_values(vec![1, 2])
+                } else {
+                    text_values(vec!["a"])
+                };
+                push_column(staging, key, "v", values, conversion_now());
+            };
+            let staging = value_stream_named(&dir, &name);
+            stage(&staging, first);
+            stage(&staging, second);
+            staging.flush(true).unwrap();
+            set_conversion_hook(&staging, |phase| {
+                if matches!(phase, ConversionPhase::QuarantineMoved { ordinal: 0, .. }) {
                     panic!("crash while quarantining");
                 }
             });
             let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 staging.convert_disk_files_to_parquet(None, None, false, true, &None)
             }));
-            assert!(crashed.is_err(), "{step:?}");
-            // Each of the three files is in exactly one place right after the
-            // crash: still in staging, in quarantine, or (the next minute's,
-            // if its conversion won the race) published.
-            let in_staging = staging.inprocess_arrow_files().len() + staging.arrow_files().len();
-            let in_quarantine = quarantined_files(&staging).len();
-            let published = staging.parquet_files().len();
-            assert_eq!(in_staging + in_quarantine + published, 3, "{step:?}");
-            let expected_in_quarantine = match step {
-                Step::Prepared => 0,
-                Step::Moved(at) => at + 1,
-                Step::Finished => 2,
-            };
-            assert_eq!(in_quarantine, expected_in_quarantine, "{step:?}");
+            assert!(crashed.is_err(), "{name}");
+            assert_eq!(quarantined_files(&staging).len(), 1, "{name}");
+            assert_eq!(staging.inprocess_arrow_files().len(), 1, "{name}");
             drop(staging);
 
-            // Restart: start-up conversion, then a periodic cycle.
-            let staging = value_stream_committed(&dir, &name, DataType::Int64);
+            let staging = value_stream_named(&dir, &name);
             staging
                 .prepare_startup_sync(None)
                 .unwrap()
                 .execute()
                 .unwrap();
-            staging.prepare_parquet(false, false, &None).unwrap();
-            assert_only_mergeable_data_was_converted(&staging, &[(DataType::Int64, 3)]);
-            assert_eq!(quarantined_rows(&staging), vec![1, 2], "{step:?}");
+            let (moved_rows, left_rows) = if first.ends_with("numbers") {
+                (2, 1)
+            } else {
+                (1, 2)
+            };
+            assert_eq!(quarantined_rows(&staging), vec![moved_rows], "{name}");
+            assert_eq!(staged_parquet_rows(&staging), vec![left_rows], "{name}");
+            assert!(staging.inprocess_arrow_files().is_empty(), "{name}");
         }
+    }
+
+    /// A move into quarantine fails part-way (the second of two conflicting
+    /// files). The cycle reports the error; the file already moved stays
+    /// quarantined and is accounted for; the others are retained, and the
+    /// next cycle quarantines the second and converts the file that agrees
+    /// with the stream.
+    #[test]
+    fn a_failed_move_into_quarantine_is_retried_for_the_files_left() {
+        use super::conversion_journal::JournalFault;
+
+        let dir = TempDir::new().unwrap();
+        let staging = value_stream_committed(&dir, "quarantine-move-fails", DataType::Int64);
+        let now = conversion_now();
+        push_values(&staging, "numbers", int_values(vec![1, 2]), false, now);
+        push_values(&staging, "b-text", text_values(vec!["a"]), false, now);
+        push_values(
+            &staging,
+            "y-text",
+            text_values(vec!["b", "c", "d"]),
+            false,
+            now,
+        );
+        staging.flush(true).unwrap();
+        let armed = Arc::clone(&staging);
+        set_conversion_hook(&staging, move |phase| {
+            if matches!(phase, ConversionPhase::QuarantineMoved { ordinal: 0, .. }) {
+                *armed.journal_fault.lock().unwrap() = Some(JournalFault::QuarantineMove);
+            }
+        });
+
+        let first = staging.convert_disk_files_to_parquet(None, None, false, true, &None);
+        assert!(
+            matches!(first, Err(StagingError::ObjectStorage(_))),
+            "{first:?}"
+        );
+        assert_eq!(quarantined_rows(&staging), vec![1]);
+        assert_eq!(quarantine_counters(&staging), (1, 1));
+        assert_eq!(staging.inprocess_arrow_files().len(), 2);
+        assert!(staging.parquet_files().is_empty());
+        *staging.conversion_hook.lock().unwrap() = None;
+
+        staging
+            .convert_disk_files_to_parquet(None, None, false, true, &None)
+            .unwrap();
+        assert_only_mergeable_data_was_converted(&staging, &[(DataType::Int64, 2)]);
+        assert_eq!(quarantined_rows(&staging), vec![1, 3]);
+        assert_eq!(quarantine_counters(&staging), (2, 4));
     }
 
     /// The quarantine directory is not staging: a restart's recovery and
     /// start-up conversion, later conversion cycles and the listings the
-    /// uploader works from all leave it alone, and a later conflict is
-    /// quarantined beside it.
+    /// uploader works from all leave it alone; the gauges are set from it at
+    /// start-up; and a later conflict is quarantined beside it.
     #[test]
     fn quarantined_files_are_ignored_by_startup_conversion_and_upload() {
         let dir = TempDir::new().unwrap();
@@ -6829,16 +7134,12 @@ mod tests {
             .convert_disk_files_to_parquet(None, None, false, true, &None)
             .unwrap();
         let quarantined = quarantined_files(&staging);
-        assert_eq!(quarantined.len(), 2);
-        let contents = |files: &[(PathBuf, usize)]| {
-            files
-                .iter()
-                .map(|(path, _)| fs::read(path).unwrap())
-                .collect::<Vec<_>>()
-        };
-        let before = contents(&quarantined);
+        assert_eq!(quarantined.len(), 1);
+        let before = fs::read(&quarantined[0].0).unwrap();
+        let gauges = quarantine_gauges(&staging);
+        assert_eq!(gauges, (1, before.len() as i64));
         // The uploader takes these listings; drop what it would upload.
-        assert_eq!(staging.parquet_files().len(), 1);
+        assert_eq!(staging.parquet_files().len(), 2);
         for path in staging
             .parquet_files()
             .into_iter()
@@ -6847,6 +7148,15 @@ mod tests {
             fs::remove_file(path).unwrap();
         }
         drop(staging);
+        // A new process starts with empty metrics.
+        for gauge in [
+            &metrics::STAGING_QUARANTINE_FILES,
+            &metrics::STAGING_QUARANTINE_BYTES,
+        ] {
+            gauge
+                .with_label_values(&["quarantine-ignored", DEFAULT_TENANT])
+                .set(0);
+        }
 
         let staging = value_stream_committed(&dir, "quarantine-ignored", DataType::Int64);
         staging
@@ -6854,6 +7164,7 @@ mod tests {
             .unwrap()
             .execute()
             .unwrap();
+        assert_eq!(quarantine_gauges(&staging), gauges);
         staging.flush_and_convert(true, false, &None).unwrap();
         staging.prepare_parquet(false, false, &None).unwrap();
         staging.prepare_parquet(false, true, &None).unwrap();
@@ -6863,24 +7174,125 @@ mod tests {
         assert!(staging.inprocess_arrow_files().is_empty());
         assert!(part_files(&staging).is_empty());
         assert_eq!(quarantined_files(&staging), quarantined);
-        assert_eq!(contents(&quarantined), before);
+        assert_eq!(fs::read(&quarantined[0].0).unwrap(), before);
 
         // A later conflict gets its own directory beside the first.
         let now = conversion_now() + TimeDelta::minutes(5);
-        push_values(&staging, "text", text_values(vec!["z"]), false, now);
+        push_values(&staging, "text", text_values(vec!["y", "z"]), false, now);
         staging.flush(true).unwrap();
         staging
             .convert_disk_files_to_parquet(None, None, false, true, &None)
             .unwrap();
-        assert_eq!(quarantined_rows(&staging), vec![1, 1, 2]);
+        assert_eq!(quarantined_rows(&staging), vec![1, 2]);
         assert_eq!(fs::read_dir(staging.quarantine_dir()).unwrap().count(), 2);
+        assert_eq!(quarantine_gauges(&staging).0, 2);
         assert!(staging.parquet_files().is_empty());
     }
 
-    /// The conflict check itself, on schemas: what counts and what does not.
+    /// Metric streams convert through the forward reader. The per-file
+    /// decision is the same there: the contradicting file is set aside and
+    /// the rest of the minute is converted.
     #[test]
-    fn schema_conflict_is_found_between_files_with_the_stream_and_in_nested_types() {
-        use super::schema_quarantine::find_schema_conflict;
+    fn a_conflicting_file_of_a_metric_stream_is_quarantined() {
+        let dir = TempDir::new().unwrap();
+        let staging = value_stream_committed(&dir, "quarantine-metrics", DataType::Int64);
+        staging.metadata.write().unwrap().log_source =
+            vec![LogSourceEntry::new(LogSource::OtelMetrics, HashSet::new())];
+        assert!(staging.is_otel_metrics());
+        stage_incompatible_minute(&staging);
+
+        staging
+            .convert_disk_files_to_parquet(None, None, false, true, &None)
+            .unwrap();
+        assert_eq!(
+            staged_value_files(&staging),
+            vec![(DataType::Int64, 2), (DataType::Int64, 3)]
+        );
+        assert!(staging.inprocess_arrow_files().is_empty());
+        assert_eq!(quarantined_rows(&staging), vec![1]);
+    }
+
+    /// A field the stream does not have yet takes its type from the schema
+    /// conversion has already staged for upload. After a restart the stream's
+    /// schema, loaded from storage, lacks `v`, but an earlier minute staged
+    /// `v: Int64`. A later minute with `v: Utf8` used to be published and
+    /// reported; it is quarantined before anything is written for it.
+    #[test]
+    fn a_file_contradicting_the_staged_schema_is_quarantined_before_publication() {
+        let dir = TempDir::new().unwrap();
+        let staging = value_stream_named(&dir, "quarantine-staged");
+        let now = conversion_now();
+        push_column(&staging, "numbers", "v", int_values(vec![1, 2]), now);
+        staging.flush(true).unwrap();
+        staging
+            .convert_disk_files_to_parquet(None, None, false, true, &None)
+            .unwrap();
+        assert_eq!(staging.schema_files().len(), 1);
+        drop(staging);
+
+        // Restarted: the staged schema is on disk, the stream has no `v`.
+        let staging = value_stream_named(&dir, "quarantine-staged");
+        let next = now + TimeDelta::minutes(1);
+        push_column(&staging, "text", "v", text_values(vec!["a"]), next);
+        push_column(&staging, "other", "w", int_values(vec![7, 8, 9]), next);
+        staging.flush(true).unwrap();
+        staging
+            .convert_disk_files_to_parquet(None, None, false, true, &None)
+            .unwrap();
+        assert_eq!(staged_parquet_rows(&staging), vec![2, 3]);
+        assert_eq!(quarantined_rows(&staging), vec![1]);
+        let staged = Schema::try_merge(staging.get_schemas_if_present().unwrap()).unwrap();
+        assert_eq!(
+            staged.field_with_name("v").unwrap().data_type(),
+            &DataType::Int64
+        );
+    }
+
+    /// Two groups can pass the check together and then stage one new field
+    /// with different types; the second finds out when its schema cannot be
+    /// staged. Its Parquet part exists by then but nothing is published: the
+    /// part is removed and the conflicting file is quarantined. Here the
+    /// other group's staging is played by a hook at the point where the part
+    /// has been written and the schema has not been staged yet.
+    #[test]
+    fn a_group_that_loses_the_schema_staging_race_is_not_published() {
+        let dir = TempDir::new().unwrap();
+        let staging = value_stream_named(&dir, "quarantine-race");
+        push_column(
+            &staging,
+            "numbers",
+            "v",
+            int_values(vec![1, 2]),
+            conversion_now(),
+        );
+        staging.flush(true).unwrap();
+        let winner = Arc::clone(&staging);
+        set_conversion_hook(&staging, move |phase| {
+            if matches!(phase, ConversionPhase::PartSynced) {
+                let staged = Schema::new(vec![Field::new("v", DataType::Utf8, true)]);
+                winner.stage_conversion_schema(staged).unwrap();
+            }
+        });
+
+        staging
+            .convert_disk_files_to_parquet(None, None, false, true, &None)
+            .unwrap();
+        assert!(staging.parquet_files().is_empty());
+        assert!(part_files(&staging).is_empty());
+        assert!(staging.inprocess_arrow_files().is_empty());
+        assert_eq!(quarantined_rows(&staging), vec![2]);
+        let staged = Schema::try_merge(staging.get_schemas_if_present().unwrap()).unwrap();
+        assert_eq!(
+            staged.field_with_name("v").unwrap().data_type(),
+            &DataType::Utf8
+        );
+    }
+
+    /// The per-file decision itself, on schemas: what is set aside, what is
+    /// not, and that it does not depend on the order of the files.
+    #[test]
+    fn files_are_judged_one_by_one_against_the_stream_and_each_other() {
+        use super::schema_quarantine::{ReferenceSchema, judge_files};
 
         let schema = |fields: Vec<Field>| Arc::new(Schema::new(fields));
         let stream = |fields: Vec<Field>| -> HashMap<String, Arc<Field>> {
@@ -6889,50 +7301,124 @@ mod tests {
                 .map(|field| (field.name().clone(), Arc::new(field)))
                 .collect()
         };
-        let find = |stream: &HashMap<String, Arc<Field>>, files: &[Arc<Schema>]| {
-            let merged = Schema::try_merge(files.iter().map(|file| file.as_ref().clone()));
-            find_schema_conflict(stream, files, &merged).map(|conflict| conflict.to_string())
+        // Which files are set aside, by index.
+        let judge = |stream: &HashMap<String, Arc<Field>>,
+                     staged: Option<&Schema>,
+                     files: &[Arc<Schema>]| {
+            judge_files(&ReferenceSchema { stream, staged }, files)
+                .into_iter()
+                .map(|verdict| verdict.map(|conflict| conflict.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let set_aside = |verdicts: &[Option<String>]| {
+            verdicts
+                .iter()
+                .enumerate()
+                .filter_map(|(index, verdict)| verdict.as_ref().map(|_| index))
+                .collect::<Vec<_>>()
         };
         let list = |nullable: bool| {
             DataType::List(Arc::new(Field::new("item", DataType::Int64, nullable)))
         };
         let numbers = schema(vec![Field::new("v", DataType::Int64, true)]);
         let text = schema(vec![Field::new("v", DataType::Utf8, true)]);
+        let other = schema(vec![Field::new("w", DataType::Utf8, true)]);
         let none = HashMap::new();
-
-        // Between files.
-        let conflict = find(&none, &[numbers.clone(), text.clone()]).unwrap();
-        assert!(
-            conflict.contains("field v") && conflict.contains("Int64") && conflict.contains("Utf8"),
-            "{conflict}"
-        );
-        // With the stream, for one file that merges with itself.
         let committed = stream(vec![Field::new("v", DataType::Int64, true)]);
-        let conflict = find(&committed, std::slice::from_ref(&text)).unwrap();
-        assert!(
-            conflict.contains("the stream's schema has Int64"),
-            "{conflict}"
+
+        // A: the stream decides, whatever the order and the company.
+        for files in [
+            vec![numbers.clone(), text.clone(), other.clone()],
+            vec![other.clone(), text.clone(), numbers.clone()],
+        ] {
+            let verdicts = judge(&committed, None, &files);
+            let text_at = files.iter().position(|f| Arc::ptr_eq(f, &text)).unwrap();
+            assert_eq!(set_aside(&verdicts), vec![text_at]);
+            let conflict = verdicts[text_at].as_ref().unwrap();
+            assert!(
+                conflict.contains("field v")
+                    && conflict.contains("the stream's schema has Int64")
+                    && conflict.contains("Utf8"),
+                "{conflict}"
+            );
+        }
+        assert_eq!(
+            set_aside(&judge(&committed, None, std::slice::from_ref(&text))),
+            vec![0]
         );
-        // A merged nested type that one file's batches do not have.
-        let conflict = find(
+        // A field the stream lacks is judged against what is staged for it.
+        let staged = Schema::new(vec![Field::new("v", DataType::Utf8, true)]);
+        assert_eq!(
+            set_aside(&judge(
+                &none,
+                Some(&staged),
+                &[numbers.clone(), text.clone()]
+            )),
+            vec![0]
+        );
+        // ... but the stream's own type comes first.
+        assert_eq!(
+            set_aside(&judge(
+                &committed,
+                Some(&staged),
+                &[numbers.clone(), text.clone()]
+            )),
+            vec![1]
+        );
+
+        // B: a new field the files dispute sets aside every file carrying
+        // it, in any order, and no file without it.
+        for files in [
+            vec![numbers.clone(), text.clone(), other.clone()],
+            vec![text.clone(), other.clone(), numbers.clone()],
+        ] {
+            let verdicts = judge(&none, None, &files);
+            let other_at = files.iter().position(|f| Arc::ptr_eq(f, &other)).unwrap();
+            let expected = (0..3).filter(|i| *i != other_at).collect::<Vec<_>>();
+            assert_eq!(set_aside(&verdicts), expected);
+        }
+
+        // C: a struct with other children than the merged type cannot be
+        // presented; nested nullability can.
+        let strukt = |children: &[&str]| {
+            DataType::Struct(
+                children
+                    .iter()
+                    .map(|name| Field::new(*name, DataType::Int64, true))
+                    .collect(),
+            )
+        };
+        let verdicts = judge(
             &none,
+            None,
             &[
-                schema(vec![Field::new("tags", list(false), true)]),
-                schema(vec![Field::new("tags", list(true), true)]),
+                schema(vec![Field::new("s", strukt(&["a"]), true)]),
+                schema(vec![Field::new("s", strukt(&["a", "b"]), true)]),
             ],
-        )
-        .unwrap();
-        assert!(conflict.contains("field tags"), "{conflict}");
-        // A field one file lacks and the merged schema does not allow to be null.
-        let conflict = find(
+        );
+        assert_eq!(set_aside(&verdicts), vec![0]);
+        assert_eq!(
+            set_aside(&judge(
+                &none,
+                None,
+                &[
+                    schema(vec![Field::new("tags", list(false), true)]),
+                    schema(vec![Field::new("tags", list(true), true)]),
+                ],
+            )),
+            Vec::<usize>::new()
+        );
+        // A field one file lacks and the others do not allow to be null.
+        let verdicts = judge(
             &none,
+            None,
             &[
                 numbers.clone(),
                 schema(vec![Field::new("required", DataType::Int64, false)]),
             ],
-        )
-        .unwrap();
-        assert!(conflict.contains("field required"), "{conflict}");
+        );
+        assert_eq!(set_aside(&verdicts), vec![0]);
+        assert!(verdicts[0].as_ref().unwrap().contains("field required"));
 
         // Not conflicts: the same types, a new field, differing field sets
         // with nullable fields, and nullability or a null type the stream's
@@ -6941,77 +7427,75 @@ mod tests {
             Field::new("v", DataType::Int64, false),
             Field::new("extra", DataType::Utf8, true),
         ]);
-        assert_eq!(find(&committed, &[numbers.clone(), wide.clone()]), None);
-        assert_eq!(find(&none, &[numbers.clone(), wide]), None);
-        assert_eq!(
-            find(
+        for (reference, files) in [
+            (&committed, vec![numbers.clone(), wide.clone()]),
+            (&none, vec![numbers.clone(), wide]),
+            (
                 &committed,
-                &[schema(vec![Field::new("v", DataType::Null, true)])]
+                vec![schema(vec![Field::new("v", DataType::Null, true)])],
             ),
-            None
-        );
+            (&committed, vec![numbers]),
+        ] {
+            assert_eq!(
+                set_aside(&judge(reference, None, &files)),
+                Vec::<usize>::new()
+            );
+        }
         assert_eq!(
-            find(
+            set_aside(&judge(
                 &stream(vec![Field::new("tags", list(true), true)]),
+                None,
                 &[schema(vec![Field::new("tags", list(false), true)])]
-            ),
-            None
+            )),
+            Vec::<usize>::new()
         );
-        assert_eq!(find(&committed, &[numbers]), None);
     }
 
-    /// `updated_schema` runs while a stream is loaded at startup. A staged
-    /// file that conflicts with the stored schema must not panic it, and must
-    /// not hide the new fields of the files that do not conflict.
+    /// `updated_schema` runs while a stream is loaded at start-up. It learns
+    /// only from staged files conversion will convert, judged against the
+    /// stored schema, so a file that will be quarantined cannot decide a
+    /// field's type, whatever the order of the files. On `e2d5bfa6` a
+    /// conflicting file panicked it.
     #[test]
-    fn updated_schema_skips_a_conflicting_staged_file() {
-        let dir = TempDir::new().unwrap();
-        let staging = value_stream(&dir);
-        let now = conversion_now();
-        push_values(&staging, "numbers", int_values(vec![1]), false, now);
-        let text: ArrayRef = Arc::new(StringArray::from(vec!["a"]));
-        push_values(&staging, "text", text, false, now);
-        let extra = Arc::new(Schema::new(vec![
-            Field::new(
-                DEFAULT_TIMESTAMP_KEY,
-                DataType::Timestamp(TimeUnit::Millisecond, None),
-                false,
-            ),
-            Field::new("extra", DataType::Boolean, false),
-        ]));
-        let batch = RecordBatch::try_new(
-            extra,
-            vec![
-                Arc::new(TimestampMillisecondArray::from(vec![
-                    now.timestamp_millis(),
-                ])),
-                Arc::new(arrow_array::BooleanArray::from(vec![true])),
-            ],
-        )
-        .unwrap();
-        staging
-            .push(
-                "extra",
-                &batch,
-                now.naive_utc(),
-                &HashMap::new(),
-                StreamType::UserDefined,
-            )
-            .unwrap();
-        staging.flush(true).unwrap();
-        assert_eq!(staging.arrow_files().len(), 3);
+    fn updated_schema_learns_only_from_files_that_will_be_converted() {
+        for bad_first in [true, false] {
+            let dir = TempDir::new().unwrap();
+            let staging = value_stream(&dir);
+            let now = conversion_now();
+            let mut keys = vec![
+                ("text", text_values(vec!["a"])),
+                ("numbers", int_values(vec![1])),
+            ];
+            if !bad_first {
+                keys.reverse();
+            }
+            // One file each, sealed in this order, so their modification
+            // times, which order the files at start-up, follow it.
+            for (key, values) in keys {
+                push_values(&staging, key, values, true, now);
+                staging.flush(true).unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            push_column(&staging, "extra", "extra", int_values(vec![5]), now);
+            staging.flush(true).unwrap();
+            assert_eq!(staging.arrow_files().len(), 3);
 
-        let stored = Schema::new(vec![Field::new("v", DataType::Int64, true)]);
-        let updated = staging.updated_schema(stored);
-        assert_eq!(
-            updated.field_with_name("v").unwrap().data_type(),
-            &DataType::Int64
-        );
-        assert_eq!(
-            updated.field_with_name("extra").unwrap().data_type(),
-            &DataType::Boolean
-        );
-        assert!(updated.field_with_name(DEFAULT_TIMESTAMP_KEY).is_ok());
+            // Stored `v: Int64`: the text file is left out, the rest learned.
+            let stored = Schema::new(vec![Field::new("v", DataType::Int64, true)]);
+            let updated = staging.updated_schema(stored);
+            assert_eq!(
+                updated.field_with_name("v").unwrap().data_type(),
+                &DataType::Int64
+            );
+            assert!(updated.field_with_name("extra").is_ok());
+            assert!(updated.field_with_name(DEFAULT_TIMESTAMP_KEY).is_ok());
+
+            // Nothing stored for `v`: the two files dispute it, so neither
+            // decides its type, in either order; `extra` is still learned.
+            let updated = staging.updated_schema(Schema::empty());
+            assert!(updated.field_with_name("v").is_err(), "{bad_first}");
+            assert!(updated.field_with_name("extra").is_ok(), "{bad_first}");
+        }
     }
 
     /// The schema key does not cover nullability, so these batches share a
