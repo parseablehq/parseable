@@ -212,21 +212,86 @@ impl TimeRange {
         end_time: &str,
         now: DateTime<Utc>,
     ) -> Result<Self, TimeParseError> {
-        let mut start = parse_start_time_expression(start_time, now)
-            .map_err(TimeParseError::InvalidStartTime)?;
-        let mut end =
-            parse_time_expression(end_time, now).map_err(TimeParseError::InvalidEndTime)?;
+        let (start, end) = Self::resolve_bounds(start_time, end_time, now)?;
 
         // Truncate seconds, milliseconds, and nanoseconds to zero
         // to ensure that the time range is aligned to the minute
-        start = truncate_to_minute(start);
-        end = truncate_to_minute(end);
+        Ok(Self {
+            start: truncate_to_minute(start),
+            end: truncate_to_minute(end),
+        })
+    }
 
-        if start > end {
+    /// Resolves the time range of a row query: SQL over HTTP and Flight, PromQL
+    /// scans and the query tools.
+    ///
+    /// It accepts and rejects the same input as [`Self::parse_human_time`], and
+    /// truncates the start to its minute in the same way. Only the end differs,
+    /// and only when it is in the current minute or later. Such an end is
+    /// rounded up to the next minute boundary, so that rows of the current
+    /// minute are inside `[start, end)`, when it is
+    ///
+    /// - written relative to the clock (`now`, `now-10s`, `now+2m`), or
+    /// - a timestamp that is not on a minute boundary, such as a caller's own
+    ///   clock.
+    ///
+    /// A timestamp on a minute boundary is the bound, whichever minute it names.
+    /// `("5m", "now")` at `12:34:45` is `[12:29:00, 12:35:00)` here and
+    /// `[12:29:00, 12:34:00)` from `parse_human_time`. See [`query_end_bound`].
+    ///
+    /// The result is always minute-aligned, so resolving it a second time, at
+    /// any later moment and on any node, gives the same range.
+    ///
+    /// A start and end written in the wrong order inside one minute are accepted,
+    /// as they are by `parse_human_time`.
+    ///
+    /// Use `parse_human_time` where the length of the range matters: the bin
+    /// geometry of the counts API (`("5h", "now")` is 300 minutes there and 301
+    /// here) and the window of a SQL alert.
+    pub fn parse_query_time(start_time: &str, end_time: &str) -> Result<Self, TimeParseError> {
+        Self::parse_query_time_at(start_time, end_time, Utc::now())
+    }
+
+    pub(crate) fn parse_query_time_at(
+        start_time: &str,
+        end_time: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Self, TimeParseError> {
+        let (start, end) = Self::resolve_bounds(start_time, end_time, now)?;
+        // `parse_time_expression` reads exactly these as relative to `now`.
+        let end = if end_time.trim().starts_with("now") {
+            relative_query_end_bound(end, now)
+        } else {
+            query_end_bound(end, now)
+        }
+        .ok_or_else(|| {
+            TimeParseError::InvalidEndTime(TimeExpressionError::OutOfRange(
+                end_time.trim().to_string(),
+            ))
+        })?;
+
+        Ok(Self {
+            start: truncate_to_minute(start),
+            end,
+        })
+    }
+
+    /// Both bounds as written, before any rounding. A start whose minute is
+    /// after the end's minute is rejected.
+    fn resolve_bounds(
+        start_time: &str,
+        end_time: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(DateTime<Utc>, DateTime<Utc>), TimeParseError> {
+        let start = parse_start_time_expression(start_time, now)
+            .map_err(TimeParseError::InvalidStartTime)?;
+        let end = parse_time_expression(end_time, now).map_err(TimeParseError::InvalidEndTime)?;
+
+        if truncate_to_minute(start) > truncate_to_minute(end) {
             return Err(TimeParseError::StartTimeAfterEndTime);
         }
 
-        Ok(Self { start, end })
+        Ok((start, end))
     }
 
     /// Generates prefixes for the time period, e.g:
@@ -496,6 +561,67 @@ fn apply_time_offset(
     timestamp.ok_or_else(|| TimeExpressionError::OutOfRange(expression.to_string()))
 }
 
+/// The exclusive, minute-aligned end bound of a row query whose end is the
+/// timestamp `end`, resolved at `now`. `None` if it cannot be represented.
+///
+/// A row query filters `time < end`. The bound has to sit on a minute boundary
+/// for the scan to treat it as exact (`filter_pushdown` in the stream schema
+/// provider), which is what lets `LIMIT` reach the scan. Truncating gives such a
+/// bound, but for an end in the current minute it cuts off the rows of that
+/// minute, which are the newest rows there are. So:
+///
+/// - An end on a minute boundary is kept, in the past, the present or the
+///   future. The caller named the bound, and a range that has been resolved
+///   once always ends on one, so resolving it again cannot move it.
+/// - Any other end before the current minute is truncated to its minute,
+///   exactly as `parse_human_time` does. Historical ranges are not changed.
+/// - Any other end in the current minute or later becomes the start of the
+///   minute after it. This is a caller's own clock a few milliseconds behind
+///   the server's.
+///
+/// For an end written relative to the clock use [`relative_query_end_bound`].
+///
+/// The cost of rounding up is that the range can reach up to a minute past the
+/// requested end, so rows that arrive within that minute, or rows whose time
+/// column is dated ahead of the clock, are included.
+pub fn query_end_bound(end: DateTime<Utc>, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let end_minute = truncate_to_minute(end);
+    if end == end_minute {
+        return Some(end);
+    }
+    relative_query_end_bound(end, now)
+}
+
+/// The exclusive, minute-aligned end bound of a row query whose end was written
+/// relative to the clock (`now`, `now-10s`, `now+2m`) and came to `end` at
+/// `now`. `None` if it cannot be represented.
+///
+/// Before the current minute the end is truncated to its minute, as
+/// `parse_human_time` does. In the current minute or later it becomes the start
+/// of the minute after it, also when it falls exactly on a boundary: `now` at
+/// `12:34:00.000` asks for the rows that exist at that instant, which
+/// `time < 12:34:00` would leave out.
+pub fn relative_query_end_bound(end: DateTime<Utc>, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let end_minute = truncate_to_minute(end);
+    if end_minute < truncate_to_minute(now) {
+        return Some(end_minute);
+    }
+    end_minute.checked_add_signed(TimeDelta::minutes(1))
+}
+
+/// The first minute boundary at or after `time`. `None` if it cannot be
+/// represented.
+///
+/// A caller that filters exactly in its own SQL sends this as the end of its
+/// request, so that the minute-aligned scan covers the last partial minute.
+pub fn ceil_to_minute(time: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let minute = truncate_to_minute(time);
+    if time == minute {
+        return Some(minute);
+    }
+    minute.checked_add_signed(TimeDelta::minutes(1))
+}
+
 pub fn truncate_to_minute(dt: DateTime<Utc>) -> DateTime<Utc> {
     // Get the date and time components we want to keep
     let year = dt.year();
@@ -649,6 +775,232 @@ mod tests {
         let future_end =
             TimeRange::parse_human_time_at("2026-08-26T10:00:00Z", "now+2m", now).unwrap();
         assert_eq!(future_end.end, now + Duration::minutes(2));
+    }
+
+    /// A time on 2026-08-26.
+    fn at(hour: u32, minute: u32, second: u32, millisecond: i64) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 8, 26, hour, minute, second)
+            .unwrap()
+            + Duration::milliseconds(millisecond)
+    }
+
+    #[test]
+    fn query_time_rounds_a_live_end_up_to_the_next_minute() {
+        let now = at(12, 34, 45, 123);
+
+        let range = TimeRange::parse_query_time_at("5m", "now", now).unwrap();
+        assert_eq!(range.start, at(12, 29, 0, 0));
+        assert_eq!(range.end, at(12, 35, 0, 0));
+        assert!(range.contains(now));
+        assert!(range.contains(at(12, 34, 0, 0)));
+
+        // The bin-geometry parser still truncates, which excludes the current minute.
+        let truncated = TimeRange::parse_human_time_at("5m", "now", now).unwrap();
+        assert_eq!(truncated.start, at(12, 29, 0, 0));
+        assert_eq!(truncated.end, at(12, 34, 0, 0));
+        assert!(!truncated.contains(now));
+    }
+
+    #[test]
+    fn query_time_includes_the_current_minute_when_now_is_on_its_boundary() {
+        let now = at(12, 34, 0, 0);
+
+        let range = TimeRange::parse_query_time_at("5m", "now", now).unwrap();
+        assert_eq!(range.start, at(12, 29, 0, 0));
+        assert_eq!(range.end, at(12, 35, 0, 0));
+        assert!(range.contains(now));
+
+        // Relative ends that land on a boundary behave the same way.
+        let range = TimeRange::parse_query_time_at("5m", "now-0s", now).unwrap();
+        assert_eq!(range.end, at(12, 35, 0, 0));
+        let range = TimeRange::parse_query_time_at("5m", "now+2m", now).unwrap();
+        assert_eq!(range.end, at(12, 37, 0, 0));
+    }
+
+    #[test]
+    fn query_time_keeps_a_minute_aligned_timestamp_as_the_bound() {
+        // The current minute's boundary, the next one and a later one, resolved
+        // on the boundary and later in the minute.
+        for now in [at(12, 34, 0, 0), at(12, 34, 45, 123)] {
+            for (end, expected) in [
+                ("2026-08-26T12:34:00Z", at(12, 34, 0, 0)),
+                ("2026-08-26T12:34:00.000Z", at(12, 34, 0, 0)),
+                ("2026-08-26T12:35:00Z", at(12, 35, 0, 0)),
+                ("2026-08-26T12:36:00+00:00", at(12, 36, 0, 0)),
+            ] {
+                let range = TimeRange::parse_query_time_at("10m", end, now).unwrap();
+                assert_eq!(range.end, expected, "{end} at {now}");
+            }
+        }
+
+        // So a caller polling `[12:33, 12:34)` during 12:34 gets that minute only.
+        let range = TimeRange::parse_query_time_at(
+            "2026-08-26T12:33:00Z",
+            "2026-08-26T12:34:00Z",
+            at(12, 34, 10, 0),
+        )
+        .unwrap();
+        assert_eq!(range.start, at(12, 33, 0, 0));
+        assert_eq!(range.end, at(12, 34, 0, 0));
+    }
+
+    #[test]
+    fn query_time_treats_a_client_clock_end_in_the_current_minute_as_live() {
+        let now = at(12, 34, 45, 123);
+        // What `new Date().toISOString()` gives a moment before the request arrives.
+        let client_end = now - Duration::milliseconds(50);
+
+        let range = TimeRange::parse_query_time_at(
+            "2026-08-26T12:30:00.000Z",
+            &client_end.to_rfc3339_opts(SecondsFormat::Millis, true),
+            now,
+        )
+        .unwrap();
+        assert_eq!(range.start, at(12, 30, 0, 0));
+        assert_eq!(range.end, at(12, 35, 0, 0));
+        assert!(range.contains(client_end));
+
+        // A client whose clock runs ahead of the server's, in this minute and
+        // in the next.
+        let range = TimeRange::parse_query_time_at("5m", "2026-08-26T12:34:58.500Z", now).unwrap();
+        assert_eq!(range.end, at(12, 35, 0, 0));
+        let range = TimeRange::parse_query_time_at("5m", "2026-08-26T12:35:01.500Z", now).unwrap();
+        assert_eq!(range.end, at(12, 36, 0, 0));
+    }
+
+    #[test]
+    fn query_time_rounds_a_relative_future_end_up() {
+        let now = at(12, 34, 45, 123);
+
+        let range = TimeRange::parse_query_time_at("10m", "now+2m", now).unwrap();
+        assert_eq!(range.start, at(12, 24, 0, 0));
+        assert_eq!(range.end, at(12, 37, 0, 0));
+
+        let range = TimeRange::parse_query_time_at("10m", " now + 20s ", now).unwrap();
+        assert_eq!(range.end, at(12, 36, 0, 0));
+    }
+
+    #[test]
+    fn query_time_resolved_again_gives_the_same_range() {
+        // As when an alert or a tool forwards its range to the query API, or
+        // one node forwards it to another.
+        for resolved_at in [at(12, 34, 0, 0), at(12, 34, 45, 123), at(12, 34, 59, 900)] {
+            for (start, end) in [
+                ("5m", "now"),
+                ("5m", "now+2m"),
+                ("5m", "now-30s"),
+                ("2026-08-26T12:00:00Z", "2026-08-26T12:34:20.500Z"),
+            ] {
+                let first = TimeRange::parse_query_time_at(start, end, resolved_at).unwrap();
+
+                // The receiver's clock is behind, in the same minute, just past
+                // the end of it, in the minute the range ends at, and well after.
+                for offset_ms in [-90_000, -200, 0, 200, 5_000, 60_000, 120_000, 3_600_000] {
+                    let again = TimeRange::parse_query_time_at(
+                        &first.start.to_rfc3339(),
+                        &first.end.to_rfc3339(),
+                        resolved_at + Duration::milliseconds(offset_ms),
+                    )
+                    .unwrap();
+
+                    assert_eq!(
+                        again.start, first.start,
+                        "{start} to {end} at {resolved_at}, again {offset_ms} ms later"
+                    );
+                    assert_eq!(
+                        again.end, first.end,
+                        "{start} to {end} at {resolved_at}, again {offset_ms} ms later"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn query_time_keeps_historical_ranges_as_parse_human_time_resolves_them() {
+        let now = at(12, 34, 45, 123);
+
+        for (start, end) in [
+            // Minute-aligned.
+            ("2026-08-26T10:00:00Z", "2026-08-26T11:00:00Z"),
+            ("2026-08-25T00:00:00Z", "2026-08-26T12:33:00Z"),
+            // Sub-minute, up to the last instant before the current minute.
+            ("2026-08-26T12:00:10Z", "2026-08-26T12:33:30Z"),
+            ("2026-08-26T12:30:00Z", "2026-08-26T12:33:59.999Z"),
+            ("1h", "now-1m"),
+            ("30m", "now-46s"),
+        ] {
+            let query = TimeRange::parse_query_time_at(start, end, now).unwrap();
+            let truncated = TimeRange::parse_human_time_at(start, end, now).unwrap();
+            assert_eq!(query.start, truncated.start, "{start} to {end}");
+            assert_eq!(query.end, truncated.end, "{start} to {end}");
+        }
+
+        // A sub-minute end in the past is still truncated to its minute.
+        let range =
+            TimeRange::parse_query_time_at("2026-08-26T12:00:10Z", "2026-08-26T12:33:30Z", now)
+                .unwrap();
+        assert_eq!(range.start, at(12, 0, 0, 0));
+        assert_eq!(range.end, at(12, 33, 0, 0));
+    }
+
+    #[test]
+    fn query_time_rejects_what_parse_human_time_rejects() {
+        let now = at(12, 34, 45, 123);
+
+        for (start, end) in [
+            ("2026-08-26T14:00:00Z", "2026-08-26T13:00:00Z"),
+            ("now+2m", "now"),
+            // The start is in the minute after the end's, though before the rounded end.
+            ("now+40s", "now"),
+        ] {
+            assert!(
+                matches!(
+                    TimeRange::parse_query_time_at(start, end, now),
+                    Err(TimeParseError::StartTimeAfterEndTime)
+                ),
+                "{start} to {end}"
+            );
+            assert!(
+                matches!(
+                    TimeRange::parse_human_time_at(start, end, now),
+                    Err(TimeParseError::StartTimeAfterEndTime)
+                ),
+                "{start} to {end}"
+            );
+        }
+
+        assert!(matches!(
+            TimeRange::parse_query_time_at("not-a-duration", "now", now),
+            Err(TimeParseError::InvalidStartTime(_))
+        ));
+        assert!(matches!(
+            TimeRange::parse_query_time_at("5m", "not-a-valid-time", now),
+            Err(TimeParseError::InvalidEndTime(_))
+        ));
+    }
+
+    #[test]
+    fn query_end_bound_reports_an_end_it_cannot_represent() {
+        let now = at(12, 34, 45, 123);
+
+        assert_eq!(query_end_bound(DateTime::<Utc>::MAX_UTC, now), None);
+        assert_eq!(
+            relative_query_end_bound(DateTime::<Utc>::MAX_UTC, now),
+            None
+        );
+        assert_eq!(ceil_to_minute(DateTime::<Utc>::MAX_UTC), None);
+        assert_eq!(
+            query_end_bound(at(12, 34, 59, 999), now),
+            Some(at(12, 35, 0, 0))
+        );
+    }
+
+    #[test]
+    fn ceil_to_minute_keeps_a_boundary_and_rounds_anything_else_up() {
+        assert_eq!(ceil_to_minute(at(12, 34, 0, 0)), Some(at(12, 34, 0, 0)));
+        assert_eq!(ceil_to_minute(at(12, 34, 0, 1)), Some(at(12, 35, 0, 0)));
+        assert_eq!(ceil_to_minute(at(12, 34, 59, 999)), Some(at(12, 35, 0, 0)));
     }
 
     #[test]

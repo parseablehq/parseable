@@ -76,7 +76,14 @@ pub async fn evaluate_alert(alert: &dyn AlertTrait) -> Result<(), AlertError> {
     update_alert_state(alert, message).await
 }
 
-/// Extract time range from alert evaluation configuration
+/// Extract time range from alert evaluation configuration.
+///
+/// The window is the last N completed minutes, `[truncate(now) - N, truncate(now))`.
+/// It deliberately leaves out the current, partial minute, which other row
+/// queries ending at `now` include (`TimeRange::parse_query_time`): a threshold
+/// is compared with what the window holds, so the window has to be the same
+/// length at every evaluation. With the partial minute a one-minute count would
+/// cover between 60 and 120 seconds of rows, depending on the second it ran at.
 pub fn extract_time_range(eval_config: &super::EvalConfig) -> Result<TimeRange, AlertError> {
     let (start_time, end_time) = match eval_config {
         super::EvalConfig::RollingWindow(rolling_window) => (&rolling_window.eval_start, "now"),
@@ -699,8 +706,68 @@ impl Display for ValueType {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::alerts::{WhereConfigOperator, resolve_alert_output_layout};
+    use crate::alerts::{
+        EvalConfig, RollingWindow, WhereConfigOperator, resolve_alert_output_layout,
+    };
+    use crate::utils::time::truncate_to_minute;
+    use chrono::{TimeZone, Utc};
     use datafusion::prelude::SessionContext;
+
+    #[test]
+    fn rolling_window_is_a_fixed_number_of_completed_minutes() {
+        for (eval_start, minutes) in [("1m", 1), ("5m", 5), ("1h", 60)] {
+            let before = Utc::now();
+            let range = extract_time_range(&EvalConfig::RollingWindow(RollingWindow {
+                eval_start: eval_start.to_string(),
+                eval_end: "now".to_string(),
+                eval_frequency: 1,
+            }))
+            .unwrap();
+            let after = Utc::now();
+
+            // Always exactly the configured length, wherever in the minute the
+            // evaluation runs.
+            assert_eq!(
+                range.end - range.start,
+                chrono::Duration::minutes(minutes),
+                "{eval_start}"
+            );
+            // It ends at the start of the minute it was evaluated in, so the
+            // partial minute is not part of it.
+            assert!(range.end >= truncate_to_minute(before), "{range:?}");
+            assert!(range.end <= truncate_to_minute(after), "{range:?}");
+            assert!(!range.contains(after), "{range:?} at {after}");
+        }
+    }
+
+    #[test]
+    fn forwarded_rolling_window_is_not_moved_by_the_query_api() {
+        // Prism evaluates the window and sends it to a query node as RFC 3339.
+        let evaluated_at = Utc.with_ymd_and_hms(2026, 8, 26, 12, 34, 59).unwrap()
+            + chrono::Duration::milliseconds(900);
+        let window = TimeRange::parse_human_time_at("5m", "now", evaluated_at).unwrap();
+        assert_eq!(
+            window.start,
+            Utc.with_ymd_and_hms(2026, 8, 26, 12, 29, 0).unwrap()
+        );
+        assert_eq!(
+            window.end,
+            Utc.with_ymd_and_hms(2026, 8, 26, 12, 34, 0).unwrap()
+        );
+
+        // The query node resolves it in the same minute, just after the minute
+        // rolls over, and with a clock that is behind.
+        for offset_ms in [0, 50, 200, 61_000, -2_000] {
+            let received = TimeRange::parse_query_time_at(
+                &window.start.to_rfc3339(),
+                &window.end.to_rfc3339(),
+                evaluated_at + chrono::Duration::milliseconds(offset_ms),
+            )
+            .unwrap();
+            assert_eq!(received.start, window.start, "{offset_ms} ms");
+            assert_eq!(received.end, window.end, "{offset_ms} ms");
+        }
+    }
 
     const WRAPPED_AGGREGATE_QUERY: &str = r#"
         SELECT

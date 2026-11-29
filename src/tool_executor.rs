@@ -40,7 +40,10 @@ use crate::{
         actix::extract_session_key_from_req,
         get_tenant_id_from_request,
         header_parsing::ParseHeaderError,
-        time::{TimeRange, parse_start_time_expression, parse_time_expression, truncate_to_minute},
+        time::{
+            TimeRange, parse_start_time_expression, parse_time_expression,
+            relative_query_end_bound, truncate_to_minute,
+        },
     },
 };
 
@@ -281,8 +284,16 @@ pub fn resolve_time_range_at(arguments: &Value, reference: DateTime<Utc>) -> Res
         .to_ascii_lowercase()
         .find(" to ")
         .map(|index| (&expression[..index], &expression[index + 4..]));
+    // The range is resolved as the query API would resolve it at `reference`: an
+    // end of `now` is the start of the next minute. The result ends on a minute
+    // boundary, which the query tools then take as it is, so the current minute
+    // stays in the range however long after this call they run.
+    let now_end = || {
+        relative_query_end_bound(reference, reference)
+            .ok_or_else(|| "time range end is outside the supported range".to_owned())
+    };
     let range = if let Some((start, end)) = explicit_range {
-        TimeRange::parse_human_time_at(start.trim(), end.trim(), reference)
+        TimeRange::parse_query_time_at(start.trim(), end.trim(), reference)
             .map_err(|error| error.to_string())?
     } else if normalized == "today" || normalized == "yesterday" {
         let date = reference.with_timezone(&timezone).date_naive()
@@ -297,7 +308,7 @@ pub fn resolve_time_range_at(arguments: &Value, reference: DateTime<Utc>) -> Res
             LocalResult::None => first_instant_after_gap(&timezone, local_start),
         };
         let end = if normalized == "today" {
-            reference
+            now_end()?
         } else {
             let next_local_start = (date + Duration::days(1))
                 .and_hms_opt(0, 0, 0)
@@ -332,9 +343,9 @@ pub fn resolve_time_range_at(arguments: &Value, reference: DateTime<Utc>) -> Res
         let start = reference
             .checked_sub_signed(duration)
             .ok_or_else(|| "time duration is too large".to_owned())?;
-        TimeRange::new(start, reference)
+        TimeRange::new(start, now_end()?)
     } else {
-        TimeRange::parse_human_time_at(expression, "now", reference)
+        TimeRange::parse_query_time_at(expression, "now", reference)
             .map_err(|error| error.to_string())?
     };
     Ok(json!({
@@ -886,13 +897,20 @@ pub fn sample_events_query(
         arguments.get("endTime").and_then(Value::as_str),
     ) {
         (Some(start), Some(end)) => {
-            let range =
-                TimeRange::parse_human_time(start, end).map_err(|error| error.to_string())?;
+            // Resolved as a row query, so an end of `now` keeps the current
+            // minute. The query API takes the resolved, minute-aligned end as it is.
+            let range = TimeRange::parse_query_time_at(start, end, reference)
+                .map_err(|error| error.to_string())?;
             (range.start, range.end)
         }
         (None, None) => {
             let minutes = bounded_integer(arguments, "minutes", 60, 1, 1440);
-            (reference - Duration::minutes(minutes as i64), reference)
+            // The last `minutes` up to now, with the end already on its minute
+            // boundary: sent as the reference instant it would be cut back to
+            // the previous minute if the query ran after the minute rolled over.
+            let range = TimeRange::parse_query_time_at(&format!("{minutes}m"), "now", reference)
+                .map_err(|error| error.to_string())?;
+            (range.start, range.end)
         }
         _ => return Err("startTime and endTime must be provided together".to_owned()),
     };
@@ -1491,8 +1509,23 @@ async fn execute_trace_tool(
     Ok(json!({ "results": results, "errors": errors }))
 }
 
-fn time_bucket_interval(range: &TimeRange, bucket_count: u64) -> String {
-    let seconds = (range.end - range.start).num_seconds().max(1) as u64;
+/// Width of the buckets that divide `range` into about `bucket_count`.
+///
+/// A range that ends at `now` reaches a tool as whole minutes ending at the
+/// next minute boundary (`resolve_time_range` and the query API resolve it that
+/// way): its start is rounded down and its end up, which makes it one minute
+/// longer than the range that was asked for. "The last hour" in 60 buckets
+/// would then get 61-second buckets that drift off the minute. The buckets of
+/// such a range are sized from the range without that minute, so they keep the
+/// intended width and the range has one bucket more.
+fn time_bucket_interval(range: &TimeRange, bucket_count: u64, now: DateTime<Utc>) -> String {
+    let whole_minutes_to_next_boundary = range.start == truncate_to_minute(range.start)
+        && range.end == truncate_to_minute(now) + Duration::minutes(1);
+    let mut seconds = (range.end - range.start).num_seconds();
+    if whole_minutes_to_next_boundary && seconds > 60 {
+        seconds -= 60;
+    }
+    let seconds = seconds.max(1) as u64;
     format!("{} seconds", (seconds / bucket_count.max(1)).max(1))
 }
 
@@ -1711,12 +1744,13 @@ async fn execute_trace_activity_tool(
     context: OssToolContext<'_>,
 ) -> Result<Value, String> {
     let dataset = required_string(arguments, "dataset")?;
-    let range = trace_activity_range(arguments, Utc::now())?;
+    let now = Utc::now();
+    let range = trace_activity_range(arguments, now)?;
     let (fields, time_field) = trace_activity_fields(dataset, context).await?;
     let group_by = trace_activity_group_by(arguments, &fields)?;
     let clauses = trace_activity_filter_clauses(arguments, &fields)?;
     let bucket_count = bounded_integer(arguments, "bucketCount", 60, 1, 100);
-    let interval = time_bucket_interval(&range, bucket_count);
+    let interval = time_bucket_interval(&range, bucket_count, now);
     let query = trace_activity_query(dataset, &time_field, &interval, &range, &group_by, &clauses);
     let response = query::query_internal(
         trace_activity_request(&query, &range)?,
@@ -2467,7 +2501,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolved["startTime"], "2026-10-01T11:30:00+00:00");
-        assert_eq!(resolved["endTime"], "2026-10-01T12:00:00+00:00");
+        // The end covers the minute the reference is in.
+        assert_eq!(resolved["endTime"], "2026-10-01T12:01:00+00:00");
     }
 
     #[actix_web::test]
@@ -2661,7 +2696,7 @@ mod tests {
             ))
             .await
             .unwrap();
-        let interval = super::time_bucket_interval(&range, bucket_count);
+        let interval = super::time_bucket_interval(&range, bucket_count, Utc::now());
         let request = super::trace_activity_request(
             &trace_activity_query(
                 "traces",
@@ -2738,7 +2773,7 @@ mod tests {
             .register_table("traces", fixture.into_view())
             .unwrap();
         let range = trace_activity_test_range("2026-10-22T00:00:00Z", "2026-10-22T01:00:00Z");
-        let interval = super::time_bucket_interval(&range, 60);
+        let interval = super::time_bucket_interval(&range, 60, Utc::now());
         assert_eq!(interval, "60 seconds");
         let query = trace_activity_query(
             "traces",
@@ -2981,17 +3016,20 @@ mod tests {
 
     #[actix_web::test]
     async fn trace_activity_bucket_interval_is_bounded() {
+        let now = Utc::now();
         assert_eq!(
             super::time_bucket_interval(
                 &trace_activity_test_range("2026-10-22T00:00:00Z", "2026-10-22T01:00:00Z"),
-                60
+                60,
+                now
             ),
             "60 seconds"
         );
         assert_eq!(
             super::time_bucket_interval(
                 &trace_activity_test_range("2026-10-22T00:00:00Z", "2026-10-22T00:00:30Z"),
-                100
+                100,
+                now
             ),
             "1 seconds"
         );
@@ -2999,7 +3037,64 @@ mod tests {
         assert_eq!(
             super::time_bucket_interval(
                 &trace_activity_test_range("2026-10-22T00:00:10Z", "2026-10-22T00:00:50Z"),
-                4
+                4,
+                now
+            ),
+            "10 seconds"
+        );
+    }
+
+    #[actix_web::test]
+    async fn trace_activity_buckets_keep_their_width_for_a_resolved_range_ending_now() {
+        let reference: DateTime<Utc> = "2026-10-22T12:34:45.123Z".parse().unwrap();
+        // The tool is called a few seconds after the range was resolved.
+        let called = reference + Duration::seconds(5);
+
+        for (expression, bucket_count, interval) in [
+            // Whole minutes ending at the next boundary: 61 and 16 minutes long.
+            ("1h", 60, "60 seconds"),
+            ("1h to now", 60, "60 seconds"),
+            ("15m to now", 15, "60 seconds"),
+            ("15m to now", 60, "15 seconds"),
+            ("6h", 60, "360 seconds"),
+            // An exact start: the rounded end is absorbed by the division.
+            ("last 1 hour", 60, "60 seconds"),
+            ("last 15 minutes", 15, "60 seconds"),
+        ] {
+            let resolved =
+                resolve_time_range_at(&json!({ "expression": expression }), reference).unwrap();
+            let range = super::trace_activity_range(
+                &json!({
+                    "startTime": resolved["startTime"],
+                    "endTime": resolved["endTime"],
+                }),
+                called,
+            )
+            .unwrap();
+            assert_eq!(
+                super::time_bucket_interval(&range, bucket_count, called),
+                interval,
+                "{expression} in {bucket_count} buckets"
+            );
+        }
+
+        // Ranges that do not end at the next minute boundary are divided as
+        // they are: one that ended in the past, and one that ends later.
+        for (start, end) in [
+            ("2026-10-22T11:00:00Z", "2026-10-22T12:01:00Z"),
+            ("2026-10-22T12:00:00Z", "2026-10-22T13:01:00Z"),
+        ] {
+            assert_eq!(
+                super::time_bucket_interval(&trace_activity_test_range(start, end), 60, called),
+                "61 seconds"
+            );
+        }
+        // The current minute alone is not shortened to nothing.
+        assert_eq!(
+            super::time_bucket_interval(
+                &trace_activity_test_range("2026-10-22T12:34:00Z", "2026-10-22T12:35:00Z"),
+                6,
+                called
             ),
             "10 seconds"
         );
@@ -3109,7 +3204,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(today["startTime"], "2026-09-30T18:30:00+00:00");
-        assert_eq!(today["endTime"], "2026-10-01T12:00:00+00:00");
+        assert_eq!(today["endTime"], "2026-10-01T12:01:00+00:00");
         assert_eq!(today["timezone"], "Asia/Kolkata");
         let yesterday = resolve_time_range_at(
             &json!({ "expression": "yesterday", "timezone": "Asia/Kolkata" }),
@@ -3136,11 +3231,63 @@ mod tests {
             let resolved =
                 resolve_time_range_at(&json!({ "expression": expression }), reference).unwrap();
             assert_eq!(resolved["startTime"], "2020-01-01T11:00:00+00:00");
-            assert_eq!(resolved["endTime"], "2020-01-01T12:00:00+00:00");
+            assert_eq!(resolved["endTime"], "2020-01-01T12:01:00+00:00");
         }
         let fallback = resolve_time_range_at(&json!({ "expression": "1h" }), reference).unwrap();
         assert_eq!(fallback["startTime"], "2020-01-01T11:00:00+00:00");
-        assert_eq!(fallback["endTime"], "2020-01-01T12:00:00+00:00");
+        assert_eq!(fallback["endTime"], "2020-01-01T12:01:00+00:00");
+    }
+
+    #[actix_web::test]
+    async fn time_resolution_ending_now_keeps_the_current_minute_when_used_later() {
+        let reference: DateTime<Utc> = "2026-10-22T12:34:45.123Z".parse().unwrap();
+        let next_minute: DateTime<Utc> = "2026-10-22T12:35:00Z".parse().unwrap();
+
+        for expression in [
+            "last 15 minutes",
+            "past hour",
+            "now-15m",
+            "15m to now",
+            "now-15m TO now",
+            "2026-10-22T12:00:00Z to now",
+            "15m",
+            "2026-10-22T12:00:00Z",
+            "today",
+        ] {
+            let resolved =
+                resolve_time_range_at(&json!({ "expression": expression }), reference).unwrap();
+            assert_eq!(
+                resolved["endTime"], "2026-10-22T12:35:00+00:00",
+                "{expression}"
+            );
+
+            // A query tool passes the pair on in the same minute, after the
+            // minute has rolled over, and ten minutes later.
+            for later in [1, 20, 600] {
+                let range = crate::utils::time::TimeRange::parse_query_time_at(
+                    resolved["startTime"].as_str().unwrap(),
+                    resolved["endTime"].as_str().unwrap(),
+                    reference + Duration::seconds(later),
+                )
+                .unwrap();
+                assert_eq!(range.end, next_minute, "{expression} after {later} s");
+                assert!(range.contains(reference), "{expression} after {later} s");
+            }
+        }
+
+        // An end that names a past instant or a minute boundary is not moved.
+        for (expression, end) in [
+            ("1h to now-10m", "2026-10-22T12:24:00+00:00"),
+            (
+                "2026-10-22T11:00:00Z to 2026-10-22T12:34:00Z",
+                "2026-10-22T12:34:00+00:00",
+            ),
+            ("yesterday", "2026-10-22T00:00:00+00:00"),
+        ] {
+            let resolved =
+                resolve_time_range_at(&json!({ "expression": expression }), reference).unwrap();
+            assert_eq!(resolved["endTime"], end, "{expression}");
+        }
     }
 
     #[actix_web::test]
@@ -3155,6 +3302,37 @@ mod tests {
             )
             .unwrap();
             assert_eq!(today["startTime"], "2026-10-01T00:00:00+00:00");
+        }
+    }
+
+    #[actix_web::test]
+    async fn sample_events_range_ending_now_covers_the_current_minute() {
+        let fields = ["p_timestamp".to_owned()];
+        let reference: DateTime<Utc> = "2026-10-22T12:34:45.123Z".parse().unwrap();
+        let next_minute: DateTime<Utc> = "2026-10-22T12:35:00Z".parse().unwrap();
+
+        for arguments in [
+            json!({ "dataset": "logs", "startTime": "5m", "endTime": "now" }),
+            // The default range is the last hour up to the reference time.
+            json!({ "dataset": "logs" }),
+            json!({ "dataset": "logs", "minutes": 5 }),
+        ] {
+            let query = sample_events_query(&arguments, &fields, reference).unwrap();
+            assert_eq!(query.end_time, next_minute.to_rfc3339(), "{arguments}");
+
+            // What the query API makes of it when the request reaches it: at
+            // once, after the minute has rolled over, and a minute after that.
+            for later_ms in [20, 15_000, 75_000] {
+                let range = crate::utils::time::TimeRange::parse_query_time_at(
+                    &query.start_time,
+                    &query.end_time,
+                    reference + Duration::milliseconds(later_ms),
+                )
+                .unwrap();
+
+                assert_eq!(range.end, next_minute, "{arguments} after {later_ms} ms");
+                assert!(range.contains(reference), "{arguments}");
+            }
         }
     }
 
