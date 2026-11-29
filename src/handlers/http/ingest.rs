@@ -70,10 +70,14 @@ pub static INGESTION_THREADPOOL: Lazy<ThreadPool> = Lazy::new(|| {
 /// The dataset tags an ingestion request names in `X-P-Dataset-Tags`, for the
 /// dataset it creates when the dataset does not exist yet. They are read as the
 /// explicit stream creation reads them: a comma-separated list in which unknown
-/// names are dropped. An existing dataset keeps the tags it has.
+/// names are dropped.
 ///
-/// The request is refused when it tags data that is not traces as
-/// `agent-observability`, whether or not the dataset exists.
+/// Refused when it tags data that is not traces as `agent-observability`.
+///
+/// Only called for a request that is about to create its dataset. An existing
+/// dataset keeps the tags it has, so for it the header is not read at all:
+/// the same headers sent with every signal (one exporter configuration for
+/// logs, metrics and traces) do not fail the signals a tag is not meant for.
 pub fn dataset_tags_from_headers(
     headers: &HeaderMap,
     log_source: &LogSource,
@@ -162,17 +166,16 @@ pub async fn ingest(
     };
 
     let log_source_entry = LogSourceEntry::new(log_source.clone(), fields);
-    let dataset_tags = dataset_tags_from_headers(req.headers(), &log_source)?;
 
     PARSEABLE
-        .create_stream_if_not_exists(
+        .create_stream_if_not_exists_with(
             &stream_name,
             StreamType::UserDefined,
             None,
             vec![log_source_entry.clone()],
             telemetry_type,
             &tenant_id,
-            dataset_tags,
+            || dataset_tags_from_headers(req.headers(), &log_source),
             vec![],
         )
         .await
@@ -261,7 +264,8 @@ pub async fn ingest_internal_stream(
 }
 
 // Common validation and setup for OTEL ingestion. The endpoint determines the log source, so
-// clients do not need to provide x-p-log-source.
+// clients do not need to provide x-p-log-source. A stream this creates gets `dataset_tags`
+// and the tags the request names in `X-P-Dataset-Tags`.
 pub async fn setup_otel_stream(
     req: &HttpRequest,
     log_source: LogSource,
@@ -292,14 +296,23 @@ pub async fn setup_otel_stream(
         return Err(PostError::InternalStream(stream_name));
     }
     PARSEABLE
-        .create_stream_if_not_exists(
+        .create_stream_if_not_exists_with(
             &stream_name,
             StreamType::UserDefined,
             None,
             vec![log_source_entry.clone()],
             telemetry_type,
             &tenant_id,
-            dataset_tags,
+            // The caller's tags, and those the request names in its header
+            || {
+                let mut tags = dataset_tags;
+                for tag in dataset_tags_from_headers(req.headers(), &log_source)? {
+                    if !tags.contains(&tag) {
+                        tags.push(tag);
+                    }
+                }
+                Ok(tags)
+            },
             dataset_labels,
         )
         .await?;
@@ -348,13 +361,12 @@ pub async fn handle_otel_logs_ingestion(
     req: HttpRequest,
     body: web::Bytes,
 ) -> Result<HttpResponse, PostError> {
-    let dataset_tags = dataset_tags_from_headers(req.headers(), &LogSource::OtelLogs)?;
     let (stream_name, log_source, ..) = setup_otel_stream(
         &req,
         LogSource::OtelLogs,
         &OTEL_LOG_KNOWN_FIELD_LIST,
         TelemetryType::Logs,
-        dataset_tags,
+        vec![],
         vec![],
     )
     .await
@@ -376,13 +388,12 @@ pub async fn handle_otel_metrics_ingestion(
     req: HttpRequest,
     body: web::Bytes,
 ) -> Result<HttpResponse, PostError> {
-    let dataset_tags = dataset_tags_from_headers(req.headers(), &LogSource::OtelMetrics)?;
     let (stream_name, log_source, ..) = setup_otel_stream(
         &req,
         LogSource::OtelMetrics,
         &OTEL_METRICS_KNOWN_FIELD_LIST,
         TelemetryType::Metrics,
-        dataset_tags,
+        vec![],
         vec![],
     )
     .await
@@ -410,13 +421,12 @@ pub async fn handle_otel_traces_ingestion(
     req: HttpRequest,
     body: web::Bytes,
 ) -> Result<HttpResponse, PostError> {
-    let dataset_tags = dataset_tags_from_headers(req.headers(), &LogSource::OtelTraces)?;
     let (stream_name, log_source, ..) = setup_otel_stream(
         &req,
         LogSource::OtelTraces,
         &OTEL_TRACES_KNOWN_FIELD_LIST,
         TelemetryType::Traces,
-        dataset_tags,
+        vec![],
         vec![],
     )
     .await
@@ -1761,7 +1771,7 @@ mod dataset_tag_tests {
     }
 
     #[tokio::test]
-    async fn otlp_routes_refuse_agent_observability_for_logs_and_metrics() {
+    async fn otlp_routes_refuse_to_create_a_logs_or_metrics_stream_tagged_agent_observability() {
         crate::parseable::install_default_test_parseable();
         for signal in ["logs", "metrics"] {
             let stream = new_stream_name(&format!("tagsrefused{signal}"));
@@ -1775,6 +1785,36 @@ mod dataset_tag_tests {
             assert_eq!(error.status_code(), StatusCode::BAD_REQUEST, "{signal}");
             // Refused before the stream is created
             assert_eq!(stream_tags(&stream), None, "{signal}");
+        }
+    }
+
+    /// One exporter configuration often sends the same headers with logs,
+    /// metrics and traces. The tag has no effect on a stream that exists, so
+    /// it must not fail the request either.
+    #[tokio::test]
+    async fn an_existing_logs_or_metrics_stream_accepts_requests_tagged_agent_observability() {
+        crate::parseable::install_default_test_parseable();
+        for signal in ["logs", "metrics"] {
+            let stream = new_stream_name(&format!("tagsexisting{signal}"));
+            let empty = || web::Bytes::from_static(b"{}");
+            otel_ingest(signal, otel_request(&stream, Some("apm")), empty())
+                .await
+                .unwrap();
+
+            for tags in [
+                "agent-observability",
+                "agent-observability,k8s-observability",
+            ] {
+                let response = otel_ingest(signal, otel_request(&stream, Some(tags)), empty())
+                    .await
+                    .unwrap_or_else(|error| panic!("{signal}, {tags}: {error}"));
+                assert_eq!(response.status(), StatusCode::OK, "{signal}, {tags}");
+                assert_eq!(
+                    stream_tags(&stream).as_deref(),
+                    Some(&["apm".to_owned()][..]),
+                    "{signal}, {tags}"
+                );
+            }
         }
     }
 
@@ -1827,13 +1867,24 @@ mod dataset_tag_tests {
             Some(&["database-observability".to_owned()][..])
         );
 
-        // The route does not take traces, so it never accepts this tag
-        let stream = new_stream_name("tagsingestrefused");
-        let error = ingest(request(&stream, "agent-observability"), body())
+        // The route does not take traces, so it never creates a stream with this tag
+        let refused = new_stream_name("tagsingestrefused");
+        let error = ingest(request(&refused, "agent-observability"), body())
             .await
             .expect_err("the tag is only for traces");
         assert!(matches!(error, PostError::Invalid(_)), "{error}");
         assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
-        assert_eq!(stream_tags(&stream), None);
+        assert_eq!(stream_tags(&refused), None);
+
+        // For the stream that exists the header is not read: the request gets
+        // as far as its body, and the stream keeps its tags
+        let error = ingest(request(&stream, "agent-observability"), body())
+            .await
+            .expect_err("an empty object is not a Kinesis message");
+        assert!(matches!(error, PostError::SerdeError(_)), "{error}");
+        assert_eq!(
+            stream_tags(&stream).as_deref(),
+            Some(&["database-observability".to_owned()][..])
+        );
     }
 }
