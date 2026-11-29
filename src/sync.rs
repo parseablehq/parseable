@@ -37,6 +37,12 @@ pub static FLUSH_AND_CONVERT_RUNTIME: Lazy<Runtime> =
 
 const MAX_PERIODIC_LOCAL_SYNC_CYCLES_VAR: &str = "MAX_PERIODIC_LOCAL_SYNC_CYCLES";
 static MAX_PERIODIC_LOCAL_SYNC_CYCLES: Lazy<usize> = Lazy::new(|| {
+    // Fast-sync mode flushes current-minute files on every tick; serialize to a
+    // single periodic cycle so two cycles cannot concurrently claim the same
+    // root Arrow file and double-count pending memory vs. published Parquet.
+    if TEST_FAST_SYNC_INTERVAL.is_some() {
+        return 1;
+    }
     if let Ok(var) = std::env::var(MAX_PERIODIC_LOCAL_SYNC_CYCLES_VAR)
         && let Ok(var) = var.parse::<u32>()
         && var > 0
@@ -45,6 +51,26 @@ static MAX_PERIODIC_LOCAL_SYNC_CYCLES: Lazy<usize> = Lazy::new(|| {
     } else {
         2
     }
+});
+
+const TEST_FAST_SYNC_SECS_VAR: &str = "P_TEST_FAST_SYNC_SECS";
+
+fn parse_test_fast_sync_secs(raw: Option<&str>) -> Option<Duration> {
+    let secs = raw?.trim().parse::<u64>().ok()?;
+    (1..60).contains(&secs).then(|| Duration::from_secs(secs))
+}
+
+static TEST_FAST_SYNC_INTERVAL: Lazy<Option<Duration>> = Lazy::new(|| {
+    let interval =
+        parse_test_fast_sync_secs(std::env::var(TEST_FAST_SYNC_SECS_VAR).ok().as_deref());
+    if let Some(interval) = interval {
+        warn!(
+            "{TEST_FAST_SYNC_SECS_VAR}={} enabled: flushing current-minute staging data and syncing to object store every {}s (test-only)",
+            interval.as_secs(),
+            interval.as_secs()
+        );
+    }
+    interval
 });
 static LOCAL_SYNC_SLOTS: Lazy<Arc<Semaphore>> =
     Lazy::new(|| Arc::new(Semaphore::new(*MAX_PERIODIC_LOCAL_SYNC_CYCLES)));
@@ -186,7 +212,10 @@ pub fn object_store_sync() -> (
         let mut inbox_rx = inbox_rx;
 
         let result = tokio::spawn(async move {
-            let mut sync_interval = interval_at(next_minute(), STORAGE_UPLOAD_INTERVAL);
+            let mut sync_interval = match *TEST_FAST_SYNC_INTERVAL {
+                Some(interval) => interval_at(Instant::now() + interval, interval),
+                None => interval_at(next_minute(), STORAGE_UPLOAD_INTERVAL),
+            };
 
             loop {
                 select! {
@@ -261,7 +290,10 @@ pub fn local_sync() -> (
         let mut inbox_rx = inbox_rx;
 
         let result = tokio::spawn(async move {
-            let mut sync_interval = interval_at(next_minute(), LOCAL_SYNC_INTERVAL);
+            let mut sync_interval = match *TEST_FAST_SYNC_INTERVAL {
+                Some(interval) => interval_at(Instant::now() + interval, interval),
+                None => interval_at(next_minute(), LOCAL_SYNC_INTERVAL),
+            };
             let mut active_cycles = JoinSet::new();
 
             loop {
@@ -329,9 +361,10 @@ async fn run_periodic_local_sync_cycle(_permit: OwnedSemaphorePermit) {
             "periodic",
             || async {
                 let mut joinset = JoinSet::new();
+                let flush_current = TEST_FAST_SYNC_INTERVAL.is_some();
                 PARSEABLE
                     .streams
-                    .flush_and_convert(&mut joinset, false, false);
+                    .flush_and_convert(&mut joinset, false, flush_current);
 
                 while let Some(res) = joinset.join_next().await {
                     log_join_result(res, "flush and convert");
@@ -507,4 +540,30 @@ pub async fn alert_runtime(mut rx: mpsc::Receiver<AlertTask>) -> Result<(), anyh
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_test_fast_sync_secs_validates_bounds() {
+        assert_eq!(parse_test_fast_sync_secs(None), None);
+        assert_eq!(parse_test_fast_sync_secs(Some("")), None);
+        assert_eq!(parse_test_fast_sync_secs(Some("0")), None);
+        assert_eq!(parse_test_fast_sync_secs(Some("60")), None);
+        assert_eq!(parse_test_fast_sync_secs(Some("abc")), None);
+        assert_eq!(
+            parse_test_fast_sync_secs(Some("1")),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            parse_test_fast_sync_secs(Some(" 2 ")),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            parse_test_fast_sync_secs(Some("59")),
+            Some(Duration::from_secs(59))
+        );
+    }
 }

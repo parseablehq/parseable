@@ -41,7 +41,6 @@ jobs:
     env:
       P_TEST_REVIEW_S3_URL: http://127.0.0.1:59087
       P_TEST_POSTGRES_URL: postgresql://postgres:contract@127.0.0.1:55439/contract?sslmode=disable
-      CARGO_BUILD_JOBS: 2
       P_BUILD_NO_UI: 1
       # Line tables keep panic backtraces useful while shrinking the test
       # binaries, the smoke binary artifact and the rust-cache payload.
@@ -60,10 +59,12 @@ jobs:
           fi
           if sudo fallocate -l 16G /swap.build && sudo chmod 600 /swap.build \
             && sudo mkswap /swap.build && sudo swapon /swap.build; then
-            echo "Added 16G swap"
+            echo "CARGO_BUILD_JOBS=4" >> "$GITHUB_ENV"
+            echo "Added 16G swap (CARGO_BUILD_JOBS=4)"
           else
             sudo rm -f /swap.build
-            echo "::warning title=Swap::Could not add swap; continuing without it"
+            echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
+            echo "::warning title=Swap::Could not add swap; continuing with CARGO_BUILD_JOBS=2"
           fi
           free -h
           df -h /
@@ -108,6 +109,7 @@ jobs:
       - name: Build smoke binary
         run: |
           cargo build --locked
+          strip --strip-debug target/debug/parseable
           ls -lh target/debug/parseable
       - name: Remove isolated MinIO
         if: always()

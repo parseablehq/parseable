@@ -420,12 +420,18 @@ fn empty_scopes_in_one_resource(count: usize) -> Bytes {
 /// one resource, in every pass over the body.
 #[test]
 fn outer_levels_are_read_in_memory_independent_of_their_count() {
+    // 100k entries would still allocate >3.2 MiB (>50x the 64 KiB cap) if the
+    // O(N) outer-level index regressed, while running ~50x faster in debug PR
+    // runs. Release builds and nightly/full CI (P_FULL_OTEL_TESTS=1) still
+    // exercise the full 10 MiB / 5.2M entry payload.
+    let full = !cfg!(debug_assertions) || std::env::var_os("P_FULL_OTEL_TESTS").is_some();
+    let outer_entries = if full { PAYLOAD / 2 } else { 100_000 };
     let max_record = max_record_bytes(PAYLOAD);
     for (shape, body) in [
-        ("empty resources", empty_resources(PAYLOAD / 2)),
+        ("empty resources", empty_resources(outer_entries)),
         (
             "empty scopes of one resource",
-            empty_scopes_in_one_resource((PAYLOAD - 8) / 2),
+            empty_scopes_in_one_resource(outer_entries.min((PAYLOAD - 8) / 2)),
         ),
     ] {
         assert!(body.len() <= PAYLOAD);

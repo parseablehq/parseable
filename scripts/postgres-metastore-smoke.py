@@ -267,7 +267,8 @@ try:
                    P_STAGING_DIR=str(OUT / (mode + '-staging-' + str(os.getpid()))), P_USERNAME='admin', P_PASSWORD='smoke-pass',
                    P_S3_URL=f'http://127.0.0.1:{s3port}', P_S3_BUCKET=bucket, P_S3_REGION='us-east-1',
                    P_S3_ACCESS_KEY='minioadmin', P_S3_SECRET_KEY='minioadmin', P_S3_PATH_STYLE='true', RUST_LOG='warn',
-                   P_METASTORE_POSTGRES_STATEMENT_TIMEOUT_MS='30000')
+                   P_METASTORE_POSTGRES_STATEMENT_TIMEOUT_MS='30000',
+                   P_TEST_FAST_SYNC_SECS=os.environ.get('P_TEST_FAST_SYNC_SECS', '2'))
         env.pop('P_METASTORE_POSTGRES_URL', None)
         if mode.startswith('postgres'):
             env['P_METASTORE_POSTGRES_URL'] = f'postgresql://postgres:smoke@127.0.0.1:{pgport}/parseable?sslmode=disable'
@@ -454,8 +455,19 @@ try:
         if mode.startswith('postgres'):
             restart_faults = []
             for fault in ['before-data', 'after-data']:
+                prior_parquets = {
+                    k for k in list_keys(env['P_S3_URL'], bucket)
+                    if k.startswith('smoke/') and k.endswith('.parquet')
+                }
                 aux_request('/ingest', 'POST', [{'value': 7}], {'X-P-Stream': 'smoke'})
-                wait_for(uploaded, 240)
+                wait_for(
+                    lambda: any(
+                        k not in prior_parquets and k.startswith('smoke/') and k.endswith('.parquet')
+                        for k in list_keys(env['P_S3_URL'], bucket)
+                    ) and published('smoke'),
+                    240,
+                )
+                wait_for_staging_drain(auxiliary_env['P_STAGING_DIR'])
                 sql = lambda text: run('docker', 'exec', pg, 'psql', '-v', 'ON_ERROR_STOP=1', '-U', 'postgres', '-d', database, '-Atc', text)
                 if fault == 'before-data':
                     sql("INSERT INTO parseable_documents(tenant,key,kind,body) VALUES('','smoke/.stream/.deleting','document',''::bytea);")

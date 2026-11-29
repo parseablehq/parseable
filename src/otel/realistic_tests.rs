@@ -429,22 +429,25 @@ pub(crate) fn totals(signal: &str, body: &[u8]) -> Totals {
     totals
 }
 
-/// Records of `one` bytes each that fit in `PAYLOAD`, with room for framing
-fn fitting(one: usize) -> usize {
-    (PAYLOAD - 64 * 1024) / one
+/// Records of `one` bytes each that fit in `target_bytes`, with room for framing
+fn fitting(one: usize, target_bytes: usize) -> usize {
+    let margin = (target_bytes / 160).min(64 * 1024);
+    target_bytes.saturating_sub(margin).div_ceil(one).max(1)
 }
 
 fn shape<M: Message>(
     name: &'static str,
     signal: &'static str,
+    target_bytes: usize,
     build: impl Fn(usize) -> M,
 ) -> Shape {
     let probe = build(1000).encoded_len();
-    let mut n = fitting(probe.div_ceil(1000));
+    let mut n = fitting(probe.div_ceil(1000), target_bytes);
     let mut request = build(n);
+    let cap = target_bytes.saturating_sub((target_bytes / 640).min(16 * 1024));
     // Records can grow with their index
-    while request.encoded_len() > PAYLOAD - 16 * 1024 {
-        n = n * 99 / 100;
+    while n > 1 && request.encoded_len() > cap {
+        n = (n * 99 / 100).min(n - 1).max(1);
         request = build(n);
     }
     let body = request.encode_to_vec();
@@ -461,65 +464,74 @@ fn shape<M: Message>(
 }
 
 pub(crate) fn shapes() -> Vec<Shape> {
+    shapes_sized(PAYLOAD)
+}
+
+fn shapes_sized(target_bytes: usize) -> Vec<Shape> {
+    macro_rules! entry {
+        ($name:expr, $signal:expr, $build:expr) => {
+            shape($name, $signal, target_bytes, $build)
+        };
+    }
     vec![
-        shape("logs, 30 k8s resource attributes", "logs", |n| {
+        entry!("logs, 30 k8s resource attributes", "logs", |n| {
             logs(k8s_resource(), (0..n).map(app_log).collect())
         }),
-        shape("logs, service.name only", "logs", |n| {
+        entry!("logs, service.name only", "logs", |n| {
             logs(minimal_resource(), (0..n).map(app_log).collect())
         }),
-        shape(
+        entry!(
             "logs, short records (time, severity, body \"ok\")",
             "logs",
-            |n| logs(None, (0..n).map(short_log).collect()),
+            |n| logs(None, (0..n).map(short_log).collect())
         ),
-        shape(
+        entry!(
             "logs, short records, 30 k8s resource attributes",
             "logs",
-            |n| logs(k8s_resource(), (0..n).map(short_log).collect()),
+            |n| logs(k8s_resource(), (0..n).map(short_log).collect())
         ),
-        shape("traces, 30 k8s resource attributes", "traces", |n| {
+        entry!("traces, 30 k8s resource attributes", "traces", |n| {
             traces(k8s_resource(), (0..n).map(server_span).collect())
         }),
-        shape("traces, service.name only", "traces", |n| {
+        entry!("traces, service.name only", "traces", |n| {
             traces(minimal_resource(), (0..n).map(server_span).collect())
         }),
-        shape("traces, bare spans (ids, name, times)", "traces", |n| {
+        entry!("traces, bare spans (ids, name, times)", "traces", |n| {
             traces(minimal_resource(), (0..n).map(bare_span).collect())
         }),
-        shape(
+        entry!(
             "traces, bare spans, 30 k8s resource attributes",
             "traces",
-            |n| traces(k8s_resource(), (0..n).map(bare_span).collect()),
+            |n| traces(k8s_resource(), (0..n).map(bare_span).collect())
         ),
-        shape("traces, an event and a link per span, k8s", "traces", |n| {
+        entry!("traces, an event and a link per span, k8s", "traces", |n| {
             traces(k8s_resource(), (0..n).map(span_with_event).collect())
         }),
-        shape(
+        entry!(
             "metrics, sum points, 30 k8s resource attributes",
             "metrics",
-            |n| metrics(k8s_resource(), sum_points(n)),
+            |n| metrics(k8s_resource(), sum_points(n))
         ),
-        shape("metrics, sum points, service.name only", "metrics", |n| {
+        entry!("metrics, sum points, service.name only", "metrics", |n| {
             metrics(minimal_resource(), sum_points(n))
         }),
-        shape("metrics, bare gauge points (time, value)", "metrics", |n| {
+        entry!("metrics, bare gauge points (time, value)", "metrics", |n| {
             metrics(minimal_resource(), bare_gauge_points(n))
         }),
-        shape(
+        entry!(
             "metrics, bare gauge points, 30 k8s resource attributes",
             "metrics",
-            |n| metrics(k8s_resource(), bare_gauge_points(n)),
+            |n| metrics(k8s_resource(), bare_gauge_points(n))
         ),
-        shape(
+        entry!(
             "metrics, histograms with an exemplar, k8s",
             "metrics",
-            |n| metrics(k8s_resource(), histogram_points(n)),
+            |n| metrics(k8s_resource(), histogram_points(n))
         ),
-        shape(
+        entry!(
             "metrics, exponential histograms, 160 buckets",
             "metrics",
-            |n| metrics(minimal_resource(), exp_histogram_points(n)),
+            |n| metrics(minimal_resource(), exp_histogram_points(n))
         ),
     ]
 }
@@ -533,9 +545,13 @@ pub(crate) fn shapes() -> Vec<Shape> {
 #[test]
 fn realistic_requests_at_the_payload_limit_are_under_the_expansion_cap() {
     use rayon::prelude::*;
+    // Homogeneous shapes scale linearly in body size; measuring 512 KiB per
+    // shape in debug PR runs keeps the ratio check fast, while release builds
+    // and nightly/full CI (P_FULL_OTEL_TESTS=1) run the full 10 MiB payloads.
+    let full = !cfg!(debug_assertions) || std::env::var_os("P_FULL_OTEL_TESTS").is_some();
+    let shape_target_bytes = if full { PAYLOAD } else { 512 * 1024 };
     let mut worst: f64 = 0.0;
-    // Flattened at once: a few seconds each in a debug build
-    let measured: Vec<(Shape, Totals)> = shapes()
+    let measured: Vec<(Shape, Totals)> = shapes_sized(shape_target_bytes)
         .into_par_iter()
         .map(|shape| {
             let totals = totals(shape.signal, &shape.body);
@@ -543,7 +559,12 @@ fn realistic_requests_at_the_payload_limit_are_under_the_expansion_cap() {
         })
         .collect();
     for (shape, totals) in measured {
-        let cap = max_expanded_bytes(shape.body.len(), PAYLOAD);
+        let cap = max_expanded_bytes(PAYLOAD, PAYLOAD);
+        let full_bytes = if shape.body.len() >= PAYLOAD - 64 * 1024 {
+            totals.bytes
+        } else {
+            (totals.bytes as u128 * PAYLOAD as u128 / shape.body.len() as u128) as u64
+        };
         let ratio = totals.bytes as f64 / shape.body.len() as f64;
         worst = worst.max(ratio);
         println!(
@@ -554,10 +575,10 @@ fn realistic_requests_at_the_payload_limit_are_under_the_expansion_cap() {
             totals.rows,
             totals.bytes as f64 / totals.rows as f64,
             ratio,
-            100.0 * totals.bytes as f64 / cap as f64
+            100.0 * full_bytes as f64 / cap as f64
         );
         assert!(
-            totals.bytes.saturating_mul(2) <= cap,
+            full_bytes.saturating_mul(2) <= cap,
             "{} is under 2x headroom at the payload limit",
             shape.name
         );

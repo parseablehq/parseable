@@ -44,7 +44,8 @@ try:
         P_STAGING_DIR=str(out/f'migration-staging-{os.getpid()}'),P_USERNAME='admin',P_PASSWORD='smoke-pass',
         P_S3_URL=f'http://127.0.0.1:{s3port}',P_S3_BUCKET='migration',P_S3_REGION='us-east-1',
         P_S3_ACCESS_KEY='minioadmin',P_S3_SECRET_KEY='minioadmin',P_S3_PATH_STYLE='true',RUST_LOG='warn',
-        P_METASTORE_POSTGRES_STATEMENT_TIMEOUT_MS='30000')
+        P_METASTORE_POSTGRES_STATEMENT_TIMEOUT_MS='30000',
+        P_TEST_FAST_SYNC_SECS=os.environ.get('P_TEST_FAST_SYNC_SECS', '2'))
     env.pop('P_METASTORE_POSTGRES_URL',None)
     pgurl = f'postgresql://postgres:smoke@127.0.0.1:{pgport}/migration?sslmode=disable'
     if os.environ.get('P_MIGRATION_TLS') == '1':
