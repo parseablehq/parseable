@@ -18,6 +18,19 @@ Revalidation needs a refresh token. Many providers (for example Google, and Auth
 
 If the provider refuses a refresh (for example with `invalid_grant`, a missing ID token, or a changed subject or issuer), all of the user's sessions end. Transient failures, such as network errors, provider 5xx responses, or storage errors, fail only the current request with `503`. The session stays expired, so the next request retries and no request is authorized until a refresh succeeds. Refreshes are serialized per user, so a slow provider response does not delay other users.
 
+## Provider unavailable at startup
+
+Parseable starts even when the provider cannot be reached. Discovery is tried once before the server listens, for at most 10 seconds. If that fails for any reason it is retried in the background for as long as the server runs. The wait after each failed attempt doubles from 1 second up to 60 seconds, shortened by a random amount of up to a fifth so that nodes started together do not retry in step. An attempt is given up after 60 seconds, so a provider that accepts connections but never answers is tried about every two minutes. Until discovery succeeds:
+
+- `/o/login` without credentials and `/o/code` answer `503`. Sign-in works as soon as discovery succeeds; no restart is needed.
+- Basic auth, API keys, ingestion and queries are unaffected.
+- An OAuth session that is due for revalidation fails the request with `503` and is kept, as for any other transient provider failure.
+- `/o/logout` ends the Parseable session but cannot redirect to the provider's end-session endpoint.
+
+The first failure is logged as a warning, then again when the reason changes, and otherwise at most every 10 minutes. Success is logged as a warning too ("OIDC provider discovered; SSO is now available"), so it shows at the default log level. These lines name the issuer by host only and give the kind of failure, for example `discovery document: HTTP error status (404)`, `discovery document: DNS lookup failed (...)`, `key set or redirect target: timed out` or `not a valid document (...)`. Whether a line is repeated depends on the kind alone, so a provider that alternates between, say, 502 and 503 is reported once per 10 minutes. A failure of a kind no provider is known to cause is logged as an error. The retries stop when the server begins to shut down. They never contain a URL: the issuer and the provider's key set URL can carry credentials.
+
+Of the OIDC settings, only a `P_OIDC_ISSUER` that is not an `http` or `https` URL fails startup. Nothing the provider answers is fatal, a bad URL in its discovery document included. Other mistakes are not detected at startup: a wrong issuer URL looks like an unreachable provider and is retried, and a wrong client id or secret only fails at sign-in.
+
 ## Sign out from an error screen
 
 Application initialization errors retain the account avatar and its Logout menu.

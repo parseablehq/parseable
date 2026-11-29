@@ -16,10 +16,7 @@
  *
  */
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use actix_web::http::StatusCode;
 use actix_web::{
@@ -39,7 +36,6 @@ pub fn set_cookie_cross_site(enabled: bool) {
 use chrono::{TimeDelta, Utc};
 use openid::Bearer;
 use serde::Deserialize;
-use tokio::sync::RwLock;
 use ulid::Ulid;
 use url::Url;
 
@@ -53,7 +49,7 @@ use crate::{
             rbac::{RBACError, UPDATE_LOCK},
         },
     },
-    oauth::{OAuthProvider, OAuthSession},
+    oauth::{OAuthSession, OidcSlot, OidcState, SharedOAuthProvider},
     parseable::{DEFAULT_TENANT, PARSEABLE},
     rbac::{
         self, EXPIRY_DURATION, Users,
@@ -100,19 +96,28 @@ pub async fn login(
     req: HttpRequest,
     query: web::Query<LoginQuery>,
 ) -> Result<HttpResponse, OIDCError> {
+    login_with(&OIDC_CLIENT, req, query).await
+}
+
+async fn login_with(
+    oidc: &OidcSlot,
+    req: HttpRequest,
+    query: web::Query<LoginQuery>,
+) -> Result<HttpResponse, OIDCError> {
     if !is_valid_redirect_url(&request_base_url(&req), query.redirect.as_str()) {
         return Err(OIDCError::BadRequest(
             "Bad Request, Invalid Redirect URL!".to_string(),
         ));
     }
 
-    let oidc_client = OIDC_CLIENT.get();
-
-    let session_key = extract_session_key_from_req(&req).ok();
-    let (session_key, oidc_client) = match (session_key, oidc_client) {
-        (None, None) => return Ok(redirect_no_oauth_setup(query.redirect.clone())),
-        (None, Some(client)) => return Ok(redirect_to_idp(&req, client, &query).await),
-        (Some(session_key), client) => (session_key, client),
+    let Ok(session_key) = extract_session_key_from_req(&req) else {
+        return match oidc.state() {
+            OidcState::NotConfigured => Ok(redirect_no_oauth_setup(query.redirect.clone())),
+            // Configured, so "not configured" would be wrong, but there is no
+            // provider to send the browser to yet.
+            OidcState::Pending => Err(OIDCError::ProviderUnavailable),
+            OidcState::Ready(client) => Ok(redirect_to_idp(&req, client, &query).await),
+        };
     };
     // if control flow is here then it is most likely basic auth
     // try authorize
@@ -147,10 +152,11 @@ pub async fn login(
                 redirect_to_client(query.redirect.as_str(), None)
             } else {
                 Users.remove_session(&key);
-                if let Some(oidc_client) = oidc_client {
-                    redirect_to_idp(&req, oidc_client, &query).await
-                } else {
-                    redirect_to_client(query.redirect.as_str(), None)
+                match oidc.state() {
+                    OidcState::Ready(client) => redirect_to_idp(&req, client, &query).await,
+                    // The stale session is gone and a new sign-in cannot start.
+                    OidcState::Pending => return Err(OIDCError::ProviderUnavailable),
+                    OidcState::NotConfigured => redirect_to_client(query.redirect.as_str(), None),
                 }
             };
             Ok(resp)
@@ -162,8 +168,14 @@ pub async fn logout(
     req: HttpRequest,
     query: web::Query<RedirectAfterLogin>,
 ) -> Result<HttpResponse, OIDCError> {
-    let oidc_client = OIDC_CLIENT.get();
+    logout_with(&OIDC_CLIENT, req, query).await
+}
 
+async fn logout_with(
+    oidc: &OidcSlot,
+    req: HttpRequest,
+    query: web::Query<RedirectAfterLogin>,
+) -> Result<HttpResponse, OIDCError> {
     if !is_valid_redirect_url(&request_base_url(&req), query.redirect.as_str()) {
         return Err(OIDCError::BadRequest(
             "Bad Request, Invalid Redirect URL!".to_string(),
@@ -181,10 +193,12 @@ pub async fn logout(
         let _guard = UPDATE_LOCK.lock().await;
         Users.remove_session(&session)
     };
-    let logout_endpoint = if let Some(client) = oidc_client {
-        client.read().await.logout_url()
-    } else {
-        None
+    let logout_endpoint = match oidc.state() {
+        OidcState::Ready(client) => client.read().await.logout_url(),
+        // The session above is already removed. The provider's end-session
+        // endpoint is unknown until discovery succeeds, so logout stays local
+        // instead of failing.
+        OidcState::Pending | OidcState::NotConfigured => None,
     };
 
     match (user, logout_endpoint) {
@@ -206,7 +220,19 @@ pub async fn reply_login(
     req: HttpRequest,
     login_query: web::Query<Login>,
 ) -> Result<HttpResponse, OIDCError> {
-    let oidc_client = OIDC_CLIENT.get().ok_or(OIDCError::Unauthorized)?;
+    reply_login_with(&OIDC_CLIENT, req, login_query).await
+}
+
+async fn reply_login_with(
+    oidc: &OidcSlot,
+    req: HttpRequest,
+    login_query: web::Query<Login>,
+) -> Result<HttpResponse, OIDCError> {
+    let oidc_client = match oidc.state() {
+        OidcState::Ready(client) => client,
+        OidcState::Pending => return Err(OIDCError::ProviderUnavailable),
+        OidcState::NotConfigured => return Err(OIDCError::Unauthorized),
+    };
     let tenant_id = get_tenant_id_from_request(&req)
         .map_err(|error| OIDCError::BadRequest(error.to_string()))?;
     // An XHR caller forwards the code itself and receives the session as JSON;
@@ -440,7 +466,7 @@ fn build_login_response(
 /// browser holds, so the callback can reject codes obtained elsewhere.
 async fn redirect_to_idp(
     req: &HttpRequest,
-    client: &Arc<RwLock<Box<dyn OAuthProvider>>>,
+    client: &SharedOAuthProvider,
     query: &LoginQuery,
 ) -> HttpResponse {
     if let Some(url) = login_at_origin(req, query) {
@@ -855,6 +881,9 @@ pub enum OIDCError {
     Unauthorized,
     #[error("{0}")]
     HeaderBuild(#[from] HeaderBuildError),
+    /// OIDC is configured but the provider has not been discovered yet.
+    #[error("The OIDC provider is not reachable yet; try again shortly")]
+    ProviderUnavailable,
 }
 
 impl actix_web::ResponseError for OIDCError {
@@ -865,6 +894,7 @@ impl actix_web::ResponseError for OIDCError {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::HeaderBuild(e) => actix_web::ResponseError::status_code(e),
+            Self::ProviderUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 
@@ -898,7 +928,15 @@ fn is_valid_redirect_url(base_url: &str, redirect_url: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{HashMap, HashSet};
+
     use super::*;
+    use crate::oauth::discovery::tests::{FakeProvider, pending_slot, ready_slot};
+    use crate::rbac::map::{
+        ROLES, SESSIONS, Sessions, TEST_SERIAL, USER_GROUPS, USERS, UserGroups, Users as UserMap,
+        mut_roles,
+    };
+    use crate::rbac::role::model::{DefaultPrivilege, Role};
 
     fn location(from: &str) -> String {
         let response = redirect_no_oauth_setup(Url::parse(from).unwrap());
@@ -1152,5 +1190,184 @@ mod tests {
         assert!(best_effort_user_sync(Ok(())).is_ok());
         assert!(best_effort_user_sync(Err(RBACError::Network(network_error()))).is_ok());
         assert!(best_effort_user_sync(Err(anyhow::anyhow!("node info").into())).is_ok());
+    }
+
+    // ── OIDC configured, provider not discovered yet ────────────────────────
+
+    const PENDING_TEST_ROLE: &str = "oidc-pending-admin";
+    const APP_URL: &str = "http://localhost:8080/";
+
+    /// A server context and the RBAC maps. The maps are process-wide, so the
+    /// tests that write them run one at a time (`TEST_SERIAL`).
+    async fn auth_state() -> tokio::sync::MutexGuard<'static, ()> {
+        let serial = TEST_SERIAL.lock().await;
+        crate::parseable::install_default_test_parseable();
+        USERS.get_or_init(|| parking_lot::RwLock::new(UserMap::default()));
+        SESSIONS.get_or_init(|| parking_lot::RwLock::new(Sessions::default()));
+        USER_GROUPS.get_or_init(|| parking_lot::RwLock::new(UserGroups::default()));
+        ROLES.get_or_init(|| parking_lot::RwLock::new(HashMap::new()));
+        mut_roles()
+            .entry(DEFAULT_TENANT.to_owned())
+            .or_default()
+            .entry(PENDING_TEST_ROLE.to_owned())
+            .or_insert_with(|| Role::create_internal_role(vec![DefaultPrivilege::Admin]));
+        serial
+    }
+
+    /// `TestRequest` answers as `localhost:8080`, which makes `APP_URL` a
+    /// same-origin redirect target.
+    fn login_request(headers: &[(&str, String)]) -> HttpRequest {
+        let mut req = actix_web::test::TestRequest::get().uri("/api/v1/o/login");
+        for (name, value) in headers {
+            req = req.insert_header((*name, value.as_str()));
+        }
+        req.to_http_request()
+    }
+
+    fn login_query() -> web::Query<LoginQuery> {
+        web::Query::from_query(&format!("redirect={APP_URL}")).unwrap()
+    }
+
+    fn location_of(response: &HttpResponse) -> &str {
+        response
+            .headers()
+            .get(actix_web::http::header::LOCATION)
+            .expect("a redirect")
+            .to_str()
+            .unwrap()
+    }
+
+    #[actix_web::test]
+    async fn login_answers_503_while_discovery_is_pending_and_works_once_the_client_is_installed() {
+        crate::parseable::install_default_test_parseable();
+        let slot = pending_slot();
+        let error = login_with(slot, login_request(&[]), login_query())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, OIDCError::ProviderUnavailable));
+        let response = actix_web::ResponseError::error_response(&error);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // What the background retry does on success; no restart is involved.
+        slot.install(Box::new(FakeProvider));
+        let response = login_with(slot, login_request(&[]), login_query())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert!(location_of(&response).starts_with("https://idp.example/authorize?state="));
+
+        // Without OIDC configured the browser is still told so, not sent a 503.
+        let response = login_with(&OidcSlot::new(), login_request(&[]), login_query())
+            .await
+            .unwrap();
+        assert_eq!(
+            location_of(&response),
+            "http://localhost:8080/oidc-not-configured"
+        );
+    }
+
+    #[actix_web::test]
+    async fn callback_answers_503_while_discovery_is_pending() {
+        let query = || web::Query::<Login>::from_query("code=abc&state=xyz").unwrap();
+        let error = reply_login_with(pending_slot(), callback(None), query())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, OIDCError::ProviderUnavailable));
+        assert_eq!(
+            actix_web::ResponseError::status_code(&error),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        // Unchanged when OIDC is not configured at all.
+        let error = reply_login_with(&OidcSlot::new(), callback(None), query())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, OIDCError::Unauthorized));
+    }
+
+    #[actix_web::test]
+    async fn basic_login_is_unaffected_while_discovery_is_pending() {
+        use argon2::{
+            Algorithm, Argon2, Params, PasswordHasher, Version, password_hash::SaltString,
+        };
+        use base64::{Engine, prelude::BASE64_STANDARD};
+
+        let _state = auth_state().await;
+        let username = format!("oidc-pending-basic-{}", Ulid::new()).to_lowercase();
+        let password = format!("password-{}", Ulid::new());
+        // Default Argon2 parameters take seconds per hash in debug builds.
+        let salt = SaltString::encode_b64(&Ulid::new().to_bytes()).unwrap();
+        let params = Params::new(Params::MIN_M_COST, 1, 1, None).unwrap();
+        let password_hash = Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+            .hash_password(password.as_bytes(), &salt)
+            .unwrap()
+            .to_string();
+        mut_users().insert(User {
+            ty: UserType::Native(user::Basic {
+                username: username.clone(),
+                password_hash,
+                email: None,
+            }),
+            roles: HashSet::from([PENDING_TEST_ROLE.to_owned()]),
+            user_groups: HashSet::new(),
+            tenant: None,
+            protected: false,
+        });
+
+        let credentials = BASE64_STANDARD.encode(format!("{username}:{password}"));
+        let request = login_request(&[("authorization", format!("Basic {credentials}"))]);
+        let response = login_with(pending_slot(), request, login_query())
+            .await
+            .expect("Basic credentials do not need the provider");
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(location_of(&response), APP_URL);
+        assert!(
+            response
+                .cookies()
+                .any(|cookie| cookie.name() == SESSION_COOKIE_NAME && !cookie.value().is_empty())
+        );
+        Users.delete_user(&username, &None);
+    }
+
+    #[actix_web::test]
+    async fn logout_ends_the_local_session_without_the_provider_while_discovery_is_pending() {
+        let _state = auth_state().await;
+        let userid = format!("oidc-pending-logout-{}", Ulid::new());
+        let oauth_user = User::new_oauth(
+            userid.clone(),
+            HashSet::from([PENDING_TEST_ROLE.to_owned()]),
+            user::UserInfo::default(),
+            None,
+            None,
+            false,
+        );
+        mut_users().insert(oauth_user.clone());
+        let logout = |slot: &'static OidcSlot| {
+            let oauth_user = oauth_user.clone();
+            async move {
+                let id = Ulid::new();
+                let key = SessionKey::SessionId(id);
+                Users.new_session(&oauth_user, key.clone(), TimeDelta::minutes(5));
+                let request = actix_web::test::TestRequest::get()
+                    .uri("/api/v1/o/logout")
+                    .cookie(Cookie::new(SESSION_COOKIE_NAME, id.to_string()))
+                    .to_http_request();
+                let query =
+                    web::Query::<RedirectAfterLogin>::from_query(&format!("redirect={APP_URL}"))
+                        .unwrap();
+                let response = logout_with(slot, request, query).await.unwrap();
+                assert!(!Users.session_exists(&key));
+                response
+            }
+        };
+
+        // The end-session endpoint is unknown until discovery succeeds.
+        let response = logout(pending_slot()).await;
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(location_of(&response), APP_URL);
+
+        let response = logout(ready_slot()).await;
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert!(location_of(&response).starts_with("https://idp.example/logout?"));
+        Users.delete_user(&userid, &None);
     }
 }

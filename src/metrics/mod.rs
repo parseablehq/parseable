@@ -1386,19 +1386,30 @@ use actix_web::HttpResponse;
 use prometheus::Encoder;
 
 pub async fn get() -> Result<impl Responder, MetricsError> {
+    let buffer = get_metrics_helper()?;
+
+    Ok(HttpResponse::Ok()
+        .content_type("text/plain; version=0.0.4")
+        .body(buffer))
+}
+
+/// This node's metrics in the Prometheus text format: the body a scrape of
+/// its `/metrics` endpoint returns, without the HTTP request.
+pub fn get_metrics_helper() -> Result<Vec<u8>, MetricsError> {
+    encode_registry(&METRICS_REGISTRY)
+}
+
+pub(crate) fn encode_registry(registry: &Registry) -> Result<Vec<u8>, MetricsError> {
     let mut buffer = Vec::new();
     let encoder = prometheus::TextEncoder::new();
-    let metric_families = METRICS_REGISTRY.gather();
+    let metric_families = registry.gather();
     encoder.encode(&metric_families, &mut buffer).map_err(|e| {
         MetricsError::Custom(
             e.to_string(),
             actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
         )
     })?;
-
-    Ok(HttpResponse::Ok()
-        .content_type("text/plain; version=0.0.4")
-        .body(buffer))
+    Ok(buffer)
 }
 
 pub mod error {

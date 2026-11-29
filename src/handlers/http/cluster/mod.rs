@@ -43,8 +43,10 @@ use utils::{IngestionStats, QueriedStats, StorageStats, check_liveness, to_url_s
 use crate::INTRA_CLUSTER_CLIENT;
 use crate::handlers::http::middleware::{CLUSTER_SECRET_HEADER, INTRA_CLUSTER_SERVICE_HEADER};
 use crate::handlers::http::modal::ingest::SyncRole;
+use crate::handlers::http::modal::ingest_server::INGESTOR_META;
+use crate::handlers::http::modal::query_server::QUERIER_META;
 use crate::handlers::http::query::{Query, QueryError, TIME_ELAPSED_HEADER};
-use crate::metrics::prom_utils::Metrics;
+use crate::metrics::prom_utils::{Metrics, local_prometheus_samples, parse_prometheus_text};
 use crate::option::Mode;
 use crate::parseable::{DEFAULT_TENANT, PARSEABLE};
 use crate::rbac::role::model::Role;
@@ -1364,12 +1366,7 @@ where
     match res {
         Ok(res) => {
             let text = res.text().await.map_err(PostError::NetworkError)?;
-            let lines: Vec<Result<String, std::io::Error>> =
-                text.lines().map(|line| Ok(line.to_owned())).collect_vec();
-
-            let sample = prometheus_parse::Scrape::parse(lines.into_iter())
-                .map_err(|err| PostError::CustomError(err.to_string()))?
-                .samples;
+            let sample = parse_prometheus_text(&text)?;
 
             let metrics = Metrics::from_prometheus_samples(sample, node)
                 .await
@@ -1418,6 +1415,43 @@ where
     Ok(metrics)
 }
 
+/// The metadata this process registered for itself, if it runs as a cluster node.
+fn local_node() -> Option<Arc<NodeMetadata>> {
+    QUERIER_META.get().or_else(|| INGESTOR_META.get()).cloned()
+}
+
+/// Whether `node` is this very process. The id alone is not trusted: nodes
+/// started from copies of one staging directory share it.
+fn is_local_node(node: &NodeMetadata, local: Option<&NodeMetadata>) -> bool {
+    local.is_some_and(|local| {
+        local.node_id == node.node_id
+            && local.node_type == node.node_type
+            && local.domain_name == node.domain_name
+    })
+}
+
+/// Metrics of the nodes of one type. This node's own entry is answered from
+/// its metrics registry: a request to its own address fails when the node
+/// serves TLS, which left it out of the cluster metrics. Every other node is
+/// scraped over HTTP as before.
+async fn fetch_node_group_metrics(
+    nodes: Vec<NodeMetadata>,
+    local: Option<&NodeMetadata>,
+) -> Result<Vec<Metrics>, PostError> {
+    let (own, remote): (Vec<_>, Vec<_>) = nodes
+        .into_iter()
+        .partition(|node| is_local_node(node, local));
+    let mut metrics = Vec::with_capacity(own.len() + remote.len());
+    for node in &own {
+        metrics.push(Metrics::from_local_prometheus_samples(
+            local_prometheus_samples()?,
+            node,
+        ));
+    }
+    metrics.extend(fetch_nodes_metrics(remote).await?);
+    Ok(metrics)
+}
+
 /// Main function to fetch cluster metrics
 /// fetches node info for all nodes
 /// fetches metrics for all nodes
@@ -1453,12 +1487,31 @@ async fn fetch_cluster_metrics(tenant_id: &Option<String>) -> Result<Vec<Metrics
         error!("Fatal: failed to get indexer info: {:?}", err);
         PostError::Invalid(err)
     })?;
-    // Fetch metrics from ingestors and indexers concurrently
+    fetch_listed_nodes_metrics(
+        prism_metadata,
+        querier_metadata,
+        ingestor_metadata,
+        indexer_metadata,
+    )
+    .await
+}
+
+/// Metrics of the listed nodes, one list per node type. The local node is
+/// looked up here, so that its entry never depends on an HTTP request.
+async fn fetch_listed_nodes_metrics(
+    prism_metadata: Vec<NodeMetadata>,
+    querier_metadata: Vec<NodeMetadata>,
+    ingestor_metadata: Vec<NodeMetadata>,
+    indexer_metadata: Vec<NodeMetadata>,
+) -> Result<Vec<Metrics>, PostError> {
+    // Fetch metrics from all node types concurrently
+    let local = local_node();
+    let local = local.as_deref();
     let (prism_metrics, querier_metrics, ingestor_metrics, indexer_metrics) = future::join4(
-        fetch_nodes_metrics(prism_metadata),
-        fetch_nodes_metrics(querier_metadata),
-        fetch_nodes_metrics(ingestor_metadata),
-        fetch_nodes_metrics(indexer_metadata),
+        fetch_node_group_metrics(prism_metadata, local),
+        fetch_node_group_metrics(querier_metadata, local),
+        fetch_node_group_metrics(ingestor_metadata, local),
+        fetch_node_group_metrics(indexer_metadata, local),
     )
     .await;
 
@@ -2474,6 +2527,147 @@ mod header_build_tests {
                 actix_web::ResponseError::status_code(&StreamError::from(err)),
                 actix_web::http::StatusCode::INTERNAL_SERVER_ERROR
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod self_metrics_tests {
+    use super::*;
+    use crate::test_http::{TestServer, serve};
+
+    /// A node address that closes every connection unanswered, which the
+    /// scraper treats as a node that is not live. Any HTTP request to the
+    /// node shows up in its connection count.
+    async fn silent_node() -> TestServer {
+        serve(|_| None).await
+    }
+
+    /// A node that is up: it answers the liveness check, the scrape and the
+    /// `/about` request the HTTP path makes.
+    async fn live_node(events_ingested: u64) -> TestServer {
+        serve(move |path| {
+            let body = match path.rsplit('/').next() {
+                Some("liveness") => String::new(),
+                Some("metrics") => format!(
+                    "# TYPE parseable_events_ingested gauge\n\
+                     parseable_events_ingested{{stream=\"s\",tenant_id=\"t\"}} {events_ingested}\n"
+                ),
+                Some("about") => {
+                    r#"{"commit":"remote-commit","staging":"/remote/staging"}"#.to_owned()
+                }
+                _ => return Some((404, String::new())),
+            };
+            Some((200, body))
+        })
+        .await
+    }
+
+    fn querier(domain_name: &str, node_id: &str) -> NodeMetadata {
+        NodeMetadata::new(
+            "8000".to_owned(),
+            domain_name.to_owned(),
+            "bucket".to_owned(),
+            "admin",
+            "admin",
+            node_id.to_owned(),
+            "8002".to_owned(),
+            None,
+            NodeType::Querier,
+        )
+    }
+
+    #[tokio::test]
+    async fn own_metrics_come_from_the_registry_without_a_request_to_the_node() {
+        crate::parseable::install_default_test_parseable();
+        let node = silent_node().await;
+        let address = node.base_url.clone();
+        let own = querier(&address, "own-node-id");
+
+        let metrics = fetch_node_group_metrics(vec![own.clone()], Some(&own))
+            .await
+            .unwrap();
+        assert_eq!(node.connections(), 0);
+        assert_eq!(metrics.len(), 1);
+        let entry = metrics[0].to_json().unwrap();
+        assert_eq!(entry["address"], address);
+        assert_eq!(entry["node_type"], "querier");
+        // What the node's `/about` reports, which the HTTP path asks it for.
+        assert_eq!(entry["commit"], crate::about::current().commit_hash);
+        assert_eq!(
+            entry["staging"],
+            PARSEABLE.options.staging_dir().display().to_string()
+        );
+
+        // The same entry is requested over HTTP when it is another process's:
+        // on another node, or with no local node at all (standalone).
+        for local in [Some(querier(&address, "another-node-id")), None] {
+            let before = node.connections();
+            let metrics = fetch_node_group_metrics(vec![own.clone()], local.as_ref())
+                .await
+                .unwrap();
+            assert!(node.connections() > before);
+            // It did not answer, so it is left out, as before.
+            assert!(metrics.is_empty());
+        }
+    }
+
+    // The lookup of the local node, and its use by the function the route
+    // calls after listing the nodes. Without it the own entry would be
+    // requested over HTTP again, and no other test would notice.
+    #[tokio::test]
+    async fn the_registered_local_node_is_read_locally_while_other_queriers_are_scraped() {
+        crate::parseable::install_default_test_parseable();
+        let own_address = silent_node().await;
+        // What a query server registers at startup. Nothing else in the test
+        // process sets it.
+        let own = QUERIER_META
+            .get_or_init(|| async { Arc::new(querier(&own_address.base_url, "own-node-id")) })
+            .await
+            .clone();
+        assert_eq!(own.domain_name, own_address.base_url);
+        assert_eq!(local_node().as_deref(), Some(&*own));
+
+        let remote = live_node(41).await;
+        let other = querier(&remote.base_url, "another-node-id");
+        let metrics =
+            fetch_listed_nodes_metrics(vec![], vec![(*own).clone(), other], vec![], vec![])
+                .await
+                .unwrap();
+
+        assert_eq!(own_address.connections(), 0);
+        assert!(remote.connections() > 0);
+        let entries: HashMap<String, JsonValue> = metrics
+            .iter()
+            .map(|entry| {
+                let entry = entry.to_json().unwrap();
+                (entry["address"].as_str().unwrap().to_owned(), entry)
+            })
+            .collect();
+        assert_eq!(entries.len(), 2);
+        let own_entry = &entries[&own.domain_name];
+        assert_eq!(own_entry["commit"], crate::about::current().commit_hash);
+        let other_entry = &entries[&remote.base_url];
+        assert_eq!(other_entry["commit"], "remote-commit");
+        assert_eq!(other_entry["staging"], "/remote/staging");
+        assert_eq!(other_entry["parseable_events_ingested"], 41.0);
+    }
+
+    #[test]
+    fn a_node_is_local_only_if_id_type_and_address_all_match() {
+        let own = querier("https://querier-0:8000/", "own-node-id");
+        assert!(is_local_node(&own, Some(&own)));
+        assert!(!is_local_node(&own, None));
+        // Another querier, a stale entry for this address, a node that shares
+        // this id at another address, and this id under another node type are
+        // all other nodes.
+        let other = querier("https://querier-1:8000/", "another-node-id");
+        let stale = querier("https://querier-0:8000/", "previous-node-id");
+        let same_id = querier("https://querier-9:8000/", "own-node-id");
+        let mut ingestor = own.clone();
+        ingestor.node_type = NodeType::Ingestor;
+        for node in [&other, &stale, &same_id, &ingestor] {
+            assert!(!is_local_node(node, Some(&own)));
         }
     }
 }
