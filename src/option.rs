@@ -305,12 +305,15 @@ pub mod validation {
         }
     }
 
+    /// Accepts the number of permits of a concurrency limit. A value that
+    /// cannot be honoured stops the server at startup instead of being
+    /// replaced by a default: 0 would stop the work the limit applies to,
+    /// and a semaphore cannot hold more than `Semaphore::MAX_PERMITS`.
     pub fn validate_concurrency_limit(s: &str) -> Result<usize, String> {
+        const MAX: usize = tokio::sync::Semaphore::MAX_PERMITS;
         match s.parse::<usize>() {
-            Ok(limit) if limit > 0 => Ok(limit),
-            _ => {
-                Err("It should be a positive integer; 0 would stop the work it limits".to_string())
-            }
+            Ok(limit) if (1..=MAX).contains(&limit) => Ok(limit),
+            _ => Err(format!("It should be an integer between 1 and {MAX}")),
         }
     }
 
@@ -401,7 +404,22 @@ mod sync_concurrency_option_tests {
     #[test]
     fn sync_concurrency_limits_reject_zero_and_non_numbers() {
         assert_eq!(validation::validate_concurrency_limit("1"), Ok(1));
-        for invalid in ["0", "-1", "", "1.5", "many"] {
+        let max = tokio::sync::Semaphore::MAX_PERMITS;
+        assert_eq!(
+            validation::validate_concurrency_limit(&max.to_string()),
+            Ok(max)
+        );
+        let too_large = (max as u128 + 1).to_string();
+        for invalid in [
+            "0",
+            "-1",
+            "",
+            " 16",
+            "16 ",
+            "1.5",
+            "many",
+            too_large.as_str(),
+        ] {
             assert!(
                 validation::validate_concurrency_limit(invalid).is_err(),
                 "{invalid}"

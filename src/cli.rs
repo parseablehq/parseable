@@ -39,9 +39,9 @@ pub const DATASET_FIELD_COUNT_LIMIT: usize = 1000;
 pub const DEFAULT_MAX_FLATTEN_ROWS_PER_EVENT: usize = 1000;
 pub const DEFAULT_MAX_FLATTEN_ROWS_PER_REQUEST: usize = 10_000;
 pub const DEFAULT_MAX_FLATTEN_BYTES_PER_REQUEST: usize = 64 * 1024 * 1024;
-// The upload default equals the number of uploads a single stream may run at once,
-// so one stream syncs as it did before these caps existed. The stream default lets
-// a 100-stream sync wave through without queueing
+// The upload default equals the number of uploads a single stream ran at once
+// before these caps existed, so one stream syncs as it did then. The stream default
+// lets a 100-stream sync wave through without queueing
 pub const DEFAULT_MAX_CONCURRENT_OBJECT_STORE_UPLOADS: usize = 100;
 pub const DEFAULT_MAX_CONCURRENT_STREAM_SYNCS: usize = 100;
 const DEFAULT_PARQUET_METADATA_CACHE_SIZE: usize = 50 * 1024 * 1024; // 50 MB
@@ -765,13 +765,13 @@ pub struct Options {
     pub object_store_sync_threshold: u64,
 
     // process-wide cap on Parquet uploads in flight; without it every stream
-    // with staged files uploads up to 100 of them at once
+    // with staged files uploaded up to 100 of them at once
     #[arg(
         long,
         env = "P_MAX_CONCURRENT_OBJECT_STORE_UPLOADS",
         default_value_t = DEFAULT_MAX_CONCURRENT_OBJECT_STORE_UPLOADS,
         value_parser = validation::validate_concurrency_limit,
-        help = "Maximum number of Parquet files uploaded to object storage at the same time, across all streams"
+        help = "Maximum number of Parquet files uploaded to object storage at the same time, across all streams. A single stream may use all of them. Must be at least 1: the server does not start with 0 or a value that is not a number"
     )]
     pub max_concurrent_object_store_uploads: usize,
 
@@ -781,7 +781,7 @@ pub struct Options {
         env = "P_MAX_CONCURRENT_STREAM_SYNCS",
         default_value_t = DEFAULT_MAX_CONCURRENT_STREAM_SYNCS,
         value_parser = validation::validate_concurrency_limit,
-        help = "Maximum number of streams that sync their staged files to object storage at the same time"
+        help = "Maximum number of streams that upload and publish their staged files at the same time. Must be at least 1: the server does not start with 0 or a value that is not a number"
     )]
     pub max_concurrent_stream_syncs: usize,
     // the oidc scope
