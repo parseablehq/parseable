@@ -51,8 +51,8 @@ use super::object_storage::{
 };
 
 use super::{
-    ALERTS_ROOT_DIRECTORY, KEYSTONE_ROOT_DIRECTORY, ObjectStorage, ObjectStorageError,
-    ObjectStorageProvider, PARSEABLE_ROOT_DIRECTORY, STREAM_METADATA_FILE_NAME,
+    ALERTS_ROOT_DIRECTORY, CORRELATIONS_ROOT_DIRECTORY, KEYSTONE_ROOT_DIRECTORY, ObjectStorage,
+    ObjectStorageError, ObjectStorageProvider, PARSEABLE_ROOT_DIRECTORY, STREAM_METADATA_FILE_NAME,
     STREAM_ROOT_DIRECTORY, TARGETS_ROOT_DIRECTORY, TOMBSTONE_ROOT_DIRECTORY,
 };
 
@@ -94,6 +94,24 @@ impl ObjectStorageProvider for FSConfig {
 }
 
 const METADATA_LOCK_DIRECTORY: &str = ".parseable-metadata-locks";
+
+/// Directories at the root of a local store that are not streams. They hold
+/// metadata and have no stream descriptor, and a stream listing fails on any
+/// other directory without one. A directory that the server starts writing
+/// at the root has to be added here.
+const NOT_STREAM_DIRECTORIES: [&str; 11] = [
+    METADATA_LOCK_DIRECTORY,
+    "lost+found",
+    DEFAULT_TENANT,
+    PARSEABLE_ROOT_DIRECTORY,
+    USERS_ROOT_DIR,
+    ALERTS_ROOT_DIRECTORY,
+    SETTINGS_ROOT_DIRECTORY,
+    TARGETS_ROOT_DIRECTORY,
+    KEYSTONE_ROOT_DIRECTORY,
+    CORRELATIONS_ROOT_DIRECTORY,
+    TOMBSTONE_ROOT_DIRECTORY,
+];
 
 fn is_upload_temp(path: &Path) -> bool {
     path.file_name()
@@ -809,18 +827,7 @@ impl ObjectStorage for LocalFS {
     }
 
     async fn list_streams(&self) -> Result<HashSet<LogStream>, ObjectStorageError> {
-        let ignore_dir = &[
-            METADATA_LOCK_DIRECTORY,
-            "lost+found",
-            DEFAULT_TENANT,
-            PARSEABLE_ROOT_DIRECTORY,
-            USERS_ROOT_DIR,
-            ALERTS_ROOT_DIRECTORY,
-            SETTINGS_ROOT_DIRECTORY,
-            TARGETS_ROOT_DIRECTORY,
-            KEYSTONE_ROOT_DIRECTORY,
-            TOMBSTONE_ROOT_DIRECTORY,
-        ];
+        let ignore_dir = &NOT_STREAM_DIRECTORIES;
 
         let result = fs::read_dir(&self.root).await;
         let directories = match result {
@@ -851,17 +858,7 @@ impl ObjectStorage for LocalFS {
     }
 
     async fn list_old_streams(&self) -> Result<HashSet<LogStream>, ObjectStorageError> {
-        let ignore_dir = &[
-            METADATA_LOCK_DIRECTORY,
-            "lost+found",
-            DEFAULT_TENANT,
-            PARSEABLE_ROOT_DIRECTORY,
-            ALERTS_ROOT_DIRECTORY,
-            SETTINGS_ROOT_DIRECTORY,
-            TARGETS_ROOT_DIRECTORY,
-            KEYSTONE_ROOT_DIRECTORY,
-            TOMBSTONE_ROOT_DIRECTORY,
-        ];
+        let ignore_dir = &NOT_STREAM_DIRECTORIES;
 
         let result = fs::read_dir(&self.root).await;
         let directories = match result {
@@ -1541,14 +1538,24 @@ fn atomic_metadata_write(path: &Path, bytes: &[u8]) -> Result<(), ObjectStorageE
 mod metadata_directory_listing_tests {
     use super::*;
 
-    /// Keystone documents live in `.keystone` at the root of the store, and
-    /// older stores can hold a root-level `.targets`. Neither has a stream
-    /// descriptor, so listing must skip them instead of failing on them.
+    /// The metadata directories at the root of a store have no stream
+    /// descriptor. Both listings must skip them instead of failing on them:
+    /// `.keystone` and `.users` are written by this version, `.targets` and
+    /// `.correlations` by earlier layouts.
     #[tokio::test]
-    async fn keystone_and_targets_directories_are_not_streams() {
+    async fn metadata_directories_are_not_streams() {
         let dir = tempfile::tempdir().unwrap();
         let storage = LocalFS::new(dir.path().to_path_buf());
-        for metadata_dir in [KEYSTONE_ROOT_DIRECTORY, TARGETS_ROOT_DIRECTORY] {
+        for metadata_dir in [
+            KEYSTONE_ROOT_DIRECTORY,
+            TARGETS_ROOT_DIRECTORY,
+            CORRELATIONS_ROOT_DIRECTORY,
+            USERS_ROOT_DIR,
+            ALERTS_ROOT_DIRECTORY,
+            SETTINGS_ROOT_DIRECTORY,
+            PARSEABLE_ROOT_DIRECTORY,
+            TOMBSTONE_ROOT_DIRECTORY,
+        ] {
             let path = dir.path().join(metadata_dir);
             std::fs::create_dir_all(&path).unwrap();
             std::fs::write(path.join("01JD0000000000000000000000.json"), b"{}").unwrap();
