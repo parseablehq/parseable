@@ -343,6 +343,7 @@ impl Event {
                         rb,
                         p_timestamp,
                         p_custom_fields,
+                        storage_schema,
                     )?;
                     super::Event {
                         rb,
