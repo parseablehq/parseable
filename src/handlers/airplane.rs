@@ -37,7 +37,7 @@ use crate::handlers::http::query::into_query;
 use crate::handlers::livetail::cross_origin_config;
 use crate::metrics::QUERY_EXECUTE_TIME;
 use crate::parseable::{DEFAULT_TENANT, PARSEABLE};
-use crate::query::{QUERY_SESSION, execute, resolve_stream_names_for_tenant};
+use crate::query::{QUERY_SESSION, ReadOnlySql, execute};
 use crate::utils::arrow::flight::{
     append_temporary_events, get_query_from_ticket, into_flight_data, run_do_get_rpc,
     send_to_ingester,
@@ -151,7 +151,14 @@ impl FlightService for AirServiceImpl {
 
         let ticket =
             get_query_from_ticket(&req).map_err(|e| Status::invalid_argument(e.to_string()))?;
-        let streams = resolve_stream_names_for_tenant(&ticket.query, &None).map_err(|e| {
+        // Parsed once. A statement that is not a read is refused here, before
+        // any dataset check, planning, ingestor round trip or staging write,
+        // and the statement that was checked is the one that is planned.
+        let sql = ReadOnlySql::parse(&ticket.query).map_err(|e| {
+            error!("Rejected Flight SQL: {}", e);
+            Status::invalid_argument("Invalid SQL query: only one read-only statement is allowed")
+        })?;
+        let streams = sql.stream_names_for_tenant(&None).map_err(|e| {
             error!("Failed to extract table names from SQL: {}", e);
             Status::invalid_argument("Invalid SQL query syntax")
         })?;
@@ -176,7 +183,7 @@ impl FlightService for AirServiceImpl {
             .to_owned();
 
         // map payload to query
-        let query = into_query(&ticket, &session_state, time_range)
+        let query = into_query(&ticket, sql, &session_state, time_range)
             .await
             .map_err(|_| Status::internal("Failed to parse query"))?;
 
@@ -546,6 +553,61 @@ mod flight_auth_tests {
             .err()
             .expect("a foreign schema reference must be rejected before planning");
         assert_eq!(err.code(), Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn do_get_refuses_statements_that_are_not_reads_before_any_load() {
+        let _serial = TEST_SERIAL.lock().await;
+        init_auth_maps();
+
+        let id = Ulid::new().to_string().to_lowercase();
+        let schema = format!("flight{id}");
+        let source = format!("flightsrc{id}");
+        for sql in [
+            format!("create schema \"{schema}\""),
+            format!("create view \"{schema}\".v as select * from \"{source}\""),
+            format!("explain create view v{id} as select * from \"{source}\""),
+            format!("select * into t{id} from \"{source}\""),
+            format!("insert into \"{source}\" values (1)"),
+            format!("drop table \"{source}\""),
+            format!("select * from \"{source}\"; drop table \"{source}\""),
+        ] {
+            // An admin, so the refusal is the read-only policy and not a grant.
+            let session = create_session_with_privilege(None, DefaultPrivilege::Admin);
+            let req = session_cookie_request(
+                Ticket {
+                    ticket: json!({
+                        "query": sql,
+                        "startTime": "2026-01-01T00:00:00Z",
+                        "endTime": "2026-01-01T01:00:00Z"
+                    })
+                    .to_string()
+                    .into_bytes()
+                    .into(),
+                },
+                session,
+            );
+            let err = AirServiceImpl {}
+                .do_get(req)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("accepted: {sql}"));
+            assert_eq!(err.code(), Code::InvalidArgument, "{sql}");
+        }
+        // Refused before any dataset was loaded and before the catalog changed.
+        assert!(!crate::parseable::cold_load_attempted(&source));
+        // The planner session is never built for a refused statement (building
+        // it in this test process would fail), so only an existing one is read.
+        assert!(
+            !once_cell::sync::Lazy::get(&QUERY_SESSION).is_some_and(|session| {
+                session
+                    .get_ctx()
+                    .catalog("datafusion")
+                    .expect("default catalog")
+                    .schema(&schema)
+                    .is_some()
+            })
+        );
     }
 
     #[tokio::test]

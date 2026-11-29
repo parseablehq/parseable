@@ -137,13 +137,14 @@ pub async fn query_context(
     let creds = extract_session_key_from_req(&req)?;
     let permissions = Users.get_permissions(&creds);
 
-    create_streams_for_distributed(vec![context_request.dataset.clone()], &tenant_id).await?;
+    // The grant is checked before the dataset is loaded.
     user_auth_for_datasets(
         &permissions,
         std::slice::from_ref(&context_request.dataset),
         &tenant_id,
     )
     .await?;
+    create_streams_for_distributed(vec![context_request.dataset.clone()], &tenant_id).await?;
 
     query_context_for_authorized_dataset(context_request, &tenant_id)
         .await

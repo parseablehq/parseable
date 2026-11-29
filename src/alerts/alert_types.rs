@@ -322,12 +322,13 @@ impl AlertTrait for ThresholdAlert {
                 "No tables found in query".into(),
             ));
         }
+        // validate that the user has access to the tables mentioned in the query,
+        // before any of them is loaded
+        user_auth_for_query(session_key, &self.query).await?;
+
         create_streams_for_distributed(tables, &self.tenant_id)
             .await
             .map_err(|_| AlertError::InvalidAlertQuery("Invalid tables".into()))?;
-
-        // validate that the user has access to the tables mentioned in the query
-        user_auth_for_query(session_key, &self.query).await?;
 
         // validate that the alert query is valid and can be evaluated
         let num_aggrs = get_number_of_agg_exprs(&self.query, &self.tenant_id).await?;

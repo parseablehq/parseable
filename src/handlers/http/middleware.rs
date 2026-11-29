@@ -957,10 +957,36 @@ where
     }
 }
 
+/// The user id a peer sends when it has no user to delegate. Internal calls
+/// (a scheduled alert's query, a stream sync without a caller) are sent under
+/// the receiving node's own configured user, see `send_query_request` and
+/// `fallback_intracluster_userid`. Only that id may be absent from the
+/// forwarded tenant's users: the request then stands on the credential the
+/// peer attached, exactly as a non-forwarded request would.
+#[cfg(not(test))]
+fn is_cluster_service_user(userid: &str) -> bool {
+    userid == PARSEABLE.options.username
+}
+
+/// Unit tests cannot initialize `PARSEABLE`, so they use a fixed service id.
+#[cfg(test)]
+const TEST_CLUSTER_SERVICE_USER: &str = "cluster-service-test-user";
+
+#[cfg(test)]
+fn is_cluster_service_user(userid: &str) -> bool {
+    userid == TEST_CLUSTER_SERVICE_USER
+}
+
 /// Verify the forwarded cluster credentials and give the forwarded user a
 /// short-lived request-local session (never entered into SESSIONS). Credentials present but not visible ASCII, or a
 /// secret that is not a PHC password hash, are 400; missing or wrong
 /// credentials are 401. Submitted values never appear in errors.
+///
+/// A forwarded user this node cannot resolve in the forwarded tenant (never
+/// synced, deleted, or belonging to another tenant) is an authentication
+/// failure: the request must not go on under whatever broader credential the
+/// peer attached. On success the request is bound to the delegated user's
+/// tenant, expiry and grants, and the peer's own credentials are dropped.
 fn authenticate_intra_cluster_request(req: &mut ServiceRequest, secret: &str) -> Result<(), Error> {
     let headers = req.headers();
     let incoming_secret = optional_header_str(headers, CLUSTER_SECRET_HEADER)?;
@@ -981,7 +1007,14 @@ fn authenticate_intra_cluster_request(req: &mut ServiceRequest, secret: &str) ->
         Some(tenant.to_owned())
     };
     let Some(user) = Users.get_user(userid, &tenant_id) else {
-        return Ok(());
+        if is_cluster_service_user(userid) {
+            // No delegated user: the inner authorization decides on the
+            // credential the peer supplied, and rejects the request without one.
+            return Ok(());
+        }
+        return Err(ErrorUnauthorized(
+            "Forwarded user is not known to this node",
+        ));
     };
     let now = Utc::now();
     // Forwarded work must not outlive the API key that authorized it.
@@ -999,8 +1032,12 @@ fn authenticate_intra_cluster_request(req: &mut ServiceRequest, secret: &str) ->
         .map_err(|_| HeaderBuildError::Internal("intra-cluster session cookie"))?;
     req.headers_mut().insert(header::COOKIE, cookie);
 
-    // remove basic auth header
+    // The request now runs as the delegated user only. Drop the peer's own
+    // credentials: an Authorization header (Basic, or a Bearer API key) and an
+    // `x-api-key`, which the inner authentication would otherwise resolve to
+    // a session of its own in place of the delegated one.
     req.headers_mut().remove(header::AUTHORIZATION);
+    req.headers_mut().remove("x-api-key");
 
     let tenant = user.tenant.as_deref().unwrap_or(DEFAULT_TENANT);
     let expires_at = now + TimeDelta::seconds(20);
@@ -1775,6 +1812,249 @@ mod api_key_auth_tests {
             request(auth_no_context, true, &headers).await,
             StatusCode::UNAUTHORIZED
         );
+    }
+
+    /// A user with no roles in `tenant`, known to this node.
+    fn unprivileged_user(tenant: Option<&str>) -> user::User {
+        let username = format!("delegate-{}", Ulid::new()).to_lowercase();
+        let (user, _) = user::User::new_basic(username, tenant.map(str::to_owned), false);
+        mut_users().insert(user.clone());
+        user
+    }
+
+    fn forwarded_as(userid: &str, tenant: &str) -> Vec<(&'static str, HeaderValue)> {
+        vec![
+            (
+                CLUSTER_SECRET_HEADER,
+                text(&CLUSTER_SECRET.get().unwrap().1),
+            ),
+            (INTRA_CLUSTER_TENANT_HEADER, text(tenant)),
+            (INTRA_CLUSTER_USERID_HEADER, text(userid)),
+        ]
+    }
+
+    /// A forwarded request also carrying a peer credential that would be
+    /// authorized on its own: Basic admin, or an admin API key in either header.
+    fn with_peer_credentials(
+        forwarded: &[(&'static str, HeaderValue)],
+    ) -> Vec<Vec<(&'static str, HeaderValue)>> {
+        let (_, api_key) = api_key_user(None);
+        let mut credentials = vec![basic_admin()];
+        credentials.extend(
+            api_key_headers(&api_key)
+                .into_iter()
+                .map(|(name, value)| (name, text(&value))),
+        );
+        credentials
+            .into_iter()
+            .map(|credential| {
+                let mut headers = forwarded.to_vec();
+                headers.push(credential);
+                headers
+            })
+            .collect()
+    }
+
+    // The peer credentials used below are authorized by themselves, so a
+    // rejection is the forwarded identity failing closed, not a bad credential.
+    #[actix_web::test]
+    async fn non_forwarded_basic_and_api_key_requests_are_unchanged() {
+        let _state = auth_state().await;
+        let outcome = call_app(counting_auth, false, "/", &[basic_admin()]).await;
+        assert_eq!((outcome.status, outcome.handled), (StatusCode::OK, 1));
+        let (_, secret) = api_key_user(None);
+        for (name, value) in api_key_headers(&secret) {
+            let outcome = call_app(counting_auth, false, "/", &[(name, text(&value))]).await;
+            assert_eq!((outcome.status, outcome.handled), (StatusCode::OK, 1));
+        }
+        // Without the cluster layer the forwarding headers mean nothing.
+        let ghost = forwarded_as("nobody-here", DEFAULT_TENANT);
+        let outcome = call_app(counting_auth, false, "/", &ghost).await;
+        assert_eq!(
+            (outcome.status, outcome.handled),
+            (StatusCode::UNAUTHORIZED, 0)
+        );
+    }
+
+    #[actix_web::test]
+    async fn forwarded_unknown_user_fails_closed_despite_peer_credentials() {
+        let _state = auth_state().await;
+        let ghost = format!("ghost-{}", Ulid::new()).to_lowercase();
+        let forwarded = forwarded_as(&ghost, DEFAULT_TENANT);
+        let mut cases = with_peer_credentials(&forwarded);
+        cases.push(forwarded);
+        for headers in cases {
+            let outcome = call_app(counting_auth, true, "/", &headers).await;
+            assert_eq!(outcome.status, StatusCode::UNAUTHORIZED);
+            // Neither the inner authorization nor the handler ran.
+            assert_eq!((outcome.handled, outcome.auth_calls), (0, 0));
+        }
+    }
+
+    #[actix_web::test]
+    async fn forwarded_deleted_user_fails_closed_despite_peer_credentials() {
+        let _state = auth_state().await;
+        let (user, _) = api_key_user(None);
+        let forwarded = raw_cluster_headers(&user);
+        let outcome = call_app(counting_auth, true, "/", &forwarded).await;
+        assert_eq!((outcome.status, outcome.handled), (StatusCode::OK, 1));
+
+        Users.delete_user(user.userid(), &None);
+        for headers in with_peer_credentials(&forwarded) {
+            let outcome = call_app(counting_auth, true, "/", &headers).await;
+            assert_eq!(outcome.status, StatusCode::UNAUTHORIZED);
+            assert_eq!((outcome.handled, outcome.auth_calls), (0, 0));
+        }
+    }
+
+    #[actix_web::test]
+    async fn forwarded_expired_user_fails_closed_despite_peer_credentials() {
+        let _state = auth_state().await;
+        let (user, _) = api_key_user(Some(Utc::now() - TimeDelta::seconds(1)));
+        for headers in with_peer_credentials(&raw_cluster_headers(&user)) {
+            let outcome = call_app(counting_auth, true, "/", &headers).await;
+            assert_eq!(outcome.status, StatusCode::UNAUTHORIZED);
+            assert_eq!((outcome.handled, outcome.auth_calls), (0, 0));
+        }
+
+        // A delegated session that expires before it is used is refused too.
+        let (user, _) = api_key_user(Some(Utc::now() + TimeDelta::milliseconds(300)));
+        let outcome = call_app(
+            expire_session_then_authorize,
+            true,
+            "/",
+            &raw_cluster_headers(&user),
+        )
+        .await;
+        assert_eq!(
+            (outcome.status, outcome.handled),
+            (StatusCode::UNAUTHORIZED, 0)
+        );
+    }
+
+    #[actix_web::test]
+    async fn forwarded_user_of_another_tenant_fails_closed_despite_peer_credentials() {
+        let _state = auth_state().await;
+        let tenant = format!("tenant-{}", Ulid::new()).to_lowercase();
+        let (default_user, _) = api_key_user(None);
+        let tenant_user = unprivileged_user(Some(&tenant));
+        for forwarded in [
+            // A default-tenant user claimed for a named tenant, and the reverse.
+            forwarded_as(default_user.userid(), &tenant),
+            forwarded_as(tenant_user.userid(), DEFAULT_TENANT),
+            forwarded_as(tenant_user.userid(), "some-other-tenant"),
+        ] {
+            for headers in with_peer_credentials(&forwarded) {
+                let outcome = call_app(counting_auth, true, "/", &headers).await;
+                assert_eq!(outcome.status, StatusCode::UNAUTHORIZED);
+                assert_eq!((outcome.handled, outcome.auth_calls), (0, 0));
+            }
+        }
+    }
+
+    #[actix_web::test]
+    async fn valid_delegation_runs_as_the_delegated_user_not_the_peer() {
+        let _state = auth_state().await;
+        // Known to this node, but without any grant.
+        let user = unprivileged_user(None);
+        let forwarded = forwarded_as(user.userid(), DEFAULT_TENANT);
+        // The peer's own credential would be authorized; the delegated user is
+        // not, so the request is forbidden and the handler does not run.
+        for headers in with_peer_credentials(&forwarded) {
+            let outcome = call_app(counting_auth, true, "/", &headers).await;
+            assert_eq!(outcome.status, StatusCode::FORBIDDEN, "{:?}", outcome.error);
+            assert_eq!(outcome.handled, 0);
+        }
+
+        // A delegated user with grants is served under its own session.
+        let (admin, _) = api_key_user(None);
+        for headers in with_peer_credentials(&raw_cluster_headers(&admin)) {
+            let outcome = call_app(counting_auth, true, "/", &headers).await;
+            assert_eq!((outcome.status, outcome.handled), (StatusCode::OK, 1));
+        }
+    }
+
+    #[test]
+    fn delegation_binds_tenant_expiry_and_grants_and_drops_peer_credentials() {
+        let _state = blocking_auth_state();
+        let tenant = format!("tenant-{}", Ulid::new()).to_lowercase();
+        let (_, peer_key) = api_key_user(None);
+        for (user, tenant) in [
+            (unprivileged_user(Some(&tenant)), tenant.as_str()),
+            (api_key_user(None).0, DEFAULT_TENANT),
+        ] {
+            let mut req = actix_test::TestRequest::default()
+                .insert_header(basic_admin())
+                .insert_header(("x-api-key", peer_key.as_str()))
+                .insert_header((header::COOKIE, "session=01ARZ3NDEKTSV4RRFFQ69G5FAV"));
+            for header in forwarded_as(user.userid(), tenant) {
+                req = req.insert_header(header);
+            }
+            let mut req = req.to_srv_request();
+            let before = Utc::now();
+            authenticate_intra_cluster_request(&mut req, CLUSTER_TEST_SECRET).unwrap();
+
+            let Some(SessionKey::Ephemeral(session)) =
+                req.extensions().get::<SessionKey>().cloned()
+            else {
+                panic!("a delegated request carries a request-local session");
+            };
+            assert_eq!(session.userid, user.userid());
+            assert_eq!(session.tenant, tenant);
+            assert!(
+                session.expires_at > before
+                    && session.expires_at <= Utc::now() + TimeDelta::seconds(20)
+            );
+            assert_eq!(
+                session.permissions.iter().collect::<HashSet<_>>(),
+                roles_to_permission(user.roles(), tenant)
+                    .iter()
+                    .collect::<HashSet<_>>()
+            );
+            // None of the peer's credentials survive.
+            assert!(req.headers().get(header::AUTHORIZATION).is_none());
+            assert!(req.headers().get("x-api-key").is_none());
+            let cookie = req.headers().get(header::COOKIE).unwrap().to_str().unwrap();
+            assert_eq!(cookie, format!("session={}", session.id));
+            // The session the rest of the request resolves is the delegated one.
+            let SessionKey::Ephemeral(resolved) = extract_session_key(&mut req).unwrap() else {
+                panic!("the delegated session is the request's session");
+            };
+            assert_eq!(resolved.id, session.id);
+        }
+    }
+
+    #[actix_web::test]
+    async fn internal_calls_without_a_delegated_user_keep_working() {
+        let _state = auth_state().await;
+        // An internal call is sent under the node's own user id, which no
+        // tenant needs to contain; it is authorized by the credential it carries.
+        for tenant in [DEFAULT_TENANT, "some-tenant"] {
+            let service = forwarded_as(TEST_CLUSTER_SERVICE_USER, tenant);
+            for headers in with_peer_credentials(&service) {
+                let outcome = call_app(counting_auth, true, "/", &headers).await;
+                assert_eq!((outcome.status, outcome.handled), (StatusCode::OK, 1));
+            }
+            // With no credential of its own it is still rejected.
+            let outcome = call_app(counting_auth, true, "/", &service).await;
+            assert_eq!(
+                (outcome.status, outcome.handled),
+                (StatusCode::UNAUTHORIZED, 0)
+            );
+        }
+
+        // The failed request leaves the request untouched for the next layer.
+        let mut req = actix_test::TestRequest::default().insert_header(basic_admin());
+        for header in forwarded_as("unknown-delegate", DEFAULT_TENANT) {
+            req = req.insert_header(header);
+        }
+        let mut req = req.to_srv_request();
+        let error = authenticate_intra_cluster_request(&mut req, CLUSTER_TEST_SECRET).unwrap_err();
+        assert_eq!(
+            error.as_response_error().status_code(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(req.extensions().get::<SessionKey>().is_none());
     }
 
     #[test]
