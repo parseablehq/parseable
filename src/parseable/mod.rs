@@ -556,55 +556,77 @@ impl Parseable {
     /// storage and register it first, built from what a loader can read
     /// (defaults when no ingestor has written metadata yet), and that entry
     /// would stay. Waiting for the creation finds its stream instead.
+    ///
+    /// The lock is held for the load only. A request that waited for it and
+    /// finds the stream registered releases it before refreshing, so the
+    /// requests that queued behind one load refresh together, sharing a fetch
+    /// as requests for a resident stream do, and not one after another.
+    ///
+    /// When the load fails or finds nothing, each request that waited makes
+    /// its own attempt in turn: a failure is not shared.
     pub async fn create_stream_and_schema_from_storage(
         &self,
         stream_name: &str,
         tenant_id: &Option<String>,
     ) -> Result<bool, StreamError> {
-        if self.streams.contains(stream_name, tenant_id) {
+        loop {
             // Resident: a refresh, which no creation is in the way of
-            return self
-                .stream_and_schema_from_storage(stream_name, tenant_id)
+            if self.refresh_resident_stream(stream_name, tenant_id).await? {
+                return Ok(true);
+            }
+            let _creating = STREAM_CREATIONS
+                .lock(stream_creation_key(stream_name, tenant_id))
                 .await;
+            if self.streams.contains(stream_name, tenant_id) {
+                // Registered while this request waited: refresh it without
+                // the lock (released as this turn of the loop ends)
+                continue;
+            }
+            return self.load_stream_from_storage(stream_name, tenant_id).await;
         }
-        let _creating = STREAM_CREATIONS
-            .lock(stream_creation_key(stream_name, tenant_id))
-            .await;
-        self.stream_and_schema_from_storage(stream_name, tenant_id)
-            .await
     }
 
-    /// `create_stream_and_schema_from_storage` for a caller that holds the
-    /// stream's creation lock, or for a resident stream.
-    async fn stream_and_schema_from_storage(
+    /// Refreshes the schema of a stream that is in memory. `false` when the
+    /// stream is not in memory, with nothing done.
+    async fn refresh_resident_stream(
         &self,
         stream_name: &str,
         tenant_id: &Option<String>,
     ) -> Result<bool, StreamError> {
-        if let Ok(stream) = self.get_stream(stream_name, tenant_id) {
-            stream
-                .schema_refresh
-                .run(self.options.mode, || async {
-                    let schema_file = if self.options.mode == Mode::Ingest {
-                        crate::storage::object_storage::schema_path(stream_name, tenant_id)
-                            .file_name()
-                            .expect("schema filename")
-                            .to_owned()
-                    } else {
-                        crate::storage::SCHEMA_FILE_NAME.to_owned()
-                    };
-                    let schema = self
-                        .metastore
-                        .refresh_schema(stream_name, tenant_id, &schema_file)
-                        .await?;
-                    crate::event::commit_schema_to_metadata(&stream.metadata, &schema)?;
-                    Ok(())
-                })
-                .await
-                .map_err(StreamError::Anyhow)?;
-            return Ok(true);
-        }
+        let Ok(stream) = self.get_stream(stream_name, tenant_id) else {
+            return Ok(false);
+        };
+        stream
+            .schema_refresh
+            .run(self.options.mode, || async {
+                let schema_file = if self.options.mode == Mode::Ingest {
+                    crate::storage::object_storage::schema_path(stream_name, tenant_id)
+                        .file_name()
+                        .expect("schema filename")
+                        .to_owned()
+                } else {
+                    crate::storage::SCHEMA_FILE_NAME.to_owned()
+                };
+                let schema = self
+                    .metastore
+                    .refresh_schema(stream_name, tenant_id, &schema_file)
+                    .await?;
+                crate::event::commit_schema_to_metadata(&stream.metadata, &schema)?;
+                Ok(())
+            })
+            .await
+            .map_err(StreamError::Anyhow)?;
+        Ok(true)
+    }
 
+    /// Loads a stream that is not in memory from storage and registers it.
+    /// `false` when storage has no such stream. The caller holds the stream's
+    /// creation lock.
+    async fn load_stream_from_storage(
+        &self,
+        stream_name: &str,
+        tenant_id: &Option<String>,
+    ) -> Result<bool, StreamError> {
         let storage = self.storage.get_object_store();
         // A deletion in progress (or left unfinished by a crashed node) must
         // never be resurrected by a concurrent lazy reload.
@@ -774,7 +796,7 @@ impl Parseable {
         // create stream and schema from storage
         if self.options.mode != Mode::All
             && self
-                .stream_and_schema_from_storage(stream_name, tenant_id)
+                .load_stream_from_storage(stream_name, tenant_id)
                 .await?
         {
             return Ok(true);
@@ -1822,6 +1844,75 @@ mod tests {
         assert_eq!(
             stream.get_log_source()[0].log_source_format,
             LogSource::OtelMetrics
+        );
+    }
+
+    /// Requests that waited for a load of a stream do not then refresh its
+    /// schema one after another under the creation lock: they release it and
+    /// refresh together, sharing a fetch like requests for a resident stream.
+    #[tokio::test]
+    async fn requests_that_waited_for_a_load_share_one_schema_refresh() {
+        use crate::storage::{FSConfig, LocalFS};
+        // A query node: a resident stream's schema is refreshed from storage
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(LocalFS::new(dir.path().to_owned()));
+        let server = Parseable::new(
+            Options {
+                mode: Mode::Query,
+                ..Options::default()
+            },
+            #[cfg(feature = "kafka")]
+            KafkaConfig::parse_from(["test"]),
+            Arc::new(FSConfig {
+                root: dir.path().to_owned(),
+            }),
+            Arc::new(ObjectStoreMetastore {
+                storage: storage.clone(),
+            }),
+            storage.clone(),
+        );
+        let name = new_stream_name("sharedrefresh");
+        storage
+            .put_object(
+                &relative_path::RelativePathBuf::from(format!(
+                    "{name}/.stream/.ingestor.other.schema"
+                )),
+                crate::storage::object_storage::to_bytes(&Schema::empty()),
+                &None,
+            )
+            .await
+            .unwrap();
+
+        // The first request of a burst is loading the stream; the rest wait
+        const WAITING: usize = 20;
+        let loading = hold_stream_creation(&name, &None).await;
+        let mut waiting: Vec<_> = (0..WAITING)
+            .map(|_| Box::pin(server.create_stream_and_schema_from_storage(&name, &None)))
+            .collect();
+        for request in &mut waiting {
+            assert!(futures::poll!(request.as_mut()).is_pending());
+        }
+
+        // The load registers the stream and finishes
+        let stream = server.streams.get_or_create(
+            server.options.clone(),
+            name.clone(),
+            LogStreamMetadata::default(),
+            None,
+            &None,
+        );
+        drop(loading);
+
+        for refreshed in futures::future::join_all(waiting).await {
+            assert!(refreshed.unwrap());
+        }
+        // One fetch for the requests that were waiting when it started, and
+        // at most one more for any that asked while it ran. Refreshing in
+        // turn under the lock made it one fetch each.
+        let fetches = stream.schema_refresh.fetches();
+        assert!(
+            (1..=2).contains(&fetches),
+            "{fetches} schema fetches for {WAITING} waiting requests"
         );
     }
 
