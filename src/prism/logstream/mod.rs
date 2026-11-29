@@ -107,6 +107,11 @@ async fn get_stats(
     let stats = stats::get_current_stats(stream_name, "json", tenant_id)
         .ok_or_else(|| StreamNotFound(stream_name.to_owned()))?;
 
+    // Rows that ingestors uploaded are counted in the ingestors' stream
+    // metadata in the store, not in this node's counters. A standalone node
+    // on a store that ingestors wrote to before keeps reporting those totals
+    // for the data that is still there. Reading them touches storage only:
+    // no node is looked up or contacted.
     let ingestor_stats = if PARSEABLE
         .get_stream(stream_name, tenant_id)
         .is_ok_and(|stream| stream.get_stream_type() == StreamType::UserDefined)
@@ -405,6 +410,95 @@ impl actix_web::ResponseError for PrismLogstreamError {
         actix_web::HttpResponse::build(self.status_code())
             .insert_header(ContentType::plaintext())
             .body(self.to_string())
+    }
+}
+
+#[cfg(test)]
+mod standalone_stats_tests {
+    use std::sync::atomic::Ordering;
+
+    use relative_path::RelativePathBuf;
+
+    use super::*;
+    use crate::handlers::http::cluster::stale_live_ingestor;
+    use crate::handlers::http::modal::query::querier_logstream::get_stats_internal;
+    use crate::option::Mode;
+    use crate::parseable::DEFAULT_TENANT;
+    use crate::stats::{FullStats, Stats};
+    use crate::storage::{ObjectStoreFormat, STREAM_ROOT_DIRECTORY};
+
+    /// A store that ingestors wrote to holds their totals in their stream
+    /// metadata. A standalone node started on it reports them on every stats
+    /// path, from storage alone.
+    #[tokio::test]
+    async fn standalone_stats_keep_stored_ingestor_totals_without_contacting_a_node() {
+        crate::parseable::install_default_test_parseable();
+        assert_eq!(PARSEABLE.options.mode, Mode::All);
+
+        let stream_name = format!("standalone-stats-{}", ulid::Ulid::new()).to_lowercase();
+        let _stream = PARSEABLE.get_or_create_stream(&stream_name, &None);
+        let store = PARSEABLE.storage().get_object_store();
+        let metadata_path = |file_name: &str| {
+            RelativePathBuf::from_iter([stream_name.as_str(), STREAM_ROOT_DIRECTORY, file_name])
+        };
+        // The stream's own descriptor, so that the shared test store never
+        // holds a directory that is not a stream.
+        store
+            .put_object(
+                &metadata_path(".stream.json"),
+                serde_json::to_vec(&ObjectStoreFormat::default())
+                    .unwrap()
+                    .into(),
+                &None,
+            )
+            .await
+            .unwrap();
+
+        // What the retired deployment left: an ingestor's stream metadata
+        // with its totals, and its node record, whose address still answers.
+        let stored_totals = Stats {
+            events: 7,
+            ingestion: 70,
+            storage: 700,
+        };
+        let ingestor_metadata = ObjectStoreFormat {
+            stats: FullStats {
+                lifetime_stats: stored_totals,
+                current_stats: stored_totals,
+                deleted_stats: Stats::default(),
+            },
+            ..ObjectStoreFormat::default()
+        };
+        store
+            .put_object(
+                &metadata_path(".ingestor.retired-node.stream.json"),
+                serde_json::to_vec(&ingestor_metadata).unwrap().into(),
+                &None,
+            )
+            .await
+            .unwrap();
+        let (node, contacts) = stale_live_ingestor().await;
+
+        let prism = get_stats(&stream_name, &None).await;
+        let tool = get_stats_internal(&stream_name, &None, None).await;
+
+        let _ = store.delete_object(&node.file_path(), &None).await;
+        let _ = store.delete_stream(&stream_name, &None).await;
+        if let Some(streams) = PARSEABLE.streams.write().unwrap().get_mut(DEFAULT_TENANT) {
+            streams.remove(&stream_name);
+        }
+
+        let prism = prism.unwrap();
+        assert_eq!(prism.ingestion.count, 7);
+        assert_eq!(prism.ingestion.lifetime_count, 7);
+        assert_eq!(prism.storage.size, 700);
+        assert_eq!(prism.storage.lifetime_size, 700);
+        // The dataset stats tool reports the same totals.
+        let tool = tool.unwrap();
+        assert_eq!(tool["ingestion"]["count"], 7);
+        assert_eq!(tool["ingestion"]["lifetime_count"], 7);
+        assert_eq!(tool["storage"]["size"], 700);
+        assert_eq!(contacts.load(Ordering::SeqCst), 0);
     }
 }
 

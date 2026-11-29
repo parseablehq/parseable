@@ -343,6 +343,11 @@ where
     Fut: Future<Output = Result<(), E>> + Send,
     E: From<anyhow::Error> + std::error::Error + Send + Sync + 'static,
 {
+    // Standalone mode has no peers to fan out to, see `get_node_info`.
+    if PARSEABLE.options.mode == Mode::All {
+        return Ok(());
+    }
+
     let mut nodes = Vec::new();
 
     let ingestor_infos: Vec<NodeMetadata> = get_node_info(NodeType::Ingestor, tenant_id)
@@ -943,7 +948,10 @@ pub fn fetch_daily_stats(
     Ok(stats)
 }
 
-/// get the cumulative stats from all ingestors
+/// Returns the cumulative stats of a stream's ingestors, from the stream
+/// metadata each ingestor keeps in the store. No node is contacted, so the
+/// totals of ingestors that no longer run are included, which is what a
+/// standalone node on a store that ingestors wrote to before relies on.
 pub async fn fetch_stats_from_ingestors(
     stream_name: &str,
     tenant_id: &Option<String>,
@@ -1251,6 +1259,13 @@ pub async fn get_node_info<T: Metadata + DeserializeOwned>(
     node_type: NodeType,
     tenant_id: &Option<String>,
 ) -> anyhow::Result<Vec<T>> {
+    // Standalone mode serves every role itself and never registers a node.
+    // Node records found in the store were left by a distributed deployment
+    // that used it before, so no caller may contact them.
+    if PARSEABLE.options.mode == Mode::All {
+        return Ok(Vec::new());
+    }
+
     let metadata = PARSEABLE
         .metastore
         .get_node_metadata(node_type, tenant_id)
@@ -2181,6 +2196,102 @@ pub async fn send_query_request(
     } else {
         let err_text = res.text().await?;
         Err(QueryError::JsonParse(err_text))
+    }
+}
+
+// Shared with the stats tests, which need the same retired node.
+#[cfg(test)]
+pub(crate) use standalone_isolation_tests::stale_live_ingestor;
+
+#[cfg(test)]
+mod standalone_isolation_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Stores an ingestor record like the one a distributed deployment leaves
+    /// behind. Its address is a local listener that answers every request
+    /// with `200 OK`, so the node passes a liveness check, and that counts
+    /// the connections it receives.
+    pub(crate) async fn stale_live_ingestor() -> (NodeMetadata, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let contacts = Arc::new(AtomicUsize::new(0));
+        let counter = contacts.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut request = [0u8; 2048];
+                    let received = socket.read(&mut request).await.unwrap_or(0);
+                    if received > 0 {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let node = NodeMetadata {
+            version: "v4".to_owned(),
+            port: address.port().to_string(),
+            domain_name: format!("http://{address}/"),
+            bucket_name: "stale-bucket".to_owned(),
+            token: "Basic c3RhbGU6c3RhbGU=".to_owned(),
+            node_id: format!("stale{}", ulid::Ulid::new()).to_lowercase(),
+            flight_port: address.port().to_string(),
+            query_grpc_port: None,
+            node_type: NodeType::Ingestor,
+        };
+        PARSEABLE.metastore.put_node_metadata(&node).await.unwrap();
+        (node, contacts)
+    }
+
+    #[tokio::test]
+    async fn standalone_ignores_stale_node_metadata_and_contacts_no_node() {
+        crate::parseable::install_default_test_parseable();
+        assert_eq!(PARSEABLE.options.mode, Mode::All);
+        let (node, contacts) = stale_live_ingestor().await;
+
+        // What a distributed node reading the same store would find.
+        let stored = PARSEABLE
+            .metastore
+            .get_node_metadata(NodeType::Ingestor, &None)
+            .await
+            .unwrap();
+        let listed = get_node_info::<NodeMetadata>(NodeType::Ingestor, &None).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let fanout = for_each_live_node(&None, move |_node| {
+            let seen = seen.clone();
+            async move {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), StreamError>(())
+            }
+        })
+        .await;
+
+        let _ = PARSEABLE
+            .storage()
+            .get_object_store()
+            .delete_object(&node.file_path(), &None)
+            .await;
+
+        assert!(
+            stored
+                .iter()
+                .filter_map(|bytes| serde_json::from_slice::<NodeMetadata>(bytes).ok())
+                .any(|record| record.node_id == node.node_id),
+            "the stale record must be in the store for this test to mean anything"
+        );
+        assert!(listed.unwrap().is_empty());
+        assert!(fanout.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(contacts.load(Ordering::SeqCst), 0);
     }
 }
 

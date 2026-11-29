@@ -1585,10 +1585,15 @@ impl Metastore for $name {
                 .flat_map(|path| path.parts())
                 .map(|name| name.as_ref().to_string())
                 .filter(|name| {
+                    // Metadata prefixes are never streams: leaving one in
+                    // costs a descriptor probe on every listing.
                     name != PARSEABLE_ROOT_DIRECTORY
                         && name != USERS_ROOT_DIR
                         && name != SETTINGS_ROOT_DIRECTORY
                         && name != ALERTS_ROOT_DIRECTORY
+                        && name != crate::storage::TARGETS_ROOT_DIRECTORY
+                        && name != crate::storage::KEYSTONE_ROOT_DIRECTORY
+                        && name != crate::storage::CORRELATIONS_ROOT_DIRECTORY
                         && name != crate::storage::TOMBSTONE_ROOT_DIRECTORY
                 })
                 .collect::<Vec<_>>();

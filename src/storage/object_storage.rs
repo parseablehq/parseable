@@ -17,6 +17,9 @@
  */
 
 use crate::catalog::{self, snapshot::Snapshot};
+use crate::cli::{
+    DEFAULT_MAX_CONCURRENT_OBJECT_STORE_UPLOADS, DEFAULT_MAX_CONCURRENT_STREAM_SYNCS,
+};
 use crate::event::format::LogSource;
 use crate::event::format::LogSourceEntry;
 use crate::handlers::DatasetTag;
@@ -36,7 +39,7 @@ use crate::storage::TARGETS_ROOT_DIRECTORY;
 use crate::storage::field_stats::DATASET_STATS_STREAM_NAME;
 use crate::storage::field_stats::calculate_field_stats;
 use crate::storage::field_stats::extract_datetime_from_parquet_path_regex;
-use crate::sync::{ACTIVE_OBJECT_STORE_SYNC_FILES, FLUSH_AND_CONVERT_RUNTIME};
+use crate::sync::{ACTIVE_OBJECT_STORE_SYNC_FILES, FLUSH_AND_CONVERT_RUNTIME, UploadClaim};
 use arrow_schema::Schema;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -62,6 +65,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tracing::{Instrument, error, info, info_span, warn};
 use ulid::Ulid;
@@ -71,26 +75,239 @@ use ulid::Ulid;
 /// later cleanup attempt removes the local file.
 static UPLOADED_STAGED_FILES_PENDING_CLEANUP: Lazy<DashSet<PathBuf>> = Lazy::new(DashSet::new);
 
-/// Claims a staged Parquet for upload unless its remote upload has already
-/// succeeded and only local deletion remains pending.
-fn claim_staged_file_for_upload(path: PathBuf) -> Option<PathBuf> {
+/// Process-wide budgets for syncing staged files to object storage, shared by
+/// the periodic, startup and shutdown passes.
+///
+/// Permits are taken in this order, outermost first. A task only waits for a
+/// permit that comes later in the list than those it holds, so the budgets
+/// cannot deadlock with each other or with the semaphores that were here
+/// before them:
+///
+/// 1. `OBJECT_STORE_SYNC_SLOT` in `sync.rs`, for a whole periodic or startup
+///    pass. The shutdown pass does not take it.
+/// 2. A stream-sync slot, for the upload phase of one stream's pass: its
+///    uploads and the snapshot update that publishes them.
+/// 3. For one file: a slot of its stream, then a process-wide upload slot.
+///    Both are released when that upload ends, before the snapshot update.
+///
+/// Field stats and the schema commit run after the stream-sync slot has been
+/// released, so `FIELD_STATS_CONCURRENCY_SEMAPHORE` is only ever awaited by a
+/// task that holds none of the permits above, apart from the pass-wide slot
+/// of step 1. Streams waiting for a slot are therefore never held up by
+/// another stream's stats.
+///
+/// Every permit is owned by the future that took it, so a pass that is
+/// dropped or aborted, as at shutdown, returns its permits.
+#[derive(Clone)]
+struct SyncLimits {
+    /// `P_MAX_CONCURRENT_STREAM_SYNCS`
+    stream_syncs: Arc<Semaphore>,
+    /// `P_MAX_CONCURRENT_OBJECT_STORE_UPLOADS`
+    uploads: Arc<Semaphore>,
+    /// The number of permits `uploads` was created with.
+    max_uploads: usize,
+}
+
+static SYNC_LIMITS: Lazy<SyncLimits> = Lazy::new(|| {
+    SyncLimits::new(
+        PARSEABLE.options.max_concurrent_stream_syncs,
+        PARSEABLE.options.max_concurrent_object_store_uploads,
+    )
+});
+
+impl SyncLimits {
+    fn new(max_stream_syncs: usize, max_uploads: usize) -> Self {
+        // The command line rejects 0 and values a semaphore cannot hold. They
+        // still reach here from `Options::default()`, which tests and
+        // embedders build without parsing arguments; there 0 means "not set".
+        let permits = |configured: usize, default: usize| {
+            let wanted = if configured == 0 { default } else { configured };
+            wanted.min(Semaphore::MAX_PERMITS)
+        };
+        let max_uploads = permits(max_uploads, DEFAULT_MAX_CONCURRENT_OBJECT_STORE_UPLOADS);
+        Self {
+            stream_syncs: Arc::new(Semaphore::new(permits(
+                max_stream_syncs,
+                DEFAULT_MAX_CONCURRENT_STREAM_SYNCS,
+            ))),
+            uploads: Arc::new(Semaphore::new(max_uploads)),
+            max_uploads,
+        }
+    }
+
+    /// Runs the upload phase of one stream's sync pass in a stream-sync slot.
+    async fn stream_sync<T>(&self, sync: impl std::future::Future<Output = T>) -> T {
+        let _slot = self
+            .stream_syncs
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("stream sync semaphore is never closed");
+        sync.await
+    }
+
+    /// The upload slots for the files of one stream's sync pass.
+    ///
+    /// A stream gets as many slots of its own as the process has in total.
+    /// That is the largest number that keeps the queue fair: a stream never
+    /// has more files holding or waiting for a process-wide slot than there
+    /// are such slots, so a stream with a long backlog cannot put all of it
+    /// ahead of another stream's file. A stream that holds every process-wide
+    /// slot has nothing queued for them, and the next slot freed goes to
+    /// whichever other stream is waiting. It is also the smallest number
+    /// that lets a stream syncing alone use the whole configured budget.
+    fn upload_slots(&self) -> UploadSlots {
+        UploadSlots {
+            stream: Arc::new(Semaphore::new(self.max_uploads)),
+            process: self.uploads.clone(),
+        }
+    }
+}
+
+/// The two budgets a file upload runs under, see [`SyncLimits`].
+#[derive(Clone)]
+struct UploadSlots {
+    stream: Arc<Semaphore>,
+    process: Arc<Semaphore>,
+}
+
+impl UploadSlots {
+    /// Runs the upload of a claimed file once both budgets have room for it.
+    async fn upload<T, Fut>(self, claim: QueuedUpload, upload: impl FnOnce(PathBuf) -> Fut) -> T
+    where
+        Fut: std::future::Future<Output = T>,
+    {
+        // The stream's slot comes first: a file waiting for its own stream
+        // must not occupy a place in the process-wide queue. Declared in
+        // this order, the process-wide slot is also the first to be released.
+        let _stream_slot = self
+            .stream
+            .acquire_owned()
+            .await
+            .expect("stream upload semaphore is never closed");
+        let _process_slot = self
+            .process
+            .acquire_owned()
+            .await
+            .expect("upload semaphore is never closed");
+        upload(claim.start()).await
+    }
+}
+
+/// How long after its upload began a claim is taken to have been leaked.
+const STALE_UPLOAD_CLAIM_AGE: Duration = Duration::from_secs(300);
+
+/// A staged Parquet file claimed by a sync pass and not uploading yet.
+///
+/// While this exists the claim cannot expire, so the file can wait for an
+/// upload slot for any length of time without another pass picking it up.
+/// Dropping it without starting the upload, as an aborted or failed pass
+/// does, releases the claim at once.
+struct QueuedUpload {
+    path: PathBuf,
+    queued: bool,
+}
+
+impl QueuedUpload {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Marks the upload as begun. From here the claim is released by the
+    /// code that handles the upload's result, or after
+    /// [`STALE_UPLOAD_CLAIM_AGE`] if that code never runs.
+    fn start(mut self) -> PathBuf {
+        self.queued = false;
+        let path = std::mem::take(&mut self.path);
+        ACTIVE_OBJECT_STORE_SYNC_FILES.insert(path.clone(), UploadClaim::Started(Instant::now()));
+        path
+    }
+}
+
+impl Drop for QueuedUpload {
+    fn drop(&mut self) {
+        if self.queued {
+            ACTIVE_OBJECT_STORE_SYNC_FILES
+                .remove_if(&self.path, |_, claim| *claim == UploadClaim::Queued);
+        }
+    }
+}
+
+/// The files a pass has uploaded and published, until it removes them from
+/// staging.
+///
+/// Field stats run between publication and that removal and can queue for a
+/// long time. The claims stop ageing here, so that no other pass can upload a
+/// file that is already in the snapshot. A pass that is dropped before it
+/// removes its files leaves them to the pending-cleanup retry, which deletes
+/// them from staging without uploading them.
+struct PublishedFiles(Vec<UploadedParquetFile>);
+
+impl PublishedFiles {
+    fn new(files: Vec<UploadedParquetFile>) -> Self {
+        for file in &files {
+            ACTIVE_OBJECT_STORE_SYNC_FILES.insert(file.file_path.clone(), UploadClaim::Published);
+        }
+        Self(files)
+    }
+
+    fn files(&self) -> &[UploadedParquetFile] {
+        &self.0
+    }
+
+    /// Hands the files to the cleanup that removes them from staging.
+    fn into_files(mut self) -> Vec<UploadedParquetFile> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for PublishedFiles {
+    fn drop(&mut self) {
+        for file in &self.0 {
+            // Pending first, so upload selection never sees the path unclaimed.
+            UPLOADED_STAGED_FILES_PENDING_CLEANUP.insert(file.file_path.clone());
+            ACTIVE_OBJECT_STORE_SYNC_FILES
+                .remove_if(&file.file_path, |_, claim| *claim == UploadClaim::Published);
+        }
+    }
+}
+
+/// Claims a staged Parquet for upload unless another pass has claimed it, or
+/// its remote upload has already succeeded and only local deletion remains
+/// pending.
+fn claim_staged_file_for_upload(path: PathBuf) -> Option<QueuedUpload> {
     if UPLOADED_STAGED_FILES_PENDING_CLEANUP.contains(&path) {
         return None;
     }
 
     match ACTIVE_OBJECT_STORE_SYNC_FILES.entry(path.clone()) {
         Entry::Vacant(entry) => {
-            entry.insert(Instant::now());
+            entry.insert(UploadClaim::Queued);
             // Close the race where deletion fails after the first pending
             // check but before this active claim is acquired.
             if UPLOADED_STAGED_FILES_PENDING_CLEANUP.contains(&path) {
                 ACTIVE_OBJECT_STORE_SYNC_FILES.remove(&path);
                 None
             } else {
-                Some(path)
+                Some(QueuedUpload { path, queued: true })
             }
         }
         Entry::Occupied(_) => None,
+    }
+}
+
+/// Drops the claims of uploads that began more than
+/// [`STALE_UPLOAD_CLAIM_AGE`] before `now`. Claims still waiting for an
+/// upload slot and claims of published files are kept: the pass that holds
+/// them settles them, also when it is dropped.
+fn expire_stale_upload_claims(now: Instant) {
+    ACTIVE_OBJECT_STORE_SYNC_FILES.retain(|_, claim| !is_stale_upload_claim(claim, now));
+}
+
+fn is_stale_upload_claim(claim: &UploadClaim, now: Instant) -> bool {
+    match claim {
+        UploadClaim::Queued | UploadClaim::Published => false,
+        UploadClaim::Started(since) => now.duration_since(*since) >= STALE_UPLOAD_CLAIM_AGE,
     }
 }
 
@@ -1374,12 +1591,8 @@ pub trait ObjectStorage: Debug + Send + Sync + 'static {
     // pick a better name
     fn get_bucket_name(&self) -> String;
 
-    #[tracing::instrument(
-        name = "object_store.upload_files_from_staging",
-        skip(self),
-        fields(stream = %stream_name, tenant = ?tenant_id),
-        err
-    )]
+    /// Syncs the staged files of a stream this node has registered. A name
+    /// that is not registered is skipped: syncing never creates a stream.
     async fn upload_files_from_staging(
         &self,
         stream_name: &str,
@@ -1388,92 +1601,193 @@ pub trait ObjectStorage: Debug + Send + Sync + 'static {
         if !PARSEABLE.options.staging_dir().exists() {
             return Ok(());
         }
+        let Ok(stream) = PARSEABLE.get_stream(stream_name, &tenant_id) else {
+            return Ok(());
+        };
+        // Uploads need an owned handle to the store, which `self` cannot
+        // give; on a running server it is this same store.
+        let storage = PARSEABLE.storage().get_object_store();
+        sync_staged_stream(storage, stream, tenant_id, &SYNC_LIMITS)
+            .await
+            .map(|_| ())
+    }
+}
 
-        info!("Starting object_store_sync for stream- {stream_name}");
+/// What a stream's sync pass did.
+#[derive(Debug, PartialEq, Eq)]
+enum StreamSync {
+    Synced,
+    /// The stream was deleted or replaced while its pass waited for a slot.
+    Skipped,
+}
 
-        let stream = PARSEABLE.get_or_create_stream(stream_name, &tenant_id);
-        let upload_context = UploadContext::new(stream);
+/// How the upload phase of a stream's sync pass ended.
+enum UploadPhase {
+    /// Uploaded and published. Field stats, staging cleanup and the schema
+    /// commit are still to do.
+    Published {
+        upload_context: UploadContext,
+        uploaded_files: PublishedFiles,
+    },
+    /// The stream is being deleted: its staged files were retired and
+    /// nothing is left to do.
+    Retired,
+    /// `stream` is no longer the stream registered under its name.
+    Unregistered,
+}
+
+/// Syncs the staged files of `stream`, the instance its caller selected, to
+/// `storage`.
+///
+/// Only the upload phase runs in a stream-sync slot. Field stats have their
+/// own, much smaller budget, and holding the slot through them would make
+/// streams that are waiting to upload wait for other streams' stats.
+#[tracing::instrument(
+    name = "object_store.upload_files_from_staging",
+    skip(storage, stream, limits),
+    fields(stream = %stream.stream_name, tenant = ?tenant_id),
+    err
+)]
+async fn sync_staged_stream(
+    storage: Arc<dyn ObjectStorage>,
+    stream: Arc<Stream>,
+    tenant_id: Option<String>,
+    limits: &SyncLimits,
+) -> Result<StreamSync, ObjectStorageError> {
+    let stream_name = stream.stream_name.clone();
+    let phase = limits
+        .stream_sync(upload_staged_parquet(&storage, stream, &tenant_id, limits))
+        .await?;
+    let (upload_context, uploaded_files) = match phase {
+        UploadPhase::Published {
+            upload_context,
+            uploaded_files,
+        } => (upload_context, uploaded_files),
+        UploadPhase::Retired => return Ok(StreamSync::Synced),
+        UploadPhase::Unregistered => return Ok(StreamSync::Skipped),
+    };
+
+    // Calculate stats after snapshot update so uploads are visible before stats work starts.
+    calculate_stats_for_uploaded_files(
+        uploaded_files.files(),
+        &stream_name,
+        &upload_context,
+        &tenant_id,
+    )
+    .await;
+
+    cleanup_uploaded_staged_files(uploaded_files.into_files()).await;
+
+    // Process schema files
+    process_schema_files(&upload_context, &stream_name, &tenant_id).await?;
+
+    Ok(StreamSync::Synced)
+}
+
+/// Whether `stream` is still the instance registered under its name.
+fn is_registered(stream: &Arc<Stream>, tenant_id: &Option<String>) -> bool {
+    PARSEABLE
+        .get_stream(&stream.stream_name, tenant_id)
+        .is_ok_and(|registered| Arc::ptr_eq(&registered, stream))
+}
+
+/// The upload phase of a stream's sync pass: uploads its staged Parquet files
+/// and publishes them in the snapshot. Runs in a stream-sync slot.
+async fn upload_staged_parquet(
+    storage: &Arc<dyn ObjectStorage>,
+    stream: Arc<Stream>,
+    tenant_id: &Option<String>,
+    limits: &SyncLimits,
+) -> Result<UploadPhase, ObjectStorageError> {
+    // The pass may have waited a long time for its slot. A stream deleted in
+    // the meantime must not be brought back by its own sync, and a stream
+    // created again under the same name is synced by its own pass.
+    if !is_registered(&stream, tenant_id) {
+        info!(
+            "Skipping object_store_sync for stream- {}: it was deleted or replaced while waiting",
+            stream.stream_name
+        );
+        return Ok(UploadPhase::Unregistered);
+    }
+
+    let stream_name = stream.stream_name.clone();
+    let stream_name = stream_name.as_str();
+    info!("Starting object_store_sync for stream- {stream_name}");
+
+    let upload_context = UploadContext::new(stream);
+    if PARSEABLE.options.postgres.enabled()
+        && PARSEABLE
+            .metastore
+            .is_stream_deleting(stream_name, tenant_id)
+            .await
+            .map_err(|e| ObjectStorageError::Custom(e.to_string()))?
+    {
+        for path in upload_context.stream.parquet_files() {
+            let filename = path.file_name().unwrap().to_string_lossy();
+            let key = stream_relative_path(
+                stream_name,
+                &filename,
+                &upload_context.custom_partition,
+                tenant_id,
+            );
+            compensate_uploaded_parquet(&**storage, &key, tenant_id).await?;
+            remove_uploaded_staged_file(path);
+        }
+        for path in upload_context.stream.schema_files() {
+            remove_uploaded_staged_file(path);
+        }
+        return Ok(UploadPhase::Retired);
+    }
+
+    // Process parquet files concurrently and collect results
+    let uploaded_files = process_parquet_files(
+        &upload_context,
+        stream_name,
+        tenant_id.clone(),
+        storage.clone(),
+        limits,
+    )
+    .await?;
+
+    // Update snapshot with collected manifest files
+    if let Err(e) = update_snapshot_with_manifests(stream_name, &uploaded_files, tenant_id).await {
         if PARSEABLE.options.postgres.enabled()
-            && PARSEABLE
-                .metastore
-                .is_stream_deleting(stream_name, &tenant_id)
-                .await
-                .map_err(|e| ObjectStorageError::Custom(e.to_string()))?
+            && e.http_status() == actix_web::http::StatusCode::CONFLICT
         {
-            for path in upload_context.stream.parquet_files() {
-                let filename = path.file_name().unwrap().to_string_lossy();
+            // The marker can land between upload and manifest publication.
+            // Compensate every upload in this batch, including partially
+            // published manifests, before retiring its local staging files.
+            for file in &uploaded_files {
+                let filename = file.file_path.file_name().unwrap().to_string_lossy();
                 let key = stream_relative_path(
                     stream_name,
                     &filename,
                     &upload_context.custom_partition,
-                    &tenant_id,
+                    tenant_id,
                 );
-                compensate_uploaded_parquet(self, &key, &tenant_id).await?;
-                remove_uploaded_staged_file(path);
+                match compensate_uploaded_parquet(&**storage, &key, tenant_id).await {
+                    Ok(()) | Err(ObjectStorageError::NoSuchKey(_)) => {}
+                    Err(cleanup) => {
+                        for pending in &uploaded_files {
+                            ACTIVE_OBJECT_STORE_SYNC_FILES.remove(&pending.file_path);
+                        }
+                        return Err(cleanup);
+                    }
+                }
             }
+            cleanup_uploaded_staged_files(uploaded_files).await;
             for path in upload_context.stream.schema_files() {
                 remove_uploaded_staged_file(path);
             }
-            return Ok(());
+            return Ok(UploadPhase::Retired);
         }
-
-        // Process parquet files concurrently and collect results
-        let uploaded_files =
-            process_parquet_files(&upload_context, stream_name, tenant_id.clone()).await?;
-
-        // Update snapshot with collected manifest files
-        if let Err(e) =
-            update_snapshot_with_manifests(stream_name, &uploaded_files, &tenant_id).await
-        {
-            if PARSEABLE.options.postgres.enabled()
-                && e.http_status() == actix_web::http::StatusCode::CONFLICT
-            {
-                // The marker can land between upload and manifest publication.
-                // Compensate every upload in this batch, including partially
-                // published manifests, before retiring its local staging files.
-                for file in &uploaded_files {
-                    let filename = file.file_path.file_name().unwrap().to_string_lossy();
-                    let key = stream_relative_path(
-                        stream_name,
-                        &filename,
-                        &upload_context.custom_partition,
-                        &tenant_id,
-                    );
-                    match compensate_uploaded_parquet(self, &key, &tenant_id).await {
-                        Ok(()) | Err(ObjectStorageError::NoSuchKey(_)) => {}
-                        Err(cleanup) => {
-                            for pending in &uploaded_files {
-                                ACTIVE_OBJECT_STORE_SYNC_FILES.remove(&pending.file_path);
-                            }
-                            return Err(cleanup);
-                        }
-                    }
-                }
-                cleanup_uploaded_staged_files(uploaded_files).await;
-                for path in upload_context.stream.schema_files() {
-                    remove_uploaded_staged_file(path);
-                }
-                return Ok(());
-            }
-            return Err(e);
-        }
-
-        // Calculate stats after snapshot update so uploads are visible before stats work starts.
-        calculate_stats_for_uploaded_files(
-            &uploaded_files,
-            stream_name,
-            &upload_context,
-            &tenant_id,
-        )
-        .await;
-
-        cleanup_uploaded_staged_files(uploaded_files).await;
-
-        // Process schema files
-        process_schema_files(&upload_context, stream_name, &tenant_id).await?;
-
-        Ok(())
+        return Err(e);
     }
+
+    Ok(UploadPhase::Published {
+        upload_context,
+        uploaded_files: PublishedFiles::new(uploaded_files),
+    })
 }
 
 // Data-only compensation for an upload rejected by the metastore deletion guard.
@@ -1497,7 +1811,7 @@ async fn compensate_uploaded_parquet(
 /// Processes parquet files concurrently and returns stats status and manifest files
 #[tracing::instrument(
     name = "object_store.process_parquet_files",
-    skip(upload_context),
+    skip(upload_context, object_store, limits),
     fields(
         stream = %stream_name,
         tenant = ?tenant_id,
@@ -1511,15 +1825,16 @@ async fn process_parquet_files(
     upload_context: &UploadContext,
     stream_name: &str,
     tenant_id: Option<String>,
+    object_store: Arc<dyn ObjectStorage>,
+    limits: &SyncLimits,
 ) -> Result<Vec<UploadedParquetFile>, ObjectStorageError> {
     retry_pending_staged_file_cleanup();
 
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(100));
+    let upload_slots = limits.upload_slots();
     let mut join_set = JoinSet::new();
-    let object_store = PARSEABLE.storage().get_object_store();
 
     // collect all parquet files to upload
-    let parquet_paths: Vec<PathBuf> = upload_context
+    let claims: Vec<QueuedUpload> = upload_context
         .stream
         .parquet_files()
         .into_par_iter()
@@ -1527,8 +1842,11 @@ async fn process_parquet_files(
         .collect();
 
     let postgres = PARSEABLE.options.postgres.enabled();
-    let retirement_paths = if postgres {
-        parquet_paths.clone()
+    let retirement_paths: Vec<PathBuf> = if postgres {
+        claims
+            .iter()
+            .map(|claim| claim.path().to_path_buf())
+            .collect()
     } else {
         Vec::new()
     };
@@ -1536,7 +1854,7 @@ async fn process_parquet_files(
     let mut total_size: u64 = 0;
     let mut min_dt: Option<chrono::DateTime<Utc>> = None;
     let mut max_dt: Option<chrono::DateTime<Utc>> = None;
-    for path in &parquet_paths {
+    for path in claims.iter().map(QueuedUpload::path) {
         if let Ok(meta) = path.metadata() {
             total_size = total_size.saturating_add(meta.len());
         }
@@ -1546,7 +1864,7 @@ async fn process_parquet_files(
         }
     }
     let span = tracing::Span::current();
-    span.record("parquet_count", parquet_paths.len());
+    span.record("parquet_count", claims.len());
     span.record("total_size_bytes", total_size);
     if let Some(dt) = min_dt {
         span.record("smallest_date", tracing::field::display(dt));
@@ -1555,14 +1873,14 @@ async fn process_parquet_files(
         span.record("largest_date", tracing::field::display(dt));
     }
     // Spawn upload tasks for each parquet file
-    for path in parquet_paths {
+    for claim in claims {
         spawn_parquet_upload_task(
             &mut join_set,
-            semaphore.clone(),
+            upload_slots.clone(),
             object_store.clone(),
             upload_context,
             stream_name,
-            path,
+            claim,
             tenant_id.clone(),
         )
         .await;
@@ -1605,14 +1923,15 @@ async fn process_parquet_files(
 /// Spawns an individual parquet file upload task
 async fn spawn_parquet_upload_task(
     join_set: &mut JoinSet<Result<UploadResult, (PathBuf, ObjectStorageError)>>,
-    semaphore: Arc<tokio::sync::Semaphore>,
+    upload_slots: UploadSlots,
     store: Arc<dyn ObjectStorage>,
     upload_context: &UploadContext,
     stream_name: &str,
-    path: std::path::PathBuf,
+    claim: QueuedUpload,
     tenant_id: Option<String>,
 ) {
-    let filename = path
+    let filename = claim
+        .path()
         .file_name()
         .expect("only parquet files are returned by iterator")
         .to_str()
@@ -1628,12 +1947,10 @@ async fn spawn_parquet_upload_task(
     let stream_name = stream_name.to_string();
     let handle = FLUSH_AND_CONVERT_RUNTIME.handle();
     join_set.spawn_on(
-        async move {
-            let _permit = semaphore.acquire().await.expect("semaphore is not closed");
-
+        upload_slots.upload(claim, move |path| async move {
             upload_single_parquet_file(store, path, stream_relative_path, stream_name, tenant_id)
                 .await
-        },
+        }),
         handle,
     );
 }
@@ -1803,10 +2120,7 @@ async fn cleanup_uploaded_staged_files(uploaded_files: Vec<UploadedParquetFile>)
         .for_each(remove_uploaded_staged_file);
 
     // Use monotonic time so cleanup is immune to system clock adjustments.
-    let now = Instant::now();
-    ACTIVE_OBJECT_STORE_SYNC_FILES.retain(|_, tracked_instant| {
-        now.duration_since(*tracked_instant) < Duration::from_secs(300)
-    });
+    expire_stale_upload_claims(Instant::now());
 }
 
 /// Processes schema files
@@ -1934,9 +2248,12 @@ pub fn sync_all_streams(joinset: &mut JoinSet<Result<(), ObjectStorageError>>) {
     let handle = FLUSH_AND_CONVERT_RUNTIME.handle();
     for tenant_id in tenants {
         for stream_name in PARSEABLE.streams.list(&tenant_id) {
-            if let Ok(stream) = PARSEABLE.get_stream(&stream_name, &tenant_id)
-                && !has_staged_upload_files(&stream.data_path)
-            {
+            // The pass syncs this instance and no other. A stream that is
+            // deleted before its turn comes is skipped, never created again.
+            let Ok(stream) = PARSEABLE.get_stream(&stream_name, &tenant_id) else {
+                continue;
+            };
+            if !has_staged_upload_files(&stream.data_path) {
                 continue;
             }
             let object_store = object_store.clone();
@@ -1945,18 +2262,20 @@ pub fn sync_all_streams(joinset: &mut JoinSet<Result<(), ObjectStorageError>>) {
             joinset.spawn_on(
                 async move {
                     let start = Instant::now();
-                    let result = object_store
-                        .upload_files_from_staging(&stream_name, id)
-                        .await;
-                    if let Err(ref e) = result {
-                        error!("Failed to upload files from staging for stream {stream_name}: {e}");
-                    } else {
-                        info!(
+                    let result = sync_staged_stream(object_store, stream, id, &SYNC_LIMITS).await;
+                    match &result {
+                        Err(e) => {
+                            error!(
+                                "Failed to upload files from staging for stream {stream_name}: {e}"
+                            );
+                        }
+                        Ok(StreamSync::Synced) => info!(
                             "Completed object_store_sync for stream- {stream_name} in {} ms",
                             start.elapsed().as_millis()
-                        );
+                        ),
+                        Ok(StreamSync::Skipped) => {}
                     }
-                    result
+                    result.map(|_| ())
                 }
                 .instrument(span),
                 handle,
@@ -2402,12 +2721,583 @@ mod stream_data_path_tests {
 }
 
 #[cfg(test)]
+mod sync_limit_tests {
+    use super::*;
+    use crate::{cli::Options, metadata::LogStreamMetadata, storage::LocalFS};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Counts how many pieces of work are running, and the most that ever
+    /// ran at once.
+    #[derive(Default)]
+    struct InFlight {
+        now: AtomicUsize,
+        peak: AtomicUsize,
+    }
+
+    struct Running(Arc<InFlight>);
+
+    impl InFlight {
+        fn enter(self: &Arc<Self>) -> Running {
+            let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(now, Ordering::SeqCst);
+            Running(self.clone())
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.0.now.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A claim on a file name that only the calling test uses.
+    fn claim() -> QueuedUpload {
+        let path = std::env::temp_dir().join(format!("sync-limit-test-{}.parquet", Ulid::new()));
+        claim_staged_file_for_upload(path).expect("a new path is not claimed")
+    }
+
+    fn claim_on(path: &Path) -> Option<UploadClaim> {
+        ACTIVE_OBJECT_STORE_SYNC_FILES.get(path).map(|claim| *claim)
+    }
+
+    /// What the code handling an upload's result does with its claim.
+    fn release(path: &Path) {
+        ACTIVE_OBJECT_STORE_SYNC_FILES.remove(path);
+    }
+
+    /// Lets every spawned task run until it has to wait for something.
+    async fn settle() {
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn fail_upload() {
+        panic!("upload failed");
+    }
+
+    /// A stream that stages under `staging`, as the server would create it.
+    fn staged_stream(staging: &Path, name: &str) -> Arc<Stream> {
+        let options = Options {
+            local_staging_path: staging.to_path_buf(),
+            ..Options::default()
+        };
+        Stream::new(
+            Arc::new(options),
+            name,
+            LogStreamMetadata::default(),
+            None,
+            &None,
+        )
+    }
+
+    fn new_stream_name() -> String {
+        format!("synclimit{}", Ulid::new()).to_lowercase()
+    }
+
+    /// Stages a Parquet file that the uploader accepts.
+    fn stage_parquet(stream: &Stream, minute: usize) -> PathBuf {
+        use arrow_array::{Int64Array, RecordBatch};
+        use arrow_schema::{DataType, Field};
+
+        std::fs::create_dir_all(&stream.data_path).unwrap();
+        let path = stream.data_path.join(format!(
+            "date=2026-01-01.hour=00.minute={minute:02}.host.data.parquet"
+        ));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
+        )
+        .unwrap();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(File::create(&path).unwrap(), schema, None)
+                .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        path
+    }
+
+    fn parquet_files_under(directory: &Path) -> usize {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .map(|entry| {
+                let path = entry.path();
+                if path.is_dir() {
+                    parquet_files_under(&path)
+                } else {
+                    usize::from(path.extension().is_some_and(|ext| ext == "parquet"))
+                }
+            })
+            .sum()
+    }
+
+    fn register(stream: &Arc<Stream>) {
+        PARSEABLE
+            .streams
+            .write()
+            .unwrap()
+            .entry(DEFAULT_TENANT.to_owned())
+            .or_default()
+            .insert(stream.stream_name.clone(), stream.clone());
+    }
+
+    /// Many streams with several staged files each, synced the way
+    /// `sync_staged_stream` and `process_parquet_files` sync them: one task
+    /// per stream in a stream-sync slot, one task per file in the upload slots.
+    #[tokio::test]
+    async fn stream_syncs_and_uploads_never_exceed_their_process_wide_caps() {
+        const STREAMS: usize = 8;
+        const FILES_PER_STREAM: usize = 6;
+        const MAX_STREAM_SYNCS: usize = 3;
+        const MAX_UPLOADS: usize = 2;
+
+        let limits = SyncLimits::new(MAX_STREAM_SYNCS, MAX_UPLOADS);
+        let syncing = Arc::new(InFlight::default());
+        let uploading = Arc::new(InFlight::default());
+        let uploaded = Arc::new(AtomicUsize::new(0));
+
+        let mut passes = JoinSet::new();
+        for _ in 0..STREAMS {
+            let limits = limits.clone();
+            let syncing = syncing.clone();
+            let uploading = uploading.clone();
+            let uploaded = uploaded.clone();
+            passes.spawn(async move {
+                limits
+                    .stream_sync(async {
+                        let _syncing = syncing.enter();
+                        let upload_slots = limits.upload_slots();
+                        let mut files = JoinSet::new();
+                        for _ in 0..FILES_PER_STREAM {
+                            let uploading = uploading.clone();
+                            let uploaded = uploaded.clone();
+                            files.spawn(upload_slots.clone().upload(
+                                claim(),
+                                move |path| async move {
+                                    let _uploading = uploading.enter();
+                                    tokio::time::sleep(Duration::from_millis(2)).await;
+                                    uploaded.fetch_add(1, Ordering::SeqCst);
+                                    release(&path);
+                                },
+                            ));
+                        }
+                        while let Some(file) = files.join_next().await {
+                            file.unwrap();
+                        }
+                    })
+                    .await
+            });
+        }
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while let Some(pass) = passes.join_next().await {
+                pass.unwrap();
+            }
+        })
+        .await
+        .expect("the sync passes must not deadlock");
+
+        assert_eq!(
+            uploaded.load(Ordering::SeqCst),
+            STREAMS * FILES_PER_STREAM,
+            "every file is uploaded"
+        );
+        // Each cap is reached, so the work did overlap, and never exceeded.
+        assert_eq!(syncing.peak.load(Ordering::SeqCst), MAX_STREAM_SYNCS);
+        assert_eq!(uploading.peak.load(Ordering::SeqCst), MAX_UPLOADS);
+        // Every permit is back.
+        assert_eq!(limits.stream_syncs.available_permits(), MAX_STREAM_SYNCS);
+        assert_eq!(limits.uploads.available_permits(), MAX_UPLOADS);
+    }
+
+    /// Both streams get their slots from `upload_slots`, as in production.
+    /// If a stream had more slots of its own than the process has in total,
+    /// the backlogged stream would queue its other eighteen files for the
+    /// process-wide slots ahead of the other stream's file.
+    #[tokio::test]
+    async fn backlogged_stream_does_not_hold_up_another_streams_upload() {
+        const BACKLOG: usize = 20;
+        const MAX_UPLOADS: usize = 2;
+
+        let limits = SyncLimits::new(4, MAX_UPLOADS);
+        let backlogged = limits.upload_slots();
+        let other = limits.upload_slots();
+        // An upload of the backlogged stream ends when the test lets it.
+        let finish = Arc::new(Semaphore::new(0));
+        let order = Arc::new(Mutex::new(Vec::new()));
+
+        let mut uploads = JoinSet::new();
+        for _ in 0..BACKLOG {
+            let finish = finish.clone();
+            let order = order.clone();
+            uploads.spawn(backlogged.clone().upload(claim(), move |path| async move {
+                finish.acquire().await.unwrap().forget();
+                order.lock().unwrap().push("backlogged");
+                release(&path);
+            }));
+        }
+        settle().await;
+        assert_eq!(limits.uploads.available_permits(), 0);
+
+        let late = order.clone();
+        uploads.spawn(other.upload(claim(), move |path| async move {
+            late.lock().unwrap().push("other");
+            release(&path);
+        }));
+        settle().await;
+        finish.add_permits(BACKLOG);
+        while let Some(upload) = uploads.join_next().await {
+            upload.unwrap();
+        }
+
+        let order = order.lock().unwrap();
+        assert_eq!(order.len(), BACKLOG + 1);
+        let position = order.iter().position(|stream| *stream == "other").unwrap();
+        // Only the uploads that were running when the other file arrived
+        // may finish before it.
+        assert!(position <= MAX_UPLOADS, "uploaded at position {position}");
+    }
+
+    #[test]
+    fn unset_limits_use_the_defaults_and_huge_limits_are_clamped() {
+        let limits = SyncLimits::new(0, 0);
+        assert_eq!(
+            limits.stream_syncs.available_permits(),
+            DEFAULT_MAX_CONCURRENT_STREAM_SYNCS
+        );
+        assert_eq!(
+            limits.uploads.available_permits(),
+            DEFAULT_MAX_CONCURRENT_OBJECT_STORE_UPLOADS
+        );
+
+        let limits = SyncLimits::new(usize::MAX, usize::MAX);
+        assert_eq!(
+            limits.stream_syncs.available_permits(),
+            Semaphore::MAX_PERMITS
+        );
+        assert_eq!(limits.uploads.available_permits(), Semaphore::MAX_PERMITS);
+    }
+
+    #[test]
+    fn a_stream_gets_as_many_upload_slots_as_the_process() {
+        for max_uploads in [1, 7, 100, 250] {
+            let limits = SyncLimits::new(1, max_uploads);
+            let slots = limits.upload_slots();
+            assert_eq!(slots.stream.available_permits(), max_uploads);
+            assert_eq!(slots.process.available_permits(), max_uploads);
+        }
+    }
+
+    #[tokio::test]
+    async fn aborted_and_panicked_work_returns_its_permits_and_queued_claims() {
+        let limits = SyncLimits::new(1, 1);
+        let slots = limits.upload_slots();
+        let queued = claim();
+        let queued_path = queued.path().to_path_buf();
+
+        let mut work = JoinSet::new();
+        work.spawn(slots.clone().upload(claim(), |path| async move {
+            release(&path);
+            std::future::pending::<()>().await
+        }));
+        work.spawn(slots.clone().upload(queued, |path| async move {
+            release(&path);
+        }));
+        for _ in 0..2 {
+            let limits = limits.clone();
+            work.spawn(async move { limits.stream_sync(std::future::pending::<()>()).await });
+        }
+        settle().await;
+        assert_eq!(limits.uploads.available_permits(), 0);
+        assert_eq!(limits.stream_syncs.available_permits(), 0);
+        assert_eq!(claim_on(&queued_path), Some(UploadClaim::Queued));
+
+        // What dropping a pass does to its tasks.
+        work.shutdown().await;
+        assert_eq!(limits.uploads.available_permits(), 1);
+        assert_eq!(limits.stream_syncs.available_permits(), 1);
+        assert_eq!(slots.stream.available_permits(), 1);
+        assert_eq!(claim_on(&queued_path), None);
+
+        let panicked = tokio::spawn(slots.clone().upload(claim(), |path| async move {
+            release(&path);
+            fail_upload();
+        }))
+        .await
+        .unwrap_err();
+        assert!(panicked.is_panic());
+        assert_eq!(limits.uploads.available_permits(), 1);
+        assert_eq!(slots.stream.available_permits(), 1);
+    }
+
+    /// A file can wait for an upload slot for longer than a leaked claim is
+    /// kept. Its claim has to outlast that wait, or a pass running at the
+    /// same time (shutdown sync does) uploads the file a second time.
+    #[tokio::test]
+    async fn claim_of_a_queued_file_does_not_expire() {
+        let limits = SyncLimits::new(1, 1);
+        // Another stream's upload holds the only slot.
+        let busy = limits.uploads.clone().acquire_owned().await.unwrap();
+        let queued = claim();
+        let path = queued.path().to_path_buf();
+        let first_pass = tokio::spawn(
+            limits
+                .upload_slots()
+                .upload(queued, |path| async move { path }),
+        );
+        settle().await;
+
+        // However late another stream's cleanup looks at the claim, it is
+        // not stale, and a second pass cannot take the file.
+        let much_later = Instant::now() + 10 * STALE_UPLOAD_CLAIM_AGE;
+        let waiting = claim_on(&path).expect("the queued file stays claimed");
+        assert_eq!(waiting, UploadClaim::Queued);
+        assert!(!is_stale_upload_claim(&waiting, much_later));
+        expire_stale_upload_claims(Instant::now());
+        assert!(claim_staged_file_for_upload(path.clone()).is_none());
+        assert!(!first_pass.is_finished());
+
+        // The slot frees up and the upload starts. The claim stays with the
+        // first pass, and its age counts from now, not from when it queued.
+        let before_start = Instant::now();
+        drop(busy);
+        assert_eq!(first_pass.await.unwrap(), path);
+        let Some(UploadClaim::Started(since)) = claim_on(&path) else {
+            panic!("the uploaded file stays claimed until its result is handled");
+        };
+        assert!(since >= before_start);
+        assert!(claim_staged_file_for_upload(path.clone()).is_none());
+
+        // A claim whose pass failed after the upload began is still dropped
+        // after five minutes, as before.
+        let started = UploadClaim::Started(since);
+        assert!(!is_stale_upload_claim(
+            &started,
+            since + STALE_UPLOAD_CLAIM_AGE - Duration::from_secs(1)
+        ));
+        assert!(is_stale_upload_claim(
+            &started,
+            since + STALE_UPLOAD_CLAIM_AGE
+        ));
+
+        // A pass dropped before its file's turn releases the claim at once.
+        release(&path);
+        let requeued = claim_staged_file_for_upload(path.clone()).expect("released above");
+        assert_eq!(claim_on(&path), Some(UploadClaim::Queued));
+        drop(requeued);
+        assert_eq!(claim_on(&path), None);
+    }
+
+    /// The production upload path, with real staged files and a real store:
+    /// nothing is uploaded while the process-wide slots are taken.
+    #[tokio::test]
+    async fn staged_files_are_not_uploaded_without_a_process_wide_slot() {
+        crate::parseable::install_default_test_parseable();
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote");
+        std::fs::create_dir_all(&remote).unwrap();
+        let object_store: Arc<dyn ObjectStorage> = Arc::new(LocalFS::new(remote.clone()));
+        let stream = staged_stream(&dir.path().join("staging"), &new_stream_name());
+        let staged: Vec<PathBuf> = (0..3)
+            .map(|minute| stage_parquet(&stream, minute))
+            .collect();
+        let stream_name = stream.stream_name.clone();
+        let upload_context = UploadContext::new(stream.clone());
+
+        let limits = SyncLimits::new(1, 1);
+        // Another stream's upload holds the only slot.
+        let busy = limits.uploads.clone().acquire_owned().await.unwrap();
+        let mut pass = std::pin::pin!(process_parquet_files(
+            &upload_context,
+            &stream_name,
+            None,
+            object_store.clone(),
+            &limits,
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut pass)
+                .await
+                .is_err(),
+            "the pass must wait for an upload slot"
+        );
+        assert_eq!(parquet_files_under(&remote), 0);
+        // The files are claimed while they wait, so a pass running at the
+        // same time finds nothing to upload.
+        for path in &staged {
+            assert_eq!(claim_on(path), Some(UploadClaim::Queued));
+        }
+        assert!(
+            stream
+                .parquet_files()
+                .into_iter()
+                .filter_map(claim_staged_file_for_upload)
+                .next()
+                .is_none()
+        );
+
+        drop(busy);
+        let uploaded = pass.await.unwrap();
+        assert_eq!(uploaded.len(), staged.len());
+        assert_eq!(parquet_files_under(&remote), staged.len());
+        assert_eq!(limits.uploads.available_permits(), 1);
+        for path in &staged {
+            assert!(matches!(claim_on(path), Some(UploadClaim::Started(_))));
+            release(path);
+        }
+    }
+
+    /// The production stream pass: it waits for a stream-sync slot, and when
+    /// its turn comes it syncs only the stream instance it was started for.
+    #[tokio::test]
+    async fn queued_sync_skips_a_stream_deleted_or_replaced_while_it_waited() {
+        crate::parseable::install_default_test_parseable();
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let remote = dir.path().join("remote");
+        std::fs::create_dir_all(&remote).unwrap();
+        let storage: Arc<dyn ObjectStorage> = Arc::new(LocalFS::new(remote.clone()));
+        let limits = SyncLimits::new(1, 1);
+
+        for replaced in [false, true] {
+            let name = new_stream_name();
+            let stream = staged_stream(&staging, &name);
+            let staged = stage_parquet(&stream, 0);
+            register(&stream);
+
+            // Another stream's sync holds the only slot.
+            let busy = limits.stream_syncs.clone().acquire_owned().await.unwrap();
+            let mut pass = std::pin::pin!(sync_staged_stream(
+                storage.clone(),
+                stream.clone(),
+                None,
+                &limits
+            ));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut pass)
+                    .await
+                    .is_err(),
+                "the pass must wait for a stream-sync slot"
+            );
+
+            PARSEABLE.streams.delete(&name, &None);
+            let replacement = replaced.then(|| {
+                let replacement = staged_stream(&staging, &name);
+                register(&replacement);
+                replacement
+            });
+
+            drop(busy);
+            assert_eq!(pass.await.unwrap(), StreamSync::Skipped);
+            match &replacement {
+                Some(replacement) => assert!(Arc::ptr_eq(
+                    &PARSEABLE.get_stream(&name, &None).unwrap(),
+                    replacement
+                )),
+                None => assert!(
+                    PARSEABLE.get_stream(&name, &None).is_err(),
+                    "the deleted stream must not be created again"
+                ),
+            }
+            assert!(staged.exists());
+            assert_eq!(claim_on(&staged), None);
+            assert_eq!(parquet_files_under(&remote), 0);
+            PARSEABLE.streams.delete(&name, &None);
+        }
+
+        // A stream that is still registered is uploaded, and to the store the
+        // pass was given, which is what makes the zero counts above mean
+        // something. The shared test server holds no descriptor for this
+        // stream, so the pass then fails at publication.
+        let stream = staged_stream(&staging, &new_stream_name());
+        let staged = stage_parquet(&stream, 0);
+        register(&stream);
+        let unpublished = sync_staged_stream(storage.clone(), stream.clone(), None, &limits).await;
+        PARSEABLE.streams.delete(&stream.stream_name, &None);
+        assert_eq!(parquet_files_under(&remote), 1);
+        assert!(unpublished.is_err());
+        assert!(staged.exists());
+        release(&staged);
+
+        // With nothing staged, a registered stream's pass completes.
+        let stream = staged_stream(&staging, &new_stream_name());
+        register(&stream);
+        let synced = sync_staged_stream(storage.clone(), stream.clone(), None, &limits).await;
+        PARSEABLE.streams.delete(&stream.stream_name, &None);
+        assert_eq!(synced.unwrap(), StreamSync::Synced);
+        assert_eq!(limits.stream_syncs.available_permits(), 1);
+    }
+
+    /// Field stats run between publication and the removal of the staged
+    /// file, and can queue for longer than a leaked claim is kept. A pass
+    /// running at the same time (shutdown sync does) must not upload a file
+    /// that is already in the snapshot.
+    #[tokio::test]
+    async fn published_file_is_not_uploaded_again_while_it_waits_for_stats() {
+        let dir = tempfile::tempdir().unwrap();
+        let stream = staged_stream(dir.path(), &new_stream_name());
+        let publish = |minute: usize| {
+            let staged = stage_parquet(&stream, minute);
+            let manifest_file =
+                catalog::create_from_parquet_file("remote-key".to_owned(), &staged).unwrap();
+            let file_path = claim_staged_file_for_upload(staged.clone())
+                .expect("a new file is not claimed")
+                .start();
+            let published = PublishedFiles::new(vec![UploadedParquetFile {
+                file_path,
+                manifest_file,
+            }]);
+            (staged, published)
+        };
+
+        // Published, and now waiting for field stats. However late another
+        // stream's cleanup looks at the claim it is not stale, and a second
+        // pass cannot take the file.
+        let (staged, published) = publish(0);
+        let claim = claim_on(&staged).expect("the published file stays claimed");
+        assert_eq!(claim, UploadClaim::Published);
+        assert!(!is_stale_upload_claim(
+            &claim,
+            Instant::now() + 10 * STALE_UPLOAD_CLAIM_AGE
+        ));
+        expire_stale_upload_claims(Instant::now());
+        assert!(claim_staged_file_for_upload(staged.clone()).is_none());
+
+        // The pass finishes: the staged file and its claim are gone.
+        cleanup_uploaded_staged_files(published.into_files()).await;
+        assert!(!staged.exists());
+        assert_eq!(claim_on(&staged), None);
+        assert!(!UPLOADED_STAGED_FILES_PENDING_CLEANUP.contains(&staged));
+
+        // A pass dropped before it removed its file leaves it to the pending
+        // cleanup, which keeps it out of upload selection until it has been
+        // deleted. Another test's pass may run that cleanup first, so read
+        // the pending entry before looking for the file.
+        let (staged, published) = publish(1);
+        drop(published);
+        assert_eq!(claim_on(&staged), None);
+        let pending = UPLOADED_STAGED_FILES_PENDING_CLEANUP.contains(&staged);
+        assert!(pending || !staged.exists());
+        retry_pending_staged_file_cleanup();
+        assert!(!staged.exists());
+        assert!(!UPLOADED_STAGED_FILES_PENDING_CLEANUP.contains(&staged));
+    }
+}
+
+#[cfg(test)]
 mod staged_file_cleanup_tests {
     use super::{
         UPLOADED_STAGED_FILES_PENDING_CLEANUP, claim_staged_file_for_upload,
         remove_uploaded_staged_file, retry_pending_staged_file_cleanup,
     };
-    use crate::sync::ACTIVE_OBJECT_STORE_SYNC_FILES;
+    use crate::sync::{ACTIVE_OBJECT_STORE_SYNC_FILES, UploadClaim};
     use std::{fs, time::Instant};
     use temp_dir::TempDir;
 
@@ -2419,7 +3309,7 @@ mod staged_file_cleanup_tests {
         // A directory cannot be removed with remove_file, providing a
         // cross-platform deletion failure without changing permissions.
         fs::create_dir_all(&path).unwrap();
-        ACTIVE_OBJECT_STORE_SYNC_FILES.insert(path.clone(), Instant::now());
+        ACTIVE_OBJECT_STORE_SYNC_FILES.insert(path.clone(), UploadClaim::Started(Instant::now()));
 
         remove_uploaded_staged_file(path.clone());
 
