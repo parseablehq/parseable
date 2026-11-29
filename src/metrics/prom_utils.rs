@@ -192,6 +192,9 @@ impl Metrics {
         samples: Vec<PromSample>,
         metadata: &T,
     ) -> Result<Self, PostError> {
+        // Aggregated first, as before: the entry is stamped when it is built,
+        // which should be when the samples arrived, not when `/about` answered.
+        let mut prom_dress = Self::from_samples(samples, metadata);
         let (commit_id, staging) =
             Self::from_about_api_response(metadata)
                 .await
@@ -199,9 +202,11 @@ impl Metrics {
                     error!("Fatal: failed to get server info: {:?}", err);
                     PostError::Invalid(err.into())
                 })?;
-        Ok(Self::from_samples_with_about(
-            samples, metadata, commit_id, staging,
-        ))
+
+        prom_dress.commit = commit_id;
+        prom_dress.staging = staging;
+
+        Ok(prom_dress)
     }
 
     /// Same as `from_prometheus_samples`, for the node itself: commit and
@@ -211,17 +216,15 @@ impl Metrics {
         samples: Vec<PromSample>,
         metadata: &T,
     ) -> Self {
-        let commit_id = crate::about::current().commit_hash;
-        let staging = PARSEABLE.options.staging_dir().display().to_string();
-        Self::from_samples_with_about(samples, metadata, commit_id, staging)
+        let mut prom_dress = Self::from_samples(samples, metadata);
+        prom_dress.commit = crate::about::current().commit_hash;
+        prom_dress.staging = PARSEABLE.options.staging_dir().display().to_string();
+        prom_dress
     }
 
-    fn from_samples_with_about<T: Metadata>(
-        samples: Vec<PromSample>,
-        metadata: &T,
-        commit_id: String,
-        staging: String,
-    ) -> Self {
+    /// The aggregation shared by scraped and local samples; `commit` and
+    /// `staging` are left for the caller to fill in.
+    fn from_samples<T: Metadata>(samples: Vec<PromSample>, metadata: &T) -> Self {
         let mut prom_dress = Metrics::new(
             metadata.domain_name().to_string(),
             metadata.node_type().to_string(),
@@ -277,9 +280,6 @@ impl Metrics {
                 }
             }
         }
-        prom_dress.commit = commit_id;
-        prom_dress.staging = staging;
-
         prom_dress
     }
 
@@ -493,12 +493,10 @@ mod tests {
             None,
             NodeType::Querier,
         );
-        let from_scrape = Metrics::from_samples_with_about(
-            scraped,
-            &node,
-            crate::about::current().commit_hash,
-            PARSEABLE.options.staging_dir().display().to_string(),
-        );
+        // What the HTTP path builds, with the node's `/about` answer filled in.
+        let mut from_scrape = Metrics::from_samples(scraped, &node);
+        from_scrape.commit = crate::about::current().commit_hash;
+        from_scrape.staging = PARSEABLE.options.staging_dir().display().to_string();
         let from_local = Metrics::from_local_prometheus_samples(local, &node);
         assert_eq!(
             without_event_time(&from_local),

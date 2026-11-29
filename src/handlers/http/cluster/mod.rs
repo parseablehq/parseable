@@ -1450,6 +1450,23 @@ async fn fetch_cluster_metrics(tenant_id: &Option<String>) -> Result<Vec<Metrics
         error!("Fatal: failed to get indexer info: {:?}", err);
         PostError::Invalid(err)
     })?;
+    fetch_listed_nodes_metrics(
+        prism_metadata,
+        querier_metadata,
+        ingestor_metadata,
+        indexer_metadata,
+    )
+    .await
+}
+
+/// Metrics of the listed nodes, one list per node type. The local node is
+/// looked up here, so that its entry never depends on an HTTP request.
+async fn fetch_listed_nodes_metrics(
+    prism_metadata: Vec<NodeMetadata>,
+    querier_metadata: Vec<NodeMetadata>,
+    ingestor_metadata: Vec<NodeMetadata>,
+    indexer_metadata: Vec<NodeMetadata>,
+) -> Result<Vec<Metrics>, PostError> {
     // Fetch metrics from all node types concurrently
     let local = local_node();
     let local = local.as_deref();
@@ -2413,25 +2430,34 @@ mod header_build_tests {
 
 #[cfg(test)]
 mod self_metrics_tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     use super::*;
+    use crate::test_http::{TestServer, serve};
 
-    /// A node address that counts the connections made to it: any HTTP request
-    /// to the node opens one. Connections are closed unanswered, which the
-    /// scraper treats as a node that is not live.
-    async fn counting_node_address() -> (String, Arc<AtomicUsize>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = format!("http://{}/", listener.local_addr().unwrap());
-        let connections = Arc::new(AtomicUsize::new(0));
-        let seen = connections.clone();
-        tokio::spawn(async move {
-            while let Ok((socket, _)) = listener.accept().await {
-                seen.fetch_add(1, Ordering::SeqCst);
-                drop(socket);
-            }
-        });
-        (address, connections)
+    /// A node address that closes every connection unanswered, which the
+    /// scraper treats as a node that is not live. Any HTTP request to the
+    /// node shows up in its connection count.
+    async fn silent_node() -> TestServer {
+        serve(|_| None).await
+    }
+
+    /// A node that is up: it answers the liveness check, the scrape and the
+    /// `/about` request the HTTP path makes.
+    async fn live_node(events_ingested: u64) -> TestServer {
+        serve(move |path| {
+            let body = match path.rsplit('/').next() {
+                Some("liveness") => String::new(),
+                Some("metrics") => format!(
+                    "# TYPE parseable_events_ingested gauge\n\
+                     parseable_events_ingested{{stream=\"s\",tenant_id=\"t\"}} {events_ingested}\n"
+                ),
+                Some("about") => {
+                    r#"{"commit":"remote-commit","staging":"/remote/staging"}"#.to_owned()
+                }
+                _ => return Some((404, String::new())),
+            };
+            Some((200, body))
+        })
+        .await
     }
 
     fn querier(domain_name: &str, node_id: &str) -> NodeMetadata {
@@ -2451,13 +2477,14 @@ mod self_metrics_tests {
     #[tokio::test]
     async fn own_metrics_come_from_the_registry_without_a_request_to_the_node() {
         crate::parseable::install_default_test_parseable();
-        let (address, connections) = counting_node_address().await;
+        let node = silent_node().await;
+        let address = node.base_url.clone();
         let own = querier(&address, "own-node-id");
 
         let metrics = fetch_node_group_metrics(vec![own.clone()], Some(&own))
             .await
             .unwrap();
-        assert_eq!(connections.load(Ordering::SeqCst), 0);
+        assert_eq!(node.connections(), 0);
         assert_eq!(metrics.len(), 1);
         let entry = metrics[0].to_json().unwrap();
         assert_eq!(entry["address"], address);
@@ -2472,14 +2499,55 @@ mod self_metrics_tests {
         // The same entry is requested over HTTP when it is another process's:
         // on another node, or with no local node at all (standalone).
         for local in [Some(querier(&address, "another-node-id")), None] {
-            let before = connections.load(Ordering::SeqCst);
+            let before = node.connections();
             let metrics = fetch_node_group_metrics(vec![own.clone()], local.as_ref())
                 .await
                 .unwrap();
-            assert!(connections.load(Ordering::SeqCst) > before);
+            assert!(node.connections() > before);
             // It did not answer, so it is left out, as before.
             assert!(metrics.is_empty());
         }
+    }
+
+    // The lookup of the local node, and its use by the function the route
+    // calls after listing the nodes. Without it the own entry would be
+    // requested over HTTP again, and no other test would notice.
+    #[tokio::test]
+    async fn the_registered_local_node_is_read_locally_while_other_queriers_are_scraped() {
+        crate::parseable::install_default_test_parseable();
+        let own_address = silent_node().await;
+        // What a query server registers at startup. Nothing else in the test
+        // process sets it.
+        let own = QUERIER_META
+            .get_or_init(|| async { Arc::new(querier(&own_address.base_url, "own-node-id")) })
+            .await
+            .clone();
+        assert_eq!(own.domain_name, own_address.base_url);
+        assert_eq!(local_node().as_deref(), Some(&*own));
+
+        let remote = live_node(41).await;
+        let other = querier(&remote.base_url, "another-node-id");
+        let metrics =
+            fetch_listed_nodes_metrics(vec![], vec![(*own).clone(), other], vec![], vec![])
+                .await
+                .unwrap();
+
+        assert_eq!(own_address.connections(), 0);
+        assert!(remote.connections() > 0);
+        let entries: HashMap<String, JsonValue> = metrics
+            .iter()
+            .map(|entry| {
+                let entry = entry.to_json().unwrap();
+                (entry["address"].as_str().unwrap().to_owned(), entry)
+            })
+            .collect();
+        assert_eq!(entries.len(), 2);
+        let own_entry = &entries[&own.domain_name];
+        assert_eq!(own_entry["commit"], crate::about::current().commit_hash);
+        let other_entry = &entries[&remote.base_url];
+        assert_eq!(other_entry["commit"], "remote-commit");
+        assert_eq!(other_entry["staging"], "/remote/staging");
+        assert_eq!(other_entry["parseable_events_ingested"], 41.0);
     }
 
     #[test]
