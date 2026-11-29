@@ -201,6 +201,18 @@ fn stream_creation_key(stream_name: &str, tenant_id: &Option<String>) -> (String
     )
 }
 
+/// Test-only: holds a stream's creation lock, as a request that is creating
+/// the stream does until the stream is registered.
+#[cfg(test)]
+pub(crate) async fn hold_stream_creation(
+    stream_name: &str,
+    tenant_id: &Option<String>,
+) -> crate::utils::keyed_lock::KeyedGuard<'static, (String, String)> {
+    STREAM_CREATIONS
+        .lock(stream_creation_key(stream_name, tenant_id))
+        .await
+}
+
 /// Shared state of the Parseable server.
 pub static PARSEABLE: Lazy<Parseable> = Lazy::new(|| {
     #[cfg(test)]
@@ -537,7 +549,34 @@ impl Parseable {
     }
 
     /// Refresh a resident stream's schema, or load a cold stream from storage.
+    ///
+    /// A stream that is not resident is loaded under its creation lock. A
+    /// creation writes the stream's metadata to storage before it registers
+    /// the stream in memory; a load in between would find the stream in
+    /// storage and register it first, built from what a loader can read
+    /// (defaults when no ingestor has written metadata yet), and that entry
+    /// would stay. Waiting for the creation finds its stream instead.
     pub async fn create_stream_and_schema_from_storage(
+        &self,
+        stream_name: &str,
+        tenant_id: &Option<String>,
+    ) -> Result<bool, StreamError> {
+        if self.streams.contains(stream_name, tenant_id) {
+            // Resident: a refresh, which no creation is in the way of
+            return self
+                .stream_and_schema_from_storage(stream_name, tenant_id)
+                .await;
+        }
+        let _creating = STREAM_CREATIONS
+            .lock(stream_creation_key(stream_name, tenant_id))
+            .await;
+        self.stream_and_schema_from_storage(stream_name, tenant_id)
+            .await
+    }
+
+    /// `create_stream_and_schema_from_storage` for a caller that holds the
+    /// stream's creation lock, or for a resident stream.
+    async fn stream_and_schema_from_storage(
         &self,
         stream_name: &str,
         tenant_id: &Option<String>,
@@ -720,37 +759,47 @@ impl Parseable {
             validate_custom_partition(partition)?;
         }
 
+        // Whether this request creates the stream is decided under the
+        // stream's creation lock: another request may be creating it right
+        // now, and this one must then find that stream, not act as a creator.
+        let _creating = STREAM_CREATIONS
+            .lock(stream_creation_key(stream_name, tenant_id))
+            .await;
+        if self.streams.contains(stream_name, tenant_id) {
+            return Ok(true);
+        }
+
         // For distributed deployments, if the stream not found in memory map,
         // check if it exists in the storage
         // create stream and schema from storage
         if self.options.mode != Mode::All
             && self
-                .create_stream_and_schema_from_storage(stream_name, tenant_id)
+                .stream_and_schema_from_storage(stream_name, tenant_id)
                 .await?
         {
             return Ok(true);
         }
 
-        let created = self
-            .create_stream(
-                stream_name.to_string(),
-                "",
-                None,
-                custom_partition,
-                false,
-                Arc::new(Schema::empty()),
-                stream_type,
-                log_source,
-                telemetry_type,
-                tenant_id,
-                dataset_tags()?,
-                dataset_labels,
-                true,
-            )
-            .await?;
+        // This request creates the stream: only now are its tags asked for
+        let dataset_tags = dataset_tags()?;
+        self.write_new_stream(
+            stream_name.to_string(),
+            "",
+            None,
+            custom_partition,
+            false,
+            Arc::new(Schema::empty()),
+            stream_type,
+            log_source,
+            telemetry_type,
+            tenant_id,
+            dataset_tags,
+            dataset_labels,
+            true,
+        )
+        .await?;
 
-        // Not created here means another request created it meanwhile
-        Ok(!created)
+        Ok(false)
     }
 
     pub async fn add_update_log_source(
@@ -1006,6 +1055,48 @@ impl Parseable {
         if self.streams.contains(&stream_name, tenant_id) {
             return Ok(false);
         }
+        self.write_new_stream(
+            stream_name,
+            time_partition,
+            time_partition_limit,
+            custom_partition,
+            static_schema_flag,
+            schema,
+            stream_type,
+            log_source,
+            telemetry_type,
+            tenant_id,
+            dataset_tags,
+            dataset_labels,
+            infer_timestamp,
+        )
+        .await?;
+        Ok(true)
+    }
+
+    /// Writes a new stream to storage and registers it in memory. The caller
+    /// holds the stream's creation lock and has found the stream missing.
+    #[allow(clippy::too_many_arguments)]
+    async fn write_new_stream(
+        &self,
+        stream_name: String,
+        time_partition: &str,
+        time_partition_limit: Option<NonZeroU32>,
+        custom_partition: Option<&String>,
+        static_schema_flag: bool,
+        schema: Arc<Schema>,
+        stream_type: StreamType,
+        log_source: Vec<LogSourceEntry>,
+        telemetry_type: TelemetryType,
+        tenant_id: &Option<String>,
+        dataset_tags: Vec<DatasetTag>,
+        dataset_labels: Vec<String>,
+        infer_timestamp: bool,
+    ) -> Result<(), CreateStreamError> {
+        // fail to proceed if invalid stream name
+        if stream_type != StreamType::Internal {
+            validator::new_stream_name(&stream_name, stream_type)?;
+        }
         // Proceed to create log stream if it doesn't exist
         let storage = self.storage.get_object_store();
 
@@ -1078,7 +1169,7 @@ impl Parseable {
                 return Err(CreateStreamError::Storage { stream_name, err });
             }
         }
-        Ok(true)
+        Ok(())
     }
 
     async fn validate_and_update_custom_partition(
@@ -1617,6 +1708,121 @@ mod tests {
         let stream = PARSEABLE.get_stream(&name, &None).unwrap();
         assert_eq!(stream.get_dataset_tags(), [DatasetTag::K8sObservability]);
         assert_eq!(stored_tags(&name).await, None, "the late request wrote");
+    }
+
+    /// Only the request that creates the stream is asked for its tags (which
+    /// may refuse them). One that waited for another request's creation finds
+    /// the stream and is not asked, whatever its header holds.
+    #[tokio::test]
+    async fn only_the_request_that_creates_the_stream_is_asked_for_its_tags() {
+        install_default_test_parseable();
+        fn create_with<'a>(
+            name: &'a str,
+            asked: &'a std::cell::Cell<bool>,
+        ) -> impl std::future::Future<Output = Result<bool, PostError>> + 'a {
+            PARSEABLE.create_stream_if_not_exists_with(
+                name,
+                StreamType::UserDefined,
+                None,
+                vec![],
+                TelemetryType::Logs,
+                &None,
+                move || {
+                    asked.set(true);
+                    Err(PostError::Invalid(anyhow::anyhow!(
+                        "these tags are refused"
+                    )))
+                },
+                vec![],
+            )
+        }
+
+        let name = new_stream_name("tagsnotasked");
+        let asked = std::cell::Cell::new(false);
+        let creating = hold_stream_creation(&name, &None).await;
+        let late = create_with(&name, &asked);
+        tokio::pin!(late);
+        assert!(futures::poll!(late.as_mut()).is_pending());
+        assert!(
+            !asked.get(),
+            "asked before it is known who creates the stream"
+        );
+        PARSEABLE.streams.get_or_create(
+            PARSEABLE.options.clone(),
+            name.clone(),
+            LogStreamMetadata::default(),
+            None,
+            &None,
+        );
+        drop(creating);
+        assert!(late.await.expect("the stream exists: nothing to refuse"));
+        assert!(!asked.get());
+
+        // The request that does create its stream is asked, and a refusal
+        // leaves no stream behind
+        let name = new_stream_name("tagsasked");
+        let asked = std::cell::Cell::new(false);
+        let error = create_with(&name, &asked).await.unwrap_err();
+        assert!(asked.get());
+        assert!(matches!(error, PostError::Invalid(_)), "{error}");
+        assert!(!PARSEABLE.streams.contains(&name, &None));
+        assert_eq!(stored_tags(&name).await, None);
+    }
+
+    /// A creation has written the stream to storage and not yet registered
+    /// it. A load of the stream from storage in that interval must wait:
+    /// registering what it reads would replace the creation's stream.
+    #[tokio::test]
+    async fn a_load_from_storage_waits_for_a_creation_in_progress() {
+        install_default_test_parseable();
+        let name = new_stream_name("coldload");
+        let metrics = || vec![LogSourceEntry::new(LogSource::OtelMetrics, HashSet::new())];
+        let creating = hold_stream_creation(&name, &None).await;
+        PARSEABLE
+            .storage
+            .get_object_store()
+            .create_stream(
+                &name,
+                ObjectStoreFormat {
+                    log_source: metrics(),
+                    dataset_tags: vec![DatasetTag::APM],
+                    ..Default::default()
+                },
+                Arc::new(Schema::empty()),
+                &None,
+            )
+            .await
+            .unwrap();
+
+        let load = PARSEABLE.create_stream_and_schema_from_storage(&name, &None);
+        tokio::pin!(load);
+        // Long enough for a load that did not wait to read local storage
+        let waited =
+            tokio::time::timeout(std::time::Duration::from_millis(500), load.as_mut()).await;
+        assert!(waited.is_err(), "the load did not wait for the creation");
+        assert!(!PARSEABLE.streams.contains(&name, &None));
+
+        // The creation registers its stream
+        PARSEABLE.streams.get_or_create(
+            PARSEABLE.options.clone(),
+            name.clone(),
+            LogStreamMetadata {
+                log_source: metrics(),
+                dataset_tags: vec![DatasetTag::APM],
+                ..Default::default()
+            },
+            None,
+            &None,
+        );
+        drop(creating);
+
+        assert!(load.await.unwrap());
+        let stream = PARSEABLE.get_stream(&name, &None).unwrap();
+        assert_eq!(stream.get_dataset_tags(), [DatasetTag::APM]);
+        assert_eq!(
+            stream.get_log_source()[0].log_source_format,
+            LogSource::OtelMetrics
+        );
     }
 
     #[tokio::test]
