@@ -112,8 +112,9 @@ pub struct ValidateApiKeyRequest {
     api_key: String,
 }
 
-/// Query params for `GET /apikeys`. `privilege` takes one of `reader`,
-/// `ingestor`, `admin`, `writer`, `editor` or `superadmin`, matched by kind.
+/// Query params for `GET /apikeys`. `privilege` takes one or more of `reader`,
+/// `ingestor`, `admin`, `writer`, `editor` or `superadmin`, separated by
+/// commas and matched by kind; a key is listed when it has any of them.
 /// `privilege` is the canonical name; `priviledge` is accepted as an alias for
 /// compatibility with upstream Parseable clients, which use that spelling.
 /// Unknown parameter names, such as `Privilege`, are ignored and leave the list
@@ -125,34 +126,43 @@ pub struct ListApiKeysQuery {
         alias = "priviledge",
         deserialize_with = "deserialize_api_key_privilege"
     )]
-    privilege: Option<DefaultPrivilege>,
+    privilege: Option<Vec<DefaultPrivilege>>,
 }
 
+/// Reads a comma-separated list of privilege names. Spaces around a name are
+/// ignored. Every name must be known: one unknown or empty name rejects the
+/// whole list, so a misspelt filter never silently narrows the result.
 fn deserialize_api_key_privilege<'de, D>(
     deserializer: D,
-) -> Result<Option<DefaultPrivilege>, D::Error>
+) -> Result<Option<Vec<DefaultPrivilege>>, D::Error>
 where
     D: Deserializer<'de>,
 {
     Option::<String>::deserialize(deserializer)?
-        .map(|privilege| match privilege.as_str() {
-            "reader" => Ok(DefaultPrivilege::Reader { resource: None }),
-            "ingestor" => Ok(DefaultPrivilege::Ingestor { resource: None }),
-            "admin" => Ok(DefaultPrivilege::Admin),
-            "writer" => Ok(DefaultPrivilege::Writer { resource: None }),
-            "editor" => Ok(DefaultPrivilege::Editor),
-            "superadmin" => Ok(DefaultPrivilege::SuperAdmin),
-            _ => Err(de::Error::unknown_variant(
-                &privilege,
-                &[
-                    "reader",
-                    "ingestor",
-                    "admin",
-                    "writer",
-                    "editor",
-                    "superadmin",
-                ],
-            )),
+        .map(|privileges| {
+            privileges
+                .split(',')
+                .map(str::trim)
+                .map(|privilege| match privilege {
+                    "reader" => Ok(DefaultPrivilege::Reader { resource: None }),
+                    "ingestor" => Ok(DefaultPrivilege::Ingestor { resource: None }),
+                    "admin" => Ok(DefaultPrivilege::Admin),
+                    "writer" => Ok(DefaultPrivilege::Writer { resource: None }),
+                    "editor" => Ok(DefaultPrivilege::Editor),
+                    "superadmin" => Ok(DefaultPrivilege::SuperAdmin),
+                    _ => Err(de::Error::unknown_variant(
+                        privilege,
+                        &[
+                            "reader",
+                            "ingestor",
+                            "admin",
+                            "writer",
+                            "editor",
+                            "superadmin",
+                        ],
+                    )),
+                })
+                .collect()
         })
         .transpose()
 }
@@ -164,16 +174,16 @@ fn role_has_privilege(role: &Role, privilege: &DefaultPrivilege) -> bool {
 }
 
 /// Masked list entries for the tenant's API keys whose direct or group-inherited
-/// roles grant `privilege`, or all of them when `privilege` is `None`.
+/// roles grant any of `privileges`, or all of them when `privileges` is `None`.
 /// Groups and roles missing from the tenant maps never match.
 fn tenant_entries(
     tenant_id: &Option<String>,
-    privilege: Option<&DefaultPrivilege>,
+    privileges: Option<&[DefaultPrivilege]>,
 ) -> Vec<ApiKeyListEntry> {
     let keys = collect_tenant_api_keys(tenant_id);
-    let matching: Vec<&User> = match privilege {
+    let matching: Vec<&User> = match privileges {
         None => keys.iter().collect(),
-        Some(privilege) => {
+        Some(privileges) => {
             let tenant = tenant_or_default(tenant_id);
             // Lock order: user groups before roles. Only the granting role and
             // group names are computed under the guards; both drop before the
@@ -185,7 +195,11 @@ fn tenant_entries(
                     .get(tenant)
                     .into_iter()
                     .flatten()
-                    .filter(|(_, role)| role_has_privilege(role, privilege))
+                    .filter(|(_, role)| {
+                        privileges
+                            .iter()
+                            .any(|privilege| role_has_privilege(role, privilege))
+                    })
                     .map(|(name, _)| name.clone())
                     .collect();
                 let granting_groups: HashSet<String> = all_groups
@@ -426,15 +440,17 @@ pub async fn delete_api_key(
 /// List all API keys (masked). Only admins can list keys. Optionally filter by
 /// role privilege with
 /// `?privilege=reader|ingestor|admin|writer|editor|superadmin` (`?priviledge=`
-/// is accepted too). Privileges match by kind, so `admin` does not match
-/// super-admin keys. An unknown value is rejected with 400.
+/// is accepted too), or by several separated by commas, such as
+/// `?privilege=reader,editor,admin`, which lists the keys that have any of
+/// them. Privileges match by kind, so `admin` does not match super-admin keys.
+/// An unknown value, alone or in a list, is rejected with 400.
 /// Unknown parameter names are ignored and return the unfiltered list.
 pub async fn list_api_keys(
     req: HttpRequest,
     web::Query(query): web::Query<ListApiKeysQuery>,
 ) -> Result<impl Responder, ApiKeyError> {
     let (_, tenant_id) = verify_admin(&req)?;
-    let entries = tenant_entries(&tenant_id, query.privilege.as_ref());
+    let entries = tenant_entries(&tenant_id, query.privilege.as_deref());
     Ok(HttpResponse::Ok().json(entries))
 }
 
@@ -606,7 +622,7 @@ mod tests {
                 let parsed = parse_query(&format!("{param}={value}"))
                     .unwrap_or_else(|err| panic!("{param}={value}: {err}"))
                     .privilege;
-                assert_eq!(parsed, Some(expected.clone()), "{param}={value}");
+                assert_eq!(parsed, Some(vec![expected.clone()]), "{param}={value}");
             }
         }
     }
@@ -614,13 +630,34 @@ mod tests {
     #[test]
     fn list_query_accepts_superadmin_privilege() {
         let parsed = parse_query("privilege=superadmin").unwrap().privilege;
-        assert_eq!(parsed, Some(DefaultPrivilege::SuperAdmin));
+        assert_eq!(parsed, Some(vec![DefaultPrivilege::SuperAdmin]));
     }
 
     #[test]
     fn list_query_accepts_superadmin_priviledge_alias() {
         let parsed = parse_query("priviledge=superadmin").unwrap().privilege;
-        assert_eq!(parsed, Some(DefaultPrivilege::SuperAdmin));
+        assert_eq!(parsed, Some(vec![DefaultPrivilege::SuperAdmin]));
+    }
+
+    #[test]
+    fn list_query_accepts_comma_separated_privileges_under_both_spellings() {
+        let expected = Some(vec![
+            DefaultPrivilege::Reader { resource: None },
+            DefaultPrivilege::Editor,
+            DefaultPrivilege::SuperAdmin,
+        ]);
+        for query in [
+            "privilege=reader,editor,superadmin",
+            "priviledge=reader%2Ceditor%2Csuperadmin",
+            // Spaces around a name are ignored
+            "privilege=reader,%20editor%20,superadmin",
+            "priviledge=reader,+editor,+superadmin",
+        ] {
+            let parsed = parse_query(query)
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .privilege;
+            assert_eq!(parsed, expected, "{query}");
+        }
     }
 
     #[test]
@@ -630,6 +667,14 @@ mod tests {
             ("priviledge=owner", "unknown variant `owner`"),
             ("privilege=Reader", "unknown variant `Reader`"),
             ("privilege=", "unknown variant ``"),
+            // One bad name rejects the whole list
+            ("privilege=reader,owner", "unknown variant `owner`"),
+            ("priviledge=owner,reader", "unknown variant `owner`"),
+            ("privilege=reader,Admin", "unknown variant `Admin`"),
+            ("privilege=reader,", "unknown variant ``"),
+            ("privilege=,reader", "unknown variant ``"),
+            ("privilege=reader,,admin", "unknown variant ``"),
+            ("privilege=reader;admin", "unknown variant `reader;admin`"),
             ("privilege=reader&priviledge=reader", "duplicate field"),
             ("privilege=reader&privilege=admin", "duplicate field"),
         ];
@@ -701,7 +746,14 @@ mod tests {
     }
 
     fn names(tenant: &str, privilege: Option<DefaultPrivilege>) -> Vec<String> {
-        let mut names: Vec<String> = tenant_entries(&Some(tenant.to_owned()), privilege.as_ref())
+        match privilege {
+            Some(privilege) => names_with_any(tenant, Some(&[privilege])),
+            None => names_with_any(tenant, None),
+        }
+    }
+
+    fn names_with_any(tenant: &str, privileges: Option<&[DefaultPrivilege]>) -> Vec<String> {
+        let mut names: Vec<String> = tenant_entries(&Some(tenant.to_owned()), privileges)
             .into_iter()
             .map(|entry| entry.key_name)
             .collect();
@@ -800,6 +852,73 @@ mod tests {
         assert_eq!(names(&tenant, Some(DefaultPrivilege::Admin)), ["admin-key"]);
     }
 
+    #[test]
+    fn privilege_list_filter_matches_keys_with_any_listed_privilege() {
+        let _serial = blocking_rbac_state();
+        let tenant = tenant(
+            vec![
+                (
+                    "readers",
+                    vec![DefaultPrivilege::Reader {
+                        resource: Some(ParseableResourceType::Stream("logs".into())),
+                    }],
+                ),
+                ("admins", vec![DefaultPrivilege::Admin]),
+                ("superadmins", vec![DefaultPrivilege::SuperAdmin]),
+                ("writers", vec![DefaultPrivilege::Writer { resource: None }]),
+                ("editors", vec![DefaultPrivilege::Editor]),
+            ],
+            &[
+                ("editors-group", "editors"),
+                ("superadmins-group", "superadmins"),
+                ("dangling-group", "deleted-role"),
+            ],
+        );
+        add_key(&tenant, "reader-key", &["readers"], &[]);
+        add_key(&tenant, "admin-key", &["admins"], &[]);
+        add_key(&tenant, "superadmin-group-key", &[], &["superadmins-group"]);
+        add_key(&tenant, "writer-key", &["writers"], &[]);
+        add_key(&tenant, "editor-group-key", &[], &["editors-group"]);
+        add_key(
+            &tenant,
+            "dangling-key",
+            &["deleted-role"],
+            &["dangling-group"],
+        );
+        add_key(&tenant, "roleless-key", &[], &[]);
+
+        let reader = DefaultPrivilege::Reader { resource: None };
+        // Direct and group-inherited roles both count, for every listed privilege
+        assert_eq!(
+            names_with_any(&tenant, Some(&[reader.clone(), DefaultPrivilege::Editor])),
+            ["editor-group-key", "reader-key"]
+        );
+        // Still by kind: `admin` in a list does not bring in super-admin keys
+        assert_eq!(
+            names_with_any(&tenant, Some(&[reader.clone(), DefaultPrivilege::Admin])),
+            ["admin-key", "reader-key"]
+        );
+        assert_eq!(
+            names_with_any(
+                &tenant,
+                Some(&[DefaultPrivilege::SuperAdmin, DefaultPrivilege::Admin])
+            ),
+            ["admin-key", "superadmin-group-key"]
+        );
+        // A repeated privilege changes nothing, and a privilege no key has adds none
+        assert_eq!(
+            names_with_any(
+                &tenant,
+                Some(&[
+                    reader.clone(),
+                    reader,
+                    DefaultPrivilege::Ingestor { resource: None }
+                ])
+            ),
+            ["reader-key"]
+        );
+    }
+
     #[actix_web::test]
     async fn list_route_filters_privilege_and_requires_admin() {
         let _serial = rbac_state().await;
@@ -836,6 +955,12 @@ mod tests {
         for (query, expected) in [
             ("", vec!["admin-key", "reader-key"]),
             ("?privilege=admin", vec!["admin-key"]),
+            ("?privilege=reader,admin", vec!["admin-key", "reader-key"]),
+            (
+                "?priviledge=reader%2Cadmin",
+                vec!["admin-key", "reader-key"],
+            ),
+            ("?privilege=reader,editor", vec!["reader-key"]),
         ] {
             let req = actix_test::TestRequest::get()
                 .uri(&format!("/api/prism/v1/apikeys{query}"))
@@ -856,6 +981,16 @@ mod tests {
         for (query, cookie, expected) in [
             (
                 "?privilege=bogus",
+                Some(&cookies[0]),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "?privilege=reader,bogus",
+                Some(&cookies[0]),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "?priviledge=bogus,admin",
                 Some(&cookies[0]),
                 StatusCode::BAD_REQUEST,
             ),
