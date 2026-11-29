@@ -478,32 +478,6 @@ pub async fn alert_runtime(mut rx: mpsc::Receiver<AlertTask>) -> Result<(), anyh
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_test_fast_sync_secs_validates_bounds() {
-        assert_eq!(parse_test_fast_sync_secs(None), None);
-        assert_eq!(parse_test_fast_sync_secs(Some("")), None);
-        assert_eq!(parse_test_fast_sync_secs(Some("0")), None);
-        assert_eq!(parse_test_fast_sync_secs(Some("60")), None);
-        assert_eq!(parse_test_fast_sync_secs(Some("abc")), None);
-        assert_eq!(
-            parse_test_fast_sync_secs(Some("1")),
-            Some(Duration::from_secs(1))
-        );
-        assert_eq!(
-            parse_test_fast_sync_secs(Some(" 2 ")),
-            Some(Duration::from_secs(2))
-        );
-        assert_eq!(
-            parse_test_fast_sync_secs(Some("59")),
-            Some(Duration::from_secs(59))
-        );
-    }
-}
-
 /// Starts or cancels the evaluation task of one alert. Tasks are kept by
 /// tenant and alert ID. An alert ID is only unique within a tenant (alerts
 /// are stored per tenant, and a copy or restore can give two tenants the same
@@ -582,6 +556,32 @@ fn spawn_alert_evaluation(alert: Box<dyn AlertTrait>) -> task::JoinHandle<()> {
             tokio::time::sleep(Duration::from_secs(sleep_duration * 60)).await;
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_test_fast_sync_secs_validates_bounds() {
+        assert_eq!(parse_test_fast_sync_secs(None), None);
+        assert_eq!(parse_test_fast_sync_secs(Some("")), None);
+        assert_eq!(parse_test_fast_sync_secs(Some("0")), None);
+        assert_eq!(parse_test_fast_sync_secs(Some("60")), None);
+        assert_eq!(parse_test_fast_sync_secs(Some("abc")), None);
+        assert_eq!(
+            parse_test_fast_sync_secs(Some("1")),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            parse_test_fast_sync_secs(Some(" 2 ")),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            parse_test_fast_sync_secs(Some("59")),
+            Some(Duration::from_secs(59))
+        );
+    }
 }
 
 #[cfg(test)]
