@@ -88,6 +88,12 @@ pub enum UploadClaim {
     /// minutes later was leaked by a pass that failed after uploading, and
     /// is dropped so the file can be retried.
     Started(std::time::Instant),
+    /// Uploaded and published in the snapshot; its field stats and its
+    /// removal from staging are still to come. A published file must never
+    /// be uploaded again, so this claim does not expire either: the pass
+    /// that published it removes it, or hands the file to pending cleanup
+    /// if it is dropped first.
+    Published,
 }
 
 pub static ACTIVE_OBJECT_STORE_SYNC_FILES: Lazy<DashMap<PathBuf, UploadClaim>> =
