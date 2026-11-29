@@ -258,21 +258,21 @@ impl Metrics {
                     "parseable_process_memory_bytes_avg" => {
                         prom_dress.process_memory_bytes_avg += val
                     }
-                    "parseable_storage_size" => {
-                        if sample.labels.get("type").expect("type is present") == "staging" {
-                            prom_dress.parseable_storage_size.staging += val;
-                        }
-                        if sample.labels.get("type").expect("type is present") == "data" {
-                            prom_dress.parseable_storage_size.data += val;
-                        }
-                    }
+                    // A storage gauge without a `type` label counts towards
+                    // nothing. It comes from another node's answer, so it must
+                    // not be able to panic this one.
+                    "parseable_storage_size" => match sample.labels.get("type") {
+                        Some("staging") => prom_dress.parseable_storage_size.staging += val,
+                        Some("data") => prom_dress.parseable_storage_size.data += val,
+                        _ => {}
+                    },
                     "parseable_lifetime_events_storage_size"
-                        if sample.labels.get("type").expect("type is present") == "data" =>
+                        if sample.labels.get("type") == Some("data") =>
                     {
                         prom_dress.parseable_lifetime_storage_size.data += val;
                     }
                     "parseable_deleted_events_storage_size"
-                        if sample.labels.get("type").expect("type is present") == "data" =>
+                        if sample.labels.get("type") == Some("data") =>
                     {
                         prom_dress.parseable_deleted_storage_size.data += val;
                     }
@@ -513,5 +513,42 @@ mod tests {
         assert_eq!(from_local.parseable_storage_size.data, 700.0);
         assert_eq!(from_local.parseable_lifetime_storage_size.data, 7000.0);
         assert_eq!(from_local.parseable_deleted_storage_size.data, 7000.0);
+    }
+
+    // These gauges come from another node's scrape. One without its `type`
+    // label used to panic the node answering the cluster-metrics request.
+    #[test]
+    fn a_storage_gauge_without_a_type_label_is_skipped_not_fatal() {
+        let samples = parse_prometheus_text(concat!(
+            "# TYPE parseable_storage_size gauge\n",
+            "parseable_storage_size{stream=\"s\"} 1000\n",
+            "parseable_storage_size{type=\"data\",stream=\"s\"} 7\n",
+            "parseable_storage_size{type=\"staging\",stream=\"s\"} 3\n",
+            "# TYPE parseable_lifetime_events_storage_size gauge\n",
+            "parseable_lifetime_events_storage_size{stream=\"s\"} 1000\n",
+            "parseable_lifetime_events_storage_size{type=\"data\",stream=\"s\"} 5\n",
+            "# TYPE parseable_deleted_events_storage_size gauge\n",
+            "parseable_deleted_events_storage_size{stream=\"s\"} 1000\n",
+            "# TYPE parseable_events_ingested gauge\n",
+            "parseable_events_ingested{stream=\"s\"} 9\n",
+        ))
+        .unwrap();
+        let node = NodeMetadata::new(
+            "8000".to_owned(),
+            "https://ingestor.example:8000/".to_owned(),
+            "bucket".to_owned(),
+            "admin",
+            "admin",
+            "ingestor-id".to_owned(),
+            "8002".to_owned(),
+            None,
+            NodeType::Ingestor,
+        );
+        let metrics = Metrics::from_samples(samples, &node);
+        assert_eq!(metrics.parseable_storage_size.data, 7.0);
+        assert_eq!(metrics.parseable_storage_size.staging, 3.0);
+        assert_eq!(metrics.parseable_lifetime_storage_size.data, 5.0);
+        assert_eq!(metrics.parseable_deleted_storage_size.data, 0.0);
+        assert_eq!(metrics.parseable_events_ingested, 9.0);
     }
 }
