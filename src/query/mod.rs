@@ -119,6 +119,15 @@ fn execution_batch_size() -> usize {
     batch_size
 }
 
+fn sql_timeout_secs() -> u64 {
+    let sql_timeout = PARSEABLE.options.sql_timeout;
+    // As for the batch size: the options tests run with have a zero timeout,
+    // under which no query that has to wait for anything can finish.
+    #[cfg(test)]
+    let sql_timeout = if sql_timeout == 0 { 60 } else { sql_timeout };
+    sql_timeout
+}
+
 /// Dedicated multi-threaded runtime to run all queries on
 pub static QUERY_RUNTIME: Lazy<Runtime> =
     Lazy::new(|| Runtime::new().expect("Runtime should be constructible"));
@@ -272,12 +281,13 @@ pub async fn execute(query: Query, is_streaming: bool, tenant_id: &Option<String
         enough_available_memory().await?;
     }
     let mut task = AbortQueryOnDrop(QUERY_RUNTIME.spawn(async move {
+        let sql_timeout = sql_timeout_secs();
         tokio::time::timeout(
-            std::time::Duration::from_secs(PARSEABLE.options.sql_timeout),
+            std::time::Duration::from_secs(sql_timeout),
             query.execute(is_streaming, &id),
         )
         .await
-        .map_err(|e| ExecuteError::Timeout(e, PARSEABLE.options.sql_timeout))?
+        .map_err(|e| ExecuteError::Timeout(e, sql_timeout))?
     }));
     (&mut task.0)
         .await

@@ -788,6 +788,48 @@ mod entry_point_tests {
     }
 
     #[tokio::test]
+    async fn a_read_that_names_no_table_is_served_by_the_query_handler() {
+        let _serial = TEST_SERIAL.lock().await;
+        init();
+        // No dataset is read, so no dataset grant is needed.
+        let key = reader_of("some-other-stream");
+        for (sql, expected) in [
+            ("select 1 as one", serde_json::json!([{"one": 1}])),
+            (
+                "values (1), (2)",
+                serde_json::json!([{"column1": 1}, {"column1": 2}]),
+            ),
+            (
+                "SELECT * FROM (select 2 as two\n) AS \"__parseable_tool_result\" LIMIT 500",
+                serde_json::json!([{"two": 2}]),
+            ),
+        ] {
+            let response = query_internal(request(sql), &key, &None)
+                .await
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            assert!(response.status().is_success(), "{sql}");
+            let body = actix_web::body::to_bytes(response.into_body())
+                .await
+                .unwrap();
+            let rows: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(rows, expected, "{sql}");
+        }
+
+        // The streaming form of the same request.
+        let mut streaming = request("select 1 as one");
+        streaming.streaming = true;
+        let response = query_internal(streaming, &key, &None)
+            .await
+            .unwrap_or_else(|error| panic!("streaming: {error}"));
+        assert!(response.status().is_success());
+        let body = actix_web::body::to_bytes(response.into_body())
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains("\"one\":1"), "{body}");
+    }
+
+    #[tokio::test]
     async fn reads_pass_the_shared_authorization_entry() {
         let _serial = TEST_SERIAL.lock().await;
         init();

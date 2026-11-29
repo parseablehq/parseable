@@ -425,6 +425,29 @@ pub fn fallback_intracluster_userid(
     generated_text_reqwest_header_value(username, "configured username").map(Some)
 }
 
+/// Removes from a caller's headers the ones that only this node may put on a
+/// request it forwards: the cluster secret, every `intra-cluster-*` header
+/// (the delegated user, the tenant, the service-call marker) and the Kinesis
+/// attributes header, from which a receiving ingest route would rebuild an
+/// `Authorization` header. A stream sync copies the caller's headers to the
+/// ingestors; a caller who sent one of these would otherwise have the sync
+/// refused there, leaving the stream changed on this node only.
+pub fn strip_forwarding_headers(headers: &mut HeaderMap) {
+    let reserved: Vec<_> = headers
+        .keys()
+        .filter(|name| {
+            let name = name.as_str();
+            name.starts_with("intra-cluster-")
+                || name == CLUSTER_SECRET_HEADER
+                || name == crate::handlers::KINESIS_COMMON_ATTRIBUTES_KEY
+        })
+        .cloned()
+        .collect();
+    for name in reserved {
+        headers.remove(name);
+    }
+}
+
 /// Copies the caller's headers for a stream sync, minus the session cookie:
 /// sessions live only on the node that issued them, so a peer would reject
 /// it. The flag is true when the copy carries no other credential, in which
@@ -549,9 +572,10 @@ pub async fn sync_streams_with_ingestors(
                         StreamError::Network(err)
                     })?;
 
-                if !res.status().is_success() {
+                let status = res.status();
+                if !status.is_success() {
                     error!(
-                        "failed to forward upsert stream request to ingestor: {}\nResponse Returned: {:?}",
+                        "failed to forward upsert stream request to ingestor: {} answered {status}; the stream on that ingestor is out of sync\nResponse Returned: {:?}",
                         ingestor.domain_name,
                         res.text().await
                     );

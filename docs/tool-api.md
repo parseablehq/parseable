@@ -165,6 +165,11 @@ in a query or under `EXPLAIN`. Use `GET /api/v1/logstream/{name}/schema` in
 place of `DESCRIBE`. A SQL alert's query must be a plain query: `EXPLAIN` is
 refused there.
 
+A query that reads no dataset, such as `SELECT 1` or `VALUES (1)`, is served by
+`POST /api/v1/query` like any other read and needs no dataset grant. Arrow
+Flight refuses it (`ABORTED`), because a Flight query is fetched for a dataset,
+and a SQL alert must read a dataset.
+
 ## Dataset and time resolution
 
 `list_datasets`, `resolve_dataset` and `discover_datasets` omit internal

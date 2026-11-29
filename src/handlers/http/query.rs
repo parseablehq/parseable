@@ -329,6 +329,13 @@ async fn handle_count_query(
         .json(response))
 }
 
+/// The dataset a query's execution time is recorded under: the first table it
+/// reads. A read that names no table (`SELECT 1`, `VALUES (1)`) is served like
+/// any other and recorded under an empty name, which no dataset can have.
+fn metrics_table_label(tables: &[String]) -> String {
+    tables.first().cloned().unwrap_or_default()
+}
+
 /// Handles standard (non-streaming) queries, returning all results in a single JSON response.
 ///
 /// Executes the logical query using DataFusion's batch execution, collects all results,
@@ -350,7 +357,7 @@ async fn handle_non_streaming_query(
     time: Instant,
     tenant_id: &Option<String>,
 ) -> Result<HttpResponse, QueryError> {
-    let first_table_name = table_name[0].clone();
+    let first_table_name = metrics_table_label(&table_name);
     let (records, fields) = execute(query, query_request.streaming, tenant_id).await?;
     let records = match records {
         Either::Left(rbs) => rbs,
@@ -404,7 +411,7 @@ async fn handle_streaming_query(
     time: Instant,
     tenant_id: &Option<String>,
 ) -> Result<HttpResponse, QueryError> {
-    let first_table_name = table_name[0].clone();
+    let first_table_name = metrics_table_label(&table_name);
     let (records_stream, fields) = execute(query, query_request.streaming, tenant_id).await?;
     let records_stream = match records_stream {
         Either::Left(_) => {

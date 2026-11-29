@@ -262,14 +262,19 @@ impl DatasetStreams for ServerStreams {
     async fn cold_stream_is_internal(&self, stream_name: &str, tenant_id: &Option<String>) -> bool {
         let tenant = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
         let now = std::time::Instant::now();
-        if let Some(known) = COLD_STREAM_TYPES.get(tenant, stream_name, now) {
-            return known;
+        if NOT_INTERNAL_COLD_STREAMS.contains(tenant, stream_name, now) {
+            return false;
         }
         let is_internal =
             probe_cold_stream_is_internal(PARSEABLE.metastore.as_ref(), stream_name, tenant_id)
                 .await;
-        COLD_STREAM_TYPES.insert(tenant, stream_name, is_internal, now);
-        is_internal
+        // Only a lookup that succeeded and said "not internal" is remembered.
+        // A failed lookup must not deny the next request too, and "internal"
+        // must come from the store every time it lets a stream be loaded.
+        if is_internal == Some(false) {
+            NOT_INTERNAL_COLD_STREAMS.insert(tenant, stream_name, now);
+        }
+        is_internal.unwrap_or(false)
     }
 
     async fn check_or_load(&self, stream_name: &str, tenant_id: &Option<String>) -> bool {
@@ -292,14 +297,17 @@ impl DatasetStreams for ServerStreams {
 /// JSON). One metastore listing, plus the stream JSONs when the stream
 /// exists; nothing is written and nothing is installed in memory.
 ///
+/// `None` when the store could not be read or the record could not be
+/// understood: the caller is refused this time, and nothing is remembered.
+///
 /// The answer is only used to decide whether to load the stream:
 /// `authorize_datasets` checks the type of what was actually loaded.
 async fn probe_cold_stream_is_internal(
     metastore: &dyn crate::metastore::metastore_traits::Metastore,
     stream_name: &str,
     tenant_id: &Option<String>,
-) -> bool {
-    metastore
+) -> Option<bool> {
+    let stream_jsons = metastore
         .get_all_stream_jsons(
             stream_name,
             Some(crate::option::Mode::Ingest),
@@ -307,39 +315,44 @@ async fn probe_cold_stream_is_internal(
             false,
         )
         .await
+        .ok()?;
+    let Some(stream_json) = stream_jsons.first() else {
+        // No ingestor has written this stream: the load would not make it
+        // an internal one either.
+        return Some(false);
+    };
+    serde_json::from_slice::<crate::storage::ObjectStoreFormat>(stream_json)
         .ok()
-        .and_then(|stream_jsons| stream_jsons.into_iter().next())
-        .and_then(|stream_json| {
-            serde_json::from_slice::<crate::storage::ObjectStoreFormat>(&stream_json).ok()
-        })
-        .is_some_and(|metadata| metadata.stream_type == crate::storage::StreamType::Internal)
+        .map(|metadata| metadata.stream_type == crate::storage::StreamType::Internal)
 }
 
-/// What the probe last said about a stream that is not in memory, so that a
-/// reader who keeps naming a stream it may not query (every listing of its
-/// saved filters does) costs one metastore lookup per stream, not one per
-/// request.
+/// Streams that are not in memory and that the store last said are not
+/// internal, so that a reader who keeps naming a stream it may not query
+/// (every listing of its saved filters does) costs one metastore lookup per
+/// stream, not one per request.
 ///
-/// An entry is trusted for [`COLD_STREAM_TYPE_TTL`]. A stale "internal" cannot
-/// grant anything: the type is checked again on the stream that was loaded. A
-/// stale "not internal" only delays a scoped reader's access to an internal
-/// stream created in the meantime, for at most that long. The map is bounded:
-/// at capacity it is cleared, so it cannot grow with the names callers send.
-struct ColdStreamTypes {
-    entries: dashmap::DashMap<(String, String), (bool, std::time::Instant)>,
+/// Only that one answer is kept. "Internal" is never remembered: it is the
+/// answer that lets a stream be loaded, so it is read from the store each
+/// time (and once loaded the stream is in memory and no longer looked up).
+/// A failed lookup is not remembered either.
+///
+/// An entry is trusted for [`NOT_INTERNAL_TTL`]. A stale one only delays a
+/// scoped reader's access to an internal stream created in the meantime, for
+/// at most that long. The map is bounded: at capacity it is cleared, so it
+/// cannot grow with the names callers send.
+struct NotInternalStreams {
+    entries: dashmap::DashMap<(String, String), std::time::Instant>,
     ttl: std::time::Duration,
     capacity: usize,
 }
 
-const COLD_STREAM_TYPE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
-const COLD_STREAM_TYPE_CAPACITY: usize = 4096;
+const NOT_INTERNAL_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+const NOT_INTERNAL_CAPACITY: usize = 4096;
 
-static COLD_STREAM_TYPES: once_cell::sync::Lazy<ColdStreamTypes> =
-    once_cell::sync::Lazy::new(|| {
-        ColdStreamTypes::new(COLD_STREAM_TYPE_TTL, COLD_STREAM_TYPE_CAPACITY)
-    });
+static NOT_INTERNAL_COLD_STREAMS: once_cell::sync::Lazy<NotInternalStreams> =
+    once_cell::sync::Lazy::new(|| NotInternalStreams::new(NOT_INTERNAL_TTL, NOT_INTERNAL_CAPACITY));
 
-impl ColdStreamTypes {
+impl NotInternalStreams {
     fn new(ttl: std::time::Duration, capacity: usize) -> Self {
         Self {
             entries: dashmap::DashMap::new(),
@@ -348,20 +361,19 @@ impl ColdStreamTypes {
         }
     }
 
-    fn get(&self, tenant: &str, stream_name: &str, now: std::time::Instant) -> Option<bool> {
+    fn contains(&self, tenant: &str, stream_name: &str, now: std::time::Instant) -> bool {
         let key = (tenant.to_owned(), stream_name.to_owned());
-        let (is_internal, looked_up) = *self.entries.get(&key)?;
-        (now.saturating_duration_since(looked_up) < self.ttl).then_some(is_internal)
+        self.entries
+            .get(&key)
+            .is_some_and(|looked_up| now.saturating_duration_since(*looked_up) < self.ttl)
     }
 
-    fn insert(&self, tenant: &str, stream_name: &str, is_internal: bool, now: std::time::Instant) {
+    fn insert(&self, tenant: &str, stream_name: &str, now: std::time::Instant) {
         if self.entries.len() >= self.capacity {
             self.entries.clear();
         }
-        self.entries.insert(
-            (tenant.to_owned(), stream_name.to_owned()),
-            (is_internal, now),
-        );
+        self.entries
+            .insert((tenant.to_owned(), stream_name.to_owned()), now);
     }
 }
 
@@ -411,9 +423,8 @@ async fn authorize_datasets<S: DatasetStreams>(
                 "Stream not found: {table_name}"
             )));
         }
-        // The internal-stream exception was decided on stored metadata, or
-        // on a remembered answer. It holds only if what is now in memory
-        // really is an internal stream.
+        // The internal-stream exception was decided on stored metadata. It
+        // holds only if what is now in memory really is an internal stream.
         if grant == DatasetGrant::OtherStreams
             && streams.resident_stream_type(table_name, tenant_id)
                 != Some(crate::storage::StreamType::Internal)
@@ -707,42 +718,33 @@ mod dataset_authorization_tests {
     }
 
     #[test]
-    fn cold_stream_answers_are_remembered_briefly_and_bounded() {
-        use super::ColdStreamTypes;
+    fn not_internal_answers_are_remembered_briefly_and_bounded() {
+        use super::NotInternalStreams;
         use std::time::{Duration, Instant};
 
-        let cache = ColdStreamTypes::new(Duration::from_secs(30), 3);
+        let cache = NotInternalStreams::new(Duration::from_secs(30), 3);
         let start = Instant::now();
-        assert_eq!(cache.get("acme", "pstats", start), None);
-        cache.insert("acme", "pstats", true, start);
-        cache.insert("acme", "secret", false, start);
-        // Both answers are remembered, per tenant.
-        assert_eq!(cache.get("acme", "pstats", start), Some(true));
-        assert_eq!(
-            cache.get("acme", "secret", start + Duration::from_secs(29)),
-            Some(false)
-        );
-        assert_eq!(cache.get("globex", "pstats", start), None);
-        // ... and only for the lifetime.
-        assert_eq!(
-            cache.get("acme", "pstats", start + Duration::from_secs(30)),
-            None
-        );
+        assert!(!cache.contains("acme", "secret", start));
+        cache.insert("acme", "secret", start);
+        // Remembered per tenant, and only for the lifetime.
+        assert!(cache.contains("acme", "secret", start + Duration::from_secs(29)));
+        assert!(!cache.contains("globex", "secret", start));
+        assert!(!cache.contains("acme", "secret", start + Duration::from_secs(30)));
         // A caller cannot grow the map by sending names: at capacity it is
         // emptied before the next answer is stored.
         for name in ["a", "b", "c", "d", "e"] {
-            cache.insert("acme", name, false, start);
+            cache.insert("acme", name, start);
             assert!(cache.entries.len() <= 3);
         }
-        assert_eq!(cache.get("acme", "e", start), Some(false));
+        assert!(cache.contains("acme", "e", start));
     }
 
     /// The lookup against a real store: the type comes from the first
     /// ingestor stream JSON, and a stream without one is not internal.
     #[tokio::test]
     async fn cold_stream_type_is_read_from_stored_ingestor_metadata() {
-        use super::probe_cold_stream_is_internal;
-        use crate::parseable::PARSEABLE;
+        use super::{NOT_INTERNAL_COLD_STREAMS, ServerStreams, probe_cold_stream_is_internal};
+        use crate::parseable::{DEFAULT_TENANT, PARSEABLE};
         use crate::storage::{ObjectStoreFormat, STREAM_ROOT_DIRECTORY};
         use relative_path::RelativePathBuf;
 
@@ -771,12 +773,58 @@ mod dataset_authorization_tests {
                 .unwrap();
         }
 
+        // A record that cannot be understood is no answer at all.
+        let corrupt = format!("corrupt-{id}");
+        let path = RelativePathBuf::from_iter([
+            corrupt.as_str(),
+            STREAM_ROOT_DIRECTORY,
+            ".ingestor.node1.stream.json",
+        ]);
+        store
+            .put_object(&path, bytes::Bytes::from_static(b"not json"), &None)
+            .await
+            .unwrap();
+
         let metastore = PARSEABLE.metastore.as_ref();
-        assert!(probe_cold_stream_is_internal(metastore, &internal, &None).await);
-        assert!(!probe_cold_stream_is_internal(metastore, &ordinary, &None).await);
-        assert!(!probe_cold_stream_is_internal(metastore, &missing, &None).await);
+        assert_eq!(
+            probe_cold_stream_is_internal(metastore, &internal, &None).await,
+            Some(true)
+        );
+        assert_eq!(
+            probe_cold_stream_is_internal(metastore, &ordinary, &None).await,
+            Some(false)
+        );
+        assert_eq!(
+            probe_cold_stream_is_internal(metastore, &corrupt, &None).await,
+            None
+        );
+        // A stream with no stored record: "not internal", or no answer when
+        // the store reports the missing directory as an error. Never "internal".
+        assert_ne!(
+            probe_cold_stream_is_internal(metastore, &missing, &None).await,
+            Some(true)
+        );
+
+        // Through the server's own lookup: only "not internal" is remembered.
+        let now = std::time::Instant::now();
+        assert!(
+            ServerStreams
+                .cold_stream_is_internal(&internal, &None)
+                .await
+        );
+        assert!(
+            !ServerStreams
+                .cold_stream_is_internal(&ordinary, &None)
+                .await
+        );
+        assert!(!ServerStreams.cold_stream_is_internal(&corrupt, &None).await);
+        let remembered =
+            |stream: &str| NOT_INTERNAL_COLD_STREAMS.contains(DEFAULT_TENANT, stream, now);
+        assert!(remembered(&ordinary));
+        assert!(!remembered(&internal));
+        assert!(!remembered(&corrupt));
         // Reading the type loaded nothing.
-        for stream in [&internal, &ordinary, &missing] {
+        for stream in [&internal, &ordinary, &missing, &corrupt] {
             assert!(!PARSEABLE.streams.contains(stream, &None));
             assert!(!crate::parseable::cold_load_attempted(stream));
         }
