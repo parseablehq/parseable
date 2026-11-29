@@ -35,6 +35,7 @@ use crate::{
         query::{QueryError, update_schema_when_distributed},
     },
     hottier::HotTierError,
+    option::Mode,
     parseable::{PARSEABLE, StreamNotFound},
     query::{CountsRequest, CountsResponse, error::ExecuteError},
     rbac::{Users, map::SessionKey, role::Action},
@@ -107,9 +108,13 @@ async fn get_stats(
     let stats = stats::get_current_stats(stream_name, "json", tenant_id)
         .ok_or_else(|| StreamNotFound(stream_name.to_owned()))?;
 
-    let ingestor_stats = if PARSEABLE
-        .get_stream(stream_name, tenant_id)
-        .is_ok_and(|stream| stream.get_stream_type() == StreamType::UserDefined)
+    // Standalone mode keeps every stat locally. Ingestor stream metadata found
+    // in the store was left by a distributed deployment that used it before,
+    // and must not be added to this node's totals.
+    let ingestor_stats = if PARSEABLE.options.mode != Mode::All
+        && PARSEABLE
+            .get_stream(stream_name, tenant_id)
+            .is_ok_and(|stream| stream.get_stream_type() == StreamType::UserDefined)
     {
         Some(fetch_stats_from_ingestors(stream_name, tenant_id).await?)
     } else {
@@ -405,6 +410,85 @@ impl actix_web::ResponseError for PrismLogstreamError {
         actix_web::HttpResponse::build(self.status_code())
             .insert_header(ContentType::plaintext())
             .body(self.to_string())
+    }
+}
+
+#[cfg(test)]
+mod standalone_stats_tests {
+    use relative_path::RelativePathBuf;
+
+    use super::*;
+    use crate::parseable::DEFAULT_TENANT;
+    use crate::stats::{FullStats, Stats};
+    use crate::storage::{ObjectStoreFormat, STREAM_ROOT_DIRECTORY};
+
+    #[tokio::test]
+    async fn standalone_stats_ignore_stale_ingestor_stream_metadata() {
+        crate::parseable::install_default_test_parseable();
+        assert_eq!(PARSEABLE.options.mode, Mode::All);
+
+        let stream_name = format!("standalone-stats-{}", ulid::Ulid::new()).to_lowercase();
+        let _stream = PARSEABLE.get_or_create_stream(&stream_name, &None);
+        let store = PARSEABLE.storage().get_object_store();
+        let metadata_path = |file_name: &str| {
+            RelativePathBuf::from_iter([stream_name.as_str(), STREAM_ROOT_DIRECTORY, file_name])
+        };
+        // The stream's own descriptor, so that the shared test store never
+        // holds a directory that is not a stream.
+        store
+            .put_object(
+                &metadata_path(".stream.json"),
+                serde_json::to_vec(&ObjectStoreFormat::default())
+                    .unwrap()
+                    .into(),
+                &None,
+            )
+            .await
+            .unwrap();
+
+        // The stream metadata an ingestor of an earlier distributed
+        // deployment left in the store.
+        let stale_stats = Stats {
+            events: 7,
+            ingestion: 70,
+            storage: 700,
+        };
+        let stale = ObjectStoreFormat {
+            stats: FullStats {
+                lifetime_stats: stale_stats,
+                current_stats: stale_stats,
+                deleted_stats: Stats::default(),
+            },
+            ..ObjectStoreFormat::default()
+        };
+        store
+            .put_object(
+                &metadata_path(".ingestor.stale-node.stream.json"),
+                serde_json::to_vec(&stale).unwrap().into(),
+                &None,
+            )
+            .await
+            .unwrap();
+
+        // What a distributed node reading the same store would add.
+        let from_ingestors = fetch_stats_from_ingestors(&stream_name, &None).await;
+        let stats = get_stats(&stream_name, &None).await;
+
+        let _ = store.delete_stream(&stream_name, &None).await;
+        if let Some(streams) = PARSEABLE.streams.write().unwrap().get_mut(DEFAULT_TENANT) {
+            streams.remove(&stream_name);
+        }
+
+        assert_eq!(
+            from_ingestors.unwrap()[0].ingestion.count,
+            7,
+            "the stale record must be in the store for this test to mean anything"
+        );
+        let stats = stats.unwrap();
+        assert_eq!(stats.ingestion.count, 0);
+        assert_eq!(stats.ingestion.lifetime_count, 0);
+        assert_eq!(stats.storage.size, 0);
+        assert_eq!(stats.storage.lifetime_size, 0);
     }
 }
 

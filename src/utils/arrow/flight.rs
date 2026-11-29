@@ -114,6 +114,14 @@ pub async fn append_temporary_events(
 }
 
 pub fn send_to_ingester(start: i64, end: i64) -> bool {
+    needs_ingestor_hop(PARSEABLE.options.mode, start, end)
+}
+
+/// Whether a Flight query has to pull recent rows from the ingestors first.
+/// Only a query or prism node keeps none of the recent rows itself. A
+/// standalone node has them in its own staging, so it never takes the hop,
+/// whatever ingestor metadata its store may still hold.
+fn needs_ingestor_hop(mode: Mode, start: i64, end: i64) -> bool {
     let filter_start = lit_timestamp_milli(
         start, //query.start.timestamp_millis()
     );
@@ -139,8 +147,7 @@ pub fn send_to_ingester(start: i64, end: i64) -> bool {
     );
     let time_filters =
         extract_primary_filter(&[Expr::BinaryExpr(ex1), Expr::BinaryExpr(ex2)], &None);
-    (PARSEABLE.options.mode == Mode::Query || PARSEABLE.options.mode == Mode::Prism)
-        && is_within_staging_window(&time_filters)
+    matches!(mode, Mode::Query | Mode::Prism) && is_within_staging_window(&time_filters)
 }
 
 fn lit_timestamp_milli(time: i64) -> Expr {
@@ -187,4 +194,25 @@ pub fn into_flight_data(records: Vec<RecordBatch>) -> Result<Response<DoGetStrea
     let flight_data_stream = flight_data_stream.map_err(|err| Status::unknown(err.to_string()));
 
     Ok(Response::new(Box::pin(flight_data_stream) as DoGetStream))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_query_and_prism_nodes_ask_ingestors_for_recent_rows() {
+        let now = chrono::Utc::now().timestamp_millis();
+        let recent = (now - 60_000, now);
+        for mode in [Mode::Query, Mode::Prism] {
+            assert!(needs_ingestor_hop(mode, recent.0, recent.1), "{mode:?}");
+        }
+        for mode in [Mode::All, Mode::Ingest, Mode::Index] {
+            assert!(!needs_ingestor_hop(mode, recent.0, recent.1), "{mode:?}");
+        }
+
+        // Rows older than the staging window are in object storage already.
+        let day = 24 * 60 * 60 * 1000;
+        assert!(!needs_ingestor_hop(Mode::Query, now - 2 * day, now - day));
+    }
 }
