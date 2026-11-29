@@ -31,14 +31,26 @@ LABEL org.opencontainers.image.licenses="AGPL-3.0"
 
 WORKDIR /parseable
 
+# Line tables keep file:line in panics and backtraces while dropping most of
+# the full DWARF a default dev build emits (smaller target dir, layer cache,
+# image tarball and link time). Variable inspection in a debugger is lost;
+# use CARGO_PROFILE_DEV_DEBUG=2 for a local build that needs it.
+ENV CARGO_PROFILE_DEV_DEBUG=line-tables-only
+
 # Cache dependencies
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY build_support ./build_support
 
-# The build script requires native assets, including during dependency warmup.
+# Warm dependencies without UI assets so a frontend-only change does not
+# invalidate this layer. P_BUILD_NO_UI is scoped to this RUN on purpose:
+# build_support/native_ui.rs rejects it together with NEXT_ASSETS_PATH.
+RUN mkdir src && echo "fn main() {}" > src/main.rs \
+    && P_BUILD_NO_UI=1 cargo build && rm -rf src
+
+# The real build embeds the native UI. build.rs reruns on the env change;
+# the warmed dependencies are reused.
 COPY --from=frontend /frontend/dist /parseable/frontend/dist
 ENV NEXT_ASSETS_PATH=/parseable/frontend/dist
-RUN mkdir src && echo "fn main() {}" > src/main.rs && cargo build && rm -rf src
 
 # Build the actual binary
 COPY src ./src
@@ -49,7 +61,9 @@ RUN touch src/main.rs src/lib.rs && cargo build
 # final stage
 FROM docker.io/debian:bookworm-slim
 
-RUN apt update && apt install -y curl
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /parseable
 

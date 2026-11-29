@@ -30,7 +30,7 @@ if (OUT/'results.json').exists():
     previous = (OUT/'results.json').read_bytes()
     (ARCHIVE/(hashlib.sha256(previous).hexdigest()+'.json')).write_bytes(previous)
 selection = os.environ.get('P_SMOKE_MODE', 'all')
-assert selection in ['all', 'postgres', 'postgres-tls'], selection
+assert selection in ['all', 'object-store', 'postgres', 'postgres-tls'], selection
 modes = ['object-store', 'postgres-tls', 'postgres'] if selection == 'all' else [selection]
 containers = []
 server = None
@@ -486,29 +486,34 @@ try:
             auxiliary.wait()
         auxiliary = None
         log.close()
-    failures = {}
-    # The final loop environment is PostgreSQL mode. Assert startup rejects a
-    # future schema and a pinned UUID mismatch before any HTTP listener starts.
-    for case in ['future-schema', 'wrong-id', 'unreachable']:
-        rejected_env = env.copy()
-        if case == 'future-schema':
-            run('docker', 'exec', pg, 'psql', '-U', 'postgres', '-d', database, '-c',
-                'UPDATE parseable_backend SET schema_version=999;')
-        elif case == 'wrong-id':
-            rejected_env['P_METASTORE_POSTGRES_ID'] = 'wrong-backend'
-        else:
-            rejected_env['P_METASTORE_POSTGRES_URL'] = f'postgresql://postgres:smoke@127.0.0.1:{port()}/parseable?sslmode=disable'
-        attempt = startup_attempt(rejected_env, 20)
-        commands.append(dict(argv=attempt.args, exit_code=attempt.returncode))
-        assert attempt.returncode != 0, (case, attempt.stdout)
-        assert 'PostgreSQL' in attempt.stdout, (case, attempt.stdout)
-        failures[case] = attempt.stdout
-        if case == 'future-schema':
-            run('docker', 'exec', pg, 'psql', '-U', 'postgres', '-d', database, '-c',
-                'UPDATE parseable_backend SET schema_version=3;')
-    results['startup_rejections'] = failures
-    results['postgres_rows'] = run('docker','exec',pg,'psql','-U','postgres','-d',database,'-c',
-        'SELECT tenant,kind,key,version,octet_length(body) AS bytes FROM parseable_documents ORDER BY tenant,key;')
+    # Startup rejections reuse the plaintext PostgreSQL loop environment and
+    # database, so they run only when that mode ran (last, in 'all' order).
+    # Single object-store or postgres-tls runs (parallel CI legs) skip them.
+    if 'postgres' in modes:
+        assert modes[-1] == 'postgres', modes
+        failures = {}
+        # The final loop environment is PostgreSQL mode. Assert startup rejects a
+        # future schema and a pinned UUID mismatch before any HTTP listener starts.
+        for case in ['future-schema', 'wrong-id', 'unreachable']:
+            rejected_env = env.copy()
+            if case == 'future-schema':
+                run('docker', 'exec', pg, 'psql', '-U', 'postgres', '-d', database, '-c',
+                    'UPDATE parseable_backend SET schema_version=999;')
+            elif case == 'wrong-id':
+                rejected_env['P_METASTORE_POSTGRES_ID'] = 'wrong-backend'
+            else:
+                rejected_env['P_METASTORE_POSTGRES_URL'] = f'postgresql://postgres:smoke@127.0.0.1:{port()}/parseable?sslmode=disable'
+            attempt = startup_attempt(rejected_env, 20)
+            commands.append(dict(argv=attempt.args, exit_code=attempt.returncode))
+            assert attempt.returncode != 0, (case, attempt.stdout)
+            assert 'PostgreSQL' in attempt.stdout, (case, attempt.stdout)
+            failures[case] = attempt.stdout
+            if case == 'future-schema':
+                run('docker', 'exec', pg, 'psql', '-U', 'postgres', '-d', database, '-c',
+                    'UPDATE parseable_backend SET schema_version=3;')
+        results['startup_rejections'] = failures
+        results['postgres_rows'] = run('docker','exec',pg,'psql','-U','postgres','-d',database,'-c',
+            'SELECT tenant,kind,key,version,octet_length(body) AS bytes FROM parseable_documents ORDER BY tenant,key;')
     (OUT/'results.json').write_text(redacted_json(results))
     print(redacted_json(results))
 finally:

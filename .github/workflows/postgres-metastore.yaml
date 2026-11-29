@@ -1,6 +1,19 @@
 name: PostgreSQL metastore
 on:
   pull_request:
+    # Frontend-only and docs-only PRs skip this workflow. Pushes to main and
+    # manual dispatches always run it.
+    paths:
+      - 'src/**'
+      - 'resources/**'
+      - 'Cargo.*'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - 'build.rs'
+      - 'build_support/**'
+      - '.github/actions/**'
+      - '.github/workflows/postgres-metastore.yaml'
+      - 'scripts/postgres-metastore*.py'
   push:
     branches: [main]
   workflow_dispatch:
@@ -10,9 +23,10 @@ concurrency:
   group: postgres-metastore-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  contract-and-smoke:
+  unit-and-build:
+    name: Unit, contract and smoke binary
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 60
     services:
       postgres:
         image: postgres:17-alpine
@@ -29,11 +43,21 @@ jobs:
       P_TEST_POSTGRES_URL: postgresql://postgres:contract@127.0.0.1:55439/contract?sslmode=disable
       CARGO_BUILD_JOBS: 2
       P_BUILD_NO_UI: 1
+      # Line tables keep panic backtraces useful while shrinking the test
+      # binaries, the smoke binary artifact and the rust-cache payload.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
       - name: Prepare Linux build resources
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          avail_gb=$(df --output=avail -BG / | tail -n 1 | tr -dc '0-9')
+          if [ "${avail_gb:-0}" -lt 40 ]; then
+            echo "Only ${avail_gb}G free on /; removing unused preinstalled toolchains"
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          else
+            echo "${avail_gb}G free on /; skipping toolchain cleanup"
+          fi
           if sudo fallocate -l 16G /swap.build && sudo chmod 600 /swap.build \
             && sudo mkswap /swap.build && sudo swapon /swap.build; then
             echo "Added 16G swap"
@@ -46,18 +70,20 @@ jobs:
       - uses: ./.github/actions/setup-rust-ci
         with:
           cache-key: postgres-metastore
-          tools: nextest
+          tools: ''
+          build-frontend: 'false'
+          install-kafka-deps: 'false'
       - name: Start isolated MinIO
         run: |
           docker run -d --name migration-minio -p 127.0.0.1:59087:9000 -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin quay.io/parseablehq/minio:edge server /data
           docker exec migration-minio mkdir -p /data/review /data/migration-unit
           curl --fail --retry 30 --retry-all-errors --retry-delay 1 http://127.0.0.1:59087/minio/health/ready
+      # Every P_TEST_POSTGRES_URL / P_TEST_REVIEW_S3_URL / P_TEST_POSTGRES_CONTAINER
+      # reader lives under src/metastore/metastores/, so this filter is the whole
+      # PostgreSQL-dependent unit surface. The rest of the library suite does not
+      # read these variables and runs in CI / rust / tests.
       - name: Migration and regressions on PostgreSQL 17 and MinIO
         run: 'cargo test --locked --lib metastore:: -- --nocapture --test-threads=1'
-      - name: Full library suite with PostgreSQL
-        run: cargo test --locked --lib -- --test-threads=1
-      - name: Full library suite without PostgreSQL
-        run: env -u P_TEST_POSTGRES_URL -u P_TEST_REVIEW_S3_URL cargo test --locked --lib -- --nocapture --test-threads=1
       - name: LocalFS migration and legacy locators
         run: env -u P_TEST_REVIEW_S3_URL cargo test --locked --lib migration::tests::migration_round_trip_postgres -- --nocapture
       - name: Deadline against paused PostgreSQL
@@ -80,27 +106,94 @@ jobs:
           assert 'skipping PostgreSQL' not in text, text
           PY
       - name: Build smoke binary
-        run: cargo build --locked
-      - name: Object store, SQL plaintext and verified TLS end to end
-        run: python3 scripts/postgres-metastore-smoke.py
-      - name: Offline migration end to end
-        run: python3 scripts/postgres-metastore-migration-smoke.py
-      - name: Offline migration with verified PostgreSQL TLS
-        env:
-          P_MIGRATION_TLS: 1
-        run: python3 scripts/postgres-metastore-migration-smoke.py
+        run: |
+          cargo build --locked
+          ls -lh target/debug/parseable
       - name: Remove isolated MinIO
         if: always()
         run: docker rm -f migration-minio
+      - name: Upload smoke binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: postgres-metastore-parseable
+          path: target/debug/parseable
+          retention-days: 1
+          compression-level: 1
+          if-no-files-found: error
+      - name: Upload unit evidence
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: postgres-metastore-evidence-unit
+          path: postgres-contract.log
+          if-no-files-found: warn
+
+  smoke:
+    name: Smoke (${{ matrix.suite }})
+    needs: unit-and-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: object-store
+            script: scripts/postgres-metastore-smoke.py
+            smoke-mode: object-store
+            evidence: |
+              .postgres-smoke/results.json
+              .postgres-smoke/runs/*.json
+              .postgres-smoke/*.log
+              docs/validation/postgres-metastore-smoke.json
+          - suite: postgres-tls
+            script: scripts/postgres-metastore-smoke.py
+            smoke-mode: postgres-tls
+            evidence: |
+              .postgres-smoke/results.json
+              .postgres-smoke/runs/*.json
+              .postgres-smoke/*.log
+              docs/validation/postgres-metastore-smoke.json
+          - suite: postgres
+            script: scripts/postgres-metastore-smoke.py
+            smoke-mode: postgres
+            evidence: |
+              .postgres-smoke/results.json
+              .postgres-smoke/runs/*.json
+              .postgres-smoke/*.log
+              docs/validation/postgres-metastore-smoke.json
+          - suite: migration-plain
+            script: scripts/postgres-metastore-migration-smoke.py
+            migration-tls: '0'
+            evidence: |
+              .postgres-smoke/migration-plain.log
+              docs/validation/postgres-migration.json
+          - suite: migration-tls
+            script: scripts/postgres-metastore-migration-smoke.py
+            migration-tls: '1'
+            evidence: |
+              .postgres-smoke/migration-tls.log
+              docs/validation/postgres-migration-tls.json
+    steps:
+      # Each script starts its own isolated PostgreSQL and MinIO containers on
+      # random ports, so legs need only the prebuilt binary, Python and Docker.
+      - uses: actions/checkout@v4
+      - name: Download smoke binary
+        uses: actions/download-artifact@v4
+        with:
+          name: postgres-metastore-parseable
+          path: target/debug
+      - name: Prepare smoke binary
+        run: |
+          chmod +x target/debug/parseable
+          ls -lh target/debug/parseable
+      - name: Run ${{ matrix.suite }} smoke
+        env:
+          P_SMOKE_MODE: ${{ matrix.smoke-mode || 'all' }}
+          P_MIGRATION_TLS: ${{ matrix.migration-tls || '0' }}
+        run: python3 ${{ matrix.script }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: postgres-metastore-evidence
-          path: |
-            postgres-contract.log
-            .postgres-smoke/results.json
-            .postgres-smoke/runs/*.json
-            docs/validation/postgres-metastore-smoke.json
-            docs/validation/postgres-migration*.json
-            .postgres-smoke/*.log
+          name: postgres-metastore-evidence-${{ matrix.suite }}
+          path: ${{ matrix.evidence }}
           if-no-files-found: error

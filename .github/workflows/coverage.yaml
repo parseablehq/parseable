@@ -3,13 +3,15 @@ on:
   workflow_call:
     inputs:
       coverage:
-        description: Collect and upload combined default and Kafka coverage.
+        description: Collect and upload coverage for the Kafka-enabled test run.
         type: boolean
         default: false
 permissions:
   contents: read
 env:
-  NEXT_ASSETS_PATH: ${{ github.workspace }}/frontend/dist
+  # Debug-profile builds (clippy, nextest, llvm-cov) need no embedded UI; this
+  # skips the frontend build. build.rs rejects it together with NEXT_ASSETS_PATH.
+  P_BUILD_NO_UI: '1'
 
 jobs:
   clippy:
@@ -20,7 +22,11 @@ jobs:
       - name: Prepare Linux build resources
         if: runner.os == 'Linux'
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          avail_gb=$(df --output=avail -BG / | tail -n 1 | tr -dc '0-9')
+          if [ "${avail_gb:-0}" -lt 40 ]; then
+            echo "Only ${avail_gb}G free on /; removing unused preinstalled toolchains"
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          fi
           echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
           if sudo fallocate -l 16G /swap.build && sudo chmod 600 /swap.build \
             && sudo mkswap /swap.build && sudo swapon /swap.build; then
@@ -34,21 +40,33 @@ jobs:
       - uses: ./.github/actions/setup-rust-ci
         with:
           cache-key: rust-clippy
-          tools: cargo-hack
-      - name: Check all feature configurations with Clippy
-        # cargo-hack temporarily removes dev dependencies and updates Cargo.lock;
-        # --locked would reject that temporary manifest before Clippy can run.
-        run: cargo hack clippy --verbose --each-feature --no-dev-deps -- -D warnings
+          components: clippy
+      # `debug` gates no code, and `hotpath-alloc`/`hotpath-cpu` only enable
+      # `hotpath`. `hotpath` and `kafka` share no cfg, so the feature-free
+      # build plus the all-features build reach every feature-gated branch.
+      - name: Clippy without optional features
+        run: cargo clippy --locked --no-default-features -- -D warnings
+      - name: Clippy with all features
+        run: cargo clippy --locked --all-features -- -D warnings
 
   tests:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:
+      # Coverage comes from -C instrument-coverage, not DWARF; line tables keep
+      # panic backtraces readable while shrinking objects, link time and cache.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
       - name: Prepare Linux build resources
         if: runner.os == 'Linux'
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          avail_gb=$(df --output=avail -BG / | tail -n 1 | tr -dc '0-9')
+          if [ "${avail_gb:-0}" -lt 40 ]; then
+            echo "Only ${avail_gb}G free on /; removing unused preinstalled toolchains"
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          fi
           echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
           if sudo fallocate -l 16G /swap.build && sudo chmod 600 /swap.build \
             && sudo mkswap /swap.build && sudo swapon /swap.build; then
@@ -63,22 +81,19 @@ jobs:
         with:
           cache-key: rust-tests-${{ inputs.coverage && 'coverage' || 'plain' }}
           tools: ${{ inputs.coverage && 'cargo-llvm-cov, nextest' || 'nextest' }}
-      - name: Test default feature set
+          components: ${{ inputs.coverage && 'llvm-tools-preview' || '' }}
+      # One Kafka-enabled run compiles parseable once. No test is gated on
+      # `not(feature = "kafka")`, so it runs every default-feature test too.
+      - name: Test with Kafka feature
         if: ${{ !inputs.coverage }}
-        run: cargo nextest run --locked
-      - name: Test Kafka feature
-        if: ${{ !inputs.coverage }}
-        run: cargo nextest run --locked --features kafka -E 'test(kafka)'
+        run: cargo nextest run --locked --features kafka
       - name: Clear stale workspace coverage
         if: inputs.coverage
         run: cargo llvm-cov clean --workspace
-      - name: Test default feature set with coverage
+      - name: Test with Kafka feature and coverage
         if: inputs.coverage
-        run: cargo llvm-cov nextest --locked --no-report
-      - name: Test Kafka feature with coverage
-        if: inputs.coverage
-        run: cargo llvm-cov nextest --locked --features kafka --no-report --filter-expr 'test(kafka)'
-      - name: Generate combined coverage report
+        run: cargo llvm-cov nextest --locked --features kafka --no-report
+      - name: Generate coverage report
         if: inputs.coverage
         run: cargo llvm-cov report --lcov --output-path coverage.lcov
       - name: Upload coverage report

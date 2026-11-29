@@ -1,21 +1,36 @@
 name: Set up Rust CI
-description: Build frontend assets and prepare the pinned Rust toolchain and Kafka dependencies.
+description: Prepare the pinned Rust toolchain and, on request, frontend assets, Cargo tools and Kafka dependencies.
 inputs:
   cache-key:
     description: Separate compiler artifacts by CI workload.
     required: true
   tools:
-    description: Cargo tools to install.
-    required: true
+    description: Cargo tools to install; empty installs none.
+    required: false
+    default: ''
+  components:
+    description: Extra rustup components, such as clippy or llvm-tools-preview.
+    required: false
+    default: ''
+  build-frontend:
+    description: Build frontend/dist for jobs that embed the UI through NEXT_ASSETS_PATH.
+    required: false
+    default: 'false'
+  install-kafka-deps:
+    description: Install librdkafka build dependencies and patch its CMake minimum version.
+    required: false
+    default: 'true'
 runs:
   using: composite
   steps:
     - uses: actions/setup-node@v4
+      if: inputs.build-frontend == 'true'
       with:
         node-version: '24'
         cache: npm
         cache-dependency-path: frontend/package-lock.json
     - name: Build frontend
+      if: inputs.build-frontend == 'true'
       shell: bash
       working-directory: frontend
       run: npm ci && npm run build
@@ -33,19 +48,22 @@ runs:
     - uses: dtolnay/rust-toolchain@master
       with:
         toolchain: ${{ steps.toolchain.outputs.channel }}
-        components: clippy, llvm-tools-preview
+        components: ${{ inputs.components }}
     - uses: Swatinem/rust-cache@v2
       with:
         shared-key: ${{ inputs.cache-key }}
     - uses: taiki-e/install-action@v2
+      if: inputs.tools != ''
       with:
         tool: ${{ inputs.tools }}
     - name: Install system dependencies
+      if: inputs.install-kafka-deps == 'true'
       shell: bash
       run: |
         sudo apt-get update
         sudo apt-get install -y libsasl2-dev libssl-dev pkg-config build-essential
     - name: Patch librdkafka CMake compatibility
+      if: inputs.install-kafka-deps == 'true'
       shell: bash
       run: |
         cargo fetch --locked
