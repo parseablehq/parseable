@@ -18,6 +18,19 @@ Revalidation needs a refresh token. Many providers (for example Google, and Auth
 
 If the provider refuses a refresh (for example with `invalid_grant`, a missing ID token, or a changed subject or issuer), all of the user's sessions end. Transient failures, such as network errors, provider 5xx responses, or storage errors, fail only the current request with `503`. The session stays expired, so the next request retries and no request is authorized until a refresh succeeds. Refreshes are serialized per user, so a slow provider response does not delay other users.
 
+## Provider unavailable at startup
+
+Parseable starts even when the provider cannot be reached. Discovery is tried once before the server listens, for at most 10 seconds. If that fails it is retried in the background after 1, 2, 4, ... seconds and then every 60 seconds, for as long as the server runs. Until discovery succeeds:
+
+- `/o/login` without credentials and `/o/code` answer `503`. Sign-in works as soon as discovery succeeds; no restart is needed.
+- Basic auth, API keys, ingestion and queries are unaffected.
+- An OAuth session that is due for revalidation fails the request with `503` and is kept, as for any other transient provider failure.
+- `/o/logout` ends the Parseable session but cannot redirect to the provider's end-session endpoint.
+
+The first failure is logged as a warning, then again when the reason changes, and otherwise at most every 10 minutes.
+
+Startup still fails for an issuer no request can be sent to, such as a URL that is not `http` or `https`. Other mistakes are not detected at startup: a wrong issuer URL looks like an unreachable provider and is retried, and a wrong client id or secret only fails at sign-in.
+
 ## Sign out from an error screen
 
 Application initialization errors retain the account avatar and its Logout menu.

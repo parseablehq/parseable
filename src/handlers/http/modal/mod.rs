@@ -26,12 +26,11 @@ use async_trait::async_trait;
 use base64::{Engine, prelude::BASE64_STANDARD};
 use bytes::Bytes;
 use futures::future;
-use once_cell::sync::OnceCell;
 use relative_path::RelativePathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use ssl_acceptor::get_ssl_acceptor;
-use tokio::sync::{RwLock, oneshot};
+use tokio::sync::oneshot;
 use tracing::{error, info, warn};
 
 use crate::{
@@ -39,7 +38,9 @@ use crate::{
     cli::Options,
     hottier::{GLOBAL_HOTTIER, HotTierManager, StreamHotTier},
     metastore::metastore_traits::MetastoreObject,
-    oauth::{OAuthProvider, connect_oidc},
+    oauth::{
+        DiscoveryError, DiscoveryPolicy, OAuthProvider, OidcSlot, connect_oidc, discover_or_retry,
+    },
     option::Mode,
     parseable::{DEFAULT_TENANT, PARSEABLE},
     storage::{ObjectStorageProvider, PARSEABLE_ROOT_DIRECTORY},
@@ -57,7 +58,10 @@ pub mod server;
 pub mod ssl_acceptor;
 pub mod utils;
 
-pub static OIDC_CLIENT: OnceCell<Arc<RwLock<Box<dyn OAuthProvider>>>> = OnceCell::new();
+/// The OIDC client of this node. Read it through [`OidcSlot::state`], which
+/// tells a provider that is configured but not discovered yet apart from OIDC
+/// not being configured at all.
+pub static OIDC_CLIENT: OidcSlot = OidcSlot::new();
 
 // to be decided on what the Default version should be
 pub const DEFAULT_VERSION: &str = "v4";
@@ -92,9 +96,25 @@ pub trait ParseableServer {
         Self: Sized,
     {
         if let Some(config) = oidc_client {
-            let gc = connect_oidc(config).await?;
-            OIDC_CLIENT
-                .get_or_init(|| Arc::new(RwLock::new(Box::new(gc) as Box<dyn OAuthProvider>)));
+            // An unreachable provider no longer fails startup: the server
+            // starts with OIDC pending and discovery is retried in the
+            // background. Only a configuration that can never work is fatal.
+            let issuer = config.issuer.to_string();
+            discover_or_retry(
+                &OIDC_CLIENT,
+                issuer,
+                DiscoveryPolicy::default(),
+                move || {
+                    let config = config.clone();
+                    async move {
+                        connect_oidc(config)
+                            .await
+                            .map(|client| Box::new(client) as Box<dyn OAuthProvider>)
+                            .map_err(DiscoveryError::from)
+                    }
+                },
+            )
+            .await?;
         }
 
         // get the ssl stuff

@@ -46,6 +46,7 @@ use crate::{
             traces::TraceError,
         },
     },
+    oauth::{OidcSlot, OidcState},
     option::Mode,
     parseable::{DEFAULT_TENANT, PARSEABLE},
     rbac::{
@@ -683,7 +684,7 @@ pub async fn refresh_token(
             .clone();
         let result = {
             let _refresh_guard = lock.lock().await;
-            refresh_oauth_session(&userid, &tenant_id, key, headers).await
+            refresh_oauth_session(&OIDC_CLIENT, &userid, &tenant_id, key, headers).await
         };
         drop(lock);
         // Waiters hold their own clone, so an entry is only dropped when idle.
@@ -710,8 +711,10 @@ pub async fn refresh_token(
 /// Must run under the user's refresh lock. Only an affirmative refusal from the
 /// provider (or a deleted/rebound user) ends all of the user's sessions;
 /// transient provider or storage failures fail just this request and leave the
-/// expired session in place so the next request retries.
+/// expired session in place so the next request retries. A provider that has
+/// not been discovered yet counts as transient.
 async fn refresh_oauth_session(
+    oidc: &OidcSlot,
     userid: &str,
     tenant_id: &Option<String>,
     key: &SessionKey,
@@ -739,8 +742,8 @@ async fn refresh_oauth_session(
             "Unable to revalidate your session with the identity provider. Please retry.",
         )
     };
-    let session = match OIDC_CLIENT.get() {
-        Some(client) => client
+    let session = match oidc.state() {
+        OidcState::Ready(client) => client
             .read()
             .await
             .refresh_session(oauth, Some(PARSEABLE.options.scope.as_str()), headers)
@@ -753,7 +756,10 @@ async fn refresh_oauth_session(
                     unavailable()
                 }
             })?,
-        None => return Err(revoke()),
+        // The provider cannot be asked yet, so nothing is known about this
+        // session: neither renew it nor revoke it.
+        OidcState::Pending => return Err(unavailable()),
+        OidcState::NotConfigured => return Err(revoke()),
     };
     match crate::handlers::http::oidc::reconcile_oauth_session(
         session,
@@ -2537,6 +2543,50 @@ mod api_key_auth_tests {
         assert_eq!(outcome.status, StatusCode::FORBIDDEN);
         assert_eq!((outcome.handled, outcome.auth_calls), (0, 2));
         Users.delete_user(native.userid(), &None);
+    }
+
+    // Only the provider can renew an expired OIDC session. While its discovery
+    // is pending that is an availability problem, as when a discovered
+    // provider errors: the request fails with 503 and the session stays for
+    // the next request to retry. With no provider configured it is revoked.
+    #[actix_web::test]
+    async fn expired_oidc_session_is_unavailable_not_revoked_while_discovery_is_pending() {
+        let _state = auth_state().await;
+        let userid = format!("oidc-pending-{}", Ulid::new());
+        let oauth_user = user::User::new_oauth(
+            userid.clone(),
+            HashSet::from([ROLE.to_owned()]),
+            user::UserInfo::default(),
+            None,
+            None,
+            false,
+        );
+        mut_users().insert(oauth_user.clone());
+        let key = SessionKey::SessionId(Ulid::new());
+        Users.new_session(&oauth_user, key.clone(), TimeDelta::seconds(-1));
+        assert!(sessions().is_session_expired(&key));
+        let status = |result: Result<(), Error>| {
+            result
+                .expect_err("an expired OIDC session cannot be renewed without the provider")
+                .as_response_error()
+                .status_code()
+        };
+
+        let pending = crate::oauth::discovery::tests::pending_slot();
+        for _ in 0..2 {
+            let result =
+                refresh_oauth_session(pending, &userid, &None, &key, HeaderMap::new()).await;
+            assert_eq!(status(result), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(has_sessions(&oauth_user));
+            assert!(sessions().is_session_expired(&key));
+        }
+
+        let unconfigured = OidcSlot::new();
+        let result =
+            refresh_oauth_session(&unconfigured, &userid, &None, &key, HeaderMap::new()).await;
+        assert_eq!(status(result), StatusCode::UNAUTHORIZED);
+        assert!(!has_sessions(&oauth_user));
+        Users.delete_user(oauth_user.userid(), &None);
     }
 
     // Sending X-API-KEY alongside an Authorization: Basic header must resolve
