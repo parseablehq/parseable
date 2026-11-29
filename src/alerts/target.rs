@@ -40,9 +40,9 @@ use super::{
 };
 use crate::{
     alerts::{AlertError, AlertState, Context, alert_traits::CallableTarget},
-    metastore::metastore_traits::MetastoreObject,
+    metastore::{MetastoreError, metastore_traits::MetastoreObject},
     parseable::{DEFAULT_TENANT, PARSEABLE},
-    storage::object_storage::target_json_path,
+    storage::{ObjectStorageError, object_storage::target_json_path},
     utils::keyed_lock::{KeyedGuard, KeyedLocks},
 };
 
@@ -251,14 +251,28 @@ impl TargetConfigs {
         // Storage first, memory after, both under the tenant's lock. A target
         // that storage still has stays listed, and no create can reuse the ID
         // while this delete of the stored object is still on its way.
-        PARSEABLE
-            .metastore
-            .delete_target(&target, tenant_id)
-            .await?;
+        match PARSEABLE.metastore.delete_target(&target, tenant_id).await {
+            Ok(()) => {}
+            // Storage no longer has it: an earlier delete got that far and
+            // did not get to finish here (its answer was lost, or the request
+            // was dropped). There is nothing left to delete but this entry.
+            Err(MetastoreError::ObjectStorageError(err)) if stored_object_is_missing(&err) => {}
+            Err(err) => return Err(err.into()),
+        }
         if let Some(targets) = self.target_configs.write().await.get_mut(tenant) {
             targets.remove(target_id);
         }
         Ok(target)
+    }
+}
+
+/// Whether a storage error says the object is not there, as opposed to the
+/// call having failed.
+fn stored_object_is_missing(err: &ObjectStorageError) -> bool {
+    match err {
+        ObjectStorageError::NoSuchKey(_) => true,
+        ObjectStorageError::IoError(err) => err.kind() == std::io::ErrorKind::NotFound,
+        _ => false,
     }
 }
 
@@ -1204,20 +1218,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_keeps_a_target_that_storage_did_not_delete() {
+    async fn delete_keeps_a_target_that_storage_failed_to_delete() {
         crate::parseable::install_default_test_parseable();
         crate::alerts::get_alert_manager().await;
         let configs = empty_configs();
-        // Listed, but with no stored object to delete: the storage call fails
-        let original = conflict_target("pager", Ulid::new(), &unique_tenant());
+        // A tenant whose objects the store refuses to touch (the path leaves
+        // its root): the storage call fails without saying the object is gone
+        let original = conflict_target("pager", Ulid::new(), "..");
         insert_stored(&configs, &original).await;
 
         configs
             .delete(&original.id, &original.tenant)
             .await
-            .expect_err("storage has nothing to delete");
+            .expect_err("the store refused the delete");
 
         assert_only(&configs, &original).await;
+    }
+
+    /// A delete whose stored object is already gone (an earlier attempt
+    /// deleted it and never got to finish) completes instead of failing for
+    /// ever and leaving the target listed.
+    #[tokio::test]
+    async fn delete_finishes_when_storage_no_longer_has_the_target() {
+        crate::parseable::install_default_test_parseable();
+        crate::alerts::get_alert_manager().await;
+        let configs = empty_configs();
+        // Listed, but with no stored object
+        let original = conflict_target("pager", Ulid::new(), &unique_tenant());
+        insert_stored(&configs, &original).await;
+
+        let deleted = configs
+            .delete(&original.id, &original.tenant)
+            .await
+            .unwrap();
+
+        assert_eq!(deleted.id, original.id);
+        assert!(configs.list(&original.tenant).await.unwrap().is_empty());
     }
 
     #[tokio::test]

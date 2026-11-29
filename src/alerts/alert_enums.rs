@@ -33,8 +33,10 @@ pub enum AlertTask {
     Delete(Ulid, String),
 }
 
-/// What identifies an alert in this process: its tenant and its ID. An alert
-/// ID is only unique within a tenant, since a create request may supply it.
+/// What identifies an alert in this process: its tenant and its ID. Alerts
+/// are stored and loaded per tenant, and nothing keeps one tenant's IDs apart
+/// from another's: two tenants can hold the same ID (stored objects copied or
+/// restored from one tenant to another, for one).
 pub type AlertKey = (String, Ulid);
 
 pub fn alert_key(id: Ulid, tenant_id: &Option<String>) -> AlertKey {

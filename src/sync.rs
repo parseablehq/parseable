@@ -505,9 +505,10 @@ mod tests {
 }
 
 /// Starts or cancels the evaluation task of one alert. Tasks are kept by
-/// tenant and alert ID. An alert ID is only unique within a tenant (a create
-/// request may supply it), so two tenants' alerts with one ID each get a task,
-/// and cancelling one tenant's never touches the other's. `spawn` starts the
+/// tenant and alert ID. An alert ID is only unique within a tenant (alerts
+/// are stored per tenant, and a copy or restore can give two tenants the same
+/// ID), so two tenants' alerts with one ID each get a task, and cancelling
+/// one tenant's never touches the other's. `spawn` starts the
 /// evaluation loop of an alert that has no task yet.
 fn apply_alert_task(
     alert_tasks: &mut HashMap<AlertKey, task::JoinHandle<()>>,
