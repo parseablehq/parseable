@@ -35,7 +35,6 @@ use crate::{
         target::{NotificationConfig, TARGETS},
     },
     metastore::metastore_traits::MetastoreObject,
-    parseable::PARSEABLE,
     query::resolve_stream_names,
     storage::object_storage::{alert_json_path, alert_state_json_path, mttr_json_path},
 };
@@ -350,16 +349,8 @@ impl AlertRequest {
                 "Alert should include only one dataset. Found: {datasets:?}"
             )));
         }
-        if self.query_type == AlertQueryType::Promql
-            && !PARSEABLE
-                .check_or_load_stream(&datasets[0], &tenant_id)
-                .await
-        {
-            return Err(AlertError::ValidationFailure(format!(
-                "Invalid PromQL metrics stream: {}",
-                datasets[0]
-            )));
-        }
+        // Whether a PromQL alert's dataset exists is checked in
+        // `ThresholdAlert::validate`, after the caller's access to it.
 
         let created_timestamp = Utc::now();
 

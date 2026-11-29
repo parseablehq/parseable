@@ -318,16 +318,18 @@ pub async fn post_internal(
         }
     };
 
+    // validate the incoming alert query
+    // does the user have access to these tables or not?
+    // This can load a dataset from storage, so it runs before the alerts
+    // lock is taken: readers and evaluators are not kept waiting on it.
+    alert.validate(session_key).await?;
+
     let guard = ALERTS.write().await;
     let alerts = if let Some(alerts) = guard.as_ref() {
         alerts
     } else {
         return Err(AlertError::CustomError("No AlertManager set".into()));
     };
-
-    // validate the incoming alert query
-    // does the user have access to these tables or not?
-    alert.validate(session_key).await?;
 
     // update persistent storage first
     PARSEABLE

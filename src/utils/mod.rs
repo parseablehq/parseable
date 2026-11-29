@@ -185,56 +185,251 @@ pub async fn user_auth_for_datasets(
     tables: &[String],
     tenant_id: &Option<String>,
 ) -> Result<(), actix_web::error::Error> {
-    for table_name in tables {
-        let mut authorized = false;
+    authorize_datasets(permissions, tables, tenant_id, &ServerStreams).await
+}
 
-        // in permission check if user can run query on the stream.
-        // also while iterating add any filter tags for this stream
-        for permission in permissions.iter() {
-            match permission {
-                Permission::Resource(Action::All, _) => {
-                    authorized = true;
-                    break;
-                }
-                Permission::Resource(
-                    Action::Query,
-                    Some(ParseableResourceType::Stream(stream)),
-                ) => {
-                    // `stream` is the role's resource selector and may be the
-                    // wildcard `*`; load the dataset being authorized instead.
-                    if !PARSEABLE.check_or_load_stream(table_name, tenant_id).await {
-                        return Err(actix_web::error::ErrorUnauthorized(format!(
-                            "Stream not found: {table_name}"
-                        )));
-                    }
-                    let is_internal =
-                        PARSEABLE
-                            .get_stream(table_name, tenant_id)
-                            .is_ok_and(|stream| {
-                                stream
-                                    .get_stream_type()
-                                    .eq(&crate::storage::StreamType::Internal)
-                            });
+/// How a caller's grants cover one dataset, decided from the grants alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DatasetGrant {
+    /// A grant on every dataset: `All`, or `Query` on no particular resource.
+    Broad,
+    /// A stream-scoped `Query` grant naming this dataset, or the wildcard.
+    Stream,
+    /// Stream-scoped `Query` grants, none of them for this dataset. Such a
+    /// reader may still query internal streams.
+    OtherStreams,
+    /// No query grant at all.
+    None,
+}
 
-                    if stream == table_name || stream == "*" || is_internal {
-                        authorized = true;
-                    }
-                }
-                // global query role
-                Permission::Resource(Action::Query, None) => {
-                    authorized = true;
-                }
-                Permission::Resource(Action::Query, Some(ParseableResourceType::All)) => {
-                    authorized = true;
-                }
-                _ => (),
+fn dataset_grant(permissions: &[Permission], table_name: &str) -> DatasetGrant {
+    let mut grant = DatasetGrant::None;
+    for permission in permissions {
+        match permission {
+            Permission::Resource(Action::All, _)
+            | Permission::Resource(Action::Query, None)
+            | Permission::Resource(Action::Query, Some(ParseableResourceType::All)) => {
+                return DatasetGrant::Broad;
             }
+            // `stream` is the role's resource selector and may be the wildcard `*`
+            Permission::Resource(Action::Query, Some(ParseableResourceType::Stream(stream))) => {
+                if stream == table_name || stream == "*" {
+                    grant = DatasetGrant::Stream;
+                } else if grant == DatasetGrant::None {
+                    grant = DatasetGrant::OtherStreams;
+                }
+            }
+            _ => (),
         }
+    }
+    grant
+}
 
+/// The stream state the dataset check consults. It is a trait so that the
+/// order of the grant decision, the read-only lookup and the load can be
+/// tested without a query node and its storage.
+trait DatasetStreams {
+    /// The type of a stream that is already in memory.
+    fn resident_stream_type(
+        &self,
+        stream_name: &str,
+        tenant_id: &Option<String>,
+    ) -> Option<crate::storage::StreamType>;
+
+    /// Whether a stream that is not in memory is an internal one, found out
+    /// by reading its metadata only: nothing is written and nothing is loaded.
+    async fn cold_stream_is_internal(&self, stream_name: &str, tenant_id: &Option<String>) -> bool;
+
+    /// Whether the stream is in memory, loading it from storage first if it
+    /// is not. Only called for a caller already authorized.
+    async fn check_or_load(&self, stream_name: &str, tenant_id: &Option<String>) -> bool;
+}
+
+struct ServerStreams;
+
+impl DatasetStreams for ServerStreams {
+    fn resident_stream_type(
+        &self,
+        stream_name: &str,
+        tenant_id: &Option<String>,
+    ) -> Option<crate::storage::StreamType> {
+        PARSEABLE
+            .get_stream(stream_name, tenant_id)
+            .ok()
+            .map(|stream| stream.get_stream_type())
+    }
+
+    async fn cold_stream_is_internal(&self, stream_name: &str, tenant_id: &Option<String>) -> bool {
+        let tenant = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
+        let now = std::time::Instant::now();
+        if NOT_INTERNAL_COLD_STREAMS.contains(tenant, stream_name, now) {
+            return false;
+        }
+        let is_internal =
+            probe_cold_stream_is_internal(PARSEABLE.metastore.as_ref(), stream_name, tenant_id)
+                .await;
+        // Only a lookup that succeeded and said "not internal" is remembered.
+        // A failed lookup must not deny the next request too, and "internal"
+        // must come from the store every time it lets a stream be loaded.
+        if is_internal == Some(false) {
+            NOT_INTERNAL_COLD_STREAMS.insert(tenant, stream_name, now);
+        }
+        is_internal.unwrap_or(false)
+    }
+
+    async fn check_or_load(&self, stream_name: &str, tenant_id: &Option<String>) -> bool {
+        if PARSEABLE.streams.contains(stream_name, tenant_id) {
+            return true;
+        }
+        // In every mode, as the query paths did before the grant was checked
+        // first: a stream that is in storage but not in memory is loaded for
+        // a caller who may query it. (`check_or_load_stream` only does this on
+        // query and Prism nodes.)
+        PARSEABLE
+            .create_stream_and_schema_from_storage(stream_name, tenant_id)
+            .await
+            .unwrap_or_default()
+    }
+}
+
+/// Whether a stream that is not in memory is an internal one, from the record
+/// the load itself takes the stream type from (the first ingestor stream
+/// JSON). One metastore listing, plus the stream JSONs when the stream
+/// exists; nothing is written and nothing is installed in memory.
+///
+/// `None` when the store could not be read or the record could not be
+/// understood: the caller is refused this time, and nothing is remembered.
+///
+/// The answer is only used to decide whether to load the stream:
+/// `authorize_datasets` checks the type of what was actually loaded.
+async fn probe_cold_stream_is_internal(
+    metastore: &dyn crate::metastore::metastore_traits::Metastore,
+    stream_name: &str,
+    tenant_id: &Option<String>,
+) -> Option<bool> {
+    let stream_jsons = metastore
+        .get_all_stream_jsons(
+            stream_name,
+            Some(crate::option::Mode::Ingest),
+            tenant_id,
+            false,
+        )
+        .await
+        .ok()?;
+    let Some(stream_json) = stream_jsons.first() else {
+        // No ingestor has written this stream: the load would not make it
+        // an internal one either.
+        return Some(false);
+    };
+    serde_json::from_slice::<crate::storage::ObjectStoreFormat>(stream_json)
+        .ok()
+        .map(|metadata| metadata.stream_type == crate::storage::StreamType::Internal)
+}
+
+/// Streams that are not in memory and that the store last said are not
+/// internal, so that a reader who keeps naming a stream it may not query
+/// (every listing of its saved filters does) costs one metastore lookup per
+/// stream, not one per request.
+///
+/// Only that one answer is kept. "Internal" is never remembered: it is the
+/// answer that lets a stream be loaded, so it is read from the store each
+/// time (and once loaded the stream is in memory and no longer looked up).
+/// A failed lookup is not remembered either.
+///
+/// An entry is trusted for [`NOT_INTERNAL_TTL`]. A stale one only delays a
+/// scoped reader's access to an internal stream created in the meantime, for
+/// at most that long. The map is bounded: at capacity it is cleared, so it
+/// cannot grow with the names callers send.
+struct NotInternalStreams {
+    entries: dashmap::DashMap<(String, String), std::time::Instant>,
+    ttl: std::time::Duration,
+    capacity: usize,
+}
+
+const NOT_INTERNAL_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+const NOT_INTERNAL_CAPACITY: usize = 4096;
+
+static NOT_INTERNAL_COLD_STREAMS: once_cell::sync::Lazy<NotInternalStreams> =
+    once_cell::sync::Lazy::new(|| NotInternalStreams::new(NOT_INTERNAL_TTL, NOT_INTERNAL_CAPACITY));
+
+impl NotInternalStreams {
+    fn new(ttl: std::time::Duration, capacity: usize) -> Self {
+        Self {
+            entries: dashmap::DashMap::new(),
+            ttl,
+            capacity,
+        }
+    }
+
+    fn contains(&self, tenant: &str, stream_name: &str, now: std::time::Instant) -> bool {
+        let key = (tenant.to_owned(), stream_name.to_owned());
+        self.entries
+            .get(&key)
+            .is_some_and(|looked_up| now.saturating_duration_since(*looked_up) < self.ttl)
+    }
+
+    fn insert(&self, tenant: &str, stream_name: &str, now: std::time::Instant) {
+        if self.entries.len() >= self.capacity {
+            self.entries.clear();
+        }
+        self.entries
+            .insert((tenant.to_owned(), stream_name.to_owned()), now);
+    }
+}
+
+/// One refusal for every dataset a caller may not query, whether or not it
+/// exists.
+fn denied(table_name: &str) -> actix_web::error::Error {
+    actix_web::error::ErrorUnauthorized(format!(
+        "User does not have access to stream- {table_name}"
+    ))
+}
+
+/// The grant is decided before a stream is loaded: a caller who is not
+/// allowed to query a dataset cannot make this node load it from storage.
+///
+/// - A broad grant authorizes without looking at the stream at all.
+/// - A stream-scoped grant for the dataset (or the wildcard) authorizes, and
+///   the stream is then loaded as it always was for such a reader.
+/// - A reader scoped to other streams may query internal streams. Whether the
+///   dataset is one is read from memory, or for a stream this node has not
+///   loaded from its stored metadata, without loading it; only when it is
+///   internal is it loaded, and the loaded stream's type is checked again.
+/// - Everyone else gets the same refusal whether or not the dataset exists.
+async fn authorize_datasets<S: DatasetStreams>(
+    permissions: &[Permission],
+    tables: &[String],
+    tenant_id: &Option<String>,
+    streams: &S,
+) -> Result<(), actix_web::error::Error> {
+    for table_name in tables {
+        let grant = dataset_grant(permissions, table_name);
+        let authorized = match grant {
+            DatasetGrant::Broad => continue,
+            DatasetGrant::Stream => true,
+            DatasetGrant::OtherStreams => {
+                match streams.resident_stream_type(table_name, tenant_id) {
+                    Some(stream_type) => stream_type == crate::storage::StreamType::Internal,
+                    None => streams.cold_stream_is_internal(table_name, tenant_id).await,
+                }
+            }
+            DatasetGrant::None => false,
+        };
         if !authorized {
+            return Err(denied(table_name));
+        }
+        if !streams.check_or_load(table_name, tenant_id).await {
             return Err(actix_web::error::ErrorUnauthorized(format!(
-                "User does not have access to stream- {table_name}"
+                "Stream not found: {table_name}"
             )));
+        }
+        // The internal-stream exception was decided on stored metadata. It
+        // holds only if what is now in memory really is an internal stream.
+        if grant == DatasetGrant::OtherStreams
+            && streams.resident_stream_type(table_name, tenant_id)
+                != Some(crate::storage::StreamType::Internal)
+        {
+            return Err(denied(table_name));
         }
     }
 
@@ -283,6 +478,380 @@ mod dataset_authorization_tests {
         let result = user_auth_for_datasets(&permissions, &["any-stream".to_owned()], &None).await;
 
         assert!(result.is_ok());
+    }
+
+    use super::{DatasetGrant, DatasetStreams, authorize_datasets, dataset_grant};
+    use crate::storage::StreamType;
+    use std::sync::Mutex;
+
+    fn query_on(stream: &str) -> Permission {
+        Permission::Resource(
+            Action::Query,
+            Some(ParseableResourceType::Stream(stream.to_owned())),
+        )
+    }
+
+    /// A node's stream state: what is in memory, what is only in storage,
+    /// and a record of every lookup and load the check performed.
+    #[derive(Default)]
+    struct FakeNode {
+        resident: Vec<(&'static str, StreamType)>,
+        cold: Vec<(&'static str, StreamType)>,
+        /// Cold streams the lookup wrongly reports as internal (a stale answer).
+        stale_internal: Vec<&'static str>,
+        loaded: Mutex<Vec<String>>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl FakeNode {
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl DatasetStreams for FakeNode {
+        fn resident_stream_type(&self, name: &str, _: &Option<String>) -> Option<StreamType> {
+            let loaded = self.loaded.lock().unwrap();
+            self.resident
+                .iter()
+                .chain(
+                    self.cold
+                        .iter()
+                        .filter(|(stream, _)| loaded.iter().any(|loaded| loaded == stream)),
+                )
+                .find(|(stream, _)| *stream == name)
+                .map(|(_, stream_type)| *stream_type)
+        }
+
+        async fn cold_stream_is_internal(&self, name: &str, _: &Option<String>) -> bool {
+            self.calls.lock().unwrap().push(format!("probe {name}"));
+            self.stale_internal.contains(&name)
+                || self.cold.iter().any(|(stream, stream_type)| {
+                    *stream == name && *stream_type == StreamType::Internal
+                })
+        }
+
+        async fn check_or_load(&self, name: &str, _: &Option<String>) -> bool {
+            self.calls.lock().unwrap().push(format!("load {name}"));
+            if self.resident.iter().any(|(stream, _)| *stream == name) {
+                return true;
+            }
+            let exists = self.cold.iter().any(|(stream, _)| *stream == name);
+            if exists {
+                self.loaded.lock().unwrap().push(name.to_owned());
+            }
+            exists
+        }
+    }
+
+    /// A query node that has just started: every stream is still in storage.
+    fn fresh_node() -> FakeNode {
+        FakeNode {
+            cold: vec![
+                ("app", StreamType::UserDefined),
+                ("secret", StreamType::UserDefined),
+                ("pstats", StreamType::Internal),
+                ("custom-internal", StreamType::Internal),
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn grants_are_classified_without_stream_state() {
+        let scoped = [query_on("app")];
+        assert_eq!(dataset_grant(&scoped, "app"), DatasetGrant::Stream);
+        assert_eq!(dataset_grant(&scoped, "secret"), DatasetGrant::OtherStreams);
+        assert_eq!(
+            dataset_grant(&[query_on("*")], "secret"),
+            DatasetGrant::Stream
+        );
+        assert_eq!(dataset_grant(&[], "app"), DatasetGrant::None);
+        // A stream-scoped ingest grant is not a query grant of any kind.
+        let ingest = [Permission::Resource(
+            Action::Ingest,
+            Some(ParseableResourceType::Stream("app".to_owned())),
+        )];
+        assert_eq!(dataset_grant(&ingest, "app"), DatasetGrant::None);
+        for broad in [
+            Permission::Resource(Action::All, Some(ParseableResourceType::All)),
+            Permission::Resource(Action::Query, None),
+            Permission::Resource(Action::Query, Some(ParseableResourceType::All)),
+        ] {
+            // Broad wins wherever it sits among stream-scoped grants.
+            for permissions in [
+                vec![broad.clone(), query_on("app")],
+                vec![query_on("app"), broad.clone()],
+            ] {
+                assert_eq!(dataset_grant(&permissions, "secret"), DatasetGrant::Broad);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn denied_reader_never_loads_a_cold_stream() {
+        let node = fresh_node();
+        let error = authorize_datasets(&[query_on("app")], &["secret".to_owned()], &None, &node)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("does not have access"));
+        // The stored metadata was read to rule out an internal stream; the
+        // stream itself was never loaded.
+        assert_eq!(node.calls(), vec!["probe secret"]);
+
+        // A dataset that does not exist is refused the same way.
+        let node = fresh_node();
+        let missing = authorize_datasets(&[query_on("app")], &["nope".to_owned()], &None, &node)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            missing.to_string().replace("nope", "secret"),
+            error.to_string()
+        );
+        assert_eq!(node.calls(), vec!["probe nope"]);
+
+        // Without any query grant nothing is looked up at all.
+        let node = fresh_node();
+        assert!(
+            authorize_datasets(&[], &["secret".to_owned()], &None, &node)
+                .await
+                .is_err()
+        );
+        assert!(node.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn scoped_reader_on_a_fresh_node_keeps_its_streams_and_internal_streams() {
+        // Its own stream: authorized by the grant, then loaded as before.
+        let node = fresh_node();
+        authorize_datasets(&[query_on("app")], &["app".to_owned()], &None, &node)
+            .await
+            .unwrap();
+        assert_eq!(node.calls(), vec!["load app"]);
+
+        // Internal streams that are still cold, whatever they are called:
+        // recognized from stored metadata, and only then loaded.
+        for internal in ["pstats", "custom-internal"] {
+            let node = fresh_node();
+            authorize_datasets(&[query_on("app")], &[internal.to_owned()], &None, &node)
+                .await
+                .unwrap();
+            assert_eq!(
+                node.calls(),
+                vec![format!("probe {internal}"), format!("load {internal}")]
+            );
+        }
+
+        // A wildcard reader gets every stream, and a missing one is reported
+        // as missing, as before.
+        let node = fresh_node();
+        authorize_datasets(&[query_on("*")], &["secret".to_owned()], &None, &node)
+            .await
+            .unwrap();
+        let missing = authorize_datasets(&[query_on("*")], &["nope".to_owned()], &None, &node)
+            .await
+            .unwrap_err();
+        assert!(missing.to_string().contains("Stream not found: nope"));
+
+        // A query that mixes an allowed and a forbidden stream stops at the
+        // forbidden one without loading it.
+        let node = fresh_node();
+        assert!(
+            authorize_datasets(
+                &[query_on("app")],
+                &["app".to_owned(), "secret".to_owned()],
+                &None,
+                &node
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(node.calls(), vec!["load app", "probe secret"]);
+    }
+
+    #[tokio::test]
+    async fn resident_streams_are_classified_from_memory() {
+        let node = FakeNode {
+            resident: vec![
+                ("pmeta", StreamType::Internal),
+                ("secret", StreamType::UserDefined),
+            ],
+            ..Default::default()
+        };
+        authorize_datasets(&[query_on("app")], &["pmeta".to_owned()], &None, &node)
+            .await
+            .unwrap();
+        assert!(
+            authorize_datasets(&[query_on("app")], &["secret".to_owned()], &None, &node)
+                .await
+                .is_err()
+        );
+        // No storage lookup for either; only the authorized one is "loaded".
+        assert_eq!(node.calls(), vec!["load pmeta"]);
+
+        // A broad grant never consults stream state.
+        let node = fresh_node();
+        authorize_datasets(
+            &[Permission::Resource(Action::Query, None)],
+            &["secret".to_owned(), "nope".to_owned()],
+            &None,
+            &node,
+        )
+        .await
+        .unwrap();
+        assert!(node.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn internal_stream_exception_is_rechecked_on_the_loaded_stream() {
+        // The lookup (or a remembered answer) says `secret` is internal, but
+        // what gets loaded is an ordinary stream: the reader is refused.
+        let node = FakeNode {
+            stale_internal: vec!["secret"],
+            ..fresh_node()
+        };
+        let error = authorize_datasets(&[query_on("app")], &["secret".to_owned()], &None, &node)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("does not have access"));
+        assert_eq!(node.calls(), vec!["probe secret", "load secret"]);
+    }
+
+    #[test]
+    fn not_internal_answers_are_remembered_briefly_and_bounded() {
+        use super::NotInternalStreams;
+        use std::time::{Duration, Instant};
+
+        let cache = NotInternalStreams::new(Duration::from_secs(30), 3);
+        let start = Instant::now();
+        assert!(!cache.contains("acme", "secret", start));
+        cache.insert("acme", "secret", start);
+        // Remembered per tenant, and only for the lifetime.
+        assert!(cache.contains("acme", "secret", start + Duration::from_secs(29)));
+        assert!(!cache.contains("globex", "secret", start));
+        assert!(!cache.contains("acme", "secret", start + Duration::from_secs(30)));
+        // A caller cannot grow the map by sending names: at capacity it is
+        // emptied before the next answer is stored.
+        for name in ["a", "b", "c", "d", "e"] {
+            cache.insert("acme", name, start);
+            assert!(cache.entries.len() <= 3);
+        }
+        assert!(cache.contains("acme", "e", start));
+    }
+
+    /// The lookup against a real store: the type comes from the first
+    /// ingestor stream JSON, and a stream without one is not internal.
+    #[tokio::test]
+    async fn cold_stream_type_is_read_from_stored_ingestor_metadata() {
+        use super::{NOT_INTERNAL_COLD_STREAMS, ServerStreams, probe_cold_stream_is_internal};
+        use crate::parseable::{DEFAULT_TENANT, PARSEABLE};
+        use crate::storage::{ObjectStoreFormat, STREAM_ROOT_DIRECTORY};
+        use relative_path::RelativePathBuf;
+
+        crate::parseable::install_default_test_parseable();
+        let store = PARSEABLE.storage().get_object_store();
+        let id = ulid::Ulid::new().to_string().to_lowercase();
+        let internal = format!("internal-{id}");
+        let ordinary = format!("ordinary-{id}");
+        let missing = format!("missing-{id}");
+        for (stream, stream_type) in [
+            (&internal, StreamType::Internal),
+            (&ordinary, StreamType::UserDefined),
+        ] {
+            let metadata = ObjectStoreFormat {
+                stream_type,
+                ..Default::default()
+            };
+            let path = RelativePathBuf::from_iter([
+                stream.as_str(),
+                STREAM_ROOT_DIRECTORY,
+                ".ingestor.node1.stream.json",
+            ]);
+            store
+                .put_object(&path, serde_json::to_vec(&metadata).unwrap().into(), &None)
+                .await
+                .unwrap();
+        }
+
+        // A record that cannot be understood is no answer at all.
+        let corrupt = format!("corrupt-{id}");
+        let path = RelativePathBuf::from_iter([
+            corrupt.as_str(),
+            STREAM_ROOT_DIRECTORY,
+            ".ingestor.node1.stream.json",
+        ]);
+        store
+            .put_object(&path, bytes::Bytes::from_static(b"not json"), &None)
+            .await
+            .unwrap();
+
+        let metastore = PARSEABLE.metastore.as_ref();
+        assert_eq!(
+            probe_cold_stream_is_internal(metastore, &internal, &None).await,
+            Some(true)
+        );
+        assert_eq!(
+            probe_cold_stream_is_internal(metastore, &ordinary, &None).await,
+            Some(false)
+        );
+        assert_eq!(
+            probe_cold_stream_is_internal(metastore, &corrupt, &None).await,
+            None
+        );
+        // A stream with no stored record: "not internal", or no answer when
+        // the store reports the missing directory as an error. Never "internal".
+        assert_ne!(
+            probe_cold_stream_is_internal(metastore, &missing, &None).await,
+            Some(true)
+        );
+
+        // Through the server's own lookup: only "not internal" is remembered.
+        let now = std::time::Instant::now();
+        assert!(
+            ServerStreams
+                .cold_stream_is_internal(&internal, &None)
+                .await
+        );
+        assert!(
+            !ServerStreams
+                .cold_stream_is_internal(&ordinary, &None)
+                .await
+        );
+        assert!(!ServerStreams.cold_stream_is_internal(&corrupt, &None).await);
+        let remembered =
+            |stream: &str| NOT_INTERNAL_COLD_STREAMS.contains(DEFAULT_TENANT, stream, now);
+        assert!(remembered(&ordinary));
+        assert!(!remembered(&internal));
+        assert!(!remembered(&corrupt));
+        // Reading the type loaded nothing.
+        for stream in [&internal, &ordinary, &missing, &corrupt] {
+            assert!(!PARSEABLE.streams.contains(stream, &None));
+            assert!(!crate::parseable::cold_load_attempted(stream));
+        }
+    }
+
+    /// The real check against the server's own stream map: a reader scoped to
+    /// another stream is refused before any load is attempted.
+    #[tokio::test]
+    async fn denied_reader_does_not_reach_the_server_stream_loader() {
+        crate::parseable::install_default_test_parseable();
+        let forbidden = format!("forbidden-{}", ulid::Ulid::new()).to_lowercase();
+        let granted = format!("granted-{}", ulid::Ulid::new()).to_lowercase();
+
+        let result = user_auth_for_datasets(
+            &[query_on(&granted)],
+            std::slice::from_ref(&forbidden),
+            &None,
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(!crate::parseable::cold_load_attempted(&forbidden));
+
+        // The reader's own stream still goes through the loader.
+        let _ =
+            user_auth_for_datasets(&[query_on(&granted)], std::slice::from_ref(&granted), &None)
+                .await;
+        assert!(crate::parseable::cold_load_attempted(&granted));
     }
 }
 

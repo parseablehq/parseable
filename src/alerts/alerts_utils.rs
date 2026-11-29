@@ -39,7 +39,7 @@ use crate::{
     },
     option::Mode,
     parseable::PARSEABLE,
-    query::{QUERY_SESSION, execute, resolve_stream_names_for_tenant},
+    query::{QUERY_SESSION, ReadOnlySql, execute},
     tenants::TENANT_METADATA,
     utils::time::TimeRange,
 };
@@ -95,12 +95,7 @@ pub async fn execute_alert_query(
 ) -> Result<AlertQueryResult, AlertError> {
     match PARSEABLE.options.mode {
         Mode::All | Mode::Query => execute_local_query(query, time_range, tenant_id).await,
-        Mode::Prism => {
-            // The remote branch plans locally before forwarding; a stored
-            // alert must not reach the planner with a foreign table reference.
-            resolve_stream_names_for_tenant(query, tenant_id)?;
-            execute_remote_query(auth_token, query, time_range, tenant_id).await
-        }
+        Mode::Prism => execute_remote_query(auth_token, query, time_range, tenant_id).await,
         _ => Err(AlertError::CustomError(format!(
             "Unsupported mode '{:?}' for alert evaluation",
             PARSEABLE.options.mode
@@ -114,18 +109,22 @@ async fn execute_local_query(
     time_range: &TimeRange,
     tenant_id: &Option<String>,
 ) -> Result<AlertQueryResult, AlertError> {
+    // A stored alert is caller-supplied SQL: it must be one read-only
+    // statement confined to the alert's tenant before any stream is loaded,
+    // and that same statement is what is planned.
+    let sql = ReadOnlySql::parse(query)?.require_plain_query()?;
+    let tables = sql.stream_names_for_tenant(tenant_id)?;
     let mut session_state = QUERY_SESSION.get_ctx().state();
     session_state
         .config_mut()
         .options_mut()
         .catalog
         .default_schema = tenant_id.as_deref().unwrap_or("public").to_owned();
-    let tables = resolve_stream_names_for_tenant(query, tenant_id)?;
     create_streams_for_distributed(tables.clone(), tenant_id)
         .await
         .map_err(|err| AlertError::CustomError(format!("Failed to create streams: {err}")))?;
 
-    let raw_logical_plan = session_state.create_logical_plan(query).await?;
+    let raw_logical_plan = sql.into_logical_plan(&session_state).await?;
     let query = crate::query::Query {
         raw_logical_plan: raw_logical_plan.clone(),
         time_range: time_range.clone(),
@@ -155,13 +154,18 @@ async fn execute_remote_query(
     time_range: &TimeRange,
     tenant_id: &Option<String>,
 ) -> Result<AlertQueryResult, AlertError> {
+    // This branch plans locally before forwarding. A stored alert must be one
+    // read-only statement with no foreign table reference before it reaches
+    // the planner or a querier; the statement checked is the one planned.
+    let sql = ReadOnlySql::parse(query)?.require_plain_query()?;
+    sql.stream_names_for_tenant(tenant_id)?;
     let mut session_state = QUERY_SESSION.get_ctx().state();
     session_state
         .config_mut()
         .options_mut()
         .catalog
         .default_schema = tenant_id.as_deref().unwrap_or("public").to_owned();
-    let raw_logical_plan = session_state.create_logical_plan(query).await?;
+    let raw_logical_plan = sql.into_logical_plan(&session_state).await?;
 
     let query_request = Query {
         query: query.to_string(),

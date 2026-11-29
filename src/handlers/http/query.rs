@@ -49,8 +49,9 @@ use crate::event::{DEFAULT_TIMESTAMP_KEY, commit_schema};
 use crate::metrics::{QUERY_EXECUTE_TIME, increment_query_calls_by_date};
 use crate::parseable::{DEFAULT_TENANT, PARSEABLE, StreamNotFound};
 use crate::query::error::ExecuteError;
-use crate::query::resolve_stream_names_for_tenant;
-use crate::query::{CountsRecord, CountsRequest, QUERY_SESSION, Query as LogicalQuery, execute};
+use crate::query::{
+    CountsRecord, CountsRequest, QUERY_SESSION, Query as LogicalQuery, ReadOnlySql, execute,
+};
 use crate::rbac::Users;
 use crate::response::QueryResponse;
 use crate::storage::ObjectStorageError;
@@ -131,24 +132,31 @@ pub async fn get_records_and_fields(
     creds: &SessionKey,
     tenant_id: &Option<String>,
 ) -> Result<(Option<Vec<RecordBatch>>, Option<Vec<String>>), QueryError> {
-    let mut session_state = QUERY_SESSION.get_ctx().state();
     let time_range =
         TimeRange::parse_human_time(&query_request.start_time, &query_request.end_time)?;
-    let tables = resolve_stream_names_for_tenant(&query_request.query, tenant_id)?;
+    // Parsed once: the statement that passes the read-only policy is the one
+    // whose tables are authorized and the one that is planned.
+    let sql = ReadOnlySql::parse(&query_request.query)?;
+    let tables = sql.stream_names_for_tenant(tenant_id)?;
+
+    // The grant is checked before any stream is loaded, refreshed or planned,
+    // so a caller without access cannot make this node load a dataset.
+    let permissions = Users.get_permissions(creds);
+    user_auth_for_datasets(&permissions, &tables, tenant_id).await?;
+
     // check or load streams in memory
     create_streams_for_distributed(tables.clone(), tenant_id).await?;
 
+    // The planner session is taken only once the statement is known to be
+    // a read the caller may run.
+    let mut session_state = QUERY_SESSION.get_ctx().state();
     session_state
         .config_mut()
         .options_mut()
         .catalog
         .default_schema = tenant_id.as_deref().unwrap_or("public").to_owned();
 
-    let query: LogicalQuery = into_query(query_request, &session_state, time_range).await?;
-
-    let permissions = Users.get_permissions(creds);
-
-    user_auth_for_datasets(&permissions, &tables, tenant_id).await?;
+    let query: LogicalQuery = into_query(query_request, sql, &session_state, time_range).await?;
 
     let (records, fields) = execute(query, false, tenant_id).await?;
 
@@ -171,10 +179,10 @@ pub async fn get_records_and_fields_for_authorized_query(
     authorized_tables: &[String],
     tenant_id: &Option<String>,
 ) -> Result<(Option<Vec<RecordBatch>>, Option<Vec<String>>), QueryError> {
-    let mut session_state = QUERY_SESSION.get_ctx().state();
     let time_range =
         TimeRange::parse_human_time(&query_request.start_time, &query_request.end_time)?;
-    let tables = resolve_stream_names_for_tenant(&query_request.query, tenant_id)?;
+    let sql = ReadOnlySql::parse(&query_request.query)?;
+    let tables = sql.stream_names_for_tenant(tenant_id)?;
     if tables
         .iter()
         .any(|table| !authorized_tables.contains(table))
@@ -182,13 +190,16 @@ pub async fn get_records_and_fields_for_authorized_query(
         return Err(QueryError::Unauthorized);
     }
 
+    // The planner session is taken only once the statement is known to be
+    // a read the caller may run.
+    let mut session_state = QUERY_SESSION.get_ctx().state();
     session_state
         .config_mut()
         .options_mut()
         .catalog
         .default_schema = tenant_id.as_deref().unwrap_or("public").to_owned();
 
-    let query: LogicalQuery = into_query(query_request, &session_state, time_range).await?;
+    let query: LogicalQuery = into_query(query_request, sql, &session_state, time_range).await?;
     let (records, fields) = execute(query, false, tenant_id).await?;
 
     let records = match records {
@@ -213,22 +224,30 @@ pub async fn query_internal(
     creds: &SessionKey,
     tenant_id: &Option<String>,
 ) -> Result<HttpResponse, QueryError> {
-    let mut session_state = QUERY_SESSION.get_ctx().state();
     let time_range =
         TimeRange::parse_human_time(&query_request.start_time, &query_request.end_time)?;
-    let tables = resolve_stream_names_for_tenant(&query_request.query, tenant_id)?;
+    // Parsed once: the statement that passes the read-only policy is the one
+    // whose tables are authorized and the one that is planned.
+    let sql = ReadOnlySql::parse(&query_request.query)?;
+    let tables = sql.stream_names_for_tenant(tenant_id)?;
+
+    // The grant is checked before any stream is loaded, refreshed or planned,
+    // so a caller without access cannot make this node load a dataset.
+    let permissions = Users.get_permissions(creds);
+    user_auth_for_datasets(&permissions, &tables, tenant_id).await?;
+
     // check or load streams in memory
     create_streams_for_distributed(tables.clone(), tenant_id).await?;
+    // The planner session is taken only once the statement is known to be
+    // a read the caller may run.
+    let mut session_state = QUERY_SESSION.get_ctx().state();
     session_state
         .config_mut()
         .options_mut()
         .catalog
         .default_schema = tenant_id.as_deref().unwrap_or("public").to_owned();
 
-    let query: LogicalQuery = into_query(&query_request, &session_state, time_range).await?;
-    let permissions = Users.get_permissions(creds);
-
-    user_auth_for_datasets(&permissions, &tables, tenant_id).await?;
+    let query: LogicalQuery = into_query(&query_request, sql, &session_state, time_range).await?;
     let time = Instant::now();
 
     // Track billing metrics for query calls
@@ -310,6 +329,13 @@ async fn handle_count_query(
         .json(response))
 }
 
+/// The dataset a query's execution time is recorded under: the first table it
+/// reads. A read that names no table (`SELECT 1`, `VALUES (1)`) is served like
+/// any other and recorded under an empty name, which no dataset can have.
+fn metrics_table_label(tables: &[String]) -> String {
+    tables.first().cloned().unwrap_or_default()
+}
+
 /// Handles standard (non-streaming) queries, returning all results in a single JSON response.
 ///
 /// Executes the logical query using DataFusion's batch execution, collects all results,
@@ -331,7 +357,7 @@ async fn handle_non_streaming_query(
     time: Instant,
     tenant_id: &Option<String>,
 ) -> Result<HttpResponse, QueryError> {
-    let first_table_name = table_name[0].clone();
+    let first_table_name = metrics_table_label(&table_name);
     let (records, fields) = execute(query, query_request.streaming, tenant_id).await?;
     let records = match records {
         Either::Left(rbs) => rbs,
@@ -385,7 +411,7 @@ async fn handle_streaming_query(
     time: Instant,
     tenant_id: &Option<String>,
 ) -> Result<HttpResponse, QueryError> {
-    let first_table_name = table_name[0].clone();
+    let first_table_name = metrics_table_label(&table_name);
     let (records_stream, fields) = execute(query, query_request.streaming, tenant_id).await?;
     let records_stream = match records_stream {
         Either::Left(_) => {
@@ -701,8 +727,11 @@ impl FromRequest for Query {
     }
 }
 
+/// Plans `sql`, the statement already parsed from `query.query` and checked
+/// by the read-only policy, so the SQL text is not parsed a second time.
 pub async fn into_query(
     query: &Query,
+    sql: ReadOnlySql,
     session_state: &SessionState,
     time_range: TimeRange,
 ) -> Result<LogicalQuery, QueryError> {
@@ -717,7 +746,7 @@ pub async fn into_query(
     if query.end_time.is_empty() {
         return Err(QueryError::EmptyEndTime);
     }
-    let raw_logical_plan = session_state.create_logical_plan(&query.query).await?;
+    let raw_logical_plan = sql.into_logical_plan(session_state).await?;
 
     Ok(crate::query::Query {
         raw_logical_plan,

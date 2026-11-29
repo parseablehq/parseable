@@ -84,6 +84,12 @@ pub fn validate_tool_sql(query: &str) -> Result<(), String> {
     let SqlStatement::Query(query) = statement.as_ref() else {
         return Err("only SQL SELECT queries are allowed".to_owned());
     };
+    // The policy every SQL entry point shares: it also refuses a write nested
+    // in the query (`SELECT ... INTO`, a data-modifying CTE or subquery).
+    if let Some(statement) = statements.front() {
+        crate::query::read_only::ensure_read_only_statement(statement)
+            .map_err(|error| error.to_string())?;
+    }
     let unsupported_cast = match visit_expressions(query, |expression| {
         let SqlExpr::Cast { data_type, .. } = expression else {
             return ControlFlow::Continue(());

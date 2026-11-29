@@ -19,8 +19,6 @@
 pub mod utils;
 use actix_web::http::StatusCode;
 use actix_web::http::header::HeaderMap;
-use base64::Engine;
-use base64::prelude::BASE64_STANDARD;
 use futures::{StreamExt, future, stream};
 use http::header;
 use lazy_static::lazy_static;
@@ -43,7 +41,7 @@ use url::Url;
 use utils::{IngestionStats, QueriedStats, StorageStats, check_liveness, to_url_string};
 
 use crate::INTRA_CLUSTER_CLIENT;
-use crate::handlers::http::middleware::CLUSTER_SECRET_HEADER;
+use crate::handlers::http::middleware::{CLUSTER_SECRET_HEADER, INTRA_CLUSTER_SERVICE_HEADER};
 use crate::handlers::http::modal::ingest::SyncRole;
 use crate::handlers::http::query::{Query, QueryError, TIME_ELAPSED_HEADER};
 use crate::metrics::prom_utils::Metrics;
@@ -427,6 +425,29 @@ pub fn fallback_intracluster_userid(
     generated_text_reqwest_header_value(username, "configured username").map(Some)
 }
 
+/// Removes from a caller's headers the ones that only this node may put on a
+/// request it forwards: the cluster secret, every `intra-cluster-*` header
+/// (the delegated user, the tenant, the service-call marker) and the Kinesis
+/// attributes header, from which a receiving ingest route would rebuild an
+/// `Authorization` header. A stream sync copies the caller's headers to the
+/// ingestors; a caller who sent one of these would otherwise have the sync
+/// refused there, leaving the stream changed on this node only.
+pub fn strip_forwarding_headers(headers: &mut HeaderMap) {
+    let reserved: Vec<_> = headers
+        .keys()
+        .filter(|name| {
+            let name = name.as_str();
+            name.starts_with("intra-cluster-")
+                || name == CLUSTER_SECRET_HEADER
+                || name == crate::handlers::KINESIS_COMMON_ATTRIBUTES_KEY
+        })
+        .cloned()
+        .collect();
+    for name in reserved {
+        headers.remove(name);
+    }
+}
+
 /// Copies the caller's headers for a stream sync, minus the session cookie:
 /// sessions live only on the node that issued them, so a peer would reject
 /// it. The flag is true when the copy carries no other credential, in which
@@ -551,9 +572,10 @@ pub async fn sync_streams_with_ingestors(
                         StreamError::Network(err)
                     })?;
 
-                if !res.status().is_success() {
+                let status = res.status();
+                if !status.is_success() {
                     error!(
-                        "failed to forward upsert stream request to ingestor: {}\nResponse Returned: {:?}",
+                        "failed to forward upsert stream request to ingestor: {} answered {status}; the stream on that ingestor is out of sync\nResponse Returned: {:?}",
                         ingestor.domain_name,
                         res.text().await
                     );
@@ -2038,17 +2060,50 @@ pub async fn mark_querier_available(domain_name: &str) {
     }
 }
 
-/// Extracts the user id from a `Basic <base64(user:password)>` node token as a
-/// header value. The token is server-generated, so any failure is internal.
-fn basic_token_userid_header(
-    token: &str,
-) -> Result<reqwest::header::HeaderValue, HeaderBuildError> {
-    let internal = || HeaderBuildError::Internal("querier token");
-    let encoded = token.split(' ').nth(1).ok_or_else(internal)?;
-    let decoded = BASE64_STANDARD.decode(encoded).map_err(|_| internal())?;
-    let decoded = String::from_utf8(decoded).map_err(|_| internal())?;
-    let (user, _) = decoded.split_once(':').ok_or_else(internal)?;
-    generated_text_reqwest_header_value(user, "querier token")
+/// The headers a query is forwarded to a querier with.
+///
+/// The caller's headers are sent as they are. They either name the user the
+/// query is run for (`intra-cluster-userid`), or mark it as a service call
+/// that is run for no user (`intra-cluster-service`); this function never
+/// invents a user id, so the querier never has to guess which one it got.
+///
+/// A service call with no credential of its own, for the default tenant, is
+/// sent with the querier's node token: that is the identity such a call has
+/// always run under there. A named tenant's service call is not given it,
+/// because the token belongs to the default tenant; it needs the tenant's
+/// stored query credential, and is rejected by the querier without one.
+///
+/// Without caller headers at all (no cluster secret) the node token is used.
+pub(crate) fn query_forward_headers(
+    auth_token: Option<&HeaderMap>,
+    querier_token: &str,
+    tenant_id: &Option<String>,
+) -> Result<reqwest::header::HeaderMap, HeaderBuildError> {
+    let mut map = reqwest::header::HeaderMap::new();
+    let Some(auth) = auth_token else {
+        map.insert(
+            reqwest::header::AUTHORIZATION,
+            generated_text_reqwest_header_value(querier_token, "querier token")?,
+        );
+        return Ok(map);
+    };
+    for (key, value) in auth.iter() {
+        if let Ok(name) = reqwest::header::HeaderName::from_bytes(key.as_str().as_bytes())
+            && let Ok(val) = reqwest::header::HeaderValue::from_bytes(value.as_bytes())
+        {
+            map.insert(name, val);
+        }
+    }
+    if map.contains_key(INTRA_CLUSTER_SERVICE_HEADER)
+        && !map.contains_key(reqwest::header::AUTHORIZATION)
+        && tenant_id.is_none()
+    {
+        map.insert(
+            reqwest::header::AUTHORIZATION,
+            generated_text_reqwest_header_value(querier_token, "querier token")?,
+        );
+    }
+    Ok(map)
 }
 
 pub async fn send_query_request(
@@ -2076,42 +2131,14 @@ pub async fn send_query_request(
         }
     };
 
-    let mut map = reqwest::header::HeaderMap::new();
-
-    if let Some(auth) = auth_token {
-        for (key, value) in auth.iter() {
-            if let Ok(name) = reqwest::header::HeaderName::from_bytes(key.as_str().as_bytes())
-                && let Ok(val) = reqwest::header::HeaderValue::from_bytes(value.as_bytes())
-            {
-                map.insert(name, val);
-            }
-        }
-    } else {
-        match generated_text_reqwest_header_value(&querier.token, "querier token") {
-            Ok(token) => {
-                map.insert(reqwest::header::AUTHORIZATION, token);
-            }
-            Err(err) => {
-                mark_querier_available(&domain_name).await;
-                return Err(err.into());
-            }
+    let map = match query_forward_headers(auth_token.as_ref(), querier.token(), tenant_id) {
+        Ok(map) => map,
+        Err(err) => {
+            mark_querier_available(&domain_name).await;
+            error!("failed to build the headers for a forwarded query");
+            return Err(err.into());
         }
     };
-    if map.get("intra-cluster-userid").is_none() {
-        match basic_token_userid_header(querier.token()) {
-            Ok(userid) => {
-                map.insert(
-                    reqwest::header::HeaderName::from_static("intra-cluster-userid"),
-                    userid,
-                );
-            }
-            Err(err) => {
-                mark_querier_available(&domain_name).await;
-                error!("failed to derive intra-cluster user id from querier token");
-                return Err(err.into());
-            }
-        }
-    }
     let res = match INTRA_CLUSTER_CLIENT
         .post(uri)
         .timeout(Duration::from_secs(300))
@@ -2300,41 +2327,6 @@ mod header_build_tests {
         assert!(matches!(error, RBACError::Anyhow(_)));
         assert_eq!(error.to_string(), "Error: first node failed");
         assert!(collect_node_results::<ObjectStorageError>([Ok(()), Ok(())]).is_ok());
-    }
-
-    #[test]
-    fn basic_token_userid_header_extracts_user() {
-        let token = format!("Basic {}", BASE64_STANDARD.encode("alice:secret"));
-        assert_eq!(basic_token_userid_header(&token).unwrap(), "alice");
-    }
-
-    #[test]
-    fn basic_token_userid_header_rejects_malformed_tokens_as_internal() {
-        let not_utf8 = format!("Basic {}", BASE64_STANDARD.encode([0xff, 0xfe]));
-        let no_colon = format!("Basic {}", BASE64_STANDARD.encode("alice"));
-        let bad_user = format!("Basic {}", BASE64_STANDARD.encode("al\nice:secret"));
-        // `HeaderValue::from_str` accepts these but the receiver's `to_str` doesn't
-        let unicode_user = format!("Basic {}", BASE64_STANDARD.encode("josé:secret"));
-        let cjk_user = format!("Basic {}", BASE64_STANDARD.encode("用户:secret"));
-        let control_user = format!("Basic {}", BASE64_STANDARD.encode("al\u{1}ice:secret"));
-        for token in [
-            "Basic",
-            "Basic !!!",
-            not_utf8.as_str(),
-            no_colon.as_str(),
-            bad_user.as_str(),
-            unicode_user.as_str(),
-            cjk_user.as_str(),
-            control_user.as_str(),
-        ] {
-            let err = basic_token_userid_header(token).unwrap_err();
-            assert!(matches!(err, HeaderBuildError::Internal("querier token")));
-            assert!(!err.to_string().contains("secret"));
-            assert_eq!(
-                actix_web::ResponseError::status_code(&QueryError::from(err)),
-                actix_web::http::StatusCode::INTERNAL_SERVER_ERROR
-            );
-        }
     }
 
     #[test]
