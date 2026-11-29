@@ -631,6 +631,22 @@ impl Query {
         }
     }
 
+    /// The output column of an unfiltered `SELECT COUNT(*)` whose answer may be
+    /// taken from manifests instead of running the query.
+    ///
+    /// Manifests only know published files. A range that reaches the staging
+    /// window can match rows that are still in staging, which are the newest
+    /// rows there are, so such a count is `None` here and runs as a normal
+    /// query, which scans staging. The test is the one the table scan uses to
+    /// decide whether to read staging.
+    pub fn manifest_count_column(&self) -> Option<&String> {
+        let upper_bound = PartialTimeFilter::High(Bound::Excluded(self.time_range.end.naive_utc()));
+        if stream_schema_provider::is_within_staging_window(&[upper_bound]) {
+            return None;
+        }
+        self.is_logical_plan_count_without_filters()
+    }
+
     /// Evaluates to Some("count(*)") | Some("column_name") if the logical plan is a Projection: SELECT COUNT(*) | SELECT COUNT(*) as column_name
     pub fn is_logical_plan_count_without_filters(&self) -> Option<&String> {
         // Check if the raw logical plan is a Projection: SELECT
@@ -927,7 +943,9 @@ impl CountsRequest {
 
         // Only the bin interval comes from this range. The rows are selected by
         // the range of the query that runs this SQL, which for a live end also
-        // covers the current minute.
+        // covers the current minute. The result can then hold one more bin than
+        // the truncated range has, the one with the current minute in it; this
+        // path has always returned only the bins that have rows.
         let time_range = self.bin_time_range()?;
 
         let table_name = &self.stream;
@@ -1727,164 +1745,455 @@ mod tests {
         }
     }
 
-    /// Rows `sql` returns from the session's stream for a request with these
-    /// bounds: resolved at `now` the way the row-query entry points resolve
-    /// them, applied as `Query::execute` applies them, and scanned by the
-    /// stream table provider.
-    async fn rows_in_query_range(
-        ctx: &datafusion::prelude::SessionContext,
-        sql: &str,
-        start_time: &str,
-        end_time: &str,
+    /// A stream with rows in staging and nothing published, and a session that
+    /// scans it through the stream table provider.
+    struct StagedStream {
+        ctx: datafusion::prelude::SessionContext,
+        name: String,
+        /// The instant the test resolves its ranges at: the wall clock, held at
+        /// least 100 ms into its minute so that `client_clock` is in the same
+        /// minute.
         now: DateTime<Utc>,
-    ) -> usize {
-        let query = super::Query {
-            raw_logical_plan: ctx.state().create_logical_plan(sql).await.unwrap(),
-            time_range: TimeRange::parse_query_time_at(start_time, end_time, now).unwrap(),
-            filter_tag: None,
-        };
-        ctx.execute_logical_plan(query.final_logical_plan(&None))
+        /// Start of the minute `now` is in.
+        minute: DateTime<Utc>,
+        /// A caller's clock, 10 ms behind `now`.
+        client_clock: DateTime<Utc>,
+        _staging: tempfile::TempDir,
+    }
+
+    impl StagedStream {
+        /// Stages three rows: two in the current minute, at its first instant
+        /// and just before the client's clock, and one 90 seconds before the
+        /// minute started.
+        async fn new() -> Self {
+            use std::{collections::HashMap, sync::Arc};
+
+            use arrow_array::{ArrayRef, Int64Array, TimestampMillisecondArray};
+            use arrow_schema::{DataType, Field, Schema, TimeUnit};
+            use datafusion::catalog::SchemaProvider;
+
+            use crate::{
+                cli::Options,
+                event::DEFAULT_TIMESTAMP_KEY,
+                metadata::LogStreamMetadata,
+                parseable::PARSEABLE,
+                query::stream_schema_provider::GlobalSchemaProvider,
+                storage::{ObjectStoreFormat, StreamType},
+                utils::time::truncate_to_minute,
+            };
+
+            crate::parseable::install_default_test_parseable();
+
+            let name = format!("liverange{}", ulid::Ulid::new().to_string().to_lowercase());
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, true),
+                Field::new(
+                    DEFAULT_TIMESTAMP_KEY,
+                    DataType::Timestamp(TimeUnit::Millisecond, None),
+                    true,
+                ),
+            ]));
+            // The scan reads the stream's snapshot. Nothing has been published.
+            PARSEABLE
+                .metastore
+                .put_stream_json(&ObjectStoreFormat::default(), &name, &None)
+                .await
+                .unwrap();
+            let staging = tempfile::tempdir().unwrap();
+            let stream = PARSEABLE.streams.get_or_create(
+                Arc::new(Options {
+                    local_staging_path: staging.path().to_path_buf(),
+                    ..Default::default()
+                }),
+                name.clone(),
+                LogStreamMetadata {
+                    schema: schema
+                        .fields()
+                        .iter()
+                        .map(|field| (field.name().clone(), field.clone()))
+                        .collect(),
+                    ..Default::default()
+                },
+                None,
+                &None,
+            );
+
+            let wall = Utc::now();
+            let minute = truncate_to_minute(wall);
+            let now = wall.max(minute + Duration::milliseconds(100));
+            let client_clock = now - Duration::milliseconds(10);
+            let stamps = [
+                minute,
+                client_clock - Duration::milliseconds(1),
+                minute - Duration::seconds(90),
+            ];
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+                    Arc::new(TimestampMillisecondArray::from(
+                        stamps
+                            .iter()
+                            .map(DateTime::timestamp_millis)
+                            .collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .unwrap();
+            stream
+                .push(
+                    "live",
+                    &batch,
+                    now.naive_utc(),
+                    &HashMap::new(),
+                    StreamType::UserDefined,
+                )
+                .unwrap();
+
+            let ctx = datafusion::prelude::SessionContext::new();
+            let table = GlobalSchemaProvider {
+                storage: PARSEABLE.storage().get_object_store(),
+                tenant_id: None,
+            }
+            .table(&name)
             .await
             .unwrap()
-            .collect()
+            .expect("the stream is registered");
+            ctx.register_table(name.as_str(), table).unwrap();
+
+            Self {
+                ctx,
+                name,
+                now,
+                minute,
+                client_clock,
+                _staging: staging,
+            }
+        }
+
+        /// The query a row-query entry point builds for `sql` and these request
+        /// bounds, resolved at `self.now`.
+        async fn query(&self, sql: &str, start_time: &str, end_time: &str) -> super::Query {
+            self.query_over(
+                sql,
+                TimeRange::parse_query_time_at(start_time, end_time, self.now).unwrap(),
+            )
             .await
-            .unwrap()
-            .iter()
-            .map(RecordBatch::num_rows)
-            .sum()
+        }
+
+        async fn query_over(&self, sql: &str, time_range: TimeRange) -> super::Query {
+            super::Query {
+                raw_logical_plan: self.ctx.state().create_logical_plan(sql).await.unwrap(),
+                time_range,
+                filter_tag: None,
+            }
+        }
+
+        /// Runs `query` with the time filters `Query::execute` applies.
+        async fn run(&self, query: &super::Query) -> Vec<RecordBatch> {
+            self.ctx
+                .execute_logical_plan(query.final_logical_plan(&None))
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap()
+        }
+
+        fn remove(self) {
+            crate::parseable::PARSEABLE
+                .streams
+                .delete(&self.name, &None);
+        }
+    }
+
+    fn row_count(batches: &[RecordBatch]) -> usize {
+        batches.iter().map(RecordBatch::num_rows).sum()
+    }
+
+    /// The value of a query that returns one `COUNT(*)`.
+    fn counted(batches: &[RecordBatch]) -> i64 {
+        assert_eq!(row_count(batches), 1);
+        let batch = batches.iter().find(|batch| batch.num_rows() == 1).unwrap();
+        batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .expect("COUNT(*) is an Int64")
+            .value(0)
     }
 
     #[tokio::test]
     async fn test_live_query_ranges_return_rows_staged_in_the_current_minute() {
-        use std::{collections::HashMap, sync::Arc};
+        let stream = StagedStream::new().await;
+        let select = format!("SELECT * FROM {}", stream.name);
+        let client_end = stream
+            .client_clock
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let current_minute = stream.minute.to_rfc3339();
 
-        use arrow_array::{ArrayRef, Int64Array, TimestampMillisecondArray};
-        use arrow_schema::{DataType, Field, Schema, TimeUnit};
-        use chrono::SecondsFormat;
-        use datafusion::catalog::SchemaProvider;
-
-        use crate::{
-            cli::Options,
-            event::DEFAULT_TIMESTAMP_KEY,
-            metadata::LogStreamMetadata,
-            parseable::PARSEABLE,
-            query::stream_schema_provider::GlobalSchemaProvider,
-            storage::{ObjectStoreFormat, StreamType},
-            utils::time::truncate_to_minute,
-        };
-
-        crate::parseable::install_default_test_parseable();
-
-        let stream_name = format!("liverange{}", ulid::Ulid::new().to_string().to_lowercase());
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, true),
-            Field::new(
-                DEFAULT_TIMESTAMP_KEY,
-                DataType::Timestamp(TimeUnit::Millisecond, None),
-                true,
-            ),
-        ]));
-        // The scan reads the stream's snapshot. Nothing has been published.
-        PARSEABLE
-            .metastore
-            .put_stream_json(&ObjectStoreFormat::default(), &stream_name, &None)
-            .await
-            .unwrap();
-        let staging = tempfile::tempdir().unwrap();
-        let stream = PARSEABLE.streams.get_or_create(
-            Arc::new(Options {
-                local_staging_path: staging.path().to_path_buf(),
-                ..Default::default()
-            }),
-            stream_name.clone(),
-            LogStreamMetadata {
-                schema: schema
-                    .fields()
-                    .iter()
-                    .map(|field| (field.name().clone(), field.clone()))
-                    .collect(),
-                ..Default::default()
-            },
-            None,
-            &None,
-        );
-
-        // `now` is at least 100 ms into its minute, so that the client clock
-        // below, 10 ms behind it, is in the same minute.
-        let wall = Utc::now();
-        let minute = truncate_to_minute(wall);
-        let now = wall.max(minute + Duration::milliseconds(100));
-        let client_clock = now - Duration::milliseconds(10);
-        // Two rows of the current minute, at its first instant and just before
-        // the client's clock, and one row from the minute before last.
-        let stamps = [
-            minute,
-            client_clock - Duration::milliseconds(1),
-            minute - Duration::seconds(90),
-        ];
-        let batch = RecordBatch::try_new(
-            schema.clone(),
-            vec![
-                Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
-                Arc::new(TimestampMillisecondArray::from(
-                    stamps
-                        .iter()
-                        .map(DateTime::timestamp_millis)
-                        .collect::<Vec<_>>(),
-                )),
-            ],
-        )
-        .unwrap();
-        stream
-            .push(
-                "live",
-                &batch,
-                now.naive_utc(),
-                &HashMap::new(),
-                StreamType::UserDefined,
-            )
-            .unwrap();
-
-        let ctx = datafusion::prelude::SessionContext::new();
-        let table = GlobalSchemaProvider {
-            storage: PARSEABLE.storage().get_object_store(),
-            tenant_id: None,
-        }
-        .table(&stream_name)
-        .await
-        .unwrap()
-        .expect("the stream is registered");
-        ctx.register_table(stream_name.as_str(), table).unwrap();
-
-        let select = format!("SELECT * FROM {stream_name}");
-        let client_end = client_clock.to_rfc3339_opts(SecondsFormat::Millis, true);
-        let current_minute = minute.to_rfc3339();
         for (start_time, end_time, expected) in [
             // Live ends: every staged row is returned.
             ("5m", "now", 3),
             ("5m", client_end.as_str(), 3),
-            ("5m", current_minute.as_str(), 3),
             ("5m", "now+2m", 3),
-            // Ends in the past: staging is still scanned, and its rows are cut
-            // at the bound.
+            // An end that names the current minute's boundary, and ends in the
+            // past: staging is still scanned, and its rows are cut at the bound.
+            ("5m", current_minute.as_str(), 1),
             ("10m", "now-1m", 1),
             ("10m", "now-2m", 0),
         ] {
+            let query = stream.query(&select, start_time, end_time).await;
             assert_eq!(
-                rows_in_query_range(&ctx, &select, start_time, end_time, now).await,
+                row_count(&stream.run(&query).await),
                 expected,
-                "{start_time} to {end_time} at {now}"
+                "{start_time} to {end_time} at {}",
+                stream.now
             );
         }
 
-        // The bound is still exact for the scan, so a limit reaches it.
-        let limited = format!("{select} LIMIT 1");
+        stream.remove();
+    }
+
+    #[tokio::test]
+    async fn test_bare_count_over_a_live_range_counts_staged_rows() {
+        let stream = StagedStream::new().await;
+        let client_end = stream
+            .client_clock
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+        for sql in [
+            format!("SELECT COUNT(*) FROM {}", stream.name),
+            format!("SELECT COUNT(*) AS n FROM {}", stream.name),
+        ] {
+            // The count is executed, not taken from manifests, and counts the
+            // rows a `SELECT *` over the same range returns.
+            for (start_time, end_time, expected) in [
+                ("5m", "now", 3),
+                ("5m", client_end.as_str(), 3),
+                ("10m", "now-1m", 1),
+            ] {
+                let query = stream.query(&sql, start_time, end_time).await;
+                assert_eq!(
+                    query.manifest_count_column(),
+                    None,
+                    "{sql} from {start_time} to {end_time}"
+                );
+                assert_eq!(
+                    counted(&stream.run(&query).await),
+                    expected,
+                    "{sql} from {start_time} to {end_time}"
+                );
+            }
+
+            // A count alert that Prism evaluates and forwards: the window is
+            // the last five completed minutes, sent as RFC 3339 and resolved
+            // again by the query node. It holds the one staged row that is not
+            // in the current minute, which manifests would not show.
+            let window = TimeRange::parse_human_time_at("5m", "now", stream.now).unwrap();
+            let forwarded = stream
+                .query(&sql, &window.start.to_rfc3339(), &window.end.to_rfc3339())
+                .await;
+            assert_eq!(forwarded.time_range.start, window.start);
+            assert_eq!(forwarded.time_range.end, window.end);
+            assert_eq!(forwarded.manifest_count_column(), None);
+            assert_eq!(counted(&stream.run(&forwarded).await), 1);
+        }
+
+        stream.remove();
+    }
+
+    /// Whether optimization left a `Filter` above the scan of `query`, and the
+    /// row limit it pushed into the scan.
+    fn filter_and_fetch_at_scan(
+        ctx: &datafusion::prelude::SessionContext,
+        query: &super::Query,
+    ) -> (bool, Option<usize>) {
+        use datafusion::common::tree_node::TreeNode;
+        use datafusion::logical_expr::LogicalPlan;
+
+        let plan = ctx
+            .state()
+            .optimize(&query.final_logical_plan(&None))
+            .unwrap();
+        let mut filter = false;
+        let mut fetch = None;
+        plan.apply(|node| {
+            match node {
+                LogicalPlan::Filter(_) => filter = true,
+                LogicalPlan::TableScan(scan) => fetch = scan.fetch,
+                _ => {}
+            }
+            Ok(super::TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        (filter, fetch)
+    }
+
+    #[tokio::test]
+    async fn test_limit_reaches_the_scan_for_a_live_query_range() {
+        let stream = StagedStream::new().await;
+        let limited = format!("SELECT * FROM {} LIMIT 1", stream.name);
+
+        // The provider reports both bounds of a live range as exact, so no
+        // filter stays above the scan and the limit is pushed into it.
+        for end_time in ["now", "now+2m", "now-1m"] {
+            let query = stream.query(&limited, "5m", end_time).await;
+            assert_eq!(
+                filter_and_fetch_at_scan(&stream.ctx, &query),
+                (false, Some(1)),
+                "5m to {end_time}"
+            );
+        }
+        let query = stream.query(&limited, "5m", "now").await;
+        assert_eq!(row_count(&stream.run(&query).await), 1);
+
+        // An end that is not on a minute boundary is what the parser must never
+        // produce: the bound is then not exact, a filter stays above the scan
+        // and the limit does not reach it.
+        let unaligned = stream
+            .query_over(
+                &limited,
+                TimeRange::new(stream.minute - Duration::minutes(5), stream.now),
+            )
+            .await;
         assert_eq!(
-            rows_in_query_range(&ctx, &limited, "5m", "now", now).await,
-            1
+            filter_and_fetch_at_scan(&stream.ctx, &unaligned),
+            (true, None)
         );
 
-        PARSEABLE.streams.delete(&stream_name, &None);
+        stream.remove();
+    }
+
+    fn count_test_session() -> datafusion::prelude::SessionContext {
+        use std::sync::Arc;
+
+        use arrow_array::{ArrayRef, Int64Array, StringArray};
+
+        let ctx = datafusion::prelude::SessionContext::new();
+        let batch = RecordBatch::try_from_iter(vec![
+            ("a", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
+            (
+                "host",
+                Arc::new(StringArray::from(vec!["x", "y"])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        ctx.register_batch("t", batch).unwrap();
+        ctx
+    }
+
+    /// A range that ended long ago, so staging does not come into it.
+    fn published_range() -> TimeRange {
+        TimeRange::parse_human_time("2024-01-01T00:00:00Z", "2024-01-01T01:00:00Z").unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_manifest_count_shortcut_matches_no_query_planned_from_sql() {
+        // `is_logical_plan_count_without_filters` looks for a projection of a
+        // column named `count(*)`. DataFusion plans `COUNT(*)` as the aggregate
+        // `count(Int64(1))` and projects it as `count(Int64(1)) AS count(*)`,
+        // so the column under the alias never has that name and no SQL query
+        // takes the manifest shortcut: every count is executed, staging
+        // included. This pins that. If a DataFusion upgrade makes one of these
+        // match again, `manifest_count_column` still keeps ranges that reach
+        // staging away from the shortcut (the test below).
+        let ctx = count_test_session();
+
+        for sql in [
+            "SELECT COUNT(*) FROM t",
+            "select count(*) from t",
+            "SELECT COUNT(*) AS n FROM t",
+            "SELECT COUNT(*) FROM t GROUP BY host",
+            "SELECT COUNT(1) FROM t",
+            "SELECT COUNT(a) FROM t",
+            "SELECT COUNT(*) FROM t WHERE a > 1",
+            "SELECT COUNT(*), MAX(a) FROM t",
+            "SELECT host, COUNT(*) FROM t GROUP BY host",
+            "SELECT COUNT(*) FROM t LIMIT 1",
+            "SELECT COUNT(*) FROM t AS x",
+            "SELECT * FROM t",
+        ] {
+            let query = super::Query {
+                raw_logical_plan: ctx.state().create_logical_plan(sql).await.unwrap(),
+                time_range: published_range(),
+                filter_tag: None,
+            };
+            assert_eq!(query.is_logical_plan_count_without_filters(), None, "{sql}");
+            assert_eq!(query.manifest_count_column(), None, "{sql}");
+        }
+
+        let plan = ctx
+            .state()
+            .create_logical_plan("SELECT COUNT(*) FROM t")
+            .await
+            .unwrap();
+        let plan = plan.display_indent().to_string();
+        assert!(plan.contains("count(Int64(1)) AS count(*)"), "{plan}");
+    }
+
+    #[tokio::test]
+    async fn test_manifest_count_shortcut_is_not_used_for_a_range_that_reaches_staging() {
+        use datafusion::common::Column;
+        use datafusion::functions_aggregate::count::count_all;
+        use datafusion::logical_expr::{Expr, LogicalPlanBuilder};
+
+        // The plan shape the shortcut was written for: a projection of the
+        // column `count(*)` over an ungrouped aggregate over a table scan.
+        let ctx = count_test_session();
+        let scan = ctx.table("t").await.unwrap().into_unoptimized_plan();
+        let bare_count = LogicalPlanBuilder::from(scan)
+            .aggregate(Vec::<Expr>::new(), vec![count_all()])
+            .unwrap()
+            .project(vec![Expr::Column(Column::from_name("count(*)"))])
+            .unwrap()
+            .build()
+            .unwrap();
+        let query_over = |time_range| super::Query {
+            raw_logical_plan: bare_count.clone(),
+            time_range,
+            filter_tag: None,
+        };
+
+        // Wholly published: answered from manifests.
+        for range in [
+            published_range(),
+            TimeRange::parse_query_time("2h", "now-1h").unwrap(),
+        ] {
+            let query = query_over(range);
+            assert_eq!(
+                query.manifest_count_column().map(String::as_str),
+                Some("count(*)")
+            );
+        }
+
+        // Reaching the staging window: executed, so staged rows are counted.
+        // The last range is the window of a SQL alert, as Prism forwards it.
+        let alert_window = TimeRange::parse_human_time("5m", "now").unwrap();
+        for range in [
+            TimeRange::parse_query_time("5m", "now").unwrap(),
+            TimeRange::parse_query_time("1h", "now+2m").unwrap(),
+            TimeRange::parse_query_time("1h", "now-2m").unwrap(),
+            TimeRange::parse_query_time(
+                &alert_window.start.to_rfc3339(),
+                &alert_window.end.to_rfc3339(),
+            )
+            .unwrap(),
+        ] {
+            let query = query_over(range);
+            assert_eq!(
+                query
+                    .is_logical_plan_count_without_filters()
+                    .map(String::as_str),
+                Some("count(*)")
+            );
+            assert_eq!(
+                query.manifest_count_column(),
+                None,
+                "{:?}",
+                query.time_range
+            );
+        }
     }
 
     #[tokio::test]

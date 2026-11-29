@@ -40,7 +40,10 @@ use crate::{
         actix::extract_session_key_from_req,
         get_tenant_id_from_request,
         header_parsing::ParseHeaderError,
-        time::{TimeRange, parse_start_time_expression, parse_time_expression, truncate_to_minute},
+        time::{
+            TimeRange, parse_start_time_expression, parse_time_expression,
+            relative_query_end_bound, truncate_to_minute,
+        },
     },
 };
 
@@ -281,8 +284,16 @@ pub fn resolve_time_range_at(arguments: &Value, reference: DateTime<Utc>) -> Res
         .to_ascii_lowercase()
         .find(" to ")
         .map(|index| (&expression[..index], &expression[index + 4..]));
+    // The range is resolved as the query API would resolve it at `reference`: an
+    // end of `now` is the start of the next minute. The result ends on a minute
+    // boundary, which the query tools then take as it is, so the current minute
+    // stays in the range however long after this call they run.
+    let now_end = || {
+        relative_query_end_bound(reference, reference)
+            .ok_or_else(|| "time range end is outside the supported range".to_owned())
+    };
     let range = if let Some((start, end)) = explicit_range {
-        TimeRange::parse_human_time_at(start.trim(), end.trim(), reference)
+        TimeRange::parse_query_time_at(start.trim(), end.trim(), reference)
             .map_err(|error| error.to_string())?
     } else if normalized == "today" || normalized == "yesterday" {
         let date = reference.with_timezone(&timezone).date_naive()
@@ -297,7 +308,7 @@ pub fn resolve_time_range_at(arguments: &Value, reference: DateTime<Utc>) -> Res
             LocalResult::None => first_instant_after_gap(&timezone, local_start),
         };
         let end = if normalized == "today" {
-            reference
+            now_end()?
         } else {
             let next_local_start = (date + Duration::days(1))
                 .and_hms_opt(0, 0, 0)
@@ -332,9 +343,9 @@ pub fn resolve_time_range_at(arguments: &Value, reference: DateTime<Utc>) -> Res
         let start = reference
             .checked_sub_signed(duration)
             .ok_or_else(|| "time duration is too large".to_owned())?;
-        TimeRange::new(start, reference)
+        TimeRange::new(start, now_end()?)
     } else {
-        TimeRange::parse_human_time_at(expression, "now", reference)
+        TimeRange::parse_query_time_at(expression, "now", reference)
             .map_err(|error| error.to_string())?
     };
     Ok(json!({
@@ -887,14 +898,19 @@ pub fn sample_events_query(
     ) {
         (Some(start), Some(end)) => {
             // Resolved as a row query, so an end of `now` keeps the current
-            // minute. The query API resolves the result again and leaves it as is.
+            // minute. The query API takes the resolved, minute-aligned end as it is.
             let range = TimeRange::parse_query_time_at(start, end, reference)
                 .map_err(|error| error.to_string())?;
             (range.start, range.end)
         }
         (None, None) => {
             let minutes = bounded_integer(arguments, "minutes", 60, 1, 1440);
-            (reference - Duration::minutes(minutes as i64), reference)
+            // The last `minutes` up to now, with the end already on its minute
+            // boundary: sent as the reference instant it would be cut back to
+            // the previous minute if the query ran after the minute rolled over.
+            let range = TimeRange::parse_query_time_at(&format!("{minutes}m"), "now", reference)
+                .map_err(|error| error.to_string())?;
+            (range.start, range.end)
         }
         _ => return Err("startTime and endTime must be provided together".to_owned()),
     };
@@ -2469,7 +2485,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolved["startTime"], "2026-10-01T11:30:00+00:00");
-        assert_eq!(resolved["endTime"], "2026-10-01T12:00:00+00:00");
+        // The end covers the minute the reference is in.
+        assert_eq!(resolved["endTime"], "2026-10-01T12:01:00+00:00");
     }
 
     #[actix_web::test]
@@ -3111,7 +3128,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(today["startTime"], "2026-09-30T18:30:00+00:00");
-        assert_eq!(today["endTime"], "2026-10-01T12:00:00+00:00");
+        assert_eq!(today["endTime"], "2026-10-01T12:01:00+00:00");
         assert_eq!(today["timezone"], "Asia/Kolkata");
         let yesterday = resolve_time_range_at(
             &json!({ "expression": "yesterday", "timezone": "Asia/Kolkata" }),
@@ -3138,11 +3155,63 @@ mod tests {
             let resolved =
                 resolve_time_range_at(&json!({ "expression": expression }), reference).unwrap();
             assert_eq!(resolved["startTime"], "2020-01-01T11:00:00+00:00");
-            assert_eq!(resolved["endTime"], "2020-01-01T12:00:00+00:00");
+            assert_eq!(resolved["endTime"], "2020-01-01T12:01:00+00:00");
         }
         let fallback = resolve_time_range_at(&json!({ "expression": "1h" }), reference).unwrap();
         assert_eq!(fallback["startTime"], "2020-01-01T11:00:00+00:00");
-        assert_eq!(fallback["endTime"], "2020-01-01T12:00:00+00:00");
+        assert_eq!(fallback["endTime"], "2020-01-01T12:01:00+00:00");
+    }
+
+    #[actix_web::test]
+    async fn time_resolution_ending_now_keeps_the_current_minute_when_used_later() {
+        let reference: DateTime<Utc> = "2026-10-22T12:34:45.123Z".parse().unwrap();
+        let next_minute: DateTime<Utc> = "2026-10-22T12:35:00Z".parse().unwrap();
+
+        for expression in [
+            "last 15 minutes",
+            "past hour",
+            "now-15m",
+            "15m to now",
+            "now-15m TO now",
+            "2026-10-22T12:00:00Z to now",
+            "15m",
+            "2026-10-22T12:00:00Z",
+            "today",
+        ] {
+            let resolved =
+                resolve_time_range_at(&json!({ "expression": expression }), reference).unwrap();
+            assert_eq!(
+                resolved["endTime"], "2026-10-22T12:35:00+00:00",
+                "{expression}"
+            );
+
+            // A query tool passes the pair on in the same minute, after the
+            // minute has rolled over, and ten minutes later.
+            for later in [1, 20, 600] {
+                let range = crate::utils::time::TimeRange::parse_query_time_at(
+                    resolved["startTime"].as_str().unwrap(),
+                    resolved["endTime"].as_str().unwrap(),
+                    reference + Duration::seconds(later),
+                )
+                .unwrap();
+                assert_eq!(range.end, next_minute, "{expression} after {later} s");
+                assert!(range.contains(reference), "{expression} after {later} s");
+            }
+        }
+
+        // An end that names a past instant or a minute boundary is not moved.
+        for (expression, end) in [
+            ("1h to now-10m", "2026-10-22T12:24:00+00:00"),
+            (
+                "2026-10-22T11:00:00Z to 2026-10-22T12:34:00Z",
+                "2026-10-22T12:34:00+00:00",
+            ),
+            ("yesterday", "2026-10-22T00:00:00+00:00"),
+        ] {
+            let resolved =
+                resolve_time_range_at(&json!({ "expression": expression }), reference).unwrap();
+            assert_eq!(resolved["endTime"], end, "{expression}");
+        }
     }
 
     #[actix_web::test]
@@ -3163,29 +3232,31 @@ mod tests {
     #[actix_web::test]
     async fn sample_events_range_ending_now_covers_the_current_minute() {
         let fields = ["p_timestamp".to_owned()];
-        let reference = DateTime::parse_from_rfc3339("2026-10-22T12:34:45.123Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let next_minute = DateTime::parse_from_rfc3339("2026-10-22T12:35:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let reference: DateTime<Utc> = "2026-10-22T12:34:45.123Z".parse().unwrap();
+        let next_minute: DateTime<Utc> = "2026-10-22T12:35:00Z".parse().unwrap();
 
         for arguments in [
             json!({ "dataset": "logs", "startTime": "5m", "endTime": "now" }),
             // The default range is the last hour up to the reference time.
             json!({ "dataset": "logs" }),
+            json!({ "dataset": "logs", "minutes": 5 }),
         ] {
             let query = sample_events_query(&arguments, &fields, reference).unwrap();
-            // What the query API makes of it when the request reaches it.
-            let range = crate::utils::time::TimeRange::parse_query_time_at(
-                &query.start_time,
-                &query.end_time,
-                reference + Duration::milliseconds(20),
-            )
-            .unwrap();
+            assert_eq!(query.end_time, next_minute.to_rfc3339(), "{arguments}");
 
-            assert_eq!(range.end, next_minute, "{arguments}");
-            assert!(range.contains(reference), "{arguments}");
+            // What the query API makes of it when the request reaches it: at
+            // once, after the minute has rolled over, and a minute after that.
+            for later_ms in [20, 15_000, 75_000] {
+                let range = crate::utils::time::TimeRange::parse_query_time_at(
+                    &query.start_time,
+                    &query.end_time,
+                    reference + Duration::milliseconds(later_ms),
+                )
+                .unwrap();
+
+                assert_eq!(range.end, next_minute, "{arguments} after {later_ms} ms");
+                assert!(range.contains(reference), "{arguments}");
+            }
         }
     }
 

@@ -216,6 +216,13 @@ case-insensitive; each side is `now`, `now-<duration>`, `now+<duration>` or
 RFC3339, and the start may also be a bare duration such as `1h`) and RFC3339
 start times. An unknown timezone is an error.
 
+A range that ends at `now` (`today`, `last …`, `past …`, `now-…`, `… to now`, a
+bare duration or start time) is returned with `endTime` at the start of the next
+minute, so that it includes the current minute and still does when a later tool
+call uses it. An end that is an RFC3339 time on a minute boundary, and `yesterday`,
+are returned as given; other ends follow the query API's rounding described under
+[Time ranges in the query API](#time-ranges-in-the-query-api).
+
 `sample_events` accepts an explicit `startTime` and `endTime`, which must be
 provided together. They take precedence over `minutes`.
 
@@ -237,7 +244,9 @@ same minute, the end is one minute after the start. An end in the current minute
 or later is rounded up to a minute boundary instead, so that a window around a
 row that has just arrived includes the rows after it. Explicit bounds are used at
 millisecond precision without rounding, and `pTimestamp` must be at or after
-the start and before the end. `pageSize` is 1–500, default 100.
+the start and before the end. The `endTime` of the returned cursor queries is the
+first minute boundary at or after the context end; their SQL carries the exact
+bounds. `pageSize` is 1–500, default 100.
 
 Returned records keep at most 10 fields per row, preferring `p_timestamp`,
 service, severity, message and trace identifiers. The response also includes
@@ -284,11 +293,42 @@ contains `query`, `bucketInterval`, `semantics`, up to 500 `rows` and
 detect overflow. When more than 500 rows match, the newest buckets are dropped
 and `truncated` is `true`; reduce `bucketCount`, `groupBy` or the time range to
 get the full series. `query` embeds the exact time bounds as a half-open
-predicate on the time field. The query API rounds a request's `startTime` and
-`endTime` down to the minute, except that an `endTime` in the current minute or
-later is rounded up to a minute boundary. To reproduce the result, for example
-in a dashboard tile, run `query` through the query API with a time range that
-covers those bounds.
+predicate on the time field. The query API rounds a request's time range to
+whole minutes (see [Time ranges in the query API](#time-ranges-in-the-query-api)),
+so to reproduce the result, for example in a dashboard tile, run `query` through
+the query API with a time range that covers those bounds.
+
+## Time ranges in the query API
+
+`POST /api/v1/query`, and every tool that runs SQL through it, selects rows with
+`startTime <= time < endTime` on whole minutes:
+
+- `startTime` is rounded down to the minute.
+- An `endTime` before the current minute is rounded down to the minute.
+- An `endTime` in the current minute or later is rounded **up** to the next
+  minute when it is written relative to the clock (`now`, `now-10s`, `now+2m`) or
+  is a timestamp that is not on a minute boundary (for example a client's own
+  clock). `startTime: "5m", endTime: "now"` at 12:34:45 selects 12:29:00 up to
+  12:35:00, which includes the rows that have just arrived.
+- An `endTime` that is a timestamp on a minute boundary is used as given, also
+  when it names the current minute: 12:34:00Z selects rows before 12:34:00.
+
+A range that has been resolved once therefore ends on a minute boundary and is
+not changed when it is sent on. Prefer `now` to a client-side timestamp for a
+range that should end now: a client clock that is behind the server's can name
+a minute that is already over, which is then rounded down.
+
+Two things keep the older rounding, on purpose:
+
+- **SQL alerts** evaluate the last N completed minutes,
+  `[now rounded down - N, now rounded down)`, without the current minute, so
+  that every evaluation compares its threshold with a window of the same
+  length. PromQL alerts evaluate at the current instant.
+- **`POST /api/v1/counts`** lays out its bins over the range with both ends
+  rounded down, so `startTime: "5h", endTime: "now"` is 300 one-minute bins.
+  With `conditions` the counted rows come from a query over the range above, so
+  when the range ends now the result can have one more record, for the bin that
+  holds the current minute.
 
 ## Argument schema validation
 

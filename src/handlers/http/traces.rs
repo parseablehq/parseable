@@ -361,8 +361,7 @@ async fn get_trace_detail_with_target(
     let start_time = parse_timestamp(start_time)?;
     let end_time = parse_timestamp(end_time)?;
 
-    // Query ranges are minute-aligned internally. Include the minute containing
-    // the final span so traces contained in one minute are not truncated.
+    let detail_end = trace_detail_query_end(end_time)?;
     let records = execute_trace_query(
         "traces/detail",
         target,
@@ -373,7 +372,7 @@ async fn get_trace_detail_with_target(
             dataset_info.has_event_name,
         ),
         &start_time.to_rfc3339(),
-        &(end_time + Duration::minutes(1)).to_rfc3339(),
+        &detail_end.to_rfc3339(),
         tenant_id,
     )
     .await?;
@@ -419,6 +418,20 @@ fn trace_query_envelope(range: &TimeRange) -> Result<TimeRange, TraceError> {
         start: truncate_to_minute(range.start),
         end,
     })
+}
+
+/// End of the detail query for a trace whose last span is at `last_span`: the
+/// start of the minute after it. Query ranges are minute-aligned, so this
+/// includes the minute holding the final span and nothing later. It is sent as
+/// a minute boundary, which the query API takes as the bound; `last_span` plus
+/// a minute, being off the boundary, would be rounded up to a further minute
+/// when it is in the current minute or later.
+fn trace_detail_query_end(last_span: DateTime<Utc>) -> Result<DateTime<Utc>, TraceError> {
+    truncate_to_minute(last_span)
+        .checked_add_signed(Duration::minutes(1))
+        .ok_or_else(|| {
+            TraceError::TimeParse("Query end time is outside the supported range".to_string())
+        })
 }
 
 fn parse_timestamp(value: &str) -> Result<DateTime<Utc>, TraceError> {
@@ -922,6 +935,34 @@ mod tests {
     }
 
     #[test]
+    fn trace_detail_query_ends_at_the_minute_after_the_last_span() {
+        let last_span = parse_timestamp("2026-01-01T12:34:20Z").unwrap();
+        let end = trace_detail_query_end(last_span).unwrap();
+        assert_eq!(end, parse_timestamp("2026-01-01T12:35:00Z").unwrap());
+        assert_eq!(
+            trace_detail_query_end(parse_timestamp("2026-01-01T12:34:00Z").unwrap()).unwrap(),
+            end
+        );
+
+        // The query API scans up to that bound and no further, whether it
+        // resolves the request in the last span's minute, in the minute after
+        // it or much later.
+        for now in [
+            "2026-01-01T12:34:30Z",
+            "2026-01-01T12:35:45Z",
+            "2026-01-01T13:00:00Z",
+        ] {
+            let range = TimeRange::parse_query_time_at(
+                "2026-01-01T12:30:00Z",
+                &end.to_rfc3339(),
+                parse_timestamp(now).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(range.end, end, "{now}");
+        }
+    }
+
+    #[test]
     fn exact_trace_window_preserves_fractional_bounds() {
         let range =
             parse_time_range("2026-01-01T00:00:15.125Z", "2026-01-01T00:01:45.875Z").unwrap();
@@ -1210,11 +1251,15 @@ FROM (VALUES
         assert_eq!(start, parse_timestamp("2026-01-01T00:01:30Z").unwrap());
         assert_eq!(end, start);
         // Detail keeps the existing full minute expansion around discovered bounds.
-        let expanded = TimeRange::parse_human_time(
+        let expanded = TimeRange::parse_query_time(
             &start.to_rfc3339(),
-            &(end + Duration::minutes(1)).to_rfc3339(),
+            &trace_detail_query_end(end).unwrap().to_rfc3339(),
         )
         .unwrap();
+        assert_eq!(
+            expanded.end,
+            parse_timestamp("2026-01-01T00:02:00Z").unwrap()
+        );
         let sql = format!(
             "SELECT * FROM traces WHERE observed_at >= TIMESTAMP '{}' AND observed_at < TIMESTAMP '{}'",
             expanded.start.to_rfc3339(),

@@ -257,14 +257,24 @@ pub async fn query_internal(
         tenant_id.as_deref().unwrap_or(DEFAULT_TENANT),
     );
 
-    // if the query is `select count(*) from <dataset>`
-    // we use the `get_bin_density` method to get the count of records in the dataset
-    // instead of executing the query using datafusion
-    if let Some(column_name) = query.is_logical_plan_count_without_filters() {
+    // if the query is `select count(*) from <dataset>` over a range that is
+    // wholly published, we use the `get_bin_density` method to get the count of
+    // records from the manifests instead of executing the query using datafusion.
+    // A range that can still have rows in staging is executed, so that the
+    // count agrees with the rows a `select *` over the same range returns.
+    if let Some(column_name) = query.manifest_count_column() {
         let table = tables
             .first()
             .ok_or_else(|| QueryError::MalformedQuery("No table name found in query"))?;
-        return handle_count_query(&query_request, table, column_name, time, tenant_id).await;
+        return handle_count_query(
+            &query_request,
+            &query.time_range,
+            table,
+            column_name,
+            time,
+            tenant_id,
+        )
+        .await;
     }
 
     // if the query request has streaming = false (default)
@@ -282,10 +292,13 @@ pub async fn query_internal(
 ///
 /// Instead of executing the query through DataFusion, this function uses the
 /// `CountsRequest::get_bin_density` method to quickly retrieve the count of records
-/// in the specified dataset and time range.
+/// in the specified dataset and time range. It reads manifests only, so the
+/// caller uses it only for ranges that cannot have rows in staging
+/// (`Query::manifest_count_column`).
 ///
 /// # Arguments
 /// - `query_request`: The original query request from the client.
+/// - `time_range`: The range the query resolved to, which is the range counted.
 /// - `table_name`: The name of the table/dataset to count records in.
 /// - `column_name`: The column being counted (usually `*`).
 /// - `time`: The timer for measuring query execution time.
@@ -294,6 +307,7 @@ pub async fn query_internal(
 /// - `HttpResponse` with the count result as JSON, including fields if requested.
 async fn handle_count_query(
     query_request: &Query,
+    time_range: &TimeRange,
     table_name: &str,
     column_name: &str,
     time: Instant,
@@ -301,8 +315,8 @@ async fn handle_count_query(
 ) -> Result<HttpResponse, QueryError> {
     let counts_req = CountsRequest {
         stream: table_name.to_string(),
-        start_time: query_request.start_time.clone(),
-        end_time: query_request.end_time.clone(),
+        start_time: time_range.start.to_rfc3339(),
+        end_time: time_range.end.to_rfc3339(),
         num_bins: Some(1),
         conditions: None,
     };
