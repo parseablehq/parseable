@@ -40,6 +40,8 @@ pub enum ParseHeaderError {
     InvalidTenantId,
     #[error("Unexpected header found- {0}")]
     UnexpectedHeader(String),
+    #[error("Too many dataset tags in header [{0}]. Limit is {1}")]
+    TooManyDatasetTags(&'static str, usize),
 }
 
 impl ResponseError for ParseHeaderError {

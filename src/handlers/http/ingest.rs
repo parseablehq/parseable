@@ -41,7 +41,7 @@ use crate::handlers::http::modal::utils::ingest_utils::{
 };
 use crate::handlers::{
     DATASET_TAGS_KEY, DatasetTag, EXTRACT_LOG_KEY, LOG_SOURCE_KEY, STREAM_NAME_HEADER_KEY,
-    TELEMETRY_TYPE_KEY, TelemetryType, parse_dataset_tags,
+    TELEMETRY_TYPE_KEY, TelemetryType, parse_ingest_dataset_tags,
     validate_agent_observability_constraints,
 };
 use crate::metadata::SchemaVersion;
@@ -68,9 +68,9 @@ pub static INGESTION_THREADPOOL: Lazy<ThreadPool> = Lazy::new(|| {
 });
 
 /// The dataset tags an ingestion request names in `X-P-Dataset-Tags`, for the
-/// dataset it creates when the dataset does not exist yet. They are read as the
-/// explicit stream creation reads them: a comma-separated list in which unknown
-/// names are dropped.
+/// dataset it creates when the dataset does not exist yet: a comma-separated
+/// list in which unknown names are dropped. Unlike an explicit stream creation,
+/// only the first names of a long list are read, and nothing is logged per name.
 ///
 /// Refused when it tags data that is not traces as `agent-observability`.
 ///
@@ -85,7 +85,7 @@ pub fn dataset_tags_from_headers(
     let dataset_tags = headers
         .get(DATASET_TAGS_KEY)
         .and_then(|value| value.to_str().ok())
-        .map(parse_dataset_tags)
+        .map(parse_ingest_dataset_tags)
         .unwrap_or_default();
 
     if dataset_tags.contains(&DatasetTag::AgentObservability) {
@@ -1785,6 +1785,53 @@ mod dataset_tag_tests {
             assert_eq!(error.status_code(), StatusCode::BAD_REQUEST, "{signal}");
             // Refused before the stream is created
             assert_eq!(stream_tags(&stream), None, "{signal}");
+        }
+    }
+
+    /// Two first requests for one stream: the one that does not get to create
+    /// it must not be refused for its tags, since the stream exists by the
+    /// time it is answered.
+    #[tokio::test]
+    async fn a_first_request_that_loses_the_creation_is_not_refused_for_its_tags() {
+        crate::parseable::install_default_test_parseable();
+        for signal in ["logs", "metrics"] {
+            let stream = new_stream_name(&format!("tagsraced{signal}"));
+            // The log source a completed first request leaves on the stream
+            let (log_source, known_fields) = match signal {
+                "logs" => (LogSource::OtelLogs, &OTEL_LOG_KNOWN_FIELD_LIST[..]),
+                _ => (LogSource::OtelMetrics, &OTEL_METRICS_KNOWN_FIELD_LIST[..]),
+            };
+            // Another request is creating the stream
+            let creating = crate::parseable::hold_stream_creation(&stream, &None).await;
+            let request = otel_request(&stream, Some("agent-observability"));
+            let late = otel_ingest(signal, request, web::Bytes::from_static(b"{}"));
+            tokio::pin!(late);
+            assert!(
+                futures::poll!(late.as_mut()).is_pending(),
+                "{signal}: answered before the creation in progress finished"
+            );
+
+            // It finishes, and registers the stream it created
+            PARSEABLE.streams.get_or_create(
+                PARSEABLE.options.clone(),
+                stream.clone(),
+                crate::metadata::LogStreamMetadata {
+                    log_source: vec![LogSourceEntry::new(
+                        log_source,
+                        known_fields.iter().map(|field| field.to_string()).collect(),
+                    )],
+                    ..Default::default()
+                },
+                None,
+                &None,
+            );
+            drop(creating);
+
+            let response = late
+                .await
+                .unwrap_or_else(|error| panic!("{signal}: {error}"));
+            assert_eq!(response.status(), StatusCode::OK, "{signal}");
+            assert_eq!(stream_tags(&stream).as_deref(), Some(&[][..]), "{signal}");
         }
     }
 

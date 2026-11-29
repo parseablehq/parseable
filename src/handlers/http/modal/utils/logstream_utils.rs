@@ -22,9 +22,9 @@ use crate::{
     event::format::LogSource,
     handlers::{
         CUSTOM_PARTITION_KEY, DATASET_LABELS_KEY, DATASET_TAG_KEY, DATASET_TAGS_KEY, DatasetTag,
-        INFER_TIMESTAMP_KEY, LOG_SOURCE_KEY, STATIC_SCHEMA_FLAG, STREAM_TYPE_KEY,
-        TELEMETRY_TYPE_KEY, TIME_PARTITION_LIMIT_KEY, TelemetryType, UPDATE_STREAM_KEY,
-        parse_dataset_labels, parse_dataset_tags,
+        INFER_TIMESTAMP_KEY, LOG_SOURCE_KEY, MAX_DATASET_TAG_NAMES, STATIC_SCHEMA_FLAG,
+        STREAM_TYPE_KEY, TELEMETRY_TYPE_KEY, TIME_PARTITION_LIMIT_KEY, TelemetryType,
+        UPDATE_STREAM_KEY, parse_dataset_labels, parse_dataset_tags,
     },
     storage::StreamType,
     utils::header_parsing::{ParseHeaderError, optional_header_str},
@@ -109,6 +109,20 @@ impl TryFrom<&HeaderMap> for PutStreamHeaders {
         let telemetry_type_value = headers
             .get(TELEMETRY_TYPE_KEY)
             .and_then(|v| v.to_str().ok());
+        // An explicit creation reads every tag it names, so a list too long
+        // to read is refused instead of being cut short.
+        let (dataset_tags_key, dataset_tags_value) = match headers.get(DATASET_TAGS_KEY) {
+            Some(value) => (DATASET_TAGS_KEY, Some(value)),
+            None => (DATASET_TAG_KEY, headers.get(DATASET_TAG_KEY)),
+        };
+        let dataset_tags = dataset_tags_value
+            .and_then(|v| v.to_str().ok())
+            .map(parse_dataset_tags)
+            .transpose()
+            .map_err(|_| {
+                ParseHeaderError::TooManyDatasetTags(dataset_tags_key, MAX_DATASET_TAG_NAMES)
+            })?
+            .unwrap_or_default();
         Ok(PutStreamHeaders {
             time_partition_limit,
             custom_partition,
@@ -118,12 +132,7 @@ impl TryFrom<&HeaderMap> for PutStreamHeaders {
             log_source,
             telemetry_type: telemetry_type_value.map_or(TelemetryType::Logs, TelemetryType::from),
             telemetry_type_set,
-            dataset_tags: headers
-                .get(DATASET_TAGS_KEY)
-                .or_else(|| headers.get(DATASET_TAG_KEY))
-                .and_then(|v| v.to_str().ok())
-                .map(parse_dataset_tags)
-                .unwrap_or_default(),
+            dataset_tags,
             dataset_labels: headers
                 .get(DATASET_LABELS_KEY)
                 .and_then(|v| v.to_str().ok())
@@ -159,6 +168,57 @@ mod tests {
         let mut map = HeaderMap::new();
         map.insert(HeaderName::from_static(name), value);
         map
+    }
+
+    /// Explicit creation reads every tag of its header, past the number an
+    /// ingestion request gets read, and refuses a header too long to read
+    /// rather than keep part of it.
+    #[test]
+    fn dataset_tags_are_read_in_full_or_the_request_is_refused() {
+        use crate::handlers::{
+            DATASET_TAG_KEY, DATASET_TAGS_KEY, DatasetTag, MAX_DATASET_TAG_NAMES,
+            MAX_INGEST_DATASET_TAG_NAMES,
+        };
+        use actix_web::ResponseError;
+
+        let tags = |names: usize, last: &str| {
+            HeaderValue::from_str(&format!("{}{last}", "apm,".repeat(names - 1))).unwrap()
+        };
+        for key in [DATASET_TAGS_KEY, DATASET_TAG_KEY] {
+            let read = parse(&headers_with(
+                key,
+                tags(MAX_INGEST_DATASET_TAG_NAMES + 1, "service-map"),
+            ));
+            assert_eq!(
+                read.dataset_tags,
+                [DatasetTag::APM, DatasetTag::ServiceMap],
+                "{key}"
+            );
+            // Unknown names are dropped (and warned about), not refused
+            let read = parse(&headers_with(key, HeaderValue::from_static("k8s, apm")));
+            assert_eq!(read.dataset_tags, [DatasetTag::APM], "{key}");
+
+            let read = parse(&headers_with(
+                key,
+                tags(MAX_DATASET_TAG_NAMES, "service-map"),
+            ));
+            assert_eq!(read.dataset_tags.len(), 2, "{key}");
+            let error = PutStreamHeaders::try_from(&headers_with(
+                key,
+                tags(MAX_DATASET_TAG_NAMES + 1, "service-map"),
+            ))
+            .expect_err("more names than an explicit creation reads");
+            assert!(
+                matches!(error, ParseHeaderError::TooManyDatasetTags(header, limit)
+                    if header == key && limit == MAX_DATASET_TAG_NAMES),
+                "{key}: {error}"
+            );
+            assert_eq!(
+                error.status_code(),
+                actix_web::http::StatusCode::BAD_REQUEST
+            );
+        }
+        assert!(parse(&HeaderMap::new()).dataset_tags.is_empty());
     }
 
     fn headers_with_infer(value: &str) -> HeaderMap {

@@ -20,7 +20,7 @@ use std::collections::HashSet;
 use std::fmt::Display;
 
 use serde::{Deserialize, Serialize};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::event::format::LogSource;
 
@@ -154,12 +154,17 @@ pub fn validate_agent_observability_constraints(log_sources: &[LogSource]) -> Re
     Ok(())
 }
 
-/// How many comma-separated names of a dataset tags header are read. There
-/// are five tags, so a list written by hand or by a collector config fits
-/// with room for repeats; what follows in a longer list is not looked at.
-pub const MAX_DATASET_TAG_NAMES: usize = 16;
+/// How many comma-separated names of a dataset tags header an ingestion
+/// request gets read. There are five tags, so a list written by hand or by a
+/// collector config fits with room for repeats; what follows in a longer list
+/// is not looked at.
+pub const MAX_INGEST_DATASET_TAG_NAMES: usize = 16;
 
-/// What a dataset tags header held
+/// How many comma-separated names a dataset tags header of an explicit stream
+/// creation may hold. A longer header is refused, not cut short.
+pub const MAX_DATASET_TAG_NAMES: usize = 64;
+
+/// What a dataset tags header of an ingestion request held
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct DatasetTagScan {
     /// The tags named, each once, in the order first named
@@ -170,13 +175,14 @@ pub struct DatasetTagScan {
     pub truncated: bool,
 }
 
-/// Reads the tags a header names. The header comes from a request, so the
-/// work is bounded whatever it holds: at most `MAX_DATASET_TAG_NAMES` names
-/// are examined, and nothing is allocated or logged per name.
-pub fn scan_dataset_tags(header_value: &str) -> DatasetTagScan {
+/// Reads the tags the header of an ingestion request names. Any client that
+/// may ingest decides what the header holds and how often it is sent, so the
+/// work is bounded whatever that is: at most `MAX_INGEST_DATASET_TAG_NAMES`
+/// names are examined, and nothing is allocated or logged per name.
+pub fn scan_ingest_dataset_tags(header_value: &str) -> DatasetTagScan {
     let mut scan = DatasetTagScan::default();
     let mut names = header_value.split(',');
-    for name in names.by_ref().take(MAX_DATASET_TAG_NAMES) {
+    for name in names.by_ref().take(MAX_INGEST_DATASET_TAG_NAMES) {
         let name = name.trim();
         if name.is_empty() {
             continue;
@@ -191,12 +197,13 @@ pub fn scan_dataset_tags(header_value: &str) -> DatasetTagScan {
     scan
 }
 
-/// The tags a dataset tags header names. Names that are not tags are dropped.
-pub fn parse_dataset_tags(header_value: &str) -> Vec<DatasetTag> {
-    let scan = scan_dataset_tags(header_value);
+/// The tags the header of an ingestion request names, for the stream that
+/// request creates. Names that are not tags are dropped, and so is what
+/// follows the first `MAX_INGEST_DATASET_TAG_NAMES` names.
+pub fn parse_ingest_dataset_tags(header_value: &str) -> Vec<DatasetTag> {
+    let scan = scan_ingest_dataset_tags(header_value);
     if scan.unknown > 0 || scan.truncated {
-        // At most one line per header, at debug level and without the names:
-        // a client decides what is in the header and how often it is sent.
+        // At most one line per header, at debug level and without the names
         debug!(
             unknown = scan.unknown,
             truncated = scan.truncated,
@@ -204,6 +211,34 @@ pub fn parse_dataset_tags(header_value: &str) -> Vec<DatasetTag> {
         );
     }
     scan.tags
+}
+
+/// A dataset tags header with more than `MAX_DATASET_TAG_NAMES` names
+#[derive(Debug, PartialEq, Eq)]
+pub struct TooManyDatasetTags;
+
+/// The tags the header of an explicit stream creation names: every name of the
+/// list is read, each tag is kept once, and a name that is not a tag is dropped
+/// with a warning, as it always was. The one difference is that a list of more
+/// than `MAX_DATASET_TAG_NAMES` names is refused, where it used to be read
+/// (and warned about) however long it was.
+pub fn parse_dataset_tags(header_value: &str) -> Result<Vec<DatasetTag>, TooManyDatasetTags> {
+    if header_value.split(',').nth(MAX_DATASET_TAG_NAMES).is_some() {
+        return Err(TooManyDatasetTags);
+    }
+    let mut tags = Vec::new();
+    for name in header_value.split(',') {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        match DatasetTag::try_from(name) {
+            Ok(tag) if tags.contains(&tag) => {}
+            Ok(tag) => tags.push(tag),
+            Err(err) => warn!("Invalid dataset tag '{name}': {err}"),
+        }
+    }
+    Ok(tags)
 }
 
 pub fn parse_dataset_labels(header_value: &str) -> Vec<String> {
@@ -225,7 +260,7 @@ mod dataset_tag_tests {
 
     #[test]
     fn tags_are_read_once_each_whatever_their_case_or_spacing() {
-        let scan = scan_dataset_tags(" APM ,service-map,, apm,K8s-Observability,nope,");
+        let scan = scan_ingest_dataset_tags(" APM ,service-map,, apm,K8s-Observability,nope,");
         assert_eq!(
             scan,
             DatasetTagScan {
@@ -238,38 +273,76 @@ mod dataset_tag_tests {
                 truncated: false,
             }
         );
-        assert_eq!(scan_dataset_tags(""), DatasetTagScan::default());
+        assert_eq!(scan_ingest_dataset_tags(""), DatasetTagScan::default());
         for tag in DatasetTag::ALL {
-            assert_eq!(parse_dataset_tags(&tag.to_string()), [tag]);
+            assert_eq!(parse_ingest_dataset_tags(&tag.to_string()), [tag]);
+            assert_eq!(parse_dataset_tags(&tag.to_string()), Ok(vec![tag]));
             assert_eq!(DatasetTag::try_from(tag.to_string().as_str()), Ok(tag));
         }
         assert!(DatasetTag::try_from("apm ").is_err());
     }
 
     #[test]
-    fn only_the_first_names_of_a_tags_header_are_read() {
+    fn only_the_first_names_of_an_ingest_tags_header_are_read() {
         let unknown = |count: usize| vec!["x"; count].join(",");
 
         // The last name read
-        let scan = scan_dataset_tags(&format!("{},apm", unknown(MAX_DATASET_TAG_NAMES - 1)));
+        let scan = scan_ingest_dataset_tags(&format!(
+            "{},apm",
+            unknown(MAX_INGEST_DATASET_TAG_NAMES - 1)
+        ));
         assert_eq!(scan.tags, [DatasetTag::APM]);
-        assert_eq!(scan.unknown, MAX_DATASET_TAG_NAMES - 1);
+        assert_eq!(scan.unknown, MAX_INGEST_DATASET_TAG_NAMES - 1);
         assert!(!scan.truncated);
 
         // The first name not read
-        let scan = scan_dataset_tags(&format!("{},apm", unknown(MAX_DATASET_TAG_NAMES)));
+        let scan =
+            scan_ingest_dataset_tags(&format!("{},apm", unknown(MAX_INGEST_DATASET_TAG_NAMES)));
         assert!(scan.tags.is_empty());
-        assert_eq!(scan.unknown, MAX_DATASET_TAG_NAMES);
+        assert_eq!(scan.unknown, MAX_INGEST_DATASET_TAG_NAMES);
         assert!(scan.truncated);
 
         // Empty names count towards the limit like any other, and a header
         // as large as a server accepts costs no more than a short one
         for header in [",".repeat(64 * 1024), unknown(32 * 1024)] {
-            let scan = scan_dataset_tags(&format!("{header},apm"));
+            let scan = scan_ingest_dataset_tags(&format!("{header},apm"));
             assert!(scan.tags.is_empty());
-            assert!(scan.unknown <= MAX_DATASET_TAG_NAMES);
+            assert!(scan.unknown <= MAX_INGEST_DATASET_TAG_NAMES);
             assert!(scan.truncated);
         }
+    }
+
+    /// Explicit stream creation reads the whole list, as it did before there
+    /// was a limit for ingestion, and refuses a list too long to be meant.
+    #[test]
+    fn an_explicit_tags_header_is_read_in_full_or_refused() {
+        // Past the names an ingestion request gets read
+        let repeats = vec!["apm"; MAX_INGEST_DATASET_TAG_NAMES].join(",");
+        assert_eq!(
+            parse_dataset_tags(&format!("{repeats},service-map")),
+            Ok(vec![DatasetTag::APM, DatasetTag::ServiceMap])
+        );
+        assert_eq!(
+            parse_ingest_dataset_tags(&format!("{repeats},service-map")),
+            [DatasetTag::APM]
+        );
+
+        // Exactly the limit is read, one more name is refused
+        let most = vec!["apm"; MAX_DATASET_TAG_NAMES - 1].join(",");
+        assert_eq!(
+            parse_dataset_tags(&format!("{most},k8s-observability")),
+            Ok(vec![DatasetTag::APM, DatasetTag::K8sObservability])
+        );
+        assert_eq!(
+            parse_dataset_tags(&format!("{most},k8s-observability,apm")),
+            Err(TooManyDatasetTags)
+        );
+        // Empty names count, so the work is bounded by the limit alone
+        assert_eq!(
+            parse_dataset_tags(&",".repeat(MAX_DATASET_TAG_NAMES)),
+            Err(TooManyDatasetTags)
+        );
+        assert_eq!(parse_dataset_tags(""), Ok(vec![]));
     }
 
     /// Counts the events logged on this thread while `run` runs: those at
@@ -309,7 +382,7 @@ mod dataset_tag_tests {
     }
 
     #[test]
-    fn a_tags_header_of_unknown_names_logs_one_line_at_most_and_no_warning() {
+    fn an_ingest_tags_header_of_unknown_names_logs_one_line_at_most_and_no_warning() {
         // The counter sees what this thread logs
         assert_eq!(count_events(|| tracing::warn!("control")), (1, 1));
 
@@ -320,7 +393,7 @@ mod dataset_tag_tests {
             (thousands.as_str(), vec![]),
         ] {
             let (warnings, all) = count_events(|| {
-                assert_eq!(parse_dataset_tags(header), tags);
+                assert_eq!(parse_ingest_dataset_tags(header), tags);
             });
             assert_eq!(warnings, 0, "{} bytes", header.len());
             assert!(all <= 1, "{all} lines for {} bytes", header.len());
@@ -328,8 +401,28 @@ mod dataset_tag_tests {
 
         // Nothing at all for a header of known tags
         assert_eq!(
-            count_events(|| drop(parse_dataset_tags("apm,service-map"))),
+            count_events(|| drop(parse_ingest_dataset_tags("apm,service-map"))),
             (0, 0)
         );
+    }
+
+    /// An explicit stream creation still tells the log which names it dropped,
+    /// one warning each as before, and never more than the limit of names.
+    #[test]
+    fn an_explicit_tags_header_warns_about_each_unknown_name() {
+        let (warnings, all) = count_events(|| {
+            assert_eq!(
+                parse_dataset_tags("k8s,apm,observability"),
+                Ok(vec![DatasetTag::APM])
+            );
+        });
+        assert_eq!((warnings, all), (2, 2));
+
+        // Refused before any name is read
+        let thousands = vec!["nope"; 4000].join(",");
+        let (warnings, all) = count_events(|| {
+            assert_eq!(parse_dataset_tags(&thousands), Err(TooManyDatasetTags));
+        });
+        assert_eq!((warnings, all), (0, 0));
     }
 }
