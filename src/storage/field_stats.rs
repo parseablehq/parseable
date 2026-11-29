@@ -50,7 +50,6 @@ use crate::utils::json::flatten::validate_custom_partition;
 use crate::utils::user_auth_for_datasets;
 use actix_web::HttpRequest;
 use actix_web::HttpResponse;
-use actix_web::Responder;
 use actix_web::body::MessageBody;
 use actix_web::http::header::HeaderMap;
 use actix_web::http::header::HeaderName;
@@ -94,6 +93,17 @@ use tracing::{debug, error, warn};
 
 pub const DATASET_STATS_STREAM_NAME: &str = "pstats";
 const DATASET_STATS_CUSTOM_PARTITION: &str = "dataset_name";
+/// Columns the dataset stats query reads. Until the stats stream has all of
+/// them there is nothing to query.
+const DATASET_STATS_QUERY_FIELDS: [&str; 7] = [
+    "dataset_name",
+    "field_stats_field_name",
+    "field_stats_distinct_stats_distinct_value",
+    "field_stats_distinct_stats_count",
+    "field_stats_count",
+    "stats_id",
+    "p_timestamp",
+];
 const MIN_TRACKED_DISTINCT_VALUES_PER_FIELD: usize = 1024;
 const MAX_TRACKED_DISTINCT_VALUES_PER_FIELD: usize = 10_000;
 const NULL_VALUE: &str = "NULL";
@@ -1265,13 +1275,54 @@ async fn authorize_stats_dataset(
         .map_err(|_| QueryError::Unauthorized)
 }
 
+fn is_dataset_stats_schema_ready(schema: &Schema) -> bool {
+    DATASET_STATS_QUERY_FIELDS
+        .iter()
+        .all(|field| schema.field_with_name(field).is_ok())
+}
+
+async fn is_dataset_stats_stream_ready(tenant_id: &Option<String>) -> Result<bool, QueryError> {
+    let schema_is_ready = || {
+        PARSEABLE
+            .get_stream(DATASET_STATS_STREAM_NAME, tenant_id)
+            .is_ok_and(|stream| is_dataset_stats_schema_ready(&stream.get_schema()))
+    };
+
+    if schema_is_ready() {
+        return Ok(true);
+    }
+
+    // Loads a stats stream this node has not seen yet, or (on query and prism
+    // nodes) refreshes the schema of a resident one from storage.
+    let stream_exists = PARSEABLE
+        .create_stream_and_schema_from_storage(DATASET_STATS_STREAM_NAME, tenant_id)
+        .await
+        .map_err(|error| QueryError::Anyhow(error.into()))?;
+
+    Ok(stream_exists && schema_is_ready())
+}
+
+/// True when there are no statistics to query on a node that serves them:
+/// collection is disabled, or the stats stream does not exist yet (no Parquet
+/// file has been processed) or does not have the queried columns yet.
+async fn dataset_stats_unavailable(tenant_id: &Option<String>) -> Result<bool, QueryError> {
+    if !matches!(
+        PARSEABLE.options.mode,
+        Mode::All | Mode::Query | Mode::Prism
+    ) {
+        return Ok(false);
+    }
+    Ok(!PARSEABLE.options.collect_dataset_stats
+        || !is_dataset_stats_stream_ready(tenant_id).await?)
+}
+
 /// API handler to get the field stats for a dataset
 /// If `fields` is empty, stats for all fields will be returned
 /// If `fields` is provided, stats for those fields will be returned
 pub async fn get_dataset_stats(
     req: HttpRequest,
     dataset_stats_request: Json<DataSetStatsRequest>,
-) -> Result<impl Responder, QueryError> {
+) -> Result<HttpResponse, QueryError> {
     let offset = dataset_stats_request.offset.unwrap_or(0);
     let limit = dataset_stats_request.limit.unwrap_or(5);
     let tenant_id = get_tenant_id_from_request(&req)?;
@@ -1285,6 +1336,13 @@ pub async fn get_dataset_stats(
         &tenant_id,
     )
     .await?;
+    // Statistics that do not exist yet are an empty result, not a failed
+    // query against a missing table. This answer is the same for every
+    // dataset, and it is only given after the check above, so a caller who may
+    // not query the dataset still gets the same "Unauthorized" as before.
+    if dataset_stats_unavailable(&tenant_id).await? {
+        return Ok(HttpResponse::Ok().json(HashMap::<String, FieldStats>::new()));
+    }
     let sql = if dataset_stats_request.fields.is_empty() {
         build_stats_sql(&dataset_stats_request.dataset_name, None, offset, limit)
     } else {
@@ -2971,9 +3029,172 @@ fn legacy_collect_field_counts(
 
 #[cfg(test)]
 mod stats_dataset_authorization_tests {
-    use super::authorize_stats_dataset;
+    use super::{
+        DATASET_STATS_QUERY_FIELDS, DATASET_STATS_STREAM_NAME, DataSetStatsRequest,
+        authorize_stats_dataset, get_dataset_stats, is_dataset_stats_schema_ready,
+        is_dataset_stats_stream_ready,
+    };
     use crate::handlers::http::query::QueryError;
+    use crate::rbac::map::SessionKey;
     use crate::rbac::role::{Action, ParseableResourceType, Permission};
+    use actix_web::HttpMessage;
+    use actix_web::body::MessageBody;
+    use actix_web::http::StatusCode;
+    use actix_web::web::Json;
+    use arrow_schema::{DataType, Field, Schema};
+
+    // `rbac::map::init` reads stored users, so tests create the maps directly.
+    fn session_with(permissions: Vec<Permission>) -> SessionKey {
+        use crate::rbac::map::{SESSIONS, Sessions, USER_GROUPS, USERS, UserGroups};
+        USERS.get_or_init(|| parking_lot::RwLock::new(crate::rbac::map::Users::default()));
+        SESSIONS.get_or_init(|| parking_lot::RwLock::new(Sessions::default()));
+        USER_GROUPS.get_or_init(|| parking_lot::RwLock::new(UserGroups::default()));
+        let key = SessionKey::SessionId(ulid::Ulid::new());
+        crate::rbac::map::mut_sessions().track_new(
+            format!("stats-user-{key:?}"),
+            key.clone(),
+            chrono::DateTime::<chrono::Utc>::MAX_UTC,
+            permissions,
+            &None,
+        );
+        key
+    }
+
+    async fn request_stats(
+        session: Option<SessionKey>,
+        dataset: &str,
+    ) -> Result<actix_web::HttpResponse, QueryError> {
+        crate::parseable::install_default_test_parseable();
+        let req = actix_web::test::TestRequest::default().to_http_request();
+        if let Some(session) = session {
+            req.extensions_mut().insert(session);
+        }
+        let body: DataSetStatsRequest = serde_json::from_value(serde_json::json!({
+            "datasetName": dataset,
+            "startTime": "1h",
+            "endTime": "now",
+        }))
+        .unwrap();
+        get_dataset_stats(req, Json(body)).await
+    }
+
+    #[test]
+    fn stats_schema_is_ready_only_with_every_queried_column() {
+        assert!(!is_dataset_stats_schema_ready(&Schema::empty()));
+
+        let fields = |skip: &str| {
+            Schema::new(
+                DATASET_STATS_QUERY_FIELDS
+                    .iter()
+                    .filter(|name| **name != skip)
+                    .map(|name| Field::new(*name, DataType::Utf8, true))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert!(is_dataset_stats_schema_ready(&fields("")));
+        assert!(!is_dataset_stats_schema_ready(&fields("stats_id")));
+    }
+
+    /// The handler tests below run with collection off, so they never get as
+    /// far as looking for the stats stream. This does.
+    #[tokio::test]
+    async fn stats_stream_is_ready_only_once_it_has_the_queried_columns() {
+        use crate::parseable::PARSEABLE;
+        crate::parseable::install_default_test_parseable();
+        let tenant = |name: &str| Some(format!("stats-ready-{name}-{}", ulid::Ulid::new()));
+        let register = |tenant: &Option<String>, columns: &[&str]| {
+            let schema = columns
+                .iter()
+                .map(|name| {
+                    (
+                        (*name).to_owned(),
+                        std::sync::Arc::new(Field::new(*name, DataType::Utf8, true)),
+                    )
+                })
+                .collect();
+            PARSEABLE.streams.get_or_create(
+                PARSEABLE.options.clone(),
+                DATASET_STATS_STREAM_NAME.to_owned(),
+                crate::metadata::LogStreamMetadata {
+                    schema,
+                    ..Default::default()
+                },
+                None,
+                tenant,
+            );
+        };
+
+        // No stats stream in memory or in storage: a server that has not
+        // processed a Parquet file yet
+        let absent = tenant("absent");
+        assert!(!is_dataset_stats_stream_ready(&absent).await.unwrap());
+
+        // Created, but nothing written to it yet
+        let empty = tenant("empty");
+        register(&empty, &[]);
+        assert!(!is_dataset_stats_stream_ready(&empty).await.unwrap());
+
+        // Written by a version that did not record every column the query reads
+        let incomplete = tenant("incomplete");
+        register(&incomplete, &DATASET_STATS_QUERY_FIELDS[..6]);
+        assert!(!is_dataset_stats_stream_ready(&incomplete).await.unwrap());
+
+        let complete = tenant("complete");
+        register(&complete, &DATASET_STATS_QUERY_FIELDS);
+        assert!(is_dataset_stats_stream_ready(&complete).await.unwrap());
+    }
+
+    // The test server has no stats stream (and collection off by default), the
+    // state of a fresh standalone server or one run with
+    // `P_COLLECT_DATASET_STATS=false`.
+    #[tokio::test]
+    async fn authorized_caller_gets_empty_stats_before_any_exist() {
+        let session = session_with(vec![Permission::Resource(
+            Action::Query,
+            Some(ParseableResourceType::All),
+        )]);
+
+        let response = request_stats(Some(session), "stats-not-collected-yet")
+            .await
+            .expect("an empty result, not a query error");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().try_into_bytes().unwrap();
+        assert_eq!(body.as_ref(), b"{}");
+    }
+
+    #[tokio::test]
+    async fn forbidden_dataset_stays_unauthorized_while_stats_are_unavailable() {
+        let session = session_with(vec![Permission::Resource(
+            Action::Query,
+            Some(ParseableResourceType::Stream("allowed-stream".to_owned())),
+        )]);
+
+        // Neither a dataset the caller may not query nor one that does not
+        // exist may be told apart from the other by the empty response.
+        let result = request_stats(Some(session), "some-other-stream").await;
+
+        assert!(matches!(result, Err(QueryError::Unauthorized)));
+    }
+
+    #[tokio::test]
+    async fn caller_without_a_session_stays_unauthorized_while_stats_are_unavailable() {
+        let result = request_stats(None, "any-stream").await;
+
+        assert!(matches!(result, Err(QueryError::Unauthorized)));
+    }
+
+    #[tokio::test]
+    async fn caller_without_query_access_stays_unauthorized_while_stats_are_unavailable() {
+        let session = session_with(vec![Permission::Resource(
+            Action::Ingest,
+            Some(ParseableResourceType::All),
+        )]);
+
+        let result = request_stats(Some(session), "any-stream").await;
+
+        assert!(matches!(result, Err(QueryError::Unauthorized)));
+    }
 
     #[tokio::test]
     async fn named_stream_reader_cannot_read_stats_of_another_dataset() {

@@ -472,7 +472,7 @@ fn exp_histogram_data_point_row(
     flatten_exemplars: bool,
     extra: usize,
 ) -> Map<String, Value> {
-    let capacity = attribute_capacity(&data_point.attributes) + 12 + extra;
+    let capacity = attribute_capacity(&data_point.attributes) + 14 + extra;
     let mut data_point_json = Map::with_capacity(capacity);
     insert_attributes_fitted(&mut data_point_json, &data_point.attributes, capacity);
     data_point_json.insert(
@@ -518,13 +518,14 @@ fn exp_histogram_data_point_row(
         flatten_exemplars,
     );
 
+    insert_data_point_flags(&mut data_point_json, data_point.flags);
     insert_aggregation_temporality(&mut data_point_json, exp_histogram.aggregation_temporality);
     data_point_json
 }
 
 /// The own fields of the row of one summary data point
 fn summary_data_point_row(data_point: &SummaryDataPoint, extra: usize) -> Map<String, Value> {
-    let capacity = attribute_capacity(&data_point.attributes) + 6 + extra;
+    let capacity = attribute_capacity(&data_point.attributes) + 8 + extra;
     let mut data_point_json = Map::with_capacity(capacity);
     insert_attributes_fitted(&mut data_point_json, &data_point.attributes, capacity);
     data_point_json.insert(
@@ -574,6 +575,7 @@ fn summary_data_point_row(data_point: &SummaryDataPoint, extra: usize) -> Map<St
                 .collect(),
         ),
     );
+    insert_data_point_flags(&mut data_point_json, data_point.flags);
     data_point_json
 }
 
@@ -1013,7 +1015,7 @@ mod tests {
         AnyValue, InstrumentationScope, KeyValue, any_value,
     };
     use opentelemetry_proto::tonic::metrics::v1::Gauge;
-    use opentelemetry_proto::tonic::metrics::v1::{ResourceMetrics, ScopeMetrics};
+    use opentelemetry_proto::tonic::metrics::v1::{ResourceMetrics, ScopeMetrics, Summary};
     use opentelemetry_proto::tonic::resource::v1::Resource;
 
     fn string_attribute(key: &str, value: &str) -> KeyValue {
@@ -1043,6 +1045,65 @@ mod tests {
 
     fn flatten_for_test(message: &MetricsData) -> Vec<Value> {
         process_resource_metrics(&message.resource_metrics, "test-tenant", false)
+    }
+
+    #[test]
+    fn summary_and_exponential_histogram_rows_keep_data_point_flags() {
+        let named = |name: &str, data| Metric {
+            name: name.to_string(),
+            data: Some(data),
+            ..Default::default()
+        };
+        let message = MetricsData {
+            resource_metrics: vec![ResourceMetrics {
+                scope_metrics: vec![ScopeMetrics {
+                    metrics: vec![
+                        named(
+                            "summary",
+                            metric::Data::Summary(Summary {
+                                data_points: vec![SummaryDataPoint {
+                                    flags: 1,
+                                    ..Default::default()
+                                }],
+                            }),
+                        ),
+                        named(
+                            "exponential",
+                            metric::Data::ExponentialHistogram(ExponentialHistogram {
+                                data_points: vec![ExponentialHistogramDataPoint {
+                                    flags: 1,
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            }),
+                        ),
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+
+        // Through the row sink, as an ingest request goes
+        let rows = flatten_for_test(&message);
+
+        for name in ["summary", "exponential"] {
+            let row = rows
+                .iter()
+                .find(|row| row["metric_name"] == name)
+                .unwrap_or_else(|| panic!("a row for the {name} metric"));
+            assert_eq!(
+                row.get("data_point_flags").and_then(Value::as_u64),
+                Some(1),
+                "{name}"
+            );
+            assert_eq!(
+                row.get("data_point_flags_description")
+                    .and_then(Value::as_str),
+                Some("NO_RECORDED_VALUE_MASK"),
+                "{name}"
+            );
+        }
     }
 
     #[test]

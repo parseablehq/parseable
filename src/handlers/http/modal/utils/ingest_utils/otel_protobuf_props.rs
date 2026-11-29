@@ -2290,6 +2290,48 @@ fn json_mapping_reads_non_finite_quantiles_and_optional_sums() {
     assert_eq!(Ok(rows), js.result);
 }
 
+/// Summary and exponential histogram data point flags are stored, the same from
+/// protobuf and from JSON (gauge, sum and histogram rows always had them)
+#[test]
+fn summary_and_exponential_histogram_flags_are_stored_from_both_encodings() {
+    for (case, data) in [
+        (
+            "summary",
+            metric::Data::Summary(Summary {
+                data_points: vec![SummaryDataPoint {
+                    start_time_unix_nano: 1,
+                    time_unix_nano: 1,
+                    flags: 1,
+                    ..Default::default()
+                }],
+            }),
+        ),
+        (
+            "exponential histogram",
+            metric::Data::ExponentialHistogram(ExponentialHistogram {
+                data_points: vec![ExponentialHistogramDataPoint {
+                    start_time_unix_nano: 1,
+                    time_unix_nano: 1,
+                    flags: 1,
+                    ..Default::default()
+                }],
+                aggregation_temporality: 2,
+            }),
+        ),
+    ] {
+        let (pb, js) = both(&one_metric(data));
+        let rows = pb.result.unwrap();
+        assert_eq!(metric_names(&rows), ["probe", "witness"], "{case}");
+        assert_eq!(rows[0]["data_point_flags"], json!(1), "{case}");
+        assert_eq!(
+            rows[0]["data_point_flags_description"],
+            json!("NO_RECORDED_VALUE_MASK"),
+            "{case}"
+        );
+        assert_eq!(Ok(rows), js.result, "{case}");
+    }
+}
+
 /// The JSON path reads some doubles one ULP off: serde_json writes the
 /// shortest decimal that reads back exactly, but this crate builds serde_json
 /// without `float_roundtrip`, whose faster parser rounds some 17-digit

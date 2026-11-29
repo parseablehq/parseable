@@ -29,7 +29,24 @@ use crate::alerts::{
 
 pub enum AlertTask {
     Create(Box<dyn AlertTrait>),
-    Delete(Ulid),
+    /// The alert's ID and its tenant (`DEFAULT_TENANT` when it has none)
+    Delete(Ulid, String),
+}
+
+/// What identifies an alert in this process: its tenant and its ID. Alerts
+/// are stored and loaded per tenant, and nothing keeps one tenant's IDs apart
+/// from another's: two tenants can hold the same ID (stored objects copied or
+/// restored from one tenant to another, for one).
+pub type AlertKey = (String, Ulid);
+
+pub fn alert_key(id: Ulid, tenant_id: &Option<String>) -> AlertKey {
+    (
+        tenant_id
+            .as_deref()
+            .unwrap_or(crate::parseable::DEFAULT_TENANT)
+            .to_owned(),
+        id,
+    )
 }
 
 #[derive(Default, Debug, serde::Serialize, serde::Deserialize, Clone)]

@@ -23,6 +23,7 @@ pub mod error;
 pub mod header_parsing;
 pub mod human_size;
 pub mod json;
+pub mod keyed_lock;
 pub mod time;
 pub mod uid;
 pub mod update;

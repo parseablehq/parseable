@@ -1190,6 +1190,35 @@ pub(crate) mod tests {
         .unwrap()
     }
 
+    /// A request cannot choose the alert's ID: the server generates it. An
+    /// `id` in the body is dropped whatever it holds, on create and on update.
+    #[tokio::test]
+    async fn alert_request_ignores_a_supplied_id() {
+        let supplied = ulid::Ulid::new();
+        for id in [
+            serde_json::json!(supplied),
+            serde_json::json!("not-a-ulid"),
+            serde_json::Value::Null,
+        ] {
+            let mut payload = serde_json::to_value(alert_request(
+                "code",
+                "SELECT COUNT(*) FROM \"logs-a\"",
+                &[],
+            ))
+            .unwrap();
+            payload["id"] = id.clone();
+            payload["team"] = serde_json::json!("platform");
+
+            let request: AlertRequest =
+                serde_json::from_value(payload).unwrap_or_else(|error| panic!("id {id}: {error}"));
+            let config = request.into(None).await.unwrap();
+
+            assert_ne!(config.id, supplied, "id {id}");
+            let extra = config.other_fields.expect("the extra field is kept");
+            assert_eq!(extra.keys().collect::<Vec<_>>(), ["team"], "id {id}");
+        }
+    }
+
     #[tokio::test]
     async fn sql_alert_request_accepts_multiple_datasets() {
         let request = alert_request(

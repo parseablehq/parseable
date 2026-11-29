@@ -13,6 +13,9 @@ use crate::option::Mode;
 pub(super) struct SchemaRefresh {
     requests: AtomicU64,
     completed: Mutex<Option<(u64, Result<(), String>)>>,
+    /// Fetches started, for tests of what shares one
+    #[cfg(test)]
+    fetches: AtomicU64,
 }
 
 // Preserve Stream's public unwind-safety contract. The lock and cached result
@@ -43,9 +46,18 @@ impl SchemaRefresh {
         // Let runnable callers register before starting this batch's listing.
         tokio::task::yield_now().await;
         let covered = self.requests.load(Ordering::SeqCst);
+        #[cfg(test)]
+        self.fetches.fetch_add(1, Ordering::SeqCst);
         let result = refresh().await.map_err(|error| format!("{error:#}"));
         *completed = Some((covered, result.clone()));
         result.map_err(anyhow::Error::msg)
+    }
+}
+
+#[cfg(test)]
+impl SchemaRefresh {
+    pub(super) fn fetches(&self) -> u64 {
+        self.fetches.load(Ordering::SeqCst)
     }
 }
 

@@ -17,7 +17,12 @@
  */
 
 pub mod prom_utils;
-use std::{path::Path, sync::OnceLock};
+use std::{
+    collections::VecDeque,
+    path::Path,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 
 use crate::{
     handlers::{TelemetryType, http::metrics_path},
@@ -329,6 +334,17 @@ pub static PROCESS_CPU_USAGE_PERCENT_AVG: Lazy<Gauge> = Lazy::new(|| {
     .expect("metric can be created")
 });
 
+pub static PROCESS_CPU_USAGE_CORES: Lazy<Gauge> = Lazy::new(|| {
+    Gauge::with_opts(
+        Opts::new(
+            "process_cpu_usage_cores",
+            "Average CPU cores used by this Parseable process over the last minute",
+        )
+        .namespace(METRICS_NAMESPACE),
+    )
+    .expect("metric can be created")
+});
+
 pub static PROCESS_CPU_LIMIT_CORES: Lazy<Gauge> = Lazy::new(|| {
     Gauge::with_opts(
         Opts::new(
@@ -412,6 +428,95 @@ impl ProcessMetricsAccumulator {
 pub static PROCESS_METRICS_ACCUMULATOR: Lazy<ProcessMetricsAccumulator> =
     Lazy::new(ProcessMetricsAccumulator::default);
 
+/// How far back the CPU cores average looks.
+const CPU_USAGE_CORES_WINDOW: Duration = Duration::from_secs(60);
+/// How much older than the window its first reading may be. Readings come
+/// every 5 seconds, give or take, so the reading the average starts from is
+/// rarely exactly a minute old; one much older than that means sampling
+/// stopped for a while.
+const CPU_USAGE_CORES_WINDOW_SLACK: Duration = Duration::from_secs(15);
+/// Readings kept at most. At the 5 second sample interval a minute takes 13.
+const CPU_USAGE_CORES_MAX_READINGS: usize = 64;
+
+/// Readings of the CPU time this process has used since it started, each with
+/// the moment it was taken, oldest first.
+///
+/// The average is the CPU time used between the oldest and the newest reading
+/// divided by the time that actually passed between them. The CPU time is a
+/// counter the operating system keeps for the process and the moments are
+/// this window's own, so nothing else that samples the process changes what
+/// is measured, and readings that are not evenly spaced count for the time
+/// they cover.
+///
+/// The oldest reading is about a minute old: the newest one that is at least
+/// `CPU_USAGE_CORES_WINDOW` old, or the first one there is while a minute has
+/// not passed yet. It is never more than `CPU_USAGE_CORES_WINDOW_SLACK` older
+/// than that. When sampling stops for longer (the server was stalled or
+/// suspended), the readings from before the gap are dropped rather than
+/// averaged in, and the average starts again from the first reading after it.
+#[derive(Default)]
+struct CpuUsageCoresWindow {
+    readings: VecDeque<(Instant, Duration)>,
+}
+
+impl CpuUsageCoresWindow {
+    /// Adds a reading and returns the average number of cores used over the
+    /// window. `None` while there is nothing to compare the reading with: for
+    /// the first one, for one that is not after the reading before it, and
+    /// for the first one after a long gap.
+    fn observe(&mut self, at: Instant, cpu_time: Duration) -> Option<f64> {
+        match self.readings.back() {
+            // Not a later reading of the same counter: start again from it
+            Some((last_at, last_cpu_time)) if at < *last_at || cpu_time < *last_cpu_time => {
+                self.readings.clear();
+            }
+            // Two readings at one moment: the later one replaces the earlier
+            Some((last_at, _)) if at == *last_at => {
+                self.readings.pop_back();
+            }
+            _ => {}
+        }
+        self.readings.push_back((at, cpu_time));
+        // The oldest reading kept is the newest one that is a window old
+        while self.readings.len() > 2
+            && at.duration_since(self.readings[1].0) >= CPU_USAGE_CORES_WINDOW
+        {
+            self.readings.pop_front();
+        }
+        // unless that one is from before a gap in sampling
+        while self.readings.front().is_some_and(|(oldest_at, _)| {
+            at.duration_since(*oldest_at) > CPU_USAGE_CORES_WINDOW + CPU_USAGE_CORES_WINDOW_SLACK
+        }) {
+            self.readings.pop_front();
+        }
+        while self.readings.len() > CPU_USAGE_CORES_MAX_READINGS {
+            self.readings.pop_front();
+        }
+
+        let (oldest_at, oldest_cpu_time) = *self.readings.front()?;
+        let elapsed = at.duration_since(oldest_at);
+        (!elapsed.is_zero())
+            .then(|| (cpu_time - oldest_cpu_time).as_secs_f64() / elapsed.as_secs_f64())
+    }
+}
+
+static CPU_USAGE_CORES_WINDOW_STATE: Lazy<Mutex<CpuUsageCoresWindow>> = Lazy::new(Default::default);
+
+/// Records a reading of the CPU time this process has used since it started,
+/// taken at `at`, and publishes the average number of cores used over the last
+/// minute (1.0 is one logical CPU fully used). The first reading publishes
+/// nothing: there is no interval to average over yet.
+pub fn record_process_cpu_time(at: Instant, cpu_time: Duration) {
+    // The window is plain data: a panic while it was locked cannot have left
+    // it unusable.
+    let mut window = CPU_USAGE_CORES_WINDOW_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(average) = window.observe(at, cpu_time) {
+        PROCESS_CPU_USAGE_CORES.set(average);
+    }
+}
+
 pub fn record_process_metrics_sample(
     cpu_usage_percent: f64,
     memory_bytes: u64,
@@ -434,7 +539,12 @@ pub fn record_process_metrics_sample(
 mod process_metrics_tests {
     use crate::metrics::PROCESS_METRICS_INIT;
 
-    use super::ProcessMetricsAccumulator;
+    use std::time::{Duration, Instant};
+
+    use super::{
+        CPU_USAGE_CORES_MAX_READINGS, CpuUsageCoresWindow, ProcessMetricsAccumulator,
+        custom_metrics, record_process_cpu_time,
+    };
 
     #[test]
     fn averages_process_metric_samples() {
@@ -444,6 +554,174 @@ mod process_metrics_tests {
 
         assert_eq!(accumulator.record(10.0, 100), (10.0, 100.0));
         assert_eq!(accumulator.record(20.0, 300), (10.8, 116.0));
+    }
+
+    fn seconds(seconds: f64) -> Duration {
+        Duration::from_secs_f64(seconds)
+    }
+
+    #[test]
+    fn cpu_usage_cores_needs_two_readings() {
+        let start = Instant::now();
+        let mut window = CpuUsageCoresWindow::default();
+
+        // A process that has already used a minute of CPU: the first reading
+        // says nothing about how fast it is using CPU now
+        assert_eq!(window.observe(start, seconds(60.0)), None);
+        // 2.5 CPU-seconds in the next 5 seconds
+        assert_eq!(
+            window.observe(start + seconds(5.0), seconds(62.5)),
+            Some(0.5)
+        );
+    }
+
+    #[test]
+    fn cpu_usage_cores_covers_the_last_minute() {
+        let start = Instant::now();
+        let mut window = CpuUsageCoresWindow::default();
+        let mut cpu_time = Duration::ZERO;
+        let mut average = None;
+        // One core for a minute, then two cores, read every 5 seconds
+        for reading in 0..=36u32 {
+            if reading > 0 {
+                cpu_time += seconds(if reading <= 12 { 5.0 } else { 10.0 });
+            }
+            average = window.observe(start + reading * seconds(5.0), cpu_time);
+            match reading {
+                0 => assert_eq!(average, None),
+                1..=12 => assert_eq!(average, Some(1.0), "reading {reading}"),
+                // The first minute leaves the window one reading at a time
+                13..=23 => assert!(
+                    average.is_some_and(|cores| cores > 1.0 && cores < 2.0),
+                    "reading {reading}: {average:?}"
+                ),
+                _ => assert_eq!(average, Some(2.0), "reading {reading}"),
+            }
+        }
+        assert_eq!(average, Some(2.0));
+        // A minute at this interval is 13 readings
+        assert_eq!(window.readings.len(), 13);
+    }
+
+    #[test]
+    fn cpu_usage_cores_weights_readings_by_the_time_they_cover() {
+        let start = Instant::now();
+        let mut window = CpuUsageCoresWindow::default();
+        window.observe(start, Duration::ZERO);
+        // One core for a second, then idle for ten: readings bunched together
+        // after a stall do not count as much as the long interval
+        assert_eq!(
+            window.observe(start + seconds(1.0), seconds(1.0)),
+            Some(1.0)
+        );
+        assert_eq!(
+            window.observe(start + seconds(11.0), seconds(1.0)),
+            Some(1.0 / 11.0)
+        );
+    }
+
+    #[test]
+    fn cpu_usage_cores_starts_again_from_a_reading_that_went_back() {
+        let start = Instant::now();
+        let mut window = CpuUsageCoresWindow::default();
+        window.observe(start, seconds(100.0));
+        assert_eq!(
+            window.observe(start + seconds(5.0), seconds(105.0)),
+            Some(1.0)
+        );
+        // A counter cannot go back: nothing is published from such a reading
+        assert_eq!(window.observe(start + seconds(10.0), seconds(1.0)), None);
+        assert_eq!(
+            window.observe(start + seconds(15.0), seconds(3.5)),
+            Some(0.5)
+        );
+    }
+
+    #[test]
+    fn cpu_usage_cores_averages_over_the_time_that_actually_passed() {
+        let start = Instant::now();
+        let mut window = CpuUsageCoresWindow::default();
+        // One core, read every 5 seconds, then a reading 8 seconds late
+        for reading in 0..=11u32 {
+            window.observe(start + reading * seconds(5.0), reading * seconds(5.0));
+        }
+        // From the reading at 5 seconds: 63 CPU-seconds in 63 seconds
+        assert_eq!(
+            window.observe(start + seconds(68.0), seconds(68.0)),
+            Some(1.0)
+        );
+        assert_eq!(
+            window.readings.front(),
+            Some(&(start + seconds(5.0), seconds(5.0)))
+        );
+    }
+
+    #[test]
+    fn cpu_usage_cores_starts_again_after_a_gap_in_sampling() {
+        let start = Instant::now();
+        let mut window = CpuUsageCoresWindow::default();
+        // A burst of four cores, then nothing is read for two minutes
+        window.observe(start, Duration::ZERO);
+        assert_eq!(
+            window.observe(start + seconds(5.0), seconds(20.0)),
+            Some(4.0)
+        );
+        // The burst is not part of the last minute, and the minute before
+        // this reading was not sampled: nothing to publish from it
+        assert_eq!(window.observe(start + seconds(125.0), seconds(20.0)), None);
+        assert_eq!(window.readings.len(), 1);
+        // The next reading is averaged from the one after the gap
+        assert_eq!(
+            window.observe(start + seconds(130.0), seconds(30.0)),
+            Some(2.0)
+        );
+    }
+
+    #[test]
+    fn cpu_usage_cores_keeps_the_later_of_two_readings_at_one_moment() {
+        let start = Instant::now();
+        let mut window = CpuUsageCoresWindow::default();
+        window.observe(start, Duration::ZERO);
+        window.observe(start + seconds(5.0), seconds(5.0));
+        assert_eq!(
+            window.observe(start + seconds(5.0), seconds(6.0)),
+            Some(1.2)
+        );
+        assert_eq!(window.readings.len(), 2);
+    }
+
+    #[test]
+    fn cpu_usage_cores_keeps_a_bounded_number_of_readings() {
+        let start = Instant::now();
+        let mut window = CpuUsageCoresWindow::default();
+        // Far more readings than a minute should hold, a millisecond apart
+        for reading in 0..10_000u32 {
+            window.observe(start + reading * seconds(0.001), reading * seconds(0.001));
+        }
+        assert_eq!(window.readings.len(), CPU_USAGE_CORES_MAX_READINGS);
+    }
+
+    #[test]
+    fn cpu_usage_cores_is_exported_from_the_second_reading_on() {
+        let registry = prometheus::Registry::new();
+        custom_metrics(&registry);
+        let exported = || {
+            registry
+                .gather()
+                .iter()
+                .find(|family| family.get_name() == "parseable_process_cpu_usage_cores")
+                .expect("the gauge is registered under upstream's name")
+                .get_metric()[0]
+                .get_gauge()
+                .get_value()
+        };
+
+        // Only this test records readings in the test process
+        let start = Instant::now();
+        record_process_cpu_time(start, seconds(30.0));
+        assert_eq!(exported(), 0.0, "the first reading is not a rate");
+        record_process_cpu_time(start + seconds(10.0), seconds(45.0));
+        assert_eq!(exported(), 1.5);
     }
 }
 
@@ -1007,6 +1285,9 @@ fn custom_metrics(registry: &Registry) {
         .expect("metric can be registered");
     registry
         .register(Box::new(PROCESS_CPU_USAGE_PERCENT_AVG.clone()))
+        .expect("metric can be registered");
+    registry
+        .register(Box::new(PROCESS_CPU_USAGE_CORES.clone()))
         .expect("metric can be registered");
     registry
         .register(Box::new(PROCESS_CPU_LIMIT_CORES.clone()))
