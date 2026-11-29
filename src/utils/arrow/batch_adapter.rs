@@ -19,6 +19,7 @@
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::array::new_null_array;
 use datafusion::arrow::datatypes::Schema;
+use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::record_batch::RecordBatch;
 
 use std::collections::{HashMap, HashSet};
@@ -65,7 +66,13 @@ impl BatchAdapter {
         self.plan_builds
     }
 
-    pub(crate) fn adapt(&mut self, batch: &RecordBatch) -> RecordBatch {
+    /// Presents `batch` under the table schema, by column name.
+    ///
+    /// Fails, naming the field, when a column of the batch cannot stand for
+    /// the table's column of that name, such as rows staged with another type
+    /// for a field than the stream now has. A query that captures such rows
+    /// from staging memory gets this error instead of a panic.
+    pub(crate) fn adapt(&mut self, batch: &RecordBatch) -> Result<RecordBatch, ArrowError> {
         let source_schema = batch.schema_ref();
         let same_layout = self.last_plan.as_ref().is_some_and(|plan| {
             // Arrow Fields is an immutable Arc<[FieldRef]>. Schema clones
@@ -116,8 +123,44 @@ impl BatchAdapter {
         };
         // Cache only the mapping: every batch still validates its actual arrays
         // and receives fresh typed null arrays sized for its own row count.
-        RecordBatch::try_new(Arc::clone(&self.table_schema), cols).unwrap()
+        RecordBatch::try_new(Arc::clone(&self.table_schema), cols)
+            .map_err(|error| mismatch_error(&self.table_schema, batch, error))
     }
+}
+
+/// Says which field keeps `batch` from being presented under `table_schema`,
+/// for an error Arrow reports by column position only. Falls back to Arrow's
+/// own error when no field explains it.
+fn mismatch_error(table_schema: &Schema, batch: &RecordBatch, error: ArrowError) -> ArrowError {
+    let source = batch.schema_ref();
+    for field in table_schema.fields() {
+        // The first column of that name, as the adapters resolve it.
+        let Some((index, _)) = source.fields().find(field.name()) else {
+            if !field.is_nullable() && batch.num_rows() > 0 {
+                return ArrowError::SchemaError(format!(
+                    "field {} is not nullable and the rows have no such column",
+                    field.name()
+                ));
+            }
+            continue;
+        };
+        let column = batch.column(index);
+        if column.data_type() != field.data_type() {
+            return ArrowError::SchemaError(format!(
+                "field {}: the rows have type {}, the schema has {}",
+                field.name(),
+                column.data_type(),
+                field.data_type()
+            ));
+        }
+        if !field.is_nullable() && column.null_count() > 0 {
+            return ArrowError::SchemaError(format!(
+                "field {} is not nullable and the rows hold nulls",
+                field.name()
+            ));
+        }
+    }
+    error
 }
 
 // This function takes a new event's record batch and the
@@ -128,6 +171,17 @@ impl BatchAdapter {
 // This is necessary because all the record batches in a log
 // stream need to have all the fields.
 pub fn adapt_batch(table_schema: Arc<Schema>, batch: &RecordBatch) -> RecordBatch {
+    try_adapt_batch(table_schema, batch).unwrap()
+}
+
+/// `adapt_batch` that reports a batch it cannot present under `table_schema`
+/// (a column of another type than the table's, or nulls for a field that does
+/// not allow them) as an error naming the field, instead of panicking. Staging
+/// conversion uses this: the batches come from files, not from this process.
+pub fn try_adapt_batch(
+    table_schema: Arc<Schema>,
+    batch: &RecordBatch,
+) -> Result<RecordBatch, ArrowError> {
     let batch_schema = &*batch.schema();
 
     // When the batch already has the table's field names in the same order,
@@ -135,7 +189,8 @@ pub fn adapt_batch(table_schema: Arc<Schema>, batch: &RecordBatch) -> RecordBatc
     // for field `i` and never build a null array. Hand the same columns to the
     // same `try_new` directly, which skips the O(fields²) lookup.
     if has_same_unique_field_names(&table_schema, batch_schema) {
-        return RecordBatch::try_new(table_schema, batch.columns().to_vec()).unwrap();
+        return RecordBatch::try_new(Arc::clone(&table_schema), batch.columns().to_vec())
+            .map_err(|error| mismatch_error(&table_schema, batch, error));
     }
 
     // Arrow permits duplicate names. Match column_with_name's first occurrence
@@ -155,7 +210,8 @@ pub fn adapt_batch(table_schema: Arc<Schema>, batch: &RecordBatch) -> RecordBatc
         }
     }
 
-    RecordBatch::try_new(table_schema, cols).unwrap()
+    RecordBatch::try_new(Arc::clone(&table_schema), cols)
+        .map_err(|error| mismatch_error(&table_schema, batch, error))
 }
 
 // True when both schemas list the same field names in the same order and no
@@ -232,7 +288,10 @@ mod tests {
         adapter: &mut BatchAdapter,
         batch: &RecordBatch,
     ) -> Option<RecordBatch> {
-        let new = catch_unwind(AssertUnwindSafe(|| adapter.adapt(batch))).ok();
+        // Where the legacy function panics, the adapter returns an error.
+        let new = catch_unwind(AssertUnwindSafe(|| adapter.adapt(batch)))
+            .expect("the adapter reports a mismatch as an error")
+            .ok();
         assert_output_matches_legacy(new, adapter.schema(), batch)
     }
 
@@ -341,6 +400,35 @@ mod tests {
         let out = assert_matches_legacy(&table, &batch).unwrap();
         assert_eq!(out.schema().metadata(), table.metadata());
         assert_eq!(out.schema().field(0).metadata(), table.field(0).metadata());
+    }
+
+    /// Rows staged with another type for a field than the table has reach the
+    /// adapter when a query captures staging memory. That is an error for the
+    /// query, not a panic, and the adapter stays usable.
+    #[test]
+    fn plan_adapter_reports_a_type_mismatch_as_an_error() {
+        let table = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
+        let mismatched = batch_of(vec![int_field("a", true)], vec![int_col(&[Some(1)])]);
+        let fitting = batch_of(
+            vec![Field::new("a", DataType::Int64, true)],
+            vec![Arc::new(Int64Array::from(vec![2]))],
+        );
+        let mut adapter = BatchAdapter::new(table.clone());
+        let error = adapter.adapt(&mismatched).unwrap_err().to_string();
+        assert!(
+            error.contains("field a") && error.contains("Int32") && error.contains("Int64"),
+            "{error}"
+        );
+        assert_eq!(adapter.adapt(&fitting).unwrap().num_rows(), 1);
+        assert!(adapter.adapt(&mismatched).is_err());
+
+        // The conversion adapter reports the same instead of panicking, where
+        // `adapt_batch` keeps its panic for callers that own both sides.
+        let error = try_adapt_batch(table.clone(), &mismatched)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("field a"), "{error}");
+        assert!(try_adapt_batch(table, &fitting).is_ok());
     }
 
     #[test]

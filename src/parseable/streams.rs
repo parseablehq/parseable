@@ -1104,9 +1104,11 @@ impl Stream {
             );
             let file_path = self.data_path.join(&filename);
 
-            guard.push_disk_ref(&filename, record, file_path, range)?;
+            // The writer may route the batch to a sibling file; its rows in
+            // memory then belong to that file, not to `filename`.
+            let writer_key = guard.push_disk_ref(&filename, record, file_path, range)?;
             if let Some(mem) = guard.mem.as_mut() {
-                mem.push_for_file(&filename, schema_key, record)?;
+                mem.push_for_file(&writer_key, schema_key, record)?;
             }
         } else if let Some(mem) = guard.mem.as_mut() {
             mem.push(schema_key, record)?;
@@ -1850,7 +1852,14 @@ impl Stream {
         })?;
 
         if let Some(mem) = writer.mem.as_mut() {
-            mem.recordbatch_cloned(schema)
+            mem.recordbatch_cloned(schema).map_err(|err| match err {
+                // Rows staged with a type the stream's schema does not have.
+                StagingError::Arrow(err) => StagingError::Arrow(ArrowError::SchemaError(format!(
+                    "staged rows of stream {} do not fit its schema: {err}",
+                    self.stream_name
+                ))),
+                err => err,
+            })
         } else {
             Ok(Vec::new())
         }

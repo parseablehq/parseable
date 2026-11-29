@@ -18,6 +18,7 @@
  */
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::BufWriter,
@@ -33,10 +34,9 @@ use arrow_ipc::{
         write_message,
     },
 };
-use arrow_schema::Schema;
+use arrow_schema::{Schema, SchemaRef};
 use arrow_select::concat::concat_batches;
 use chrono::{DateTime, Utc};
-use itertools::Itertools;
 use once_cell::sync::Lazy;
 use rand::distributions::{Alphanumeric, DistString};
 use tracing::error;
@@ -113,28 +113,97 @@ impl Writer {
         range: TimeRange,
     ) -> Result<(), StagingError> {
         self.push_disk_ref(&filename, rb, file_path, range)
+            .map(|_| ())
     }
 
+    /// Appends a batch to the writer of `filename`, opening it if needed, and
+    /// returns the key of the writer that took the batch.
+    ///
+    /// An Arrow IPC stream declares one schema and its writer does not check
+    /// the batches it is given, so an open writer is reused only for a batch of
+    /// exactly its schema. The schema key in `filename` covers names and types;
+    /// a batch that shares the key and still differs is handled here, off the
+    /// common path:
+    ///
+    /// - the same fields in another order (a field sent in the body by one
+    ///   request and as a header by the next) are written in the writer's
+    ///   order, into the same file;
+    /// - anything else (nullability, metadata, a hash collision) goes to a
+    ///   sibling writer and file instead of being encoded under the wrong
+    ///   header. The first writer of `filename` records its siblings by their
+    ///   exact schema, so finding one is a single lookup however many there
+    ///   are. The sibling's file is named by its key, next to `file_path`,
+    ///   whose own name is `filename`.
+    ///
+    /// The returned key is the sibling's when one took the batch, and memory
+    /// segments must be keyed by it as well: a segment follows the file of the
+    /// writer with its key.
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
-    pub(crate) fn push_disk_ref(
+    pub(crate) fn push_disk_ref<'a>(
         &mut self,
-        filename: &str,
+        filename: &'a str,
+        rb: &RecordBatch,
+        file_path: PathBuf,
+        range: TimeRange,
+    ) -> Result<Cow<'a, str>, StagingError> {
+        let sibling = match self.disk.get_mut(filename) {
+            Some(writer) if writer.has_schema(rb.schema_ref()) => {
+                writer.write(rb)?;
+                return Ok(Cow::Borrowed(filename));
+            }
+            Some(writer) => {
+                if let Some(reordered) = writer.in_writer_order(rb) {
+                    writer.write(&reordered)?;
+                    return Ok(Cow::Borrowed(filename));
+                }
+                writer.siblings.get(rb.schema_ref()).cloned()
+            }
+            None => {
+                self.open_disk_writer(filename.to_owned(), rb, file_path, range)?;
+                return Ok(Cow::Borrowed(filename));
+            }
+        };
+        // A recorded sibling is used only while its writer is still open with
+        // this schema: `disk` is public and its entries can be removed.
+        if let Some(key) = sibling
+            && let Some(writer) = self.disk.get_mut(&key)
+            && writer.has_schema(rb.schema_ref())
+        {
+            writer.write(rb)?;
+            return Ok(Cow::Owned(key));
+        }
+        // Open a new sibling under the first free key. This walks the keys in
+        // use once per sibling opened, not once per batch.
+        let mut number = 1;
+        let mut key = sibling_staging_name(filename, number);
+        while self.disk.contains_key(&key) {
+            number += 1;
+            key = sibling_staging_name(filename, number);
+        }
+        let mut path = file_path;
+        path.set_file_name(&key);
+        self.open_disk_writer(key.clone(), rb, path, range)?;
+        if let Some(writer) = self.disk.get_mut(filename) {
+            writer.siblings.insert(rb.schema(), key.clone());
+        }
+        Ok(Cow::Owned(key))
+    }
+
+    /// Opens the writer `key` on a new file for `rb`'s schema and writes `rb`.
+    fn open_disk_writer(
+        &mut self,
+        key: String,
         rb: &RecordBatch,
         file_path: PathBuf,
         range: TimeRange,
     ) -> Result<(), StagingError> {
-        match self.disk.get_mut(filename) {
-            Some(writer) => writer.write(rb),
-            None => {
-                if let Some(parent) = file_path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let mut writer = DiskWriter::try_new(file_path, rb.schema().as_ref(), range)?;
-                writer.write(rb)?;
-                self.disk.insert(filename.to_owned(), writer);
-                Ok(())
-            }
+        if let Some(parent) = file_path.parent() {
+            fs::create_dir_all(parent)?;
         }
+        let mut writer = DiskWriter::try_new_shared(file_path, rb.schema(), range)?;
+        writer.write(rb)?;
+        self.disk.insert(key, writer);
+        Ok(())
     }
 
     /// Detaches completed disk writers and evicts their memory segments.
@@ -222,6 +291,18 @@ impl Writer {
     }
 }
 
+/// The name of the `sibling`-th extra writer for the staging file `name`.
+///
+/// Only the schema key, the part before the first `.`, changes. The rest of
+/// the name selects the Parquet group, so a sibling converts with the file it
+/// stands beside.
+fn sibling_staging_name(name: &str, sibling: usize) -> String {
+    match name.split_once('.') {
+        Some((schema_key, rest)) => format!("{schema_key}-{sibling}.{rest}"),
+        None => format!("{name}-{sibling}"),
+    }
+}
+
 /// A detached part whose IPC stream is finished but not yet renamed.
 pub(crate) struct SealedPart {
     pub(crate) part: PathBuf,
@@ -233,6 +314,11 @@ pub struct DiskWriter {
     // StreamWriter owns schema validation, the compressed path and EOS/flush.
     // Only dictionary-free small messages bypass its fixed write options.
     small: Option<SmallBatchEncoder>,
+    // The schema the IPC stream was opened with; every batch must have it.
+    schema: SchemaRef,
+    // For the first writer of a staging file name: the keys of the sibling
+    // writers opened beside it, by their exact schema.
+    siblings: HashMap<SchemaRef, String>,
     path: PathBuf,
     range: TimeRange,
     // Set once `seal` has taken over finishing and renaming from Drop.
@@ -299,12 +385,21 @@ impl DiskWriter {
         schema: &Schema,
         range: TimeRange,
     ) -> Result<Self, StagingError> {
+        Self::try_new_shared(path, Arc::new(schema.clone()), range)
+    }
+
+    /// `try_new` for a schema that is already shared, such as a batch's.
+    pub(crate) fn try_new_shared(
+        path: impl Into<PathBuf>,
+        schema: SchemaRef,
+        range: TimeRange,
+    ) -> Result<Self, StagingError> {
         let base = path.into();
         // ONE_PARQUET_PER_ARROW is a rudimentary way to ensure one parquet per arrow file
         let (file, path) = Self::create_part_file(&base, *ONE_PARQUET_PER_ARROW)?;
         let inner = StreamWriter::try_new_with_options(
             BufWriter::new(file),
-            schema,
+            &schema,
             IpcWriteOptions::default()
                 .try_with_compression(Some(CompressionType::LZ4_FRAME))
                 .unwrap(),
@@ -312,11 +407,53 @@ impl DiskWriter {
 
         Ok(Self {
             inner,
-            small: SmallBatchEncoder::for_schema(schema),
+            small: SmallBatchEncoder::for_schema(&schema),
+            schema,
+            siblings: HashMap::new(),
             path,
             range,
             sealed: false,
         })
+    }
+
+    /// Whether batches of `schema` can be appended to this writer's file: only
+    /// when it is exactly the schema the file was opened with. A shared `Arc`
+    /// matches at once; otherwise this compares field by field, which is cheap
+    /// next to encoding the batch.
+    fn has_schema(&self, schema: &SchemaRef) -> bool {
+        self.schema == *schema
+    }
+
+    /// `rb` with its columns in this writer's order, when `rb` has exactly
+    /// this writer's fields in another order. Only the column order changes;
+    /// no data is copied.
+    fn in_writer_order(&self, rb: &RecordBatch) -> Option<RecordBatch> {
+        let batch_schema = rb.schema_ref();
+        if batch_schema.fields().len() != self.schema.fields().len()
+            || batch_schema.metadata() != self.schema.metadata()
+        {
+            return None;
+        }
+        let positions: HashMap<&str, usize> = batch_schema
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(index, field)| (field.name().as_str(), index))
+            .collect();
+        if positions.len() != batch_schema.fields().len() {
+            // Repeated names cannot be matched up by name.
+            return None;
+        }
+        let columns = self
+            .schema
+            .fields()
+            .iter()
+            .map(|field| {
+                let index = *positions.get(field.name().as_str())?;
+                (batch_schema.field(index) == field.as_ref()).then(|| Arc::clone(rb.column(index)))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        RecordBatch::try_new(Arc::clone(&self.schema), columns).ok()
     }
 
     /// Exclusively creates a new `.arrows.part` file for `base`.
@@ -445,9 +582,10 @@ pub struct MemWriter<const N: usize> {
     // published in Parquet or discarded, so a reused writer key or a colliding
     // physical name never releases another file's rows. These rows share the
     // ingested Arrow buffers. A failed conversion leaves its sources in a
-    // processing directory, retried only at startup, so their rows stay in RAM
-    // until then and can exceed the usual one or two minutes of staging; so do
-    // rows of parts that could not be sealed. Rows of sources discarded as
+    // processing directory, retried on the next cycles and then at startup, so
+    // their rows stay in RAM until one succeeds and can exceed the usual one or
+    // two minutes of staging; so do rows of parts that could not be sealed.
+    // Rows of sources discarded as
     // invalid are released, matching what is persisted.
     pending: HashMap<PathBuf, Vec<MemWriter<N>>>,
     schema: Schema,
@@ -565,12 +703,9 @@ impl<const N: usize> MemWriter<N> {
         } else {
             Some(concat_records(adapter, &self.mutable_buffer.inner)?)
         };
-        batches.extend(
-            self.read_buffer
-                .iter()
-                .chain(mutable.iter())
-                .map(|rb| adapter.adapt(rb)),
-        );
+        for rb in self.read_buffer.iter().chain(mutable.iter()) {
+            batches.push(adapter.adapt(rb)?);
+        }
         for segment in self
             .segments
             .values()
@@ -586,7 +721,10 @@ fn concat_records(
     adapter: &mut BatchAdapter,
     record: &[RecordBatch],
 ) -> Result<RecordBatch, StagingError> {
-    let records = record.iter().map(|x| adapter.adapt(x)).collect_vec();
+    let records = record
+        .iter()
+        .map(|x| adapter.adapt(x))
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(concat_batches(adapter.schema(), records.iter())?)
 }
 
@@ -1787,5 +1925,192 @@ mod tests {
         let reader = StreamReader::try_new(File::open(arrow_path).unwrap(), None).unwrap();
         let rows: usize = reader.map(|batch| batch.unwrap().num_rows()).sum();
         assert_eq!(rows, 6);
+    }
+
+    /// An IPC file declares one schema and its writer accepts any batch, so a
+    /// batch that shares a writer key but not the writer's exact schema must
+    /// get a file of its own. Nullability is not part of the schema key.
+    #[test]
+    fn writer_reuse_requires_the_exact_schema() {
+        let dir = TempDir::new().unwrap();
+        let filename = "key.date=2026-09-08.hour=11.minute=27.test.data.arrows";
+        let path = dir.path().join(filename);
+        let range = TimeRange::granularity_range(Utc::now(), OBJECT_STORE_DATA_GRANULARITY);
+        let required = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let nullable = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, true)]));
+        let required_batch = |ids: Vec<i32>| {
+            RecordBatch::try_new(required.clone(), vec![Arc::new(Int32Array::from(ids))]).unwrap()
+        };
+        let nullable_batch = |ids: Vec<Option<i32>>| {
+            RecordBatch::try_new(nullable.clone(), vec![Arc::new(Int32Array::from(ids))]).unwrap()
+        };
+        let mut writer = Writer {
+            mem: Some(MemWriter::default()),
+            disk: Default::default(),
+        };
+        let push = |writer: &mut Writer, batch: &RecordBatch| {
+            let key = writer
+                .push_disk_ref(filename, batch, path.clone(), range.clone())
+                .unwrap()
+                .into_owned();
+            writer
+                .mem
+                .as_mut()
+                .unwrap()
+                .push_for_file(&key, "key", batch)
+                .unwrap();
+            key
+        };
+
+        let first = push(&mut writer, &required_batch(vec![1, 2]));
+        let sibling = push(&mut writer, &nullable_batch(vec![Some(3), None]));
+        // An equal schema reuses its writer whether or not the `Arc` is shared.
+        let equal = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let equal_batch =
+            RecordBatch::try_new(equal, vec![Arc::new(Int32Array::from(vec![4]))]).unwrap();
+        assert_eq!(push(&mut writer, &equal_batch), first);
+        assert_eq!(
+            push(&mut writer, &nullable_batch(vec![None, Some(5)])),
+            sibling
+        );
+
+        assert_eq!(first, filename);
+        assert_eq!(
+            sibling,
+            "key-1.date=2026-09-08.hour=11.minute=27.test.data.arrows"
+        );
+        assert_eq!(writer.disk.len(), 2);
+        // Memory segments are keyed like the writers, so each follows its file.
+        let mem = writer.mem.as_ref().unwrap();
+        assert_eq!(mem.segments.len(), 2);
+        assert!(mem.segments.contains_key(&first) && mem.segments.contains_key(&sibling));
+
+        drop(writer.take_flushable_disk(true));
+        // File name, the ids of each batch, and whether `id` is nullable.
+        type StagedFile = (String, Vec<Vec<Option<i32>>>, bool);
+        let mut files: Vec<StagedFile> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "arrows"))
+            .map(|path| {
+                let reader = StreamReader::try_new(File::open(&path).unwrap(), None).unwrap();
+                let id_nullable = reader.schema().field(0).is_nullable();
+                let batches = reader
+                    .map(|batch| {
+                        let batch = batch.unwrap();
+                        let ids = batch
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<Int32Array>()
+                            .unwrap();
+                        ids.iter().collect::<Vec<_>>()
+                    })
+                    .collect();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                (name, batches, id_nullable)
+            })
+            .collect();
+        files.sort();
+        assert_eq!(
+            files,
+            vec![
+                (
+                    sibling,
+                    vec![vec![Some(3), None], vec![None, Some(5)]],
+                    true
+                ),
+                (first, vec![vec![Some(1), Some(2)], vec![Some(4)]], false),
+            ]
+        );
+    }
+
+    /// Several schemas sharing one writer key each keep one writer however
+    /// often they alternate, and a batch that only orders the writer's fields
+    /// differently is written into that writer's file, in its order.
+    #[test]
+    fn sibling_writers_are_found_by_schema_and_reordered_batches_share_a_file() {
+        let dir = TempDir::new().unwrap();
+        let filename = "key.date=2026-09-08.hour=11.minute=27.test.data.arrows";
+        let path = dir.path().join(filename);
+        let range = TimeRange::granularity_range(Utc::now(), OBJECT_STORE_DATA_GRANULARITY);
+        let schema_of = |a_nullable: bool, b_nullable: bool, reversed: bool| {
+            let mut fields = vec![
+                Field::new("a", DataType::Int32, a_nullable),
+                Field::new("b", DataType::Int32, b_nullable),
+            ];
+            if reversed {
+                fields.reverse();
+            }
+            Arc::new(Schema::new(fields))
+        };
+        let batch = |schema: &Arc<Schema>, first: i32, second: i32| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(vec![first])),
+                    Arc::new(Int32Array::from(vec![second])),
+                ],
+            )
+            .unwrap()
+        };
+        let mut writer = Writer {
+            mem: None,
+            disk: Default::default(),
+        };
+        let mut push = |batch: &RecordBatch| {
+            writer
+                .push_disk_ref(filename, batch, path.clone(), range.clone())
+                .unwrap()
+                .into_owned()
+        };
+
+        let variants = [
+            schema_of(false, false, false),
+            schema_of(true, false, false),
+            schema_of(false, true, false),
+            schema_of(true, true, false),
+        ];
+        let mut keys = Vec::new();
+        for round in 0..3 {
+            for (index, schema) in variants.iter().enumerate() {
+                let key = push(&batch(schema, round, index as i32));
+                if round == 0 {
+                    keys.push(key);
+                } else {
+                    assert_eq!(key, keys[index]);
+                }
+            }
+        }
+        assert_eq!(keys[0], filename);
+        assert_eq!(
+            keys.iter().collect::<std::collections::HashSet<_>>().len(),
+            variants.len()
+        );
+        // `(b, a)` is the first schema in another order: same writer, and the
+        // values end up under their own names.
+        let reordered = schema_of(false, false, true);
+        assert_eq!(push(&batch(&reordered, 70, 7)), filename);
+        assert_eq!(writer.disk.len(), variants.len());
+
+        drop(writer.take_flushable_disk(true));
+        let first = StreamReader::try_new(File::open(&path).unwrap(), None).unwrap();
+        assert_eq!(first.schema(), variants[0]);
+        let rows: Vec<(i32, i32)> = first
+            .map(|batch| {
+                let batch = batch.unwrap();
+                let value = |name: &str| {
+                    batch
+                        .column_by_name(name)
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<Int32Array>()
+                        .unwrap()
+                        .value(0)
+                };
+                (value("a"), value("b"))
+            })
+            .collect();
+        assert_eq!(rows, vec![(0, 0), (1, 0), (2, 0), (7, 70)]);
     }
 }

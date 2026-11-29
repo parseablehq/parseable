@@ -186,11 +186,29 @@ impl Event {
     }
 }
 
+/// Key of the staging writer, and so of the Arrow file, a batch is appended to.
+///
+/// An Arrow IPC file declares one schema, so the key covers field names *and*
+/// types: a batch whose field has another type must not be appended to a file
+/// whose header declares the old one. Every name and type is framed, so
+/// `["ab", "c"]` and `["a", "bc"]` differ: `0xFF` never occurs in a UTF-8 name,
+/// and `DataType`'s hash is length-prefixed where it is variable.
+///
+/// The key is the first dot-separated component of a staged file name and is
+/// opaque everywhere else: discovery goes by extension and grouping by the
+/// rest of the name, so files named by an older key are still converted.
+/// Nullability, metadata and field order are not part of the key; the writer
+/// compares the exact schema before reusing a file (`Writer::push_disk_ref`).
 pub fn get_schema_key(fields: &[Arc<Field>]) -> String {
+    use std::hash::Hash;
+
     // Fields must be sorted
     let mut hasher = xxhash_rust::xxh3::Xxh3::new();
     for field in fields.iter().sorted_by_key(|v| v.name()) {
         hasher.update(field.name().as_bytes());
+        hasher.update(&[0xFF]);
+        field.data_type().hash(&mut hasher);
+        hasher.update(&[0xFE]);
     }
     let hash = hasher.digest();
     format!("{hash:x}")
@@ -491,6 +509,64 @@ mod tests {
     };
 
     const STREAM: &str = "logs";
+
+    fn schema_key(fields: &[(&str, DataType)]) -> String {
+        let fields: Vec<Arc<Field>> = fields
+            .iter()
+            .map(|(name, data_type)| Arc::new(Field::new(*name, data_type.clone(), true)))
+            .collect();
+        super::get_schema_key(&fields)
+    }
+
+    /// Batches that cannot share an Arrow file must not share a staging key.
+    #[test]
+    fn schema_key_distinguishes_types_and_name_boundaries() {
+        // Same name, another type.
+        assert_ne!(
+            schema_key(&[("v", DataType::Float64)]),
+            schema_key(&[("v", DataType::Utf8)])
+        );
+        // Same concatenated names, split at another boundary.
+        assert_ne!(
+            schema_key(&[("ab", DataType::Utf8), ("c", DataType::Utf8)]),
+            schema_key(&[("a", DataType::Utf8), ("bc", DataType::Utf8)])
+        );
+        // The same types attached to other names.
+        assert_ne!(
+            schema_key(&[("a", DataType::Utf8), ("b", DataType::Float64)]),
+            schema_key(&[("a", DataType::Float64), ("b", DataType::Utf8)])
+        );
+        // A name is not confused with the type next to it.
+        assert_ne!(
+            schema_key(&[("a", DataType::Utf8)]),
+            schema_key(&[("a", DataType::Utf8), ("", DataType::Utf8)])
+        );
+        // Nested and parameterised types count too.
+        let list = |item: DataType| DataType::List(Arc::new(Field::new_list_field(item, true)));
+        assert_ne!(
+            schema_key(&[("l", list(DataType::Utf8))]),
+            schema_key(&[("l", list(DataType::Float64))])
+        );
+        assert_ne!(
+            schema_key(&[("t", DataType::Timestamp(TimeUnit::Millisecond, None))]),
+            schema_key(&[("t", DataType::Timestamp(TimeUnit::Second, None))])
+        );
+    }
+
+    /// The key is a function of the name/type set alone: stable across calls
+    /// and field order, and a single file-name component.
+    #[test]
+    fn schema_key_is_stable_and_order_independent() {
+        let forward = schema_key(&[("a", DataType::Utf8), ("b", DataType::Float64)]);
+        let reverse = schema_key(&[("b", DataType::Float64), ("a", DataType::Utf8)]);
+        assert_eq!(forward, reverse);
+        assert_eq!(
+            forward,
+            schema_key(&[("a", DataType::Utf8), ("b", DataType::Float64)])
+        );
+        assert!(!forward.is_empty());
+        assert!(forward.chars().all(|c| c.is_ascii_hexdigit()), "{forward}");
+    }
 
     #[test]
     fn storage_schema_merge_skips_writes_and_preserves_widening() {
