@@ -3030,8 +3030,9 @@ fn legacy_collect_field_counts(
 #[cfg(test)]
 mod stats_dataset_authorization_tests {
     use super::{
-        DATASET_STATS_QUERY_FIELDS, DataSetStatsRequest, authorize_stats_dataset,
-        get_dataset_stats, is_dataset_stats_schema_ready,
+        DATASET_STATS_QUERY_FIELDS, DATASET_STATS_STREAM_NAME, DataSetStatsRequest,
+        authorize_stats_dataset, get_dataset_stats, is_dataset_stats_schema_ready,
+        is_dataset_stats_stream_ready,
     };
     use crate::handlers::http::query::QueryError;
     use crate::rbac::map::SessionKey;
@@ -3092,6 +3093,55 @@ mod stats_dataset_authorization_tests {
         };
         assert!(is_dataset_stats_schema_ready(&fields("")));
         assert!(!is_dataset_stats_schema_ready(&fields("stats_id")));
+    }
+
+    /// The handler tests below run with collection off, so they never get as
+    /// far as looking for the stats stream. This does.
+    #[tokio::test]
+    async fn stats_stream_is_ready_only_once_it_has_the_queried_columns() {
+        use crate::parseable::PARSEABLE;
+        crate::parseable::install_default_test_parseable();
+        let tenant = |name: &str| Some(format!("stats-ready-{name}-{}", ulid::Ulid::new()));
+        let register = |tenant: &Option<String>, columns: &[&str]| {
+            let schema = columns
+                .iter()
+                .map(|name| {
+                    (
+                        (*name).to_owned(),
+                        std::sync::Arc::new(Field::new(*name, DataType::Utf8, true)),
+                    )
+                })
+                .collect();
+            PARSEABLE.streams.get_or_create(
+                PARSEABLE.options.clone(),
+                DATASET_STATS_STREAM_NAME.to_owned(),
+                crate::metadata::LogStreamMetadata {
+                    schema,
+                    ..Default::default()
+                },
+                None,
+                tenant,
+            );
+        };
+
+        // No stats stream in memory or in storage: a server that has not
+        // processed a Parquet file yet
+        let absent = tenant("absent");
+        assert!(!is_dataset_stats_stream_ready(&absent).await.unwrap());
+
+        // Created, but nothing written to it yet
+        let empty = tenant("empty");
+        register(&empty, &[]);
+        assert!(!is_dataset_stats_stream_ready(&empty).await.unwrap());
+
+        // Written by a version that did not record every column the query reads
+        let incomplete = tenant("incomplete");
+        register(&incomplete, &DATASET_STATS_QUERY_FIELDS[..6]);
+        assert!(!is_dataset_stats_stream_ready(&incomplete).await.unwrap());
+
+        let complete = tenant("complete");
+        register(&complete, &DATASET_STATS_QUERY_FIELDS);
+        assert!(is_dataset_stats_stream_ready(&complete).await.unwrap());
     }
 
     // The test server has no stats stream (and collection off by default), the
