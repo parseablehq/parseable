@@ -122,6 +122,10 @@ pub fn send_to_ingester(start: i64, end: i64) -> bool {
 /// standalone node has them in its own staging, so it never takes the hop,
 /// whatever ingestor metadata its store may still hold.
 fn needs_ingestor_hop(mode: Mode, start: i64, end: i64) -> bool {
+    if !matches!(mode, Mode::Query | Mode::Prism) {
+        return false;
+    }
+
     let filter_start = lit_timestamp_milli(
         start, //query.start.timestamp_millis()
     );
@@ -147,7 +151,7 @@ fn needs_ingestor_hop(mode: Mode, start: i64, end: i64) -> bool {
     );
     let time_filters =
         extract_primary_filter(&[Expr::BinaryExpr(ex1), Expr::BinaryExpr(ex2)], &None);
-    matches!(mode, Mode::Query | Mode::Prism) && is_within_staging_window(&time_filters)
+    is_within_staging_window(&time_filters)
 }
 
 fn lit_timestamp_milli(time: i64) -> Expr {
