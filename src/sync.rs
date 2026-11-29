@@ -76,7 +76,21 @@ static LOCAL_SYNC_SLOTS: Lazy<Arc<Semaphore>> =
     Lazy::new(|| Arc::new(Semaphore::new(*MAX_PERIODIC_LOCAL_SYNC_CYCLES)));
 static OBJECT_STORE_SYNC_SLOT: Lazy<Arc<Semaphore>> = Lazy::new(|| Arc::new(Semaphore::new(1)));
 
-pub static ACTIVE_OBJECT_STORE_SYNC_FILES: Lazy<DashMap<PathBuf, std::time::Instant>> =
+/// A sync pass's claim on a staged Parquet file, which keeps other passes
+/// from uploading the same file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadClaim {
+    /// Selected for upload and waiting for an upload slot. The waiting task
+    /// releases the claim if it is dropped, so a queued claim never expires,
+    /// however long the queue is.
+    Queued,
+    /// The upload began at this instant. A claim that is still here five
+    /// minutes later was leaked by a pass that failed after uploading, and
+    /// is dropped so the file can be retried.
+    Started(std::time::Instant),
+}
+
+pub static ACTIVE_OBJECT_STORE_SYNC_FILES: Lazy<DashMap<PathBuf, UploadClaim>> =
     Lazy::new(DashMap::new);
 async fn wait_for_local_sync_permits() -> OwnedSemaphorePermit {
     let max_cycles = *MAX_PERIODIC_LOCAL_SYNC_CYCLES;
