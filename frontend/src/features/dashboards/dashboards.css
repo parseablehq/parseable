@@ -403,6 +403,8 @@
   display: flex;
   flex-direction: column;
   gap: 20px;
+  /* Clears the move handles, which sit across each tile's top border. */
+  margin-top: 20px;
 }
 .dashboard-add-actions {
   display: flex;
@@ -424,6 +426,15 @@
   gap: 12px;
 }
 
+/* The label sits beside the select so the toolbar stays on one baseline. */
+.dashboard-refresh-interval .ui-field {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+.dashboard-refresh-interval .ui-field-label {
+  white-space: nowrap;
+}
 .dashboard-refresh-status {
   display: flex;
   flex-wrap: wrap;

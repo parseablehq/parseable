@@ -187,17 +187,19 @@ export function DashboardRefreshControls({
   if (!state) throw new Error('Missing DashboardRefreshProvider');
   return (
     <>
-      <Select
-        label="Auto refresh"
-        value={state.interval}
-        onChange={(event) => state.setRefreshInterval(Number(event.target.value))}
-      >
-        {refreshIntervals.map(({ value, label }) => (
-          <option key={value} value={value}>
-            {label}
-          </option>
-        ))}
-      </Select>
+      <div className="dashboard-refresh-interval">
+        <Select
+          label="Auto refresh"
+          value={state.interval}
+          onChange={(event) => state.setRefreshInterval(Number(event.target.value))}
+        >
+          {refreshIntervals.map(({ value, label }) => (
+            <option key={value} value={value}>
+              {label}
+            </option>
+          ))}
+        </Select>
+      </div>
       {onSaveDefault && state.interval !== savedRefreshInterval(savedInterval) && (
         <Button onClick={() => onSaveDefault(state.interval)}>Use as saved default</Button>
       )}
