@@ -29,10 +29,10 @@ use actix_web::{
     error::ErrorServiceUnavailable,
     middleware::Next,
 };
-use sysinfo::{MemoryRefreshKind, RefreshKind, System};
+use sysinfo::{MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
 use tokio::{
     select,
-    time::{Duration, interval},
+    time::{Duration, MissedTickBehavior, interval},
 };
 use tracing::{info, trace, warn};
 
@@ -176,9 +176,87 @@ pub fn cpu_limit_cores() -> f64 {
     }
 }
 
-struct CpuTimeReading {
-    at: std::time::Instant,
-    cpu_time: std::time::Duration,
+/// Reads the CPU time this process has used since it started, for the CPU
+/// cores gauge, through a system handle of its own.
+///
+/// The shared `SYS_INFO` handle is refreshed and held by others (the process
+/// metrics sample, the analytics report, the about page), so a reading taken
+/// through it would wait for them. This handle is used by nothing else and
+/// holds only this process.
+struct ProcessCpuTimeReader {
+    system: System,
+    pid: sysinfo::Pid,
+}
+
+impl ProcessCpuTimeReader {
+    /// `None` where the platform cannot name the current process.
+    fn new() -> Option<Self> {
+        Some(Self {
+            system: System::new(),
+            pid: sysinfo::get_current_pid().ok()?,
+        })
+    }
+
+    /// The CPU time used so far and the moment it was read. Blocking: on
+    /// Linux it reads `/proc`. `None` where the platform reports no process.
+    fn read(&mut self) -> Option<(std::time::Instant, std::time::Duration)> {
+        self.system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[self.pid]),
+            true,
+            ProcessRefreshKind::nothing().with_cpu(),
+        );
+        let cpu_time = self.system.process(self.pid)?.accumulated_cpu_time();
+        Some((
+            std::time::Instant::now(),
+            std::time::Duration::from_millis(cpu_time),
+        ))
+    }
+}
+
+/// Stops the task when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Feeds the CPU cores gauge from a task of its own, so that a reading is
+/// neither delayed by the other samples the resource monitor takes in turn
+/// (memory, the shared system handle, disk usage) nor skipped while the
+/// monitor waits out a rejection period.
+fn spawn_process_cpu_time_sampler() -> AbortOnDrop {
+    AbortOnDrop(tokio::spawn(async move {
+        let Some(mut reader) = ProcessCpuTimeReader::new() else {
+            return;
+        };
+        let mut sample_interval = interval(PROCESS_METRICS_SAMPLE_INTERVAL);
+        // A late reading is followed by the next one a full interval later,
+        // not by a burst of readings to catch up
+        sample_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            sample_interval.tick().await;
+            let sampled = tokio::task::spawn_blocking(move || {
+                let reading = reader.read();
+                (reader, reading)
+            })
+            .await;
+            let reading = match sampled {
+                Ok((returned, reading)) => {
+                    reader = returned;
+                    reading
+                }
+                Err(error) => {
+                    warn!("Process CPU time sampling stopped: {error}");
+                    return;
+                }
+            };
+            if let Some((at, cpu_time)) = reading {
+                record_process_cpu_time(at, cpu_time);
+            }
+        }
+    }))
 }
 
 async fn sample_process_metrics() {
@@ -193,39 +271,18 @@ async fn sample_process_metrics() {
             } else {
                 sys.total_memory()
             };
-            sys.process(pid).map(|process| {
-                (
-                    process.cpu_usage() as f64,
-                    process.memory(),
-                    total_mem,
-                    // The CPU time the process has used since it started, as
-                    // of the refresh above, and when that was. Unlike the
-                    // percentage, which is relative to the refresh before
-                    // this one whoever made it, a counter read with its own
-                    // clock gives the same rate however often others refresh.
-                    CpuTimeReading {
-                        at: std::time::Instant::now(),
-                        cpu_time: std::time::Duration::from_millis(process.accumulated_cpu_time()),
-                    },
-                )
-            })
+            sys.process(pid)
+                .map(|process| (process.cpu_usage() as f64, process.memory(), total_mem))
         });
 
-        process_metrics.map(|(cpu_usage, memory_bytes, total_mem, cpu_time)| {
-            (
-                cpu_usage,
-                memory_bytes,
-                total_mem,
-                cpu_limit_cores(),
-                cpu_time,
-            )
+        process_metrics.map(|(cpu_usage, memory_bytes, total_mem)| {
+            (cpu_usage, memory_bytes, total_mem, cpu_limit_cores())
         })
     })
     .await
     .unwrap();
-    if let Some((cpu_usage, memory_bytes, total_mem, cpu_limit_cores, cpu_time)) = process_metrics {
+    if let Some((cpu_usage, memory_bytes, total_mem, cpu_limit_cores)) = process_metrics {
         record_process_metrics_sample(cpu_usage, memory_bytes, total_mem, cpu_limit_cores);
-        record_process_cpu_time(cpu_time.at, cpu_time.cpu_time);
     }
 
     let staging_path = PARSEABLE.options.staging_dir().clone();
@@ -258,6 +315,8 @@ fn memory_within_threshold(memory_threshold: f64) -> bool {
 /// Spawn a background task to monitor system resources
 pub fn spawn_resource_monitor(shutdown_rx: tokio::sync::oneshot::Receiver<()>) {
     tokio::spawn(async move {
+        // Runs until this task ends, whichever way it ends
+        let _cpu_time_sampler = spawn_process_cpu_time_sampler();
         let resource_check_interval = PARSEABLE.options.resource_check_interval;
         let mut check_interval = interval(Duration::from_secs(resource_check_interval));
         let mut process_metrics_interval = interval(PROCESS_METRICS_SAMPLE_INTERVAL);
@@ -322,6 +381,38 @@ pub fn spawn_resource_monitor(shutdown_rx: tokio::sync::oneshot::Receiver<()>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod cpu_time_reader_tests {
+    use std::time::{Duration, Instant};
+
+    use super::ProcessCpuTimeReader;
+
+    #[test]
+    fn process_cpu_time_is_read_without_the_shared_system_handle() {
+        let mut reader = ProcessCpuTimeReader::new().expect("the current process is known");
+        // Held as the analytics report holds it while it refreshes: a reading
+        // that needed the shared handle would never return
+        let _shared = crate::analytics::SYS_INFO
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let (first_at, first) = reader.read().expect("a reading of this process");
+        let busy_until = Instant::now() + Duration::from_millis(200);
+        let mut work = 0u64;
+        while Instant::now() < busy_until {
+            work = std::hint::black_box(work.wrapping_mul(31).wrapping_add(1));
+        }
+        let (second_at, second) = reader.read().expect("a reading of this process");
+
+        assert!(second_at > first_at);
+        // A counter: it only grows, and 200 ms of work is more than its resolution
+        assert!(
+            second > first,
+            "no CPU time counted: {first:?} then {second:?}"
+        );
+    }
 }
 
 /// Middleware to check system resource utilization before processing requests

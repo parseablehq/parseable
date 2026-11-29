@@ -344,6 +344,11 @@ pub static PROCESS_METRICS_ACCUMULATOR: Lazy<ProcessMetricsAccumulator> =
 
 /// How far back the CPU cores average looks.
 const CPU_USAGE_CORES_WINDOW: Duration = Duration::from_secs(60);
+/// How much older than the window its first reading may be. Readings come
+/// every 5 seconds, give or take, so the reading the average starts from is
+/// rarely exactly a minute old; one much older than that means sampling
+/// stopped for a while.
+const CPU_USAGE_CORES_WINDOW_SLACK: Duration = Duration::from_secs(15);
 /// Readings kept at most. At the 5 second sample interval a minute takes 13.
 const CPU_USAGE_CORES_MAX_READINGS: usize = 64;
 
@@ -351,11 +356,18 @@ const CPU_USAGE_CORES_MAX_READINGS: usize = 64;
 /// the moment it was taken, oldest first.
 ///
 /// The average is the CPU time used between the oldest and the newest reading
-/// divided by the time between them. The CPU time is a counter the operating
-/// system keeps for the process and the moments are this window's own, so
-/// nothing else that samples the process (the analytics report and the about
-/// page refresh the same system handle) changes what is measured, and readings
-/// that are not evenly spaced count for the time they cover.
+/// divided by the time that actually passed between them. The CPU time is a
+/// counter the operating system keeps for the process and the moments are
+/// this window's own, so nothing else that samples the process changes what
+/// is measured, and readings that are not evenly spaced count for the time
+/// they cover.
+///
+/// The oldest reading is about a minute old: the newest one that is at least
+/// `CPU_USAGE_CORES_WINDOW` old, or the first one there is while a minute has
+/// not passed yet. It is never more than `CPU_USAGE_CORES_WINDOW_SLACK` older
+/// than that. When sampling stops for longer (the server was stalled or
+/// suspended), the readings from before the gap are dropped rather than
+/// averaged in, and the average starts again from the first reading after it.
 #[derive(Default)]
 struct CpuUsageCoresWindow {
     readings: VecDeque<(Instant, Duration)>,
@@ -364,19 +376,31 @@ struct CpuUsageCoresWindow {
 impl CpuUsageCoresWindow {
     /// Adds a reading and returns the average number of cores used over the
     /// window. `None` while there is nothing to compare the reading with: for
-    /// the first one, and for one that is not after the reading before it.
+    /// the first one, for one that is not after the reading before it, and
+    /// for the first one after a long gap.
     fn observe(&mut self, at: Instant, cpu_time: Duration) -> Option<f64> {
-        if let Some((last_at, last_cpu_time)) = self.readings.back()
-            && (at < *last_at || cpu_time < *last_cpu_time)
-        {
+        match self.readings.back() {
             // Not a later reading of the same counter: start again from it
-            self.readings.clear();
+            Some((last_at, last_cpu_time)) if at < *last_at || cpu_time < *last_cpu_time => {
+                self.readings.clear();
+            }
+            // Two readings at one moment: the later one replaces the earlier
+            Some((last_at, _)) if at == *last_at => {
+                self.readings.pop_back();
+            }
+            _ => {}
         }
         self.readings.push_back((at, cpu_time));
         // The oldest reading kept is the newest one that is a window old
         while self.readings.len() > 2
             && at.duration_since(self.readings[1].0) >= CPU_USAGE_CORES_WINDOW
         {
+            self.readings.pop_front();
+        }
+        // unless that one is from before a gap in sampling
+        while self.readings.front().is_some_and(|(oldest_at, _)| {
+            at.duration_since(*oldest_at) > CPU_USAGE_CORES_WINDOW + CPU_USAGE_CORES_WINDOW_SLACK
+        }) {
             self.readings.pop_front();
         }
         while self.readings.len() > CPU_USAGE_CORES_MAX_READINGS {
@@ -525,6 +549,59 @@ mod process_metrics_tests {
             window.observe(start + seconds(15.0), seconds(3.5)),
             Some(0.5)
         );
+    }
+
+    #[test]
+    fn cpu_usage_cores_averages_over_the_time_that_actually_passed() {
+        let start = Instant::now();
+        let mut window = CpuUsageCoresWindow::default();
+        // One core, read every 5 seconds, then a reading 8 seconds late
+        for reading in 0..=11u32 {
+            window.observe(start + reading * seconds(5.0), reading * seconds(5.0));
+        }
+        // From the reading at 5 seconds: 63 CPU-seconds in 63 seconds
+        assert_eq!(
+            window.observe(start + seconds(68.0), seconds(68.0)),
+            Some(1.0)
+        );
+        assert_eq!(
+            window.readings.front(),
+            Some(&(start + seconds(5.0), seconds(5.0)))
+        );
+    }
+
+    #[test]
+    fn cpu_usage_cores_starts_again_after_a_gap_in_sampling() {
+        let start = Instant::now();
+        let mut window = CpuUsageCoresWindow::default();
+        // A burst of four cores, then nothing is read for two minutes
+        window.observe(start, Duration::ZERO);
+        assert_eq!(
+            window.observe(start + seconds(5.0), seconds(20.0)),
+            Some(4.0)
+        );
+        // The burst is not part of the last minute, and the minute before
+        // this reading was not sampled: nothing to publish from it
+        assert_eq!(window.observe(start + seconds(125.0), seconds(20.0)), None);
+        assert_eq!(window.readings.len(), 1);
+        // The next reading is averaged from the one after the gap
+        assert_eq!(
+            window.observe(start + seconds(130.0), seconds(30.0)),
+            Some(2.0)
+        );
+    }
+
+    #[test]
+    fn cpu_usage_cores_keeps_the_later_of_two_readings_at_one_moment() {
+        let start = Instant::now();
+        let mut window = CpuUsageCoresWindow::default();
+        window.observe(start, Duration::ZERO);
+        window.observe(start + seconds(5.0), seconds(5.0));
+        assert_eq!(
+            window.observe(start + seconds(5.0), seconds(6.0)),
+            Some(1.2)
+        );
+        assert_eq!(window.readings.len(), 2);
     }
 
     #[test]
