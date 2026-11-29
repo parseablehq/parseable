@@ -3504,7 +3504,7 @@ impl Stream {
             .map(|field| (field.name().clone(), Arc::clone(field)))
             .collect();
         let mut schema = current_schema;
-        if let Some(staged) = self.staged_schema() {
+        if let Some(staged) = self.staged_schema_at_startup() {
             let reserved: Vec<Arc<Field>> = staged
                 .fields()
                 .iter()
@@ -7373,6 +7373,37 @@ mod tests {
                 .get(),
             0
         );
+    }
+
+    /// Regression guard (passes on `e2d5bfa6`, which did not read the staged
+    /// schema at start-up): a staged schema that cannot be read, or staged
+    /// schemas that do not merge with each other, are left out with a
+    /// warning, and start-up returns the stored schema.
+    #[test]
+    fn startup_goes_on_without_a_staged_schema_it_cannot_use() {
+        let stored = Schema::new(vec![Field::new("a", DataType::Int64, true)]);
+        let schema_file = |field: Field| serde_json::to_vec(&Schema::new(vec![field])).unwrap();
+
+        let dir = TempDir::new().unwrap();
+        let staging = value_stream_named(&dir, "restart-unreadable-schema");
+        fs::create_dir_all(&staging.data_path).unwrap();
+        fs::write(staging.data_path.join(".schema"), b"").unwrap();
+        assert_eq!(staging.updated_schema(stored.clone()), stored);
+
+        let dir = TempDir::new().unwrap();
+        let staging = value_stream_named(&dir, "restart-unmergeable-schemas");
+        fs::create_dir_all(&staging.data_path).unwrap();
+        for (file, data_type) in [
+            (".ingestor.a.schema", DataType::Int64),
+            (".ingestor.b.schema", DataType::Utf8),
+        ] {
+            fs::write(
+                staging.data_path.join(file),
+                schema_file(Field::new("v", data_type, true)),
+            )
+            .unwrap();
+        }
+        assert_eq!(staging.updated_schema(stored.clone()), stored);
     }
 
     /// The other side of the same restart: files left in staging are judged

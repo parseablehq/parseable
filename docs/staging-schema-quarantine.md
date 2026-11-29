@@ -24,7 +24,7 @@ The files are ordinary Arrow IPC stream files and can be read with any Arrow lib
 
 The server never reads this directory. Conversion lists `*.arrows` in the staging root and in `processing_*` directories; upload lists `*.parquet` and `.schema` files in the staging root; start-up recovery looks at root `*.part` files, journals and `processing_*`.
 
-There is no size limit and no automatic clean-up. Deleting the stream removes its staging directory, quarantine included.
+There is no size limit and no automatic clean-up. Deleting the stream removes its staging directory, quarantine included, and the stream's series of the metrics below.
 
 ## How to notice
 
@@ -35,6 +35,8 @@ There is no size limit and no automatic clean-up. Deleting the stream removes it
 ## After a restart
 
 A field that conversion staged for upload and that was not uploaded before the process stopped is part of the stream's schema again at start-up: the staged `.schema` file is read with the stored schema, and for a field both have the stored type is kept. Staged files left by the stopped process are judged against that schema, so a file that agrees with what was staged is converted and one that contradicts it is quarantined, whichever is found first. An event that then gives such a field another type is handled by ingest like any other type conflict.
+
+If a staged `.schema` file cannot be read, or the `.schema` files in the directory do not merge with each other, start-up goes on without them and logs a warning: `Stream <stream>: the schema staged in <directory> before the restart is not added to the stream's schema at start-up: <reason>. …`. A field that was staged and not uploaded then takes the type of the first event that carries it.
 
 ## When the staged schema itself is the problem
 

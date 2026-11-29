@@ -313,6 +313,32 @@ impl Stream {
             .and_then(|schemas| Schema::try_merge(schemas).ok())
     }
 
+    /// The schema staged before a restart, for start-up to add to the
+    /// stream's schema (`updated_schema`). Nothing has been staged by this
+    /// process yet, so only the `.schema` files count. When they cannot be
+    /// read or do not merge with each other, start-up goes on without them
+    /// and says so: a field staged and not uploaded is then unknown again,
+    /// and the first event to carry it decides its type.
+    pub(super) fn staged_schema_at_startup(&self) -> Option<Schema> {
+        if self.get_static_schema_flag() || !self.data_path.is_dir() {
+            return None;
+        }
+        let reason = match self.get_schemas_if_present() {
+            Ok(schemas) if schemas.is_empty() => return None,
+            Ok(schemas) => match Schema::try_merge(schemas) {
+                Ok(schema) => return Some(schema),
+                Err(err) => format!("the staged schema files do not merge with each other: {err}"),
+            },
+            Err(err) => format!("a staged schema file could not be read: {err}"),
+        };
+        warn!(
+            "Stream {}: the schema staged in {} before the restart is not added to the stream's schema at start-up: {reason}. A field staged and not yet uploaded takes the type of the first event that carries it",
+            self.stream_name,
+            self.data_path.display()
+        );
+        None
+    }
+
     /// Reports a conversion group that is published although its schema could
     /// not be staged for upload, and says why if a field explains it.
     ///
