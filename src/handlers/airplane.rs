@@ -37,7 +37,7 @@ use crate::handlers::http::query::into_query;
 use crate::handlers::livetail::cross_origin_config;
 use crate::metrics::QUERY_EXECUTE_TIME;
 use crate::parseable::{DEFAULT_TENANT, PARSEABLE};
-use crate::query::{QUERY_SESSION, execute, resolve_stream_names};
+use crate::query::{QUERY_SESSION, execute, resolve_stream_names_for_tenant};
 use crate::utils::arrow::flight::{
     append_temporary_events, get_query_from_ticket, into_flight_data, run_do_get_rpc,
     send_to_ingester,
@@ -53,9 +53,8 @@ use arrow_ipc::writer::IpcWriteOptions;
 use futures::stream;
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::handlers::livetail::extract_session_key;
+use crate::handlers::livetail::{admit_grpc_caller, extract_session_key};
 use crate::rbac;
-use crate::rbac::Users;
 
 #[derive(Clone, Debug)]
 pub struct AirServiceImpl {}
@@ -107,11 +106,20 @@ impl FlightService for AirServiceImpl {
         &self,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<SchemaResult>, Status> {
-        let table_name = request.into_inner().path;
-        let table_name = table_name[0].clone();
+        let key = extract_session_key(request.metadata())
+            .map_err(|e| Status::unauthenticated(e.to_string()))?;
+        let table_name = request
+            .into_inner()
+            .path
+            .into_iter()
+            .next()
+            .ok_or_else(|| Status::invalid_argument("Flight descriptor path must not be empty"))?;
+
+        let tenant_id =
+            admit_grpc_caller(&key, rbac::role::Action::GetSchema, Some(&table_name))?.tenant_id;
 
         let schema = PARSEABLE
-            .get_stream(&table_name, &None)
+            .get_stream(&table_name, &tenant_id)
             .map_err(|err| Status::failed_precondition(err.to_string()))?
             .get_schema();
 
@@ -127,13 +135,33 @@ impl FlightService for AirServiceImpl {
         let key = extract_session_key(req.metadata())
             .map_err(|e| Status::unauthenticated(e.to_string()))?;
 
+        // Admission comes before parsing, planning, the ingestor round trip and
+        // the temporary staging write below.
+        let caller = admit_grpc_caller(&key, rbac::role::Action::Query, None)?;
+        // Everything below runs against the default tenant: the planner
+        // context, the ingestor round trip (which authenticates with the node
+        // credential) and the temporary staging write are not tenant-aware.
+        // A tenant-scoped caller is refused rather than served another
+        // tenant's data.
+        if caller.tenant_id.is_some() {
+            return Err(Status::unimplemented(
+                "Flight queries are not available for tenant-scoped sessions",
+            ));
+        }
+
         let ticket =
             get_query_from_ticket(&req).map_err(|e| Status::invalid_argument(e.to_string()))?;
-        let streams = resolve_stream_names(&ticket.query).map_err(|e| {
+        let streams = resolve_stream_names_for_tenant(&ticket.query, &None).map_err(|e| {
             error!("Failed to extract table names from SQL: {}", e);
             Status::invalid_argument("Invalid SQL query syntax")
         })?;
         info!("query requested to airplane: {:?}", ticket);
+
+        user_auth_for_datasets(&caller.permissions, &streams, &None)
+            .await
+            .map_err(|_| {
+                Status::permission_denied("User Does not have permission to access this")
+            })?;
 
         // get the query session_state
         let session_state = QUERY_SESSION.get_ctx().state();
@@ -183,27 +211,33 @@ impl FlightService for AirServiceImpl {
             None
         };
 
-        // try authorize
-        match Users.authorize(key.clone(), rbac::role::Action::Query, None, None) {
-            rbac::Response::Authorized => (),
-            rbac::Response::UnAuthorized => {
-                return Err(Status::permission_denied(
-                    "user is not authorized to access this resource",
-                ));
+        // The ingestor round trip above can take a while. A session that was
+        // revoked, expired or re-scoped in the meantime must not get results,
+        // so the caller is admitted and its datasets checked again from a
+        // fresh snapshot right before execution.
+        let caller = match admit_grpc_caller(&key, rbac::role::Action::Query, None) {
+            Ok(caller) if caller.tenant_id.is_none() => caller,
+            outcome => {
+                if event.is_some() {
+                    let _ = PARSEABLE.get_or_create_stream(&stream_name, &None).clear();
+                }
+                return Err(outcome
+                    .err()
+                    .unwrap_or_else(|| Status::unauthenticated("session is no longer valid")));
             }
-            rbac::Response::ReloadRequired => {
-                return Err(Status::unauthenticated("reload required"));
+        };
+        if user_auth_for_datasets(&caller.permissions, &streams, &None)
+            .await
+            .is_err()
+        {
+            if event.is_some() {
+                let _ = PARSEABLE.get_or_create_stream(&stream_name, &None).clear();
             }
-            rbac::Response::Suspended(_) => return Err(Status::permission_denied("Suspended")),
+            return Err(Status::permission_denied(
+                "User Does not have permission to access this",
+            ));
         }
 
-        let permissions = Users.get_permissions(&key);
-
-        user_auth_for_datasets(&permissions, &streams, &None)
-            .await
-            .map_err(|_| {
-                Status::permission_denied("User Does not have permission to access this")
-            })?;
         let time = Instant::now();
 
         let (records, _) = execute(query, false, &None)
@@ -355,5 +389,340 @@ pub fn server() -> impl Future<Output = Result<(), Box<dyn std::error::Error + S
             .add_service(svc)
             .serve(addr)
             .map_err(err_map_fn),
+    }
+}
+
+#[cfg(test)]
+mod flight_auth_tests {
+    use super::*;
+    use crate::cli::Options;
+    use crate::event::format::{LogSource, LogSourceEntry};
+    use crate::metadata::LogStreamMetadata;
+    use crate::option::Mode;
+    use crate::parseable::Stream;
+    use crate::rbac::Users;
+    use crate::rbac::map::{
+        ROLES, Roles, SESSIONS, SessionKey, Sessions, TEST_SERIAL, USER_GROUPS, USERS, UserGroups,
+        mut_roles, mut_users,
+    };
+    use crate::rbac::role::ParseableResourceType;
+    use crate::rbac::role::model::{DefaultPrivilege, Role};
+    use crate::rbac::user::{Basic, User, UserType};
+    use crate::storage::StreamType;
+    use chrono::TimeDelta;
+    use parking_lot::RwLock;
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use tonic::Code;
+    use tonic::metadata::MetadataValue;
+    use ulid::Ulid;
+
+    fn init_auth_maps() {
+        crate::parseable::install_default_test_parseable();
+        USERS.get_or_init(|| RwLock::new(crate::rbac::map::Users::default()));
+        SESSIONS.get_or_init(|| RwLock::new(Sessions::default()));
+        USER_GROUPS.get_or_init(|| RwLock::new(UserGroups::default()));
+        ROLES.get_or_init(|| RwLock::new(Roles::default()));
+    }
+
+    fn session_cookie_request<T>(payload: T, session_id: Ulid) -> Request<T> {
+        let mut req = Request::new(payload);
+        let cookie = format!("session={session_id}");
+        req.metadata_mut()
+            .insert("cookie", MetadataValue::try_from(cookie).unwrap());
+        req
+    }
+
+    fn create_session_with_privilege(tenant: Option<String>, privilege: DefaultPrivilege) -> Ulid {
+        create_session_expiring_in(tenant, privilege, TimeDelta::minutes(5))
+    }
+
+    fn create_session_expiring_in(
+        tenant: Option<String>,
+        privilege: DefaultPrivilege,
+        expires_in: TimeDelta,
+    ) -> Ulid {
+        let tenant_key = tenant.as_deref().unwrap_or(DEFAULT_TENANT).to_owned();
+        let role_name = format!("flight-role-{}", Ulid::new());
+        mut_roles()
+            .entry(tenant_key)
+            .or_default()
+            .insert(role_name.clone(), Role::create_user_role(vec![privilege]));
+
+        let user = User {
+            ty: UserType::Native(Basic {
+                username: format!("flight-user-{}", Ulid::new()).to_lowercase(),
+                password_hash: "unused-in-session-test".to_owned(),
+                email: None,
+            }),
+            roles: HashSet::from([role_name]),
+            user_groups: HashSet::new(),
+            tenant,
+            protected: false,
+        };
+        mut_users().insert(user.clone());
+        let session_id = Ulid::new();
+        Users.new_session(&user, SessionKey::SessionId(session_id), expires_in);
+        session_id
+    }
+
+    #[tokio::test]
+    async fn expired_session_is_rejected_as_unauthenticated() {
+        let _serial = TEST_SERIAL.lock().await;
+        init_auth_maps();
+
+        // An admin session that is still in the session map but past its expiry.
+        let expired =
+            create_session_expiring_in(None, DefaultPrivilege::Admin, TimeDelta::minutes(-5));
+        let req = session_cookie_request(
+            FlightDescriptor::new_path(vec!["any-stream".to_owned()]),
+            expired,
+        );
+        let err = AirServiceImpl {}.get_schema(req).await.unwrap_err();
+        assert_eq!(err.code(), Code::Unauthenticated);
+
+        let key = SessionKey::SessionId(expired);
+        let err = admit_grpc_caller(&key, rbac::role::Action::Query, None).unwrap_err();
+        assert_eq!(err.code(), Code::Unauthenticated);
+
+        // The same admin with a live session is admitted on the default tenant.
+        let live = create_session_with_privilege(None, DefaultPrivilege::Admin);
+        let key = SessionKey::SessionId(live);
+        let caller = admit_grpc_caller(&key, rbac::role::Action::Query, None).unwrap();
+        assert_eq!(caller.tenant_id, None);
+        assert!(!caller.permissions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn do_get_refuses_tenant_scoped_sessions() {
+        let _serial = TEST_SERIAL.lock().await;
+        init_auth_maps();
+
+        let tenant = format!("flight-tenant-{}", Ulid::new()).to_lowercase();
+        let session = create_session_with_privilege(Some(tenant), DefaultPrivilege::Admin);
+        let req = session_cookie_request(
+            Ticket {
+                ticket: json!({
+                    "query": "select * from \"any-stream\"",
+                    "startTime": "2026-01-01T00:00:00Z",
+                    "endTime": "2026-01-01T01:00:00Z"
+                })
+                .to_string()
+                .into_bytes()
+                .into(),
+            },
+            session,
+        );
+        let err = AirServiceImpl {}
+            .do_get(req)
+            .await
+            .err()
+            .expect("tenant-scoped do_get must be refused");
+        assert_eq!(err.code(), Code::Unimplemented);
+    }
+
+    #[tokio::test]
+    async fn do_get_rejects_another_tenants_schema_for_default_callers() {
+        let _serial = TEST_SERIAL.lock().await;
+        init_auth_maps();
+
+        let session = create_session_with_privilege(None, DefaultPrivilege::Admin);
+        let req = session_cookie_request(
+            Ticket {
+                ticket: json!({
+                    "query": "select * from acme.logs",
+                    "startTime": "2026-01-01T00:00:00Z",
+                    "endTime": "2026-01-01T01:00:00Z"
+                })
+                .to_string()
+                .into_bytes()
+                .into(),
+            },
+            session,
+        );
+        let err = AirServiceImpl {}
+            .do_get(req)
+            .await
+            .err()
+            .expect("a foreign schema reference must be rejected before planning");
+        assert_eq!(err.code(), Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn get_schema_rejects_missing_credentials_as_unauthenticated() {
+        let _serial = TEST_SERIAL.lock().await;
+        init_auth_maps();
+
+        let req = Request::new(FlightDescriptor::new_path(vec!["any-stream".to_owned()]));
+        let err = AirServiceImpl {}.get_schema(req).await.unwrap_err();
+        assert_eq!(err.code(), Code::Unauthenticated);
+    }
+
+    #[tokio::test]
+    async fn get_schema_rejects_empty_path_as_invalid_argument() {
+        let _serial = TEST_SERIAL.lock().await;
+        init_auth_maps();
+
+        let session_id = create_session_with_privilege(None, DefaultPrivilege::Admin);
+        let req =
+            session_cookie_request(FlightDescriptor::new_path(Vec::<String>::new()), session_id);
+        let err = AirServiceImpl {}.get_schema(req).await.unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn get_schema_rejects_untracked_session_as_unauthenticated() {
+        let _serial = TEST_SERIAL.lock().await;
+        init_auth_maps();
+
+        let req = session_cookie_request(
+            FlightDescriptor::new_path(vec!["any-stream".to_owned()]),
+            Ulid::new(),
+        );
+        let err = AirServiceImpl {}.get_schema(req).await.unwrap_err();
+        assert_eq!(err.code(), Code::Unauthenticated);
+    }
+
+    #[tokio::test]
+    async fn get_schema_rejects_caller_without_get_schema_permission() {
+        let _serial = TEST_SERIAL.lock().await;
+        init_auth_maps();
+
+        let ingestor_session = create_session_with_privilege(
+            None,
+            DefaultPrivilege::Ingestor {
+                resource: Some(ParseableResourceType::All),
+            },
+        );
+        let req = session_cookie_request(
+            FlightDescriptor::new_path(vec!["restricted-stream".to_owned()]),
+            ingestor_session,
+        );
+        let err = AirServiceImpl {}.get_schema(req).await.unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+
+        let scoped_reader_session = create_session_with_privilege(
+            None,
+            DefaultPrivilege::Reader {
+                resource: Some(ParseableResourceType::Stream("allowed-stream".to_owned())),
+            },
+        );
+        let req = session_cookie_request(
+            FlightDescriptor::new_path(vec!["restricted-stream".to_owned()]),
+            scoped_reader_session,
+        );
+        let err = AirServiceImpl {}.get_schema(req).await.unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn get_schema_resolves_tenant_from_session_key() {
+        let _serial = TEST_SERIAL.lock().await;
+        init_auth_maps();
+
+        let tenant = format!("flight-tenant-{}", Ulid::new()).to_lowercase();
+        let stream_name = format!("tenant-stream-{}", Ulid::new()).to_lowercase();
+        let staging_dir = tempfile::tempdir().unwrap();
+        let options = Arc::new(Options {
+            local_staging_path: staging_dir.path().to_path_buf(),
+            mode: Mode::All,
+            ..Options::default()
+        });
+        let metadata = LogStreamMetadata {
+            stream_type: StreamType::UserDefined,
+            log_source: vec![LogSourceEntry::new(LogSource::Json, HashSet::new())],
+            ..LogStreamMetadata::default()
+        };
+        let stream = Stream::new(options, &stream_name, metadata, None, &Some(tenant.clone()));
+        PARSEABLE
+            .streams
+            .write()
+            .unwrap()
+            .entry(tenant.clone())
+            .or_default()
+            .insert(stream_name.clone(), stream);
+
+        let reader_session = create_session_with_privilege(
+            Some(tenant.clone()),
+            DefaultPrivilege::Reader {
+                resource: Some(ParseableResourceType::Stream(stream_name.clone())),
+            },
+        );
+        let req = session_cookie_request(
+            FlightDescriptor::new_path(vec![stream_name.clone()]),
+            reader_session,
+        );
+        let result = AirServiceImpl {}.get_schema(req).await;
+
+        if let Some(tenant_streams) = PARSEABLE.streams.write().unwrap().get_mut(&tenant) {
+            tenant_streams.remove(&stream_name);
+        }
+
+        assert!(
+            result.is_ok(),
+            "expected tenant stream schema, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn do_get_rejects_unauthenticated_and_unauthorized_callers_before_query() {
+        let _serial = TEST_SERIAL.lock().await;
+        init_auth_maps();
+
+        let ticket_bytes = json!({
+            "query": "select * from \"restricted-stream\"",
+            "startTime": "2026-01-01T00:00:00Z",
+            "endTime": "2026-01-01T01:00:00Z"
+        })
+        .to_string()
+        .into_bytes();
+
+        let unauth_req = Request::new(Ticket {
+            ticket: ticket_bytes.clone().into(),
+        });
+        let err = AirServiceImpl {}
+            .do_get(unauth_req)
+            .await
+            .err()
+            .expect("unauthenticated do_get must fail");
+        assert_eq!(err.code(), Code::Unauthenticated);
+
+        let ingestor_session = create_session_with_privilege(
+            None,
+            DefaultPrivilege::Ingestor {
+                resource: Some(ParseableResourceType::All),
+            },
+        );
+        let ingest_req = session_cookie_request(
+            Ticket {
+                ticket: ticket_bytes.clone().into(),
+            },
+            ingestor_session,
+        );
+        let err = AirServiceImpl {}
+            .do_get(ingest_req)
+            .await
+            .err()
+            .expect("ingestor do_get must fail");
+        assert_eq!(err.code(), Code::PermissionDenied);
+
+        let scoped_reader_session = create_session_with_privilege(
+            None,
+            DefaultPrivilege::Reader {
+                resource: Some(ParseableResourceType::Stream("other-stream".to_owned())),
+            },
+        );
+        let scoped_req = session_cookie_request(
+            Ticket {
+                ticket: ticket_bytes.into(),
+            },
+            scoped_reader_session,
+        );
+        let err = AirServiceImpl {}
+            .do_get(scoped_req)
+            .await
+            .err()
+            .expect("scoped reader do_get on forbidden stream must fail");
+        assert_eq!(err.code(), Code::PermissionDenied);
     }
 }

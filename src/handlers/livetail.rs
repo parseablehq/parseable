@@ -39,9 +39,11 @@ use tonic_web::GrpcWebLayer;
 use tower_http::cors::CorsLayer;
 use tracing::{info, warn};
 
+use crate::handlers::http::middleware::check_suspension_for_tenant;
 use crate::livetail::{LIVETAIL, Message};
-use crate::parseable::PARSEABLE;
-use crate::rbac::map::SessionKey;
+use crate::parseable::{DEFAULT_TENANT, PARSEABLE};
+use crate::rbac::map::{SessionKey, sessions};
+use crate::rbac::role::Permission;
 use crate::rbac::{self, Users};
 use crate::utils;
 
@@ -103,18 +105,10 @@ impl FlightService for FlightServiceImpl {
             .map_err(|err| Status::internal(err.to_string()))?;
         let stream = extract_stream(&ticket).map_err(|e| *e)?;
         info!("livetail requested for stream {}", stream);
-        match Users.authorize(key, rbac::role::Action::Query, Some(stream), None) {
-            rbac::Response::Authorized => (),
-            rbac::Response::UnAuthorized => {
-                return Err(Status::permission_denied(
-                    "user is not authenticated to access this resource",
-                ));
-            }
-            rbac::Response::ReloadRequired => {
-                return Err(Status::unauthenticated("reload required"));
-            }
-            rbac::Response::Suspended(_) => return Err(Status::permission_denied("Suspended")),
-        }
+        // Admission only: the live-tail registry is still keyed by stream name
+        // alone, so the schema lookup stays on the default tenant until the
+        // registry itself is tenant-scoped.
+        admit_grpc_caller(&key, rbac::role::Action::Query, Some(stream))?;
 
         let schema = PARSEABLE
             .get_stream(stream, &None)
@@ -248,6 +242,84 @@ pub fn extract_stream(body: &serde_json::Value) -> Result<&str, Box<Status>> {
         .ok_or_else(|| Box::new(Status::invalid_argument("stream key value is invalid")))
 }
 
+/// A gRPC caller that passed admission: its tenant and its effective grants,
+/// both taken from the same session entry.
+#[derive(Debug)]
+pub struct GrpcCaller {
+    /// `None` for the default tenant.
+    pub tenant_id: Option<String>,
+    /// Session grants plus the grants inherited from the user's groups.
+    pub permissions: Vec<Permission>,
+}
+
+/// Authenticates and authorizes a gRPC caller and resolves its tenant and
+/// grants in one step.
+///
+/// This is the gRPC counterpart of the HTTP auth middleware. A tracked session
+/// past its expiry is rejected (it can only be renewed over HTTP) and a
+/// suspended tenant is refused. The decision, the tenant and the grants are
+/// then read from one guarded session entry: a session that disappeared
+/// (logout, role change, user deletion) fails closed instead of falling back to
+/// the default tenant, and a session replaced by a concurrent login with the
+/// same credentials cannot lend its grants to the first caller's tenant.
+/// Handlers must use the returned snapshot and not look the key up again.
+pub fn admit_grpc_caller(
+    key: &SessionKey,
+    action: rbac::role::Action,
+    context_stream: Option<&str>,
+) -> Result<GrpcCaller, Status> {
+    if sessions().is_session_expired(key) {
+        return Err(Status::unauthenticated("session expired"));
+    }
+    // Verifies the credentials and, for Basic auth, creates the session.
+    match Users.authorize(key.clone(), action, context_stream, None) {
+        rbac::Response::Authorized => (),
+        rbac::Response::UnAuthorized => {
+            return Err(Status::permission_denied(
+                "user is not authorized to access this resource",
+            ));
+        }
+        rbac::Response::ReloadRequired => {
+            return Err(Status::unauthenticated("reload required"));
+        }
+        rbac::Response::Suspended(_) => return Err(Status::permission_denied("Suspended")),
+    }
+    let (userid, tenant, mut permissions) = match key {
+        SessionKey::Ephemeral(session) => (
+            session.userid.clone(),
+            session.tenant.clone(),
+            session.permissions.clone(),
+        ),
+        key => {
+            let sessions = sessions();
+            // Re-checked here so a session that expired, or was only just
+            // registered, is judged on the entry the snapshot is taken from.
+            if sessions.is_session_expired(key) {
+                return Err(Status::unauthenticated("session expired"));
+            }
+            if sessions.check_auth(key, action, context_stream, None)
+                != Some(rbac::Response::Authorized)
+            {
+                return Err(Status::unauthenticated("session is no longer valid"));
+            }
+            let (Some((userid, tenant)), Some(permissions)) =
+                (sessions.get_user_and_tenant_id(key), sessions.get(key))
+            else {
+                return Err(Status::unauthenticated("session is no longer valid"));
+            };
+            (userid, tenant, permissions.clone())
+        }
+    };
+    if let rbac::Response::Suspended(_) = check_suspension_for_tenant(Some(&tenant), action) {
+        return Err(Status::permission_denied("Suspended"));
+    }
+    Users.extend_with_group_permissions(&mut permissions, &userid, &tenant);
+    Ok(GrpcCaller {
+        tenant_id: (tenant != DEFAULT_TENANT).then_some(tenant),
+        permissions,
+    })
+}
+
 pub fn extract_session_key(headers: &MetadataMap) -> Result<SessionKey, Box<Status>> {
     // Extract username and password from the request using basic auth extractor.
     let basic = extract_basic_auth(headers).map(|creds| SessionKey::BasicAuth {
@@ -287,7 +359,8 @@ fn extract_cookie(header: &MetadataMap) -> Option<Cookie<'_>> {
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(Cookie::split_parse)
-        .map(|value| value.expect("cookie is parseable"))
+        // A malformed cookie pair is ignored rather than unwinding the handler.
+        .filter_map(Result::ok)
         .collect();
 
     cookies
@@ -298,4 +371,32 @@ fn extract_cookie(header: &MetadataMap) -> Option<Cookie<'_>> {
 #[inline(always)]
 pub fn cross_origin_config() -> CorsLayer {
     CorsLayer::very_permissive().allow_credentials(true)
+}
+
+#[cfg(test)]
+mod session_key_tests {
+    use super::*;
+    use tonic::Code;
+    use tonic::metadata::MetadataValue;
+
+    fn metadata_with_cookie(cookie: &str) -> MetadataMap {
+        let mut metadata = MetadataMap::new();
+        metadata.insert("cookie", MetadataValue::try_from(cookie).unwrap());
+        metadata
+    }
+
+    #[test]
+    fn malformed_cookie_is_rejected_without_panicking() {
+        // A pair without `=` fails cookie parsing; it must not unwind the handler.
+        let err = extract_session_key(&metadata_with_cookie("not-a-cookie-pair")).unwrap_err();
+        assert_eq!(err.code(), Code::Unauthenticated);
+    }
+
+    #[test]
+    fn valid_session_cookie_survives_a_malformed_neighbour() {
+        let session = ulid::Ulid::new();
+        let key = extract_session_key(&metadata_with_cookie(&format!("broken; session={session}")))
+            .unwrap();
+        assert_eq!(key, SessionKey::SessionId(session));
+    }
 }

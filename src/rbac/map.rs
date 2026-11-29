@@ -489,87 +489,15 @@ fn check_permissions(
     context_resource: Option<&str>,
     context_user: Option<&str>,
 ) -> Response {
-    let grants = |user_perm: &Permission| {
-        match *user_perm {
-            // if any action is ALL then we we authorize
-            Permission::Unit(action) => {
-                action == required_action || action == Action::All || action == Action::SuperAdmin
-            }
-            Permission::Resource(action, ref resource_type) => {
-                if let Some(resource_type) = resource_type.as_ref() {
-                    // default flow for all actions other than global-ingestion (ingestion action without any dataset restriction)
-                    match resource_type {
-                        ParseableResourceType::Stream(resource_id)
-                        | ParseableResourceType::Llm(resource_id) => {
-                            let ok_resource = if let Some(context_resource_id) = context_resource {
-                                let is_internal = PARSEABLE
-                                    .get_stream(context_resource_id, &Some(tenant_id.to_owned()))
-                                    .is_ok_and(|stream| {
-                                        stream
-                                            .get_stream_type()
-                                            .eq(&crate::storage::StreamType::Internal)
-                                    });
-                                resource_id == context_resource_id
-                                    || resource_id == "*"
-                                    || is_internal
-                            } else {
-                                // if no resource to match then resource check is not needed
-                                // WHEN IS THIS VALID??
-                                true
-                            };
-                            (action == required_action
-                                || action == Action::All
-                                || action == Action::SuperAdmin)
-                                && ok_resource
-                        }
-                        ParseableResourceType::All => {
-                            action == required_action
-                                || action == Action::All
-                                || action == Action::SuperAdmin
-                        }
-                    }
-                } else if resource_type.is_none()
-                    && matches!(
-                        action,
-                        Action::Ingest
-                            | Action::Query
-                            | Action::ListStream
-                            | Action::GetSchema
-                            | Action::GetStats
-                            | Action::GetRetention
-                            | Action::PutRetention
-                            | Action::GetLLM
-                            | Action::QueryLLM
-                            | Action::ListLLM
-                    )
-                {
-                    // flow for global-ingestion / global-query / global-reader / global-writer
-                    let ok_resource = if let Some(context_resource_id) = context_resource {
-                        let is_internal = PARSEABLE
-                            .get_stream(context_resource_id, &Some(tenant_id.to_owned()))
-                            .is_ok_and(|stream| {
-                                stream
-                                    .get_stream_type()
-                                    .eq(&crate::storage::StreamType::Internal)
-                            });
-                        !is_internal
-                    } else {
-                        // if no resource to match then resource check is not needed
-                        // WHEN IS THIS VALID??
-                        true
-                    };
-                    action == required_action && ok_resource
-                } else {
-                    // the default flow (some resource_type and an action) was covered in the first if
-                    // if the resource type is also None and action is not ingest then return with false
-                    false
-                }
-            }
-            Permission::SelfUser if required_action == Action::GetUserRoles => {
-                context_user.map(|x| x == username).unwrap_or_default()
-            }
-            _ => false,
-        }
+    let grants = |permission: &Permission| {
+        permission_authorizes(
+            permission,
+            required_action,
+            context_resource,
+            context_user,
+            username,
+            tenant_id,
+        )
     };
 
     // The session's own grants are checked in place; group grants are only
@@ -585,6 +513,122 @@ fn check_permissions(
     } else {
         Response::UnAuthorized
     }
+}
+
+fn permission_authorizes(
+    permission: &Permission,
+    required_action: Action,
+    context_resource: Option<&str>,
+    context_user: Option<&str>,
+    username: &str,
+    tenant_id: &str,
+) -> bool {
+    match permission {
+        Permission::Unit(action) => action_authorizes(*action, required_action),
+        Permission::Resource(action, resource_type) => resource_permission_authorizes(
+            *action,
+            resource_type.as_ref(),
+            required_action,
+            context_resource,
+            tenant_id,
+        ),
+        Permission::SelfUser => {
+            self_user_permission_authorizes(required_action, context_user, username)
+        }
+    }
+}
+
+fn resource_permission_authorizes(
+    action: Action,
+    resource_type: Option<&ParseableResourceType>,
+    required_action: Action,
+    context_resource: Option<&str>,
+    tenant_id: &str,
+) -> bool {
+    match resource_type {
+        Some(ParseableResourceType::Stream(resource_id)) => {
+            is_stream_resource_action(action)
+                && action_authorizes(action, required_action)
+                && stream_resource_matches(resource_id, context_resource, tenant_id)
+        }
+        Some(ParseableResourceType::Llm(resource_id)) => {
+            is_llm_resource_action(action)
+                && action_authorizes(action, required_action)
+                && named_resource_matches(resource_id, context_resource)
+        }
+        Some(ParseableResourceType::All) => action_authorizes(action, required_action),
+        None => {
+            is_global_resource_action(action)
+                && action == required_action
+                && context_resource
+                    .is_none_or(|resource_id| !is_internal_stream(resource_id, tenant_id))
+        }
+    }
+}
+
+fn action_authorizes(action: Action, required_action: Action) -> bool {
+    matches!(action, Action::All | Action::SuperAdmin) || action == required_action
+}
+
+fn stream_resource_matches(
+    permitted_resource: &str,
+    context_resource: Option<&str>,
+    tenant_id: &str,
+) -> bool {
+    context_resource.is_none_or(|resource_id| {
+        named_resource_matches(permitted_resource, Some(resource_id))
+            || is_internal_stream(resource_id, tenant_id)
+    })
+}
+
+fn named_resource_matches(permitted_resource: &str, context_resource: Option<&str>) -> bool {
+    context_resource
+        .is_none_or(|resource_id| permitted_resource == resource_id || permitted_resource == "*")
+}
+
+fn is_internal_stream(resource_id: &str, tenant_id: &str) -> bool {
+    PARSEABLE
+        .get_stream(resource_id, &Some(tenant_id.to_owned()))
+        .is_ok_and(|stream| stream.get_stream_type() == crate::storage::StreamType::Internal)
+}
+
+fn self_user_permission_authorizes(
+    required_action: Action,
+    context_user: Option<&str>,
+    username: &str,
+) -> bool {
+    required_action == Action::GetUserRoles && context_user == Some(username)
+}
+
+fn is_global_resource_action(action: Action) -> bool {
+    is_stream_resource_action(action) || is_llm_resource_action(action)
+}
+
+fn is_stream_resource_action(action: Action) -> bool {
+    matches!(
+        action,
+        Action::Ingest
+            | Action::Query
+            | Action::CreateStream
+            | Action::DeleteStream
+            | Action::GetStreamInfo
+            | Action::ListStream
+            | Action::GetSchema
+            | Action::DetectSchema
+            | Action::GetStats
+            | Action::GetRetention
+            | Action::PutRetention
+            | Action::PutHotTierEnabled
+            | Action::GetHotTierEnabled
+            | Action::DeleteHotTierEnabled
+    )
+}
+
+fn is_llm_resource_action(action: Action) -> bool {
+    matches!(
+        action,
+        Action::AddLLM | Action::DeleteLLM | Action::GetLLM | Action::QueryLLM | Action::ListLLM
+    )
 }
 
 // UserMap is a map of [(username, tenant_id) --> User]
@@ -782,5 +826,207 @@ mod session_expiry_tests {
         sessions.remove_user("user", "one");
         assert!(sessions.get(&orphan).is_none());
         assert!(sessions.get(&other_tenant).is_some());
+    }
+}
+
+#[cfg(test)]
+mod resource_scope_tests {
+    use super::{
+        EphemeralSession, SessionKey, Sessions, check_ephemeral_auth, is_llm_resource_action,
+        is_stream_resource_action, permission_authorizes,
+    };
+    use crate::parseable::DEFAULT_TENANT;
+    use crate::rbac::Response;
+    use crate::rbac::role::{
+        Action, ParseableResourceType, Permission, RoleBuilder, model::DefaultPrivilege,
+    };
+    use chrono::{TimeDelta, Utc};
+    use std::sync::Arc;
+    use ulid::Ulid;
+
+    #[test]
+    fn llm_and_stream_resource_actions_do_not_overlap() {
+        assert!(is_llm_resource_action(Action::QueryLLM));
+        assert!(!is_llm_resource_action(Action::Query));
+        assert!(is_stream_resource_action(Action::Query));
+        assert!(!is_stream_resource_action(Action::QueryLLM));
+    }
+
+    #[test]
+    fn permission_authorizes_enforces_resource_type_and_action_boundaries() {
+        let llm_query_bug =
+            Permission::Resource(Action::Query, Some(ParseableResourceType::Llm("*".into())));
+        assert!(!permission_authorizes(
+            &llm_query_bug,
+            Action::Query,
+            Some("logs"),
+            None,
+            "alice",
+            DEFAULT_TENANT,
+        ));
+
+        let stream_llm_bug = Permission::Resource(
+            Action::QueryLLM,
+            Some(ParseableResourceType::Stream("*".into())),
+        );
+        assert!(!permission_authorizes(
+            &stream_llm_bug,
+            Action::QueryLLM,
+            Some("openai"),
+            None,
+            "alice",
+            DEFAULT_TENANT,
+        ));
+
+        let llm_perm = Permission::Resource(
+            Action::QueryLLM,
+            Some(ParseableResourceType::Llm("openai".into())),
+        );
+        assert!(permission_authorizes(
+            &llm_perm,
+            Action::QueryLLM,
+            Some("openai"),
+            None,
+            "alice",
+            DEFAULT_TENANT,
+        ));
+        assert!(!permission_authorizes(
+            &llm_perm,
+            Action::QueryLLM,
+            Some("other"),
+            None,
+            "alice",
+            DEFAULT_TENANT,
+        ));
+
+        let ingest_all = Permission::Resource(Action::Ingest, Some(ParseableResourceType::All));
+        assert!(permission_authorizes(
+            &ingest_all,
+            Action::Ingest,
+            Some("logs"),
+            None,
+            "alice",
+            DEFAULT_TENANT,
+        ));
+        assert!(!permission_authorizes(
+            &ingest_all,
+            Action::Query,
+            Some("logs"),
+            None,
+            "alice",
+            DEFAULT_TENANT,
+        ));
+    }
+
+    #[test]
+    fn tracked_and_ephemeral_sessions_enforce_resource_scope_identically() {
+        let _serial = super::TEST_SERIAL.blocking_lock();
+        crate::parseable::install_default_test_parseable();
+        super::USERS.get_or_init(|| parking_lot::RwLock::new(super::Users::default()));
+        super::USER_GROUPS.get_or_init(|| parking_lot::RwLock::new(super::UserGroups::default()));
+        super::ROLES.get_or_init(|| parking_lot::RwLock::new(super::Roles::default()));
+
+        let llm_perms = RoleBuilder::from(&DefaultPrivilege::Reader {
+            resource: Some(ParseableResourceType::Llm("key-1".into())),
+        })
+        .build();
+        let ingest_all_perms = RoleBuilder::from(&DefaultPrivilege::Ingestor {
+            resource: Some(ParseableResourceType::All),
+        })
+        .build();
+        let stream_perms = RoleBuilder::from(&DefaultPrivilege::Reader {
+            resource: Some(ParseableResourceType::Stream("logs".into())),
+        })
+        .build();
+
+        let assert_both =
+            |perms: Vec<Permission>, action: Action, resource: Option<&str>, expected: Response| {
+                let mut sessions = Sessions::default();
+                let tracked = SessionKey::SessionId(Ulid::new());
+                sessions.track_new(
+                    "scope-user".into(),
+                    tracked.clone(),
+                    Utc::now() + TimeDelta::minutes(5),
+                    perms.clone(),
+                    &None,
+                );
+                let ephemeral = Arc::new(EphemeralSession {
+                    id: Ulid::new(),
+                    userid: "scope-user".into(),
+                    tenant: DEFAULT_TENANT.to_owned(),
+                    expires_at: Utc::now() + TimeDelta::minutes(5),
+                    permissions: perms,
+                });
+                let ephemeral_key = SessionKey::Ephemeral(Arc::clone(&ephemeral));
+
+                assert_eq!(
+                    sessions
+                        .check_auth(&tracked, action, resource, None)
+                        .as_ref(),
+                    Some(&expected)
+                );
+                assert_eq!(
+                    sessions
+                        .check_auth(&ephemeral_key, action, resource, None)
+                        .as_ref(),
+                    Some(&expected)
+                );
+                assert_eq!(
+                    check_ephemeral_auth(&ephemeral, action, resource, None),
+                    expected
+                );
+            };
+
+        assert_both(
+            llm_perms.clone(),
+            Action::QueryLLM,
+            Some("key-1"),
+            Response::Authorized,
+        );
+        assert_both(
+            llm_perms.clone(),
+            Action::QueryLLM,
+            Some("key-2"),
+            Response::UnAuthorized,
+        );
+        assert_both(
+            llm_perms.clone(),
+            Action::GetStreamInfo,
+            Some("logs"),
+            Response::UnAuthorized,
+        );
+        assert_both(llm_perms, Action::GetAlert, None, Response::UnAuthorized);
+
+        assert_both(
+            ingest_all_perms.clone(),
+            Action::Ingest,
+            Some("logs"),
+            Response::Authorized,
+        );
+        assert_both(
+            ingest_all_perms,
+            Action::Query,
+            Some("logs"),
+            Response::UnAuthorized,
+        );
+
+        assert_both(
+            stream_perms.clone(),
+            Action::GetStreamInfo,
+            Some("logs"),
+            Response::Authorized,
+        );
+        assert_both(
+            stream_perms.clone(),
+            Action::GetStreamInfo,
+            Some("other"),
+            Response::UnAuthorized,
+        );
+        assert_both(
+            stream_perms,
+            Action::QueryLLM,
+            Some("key-1"),
+            Response::UnAuthorized,
+        );
     }
 }

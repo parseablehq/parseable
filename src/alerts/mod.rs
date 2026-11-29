@@ -197,6 +197,8 @@ pub async fn user_auth_for_alert_config(
                 ));
             };
 
+            // Same matcher the scheduled and manual evaluators use, so a rule
+            // that is accepted here is not later reported as unauthorized.
             if Users.authorize(session.clone(), Action::Query, Some(dataset), None)
                 != Response::Authorized
             {
@@ -1988,6 +1990,153 @@ mod header_error_tests {
         assert_eq!(
             AlertError::from(ParseHeaderError::InvalidTenantId).status_code(),
             StatusCode::BAD_REQUEST
+        );
+    }
+}
+
+#[cfg(test)]
+mod promql_alert_auth_tests {
+    use super::*;
+    use crate::cli::Options;
+    use crate::event::format::{LogSource, LogSourceEntry};
+    use crate::metadata::LogStreamMetadata;
+    use crate::option::Mode;
+    use crate::parseable::Stream;
+    use crate::rbac::map::{
+        EphemeralSession, ROLES, Roles, SESSIONS, SessionKey, Sessions, TEST_SERIAL, USER_GROUPS,
+        USERS, UserGroups, mut_roles, mut_users,
+    };
+    use crate::rbac::role::model::{DefaultPrivilege, Role};
+    use crate::rbac::role::{ParseableResourceType, RoleBuilder};
+    use crate::rbac::user::{Basic, User, UserType};
+    use crate::storage::StreamType;
+    use chrono::{TimeDelta, Utc};
+    use parking_lot::RwLock;
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    fn promql_alert_for(dataset: &str) -> AlertConfig {
+        let mut raw = crate::alerts::alert_structs::tests::legacy_alert_json("not-triggered");
+        raw["queryType"] = serde_json::json!("promql");
+        raw["query"] = serde_json::json!("up");
+        raw["datasets"] = serde_json::json!([dataset]);
+        serde_json::from_value(raw).unwrap()
+    }
+
+    fn init_auth_maps() {
+        crate::parseable::install_default_test_parseable();
+        USERS.get_or_init(|| RwLock::new(crate::rbac::map::Users::default()));
+        SESSIONS.get_or_init(|| RwLock::new(Sessions::default()));
+        USER_GROUPS.get_or_init(|| RwLock::new(UserGroups::default()));
+        ROLES.get_or_init(|| RwLock::new(Roles::default()));
+    }
+
+    fn sessions_for_privilege(privilege: DefaultPrivilege) -> (SessionKey, SessionKey) {
+        let role_name = format!("alert-role-{}", Ulid::new());
+        mut_roles()
+            .entry(DEFAULT_TENANT.to_owned())
+            .or_default()
+            .insert(
+                role_name.clone(),
+                Role::create_user_role(vec![privilege.clone()]),
+            );
+        let username = format!("alert-user-{}", Ulid::new()).to_lowercase();
+        let user = User {
+            ty: UserType::Native(Basic {
+                username: username.clone(),
+                password_hash: "unused".to_owned(),
+                email: None,
+            }),
+            roles: HashSet::from([role_name]),
+            user_groups: HashSet::new(),
+            tenant: None,
+            protected: false,
+        };
+        mut_users().insert(user.clone());
+        let tracked = SessionKey::SessionId(Ulid::new());
+        Users.new_session(&user, tracked.clone(), TimeDelta::minutes(5));
+        let ephemeral = SessionKey::Ephemeral(Arc::new(EphemeralSession {
+            id: Ulid::new(),
+            userid: username,
+            tenant: DEFAULT_TENANT.to_owned(),
+            expires_at: Utc::now() + TimeDelta::minutes(5),
+            permissions: RoleBuilder::from(&privilege).build(),
+        }));
+        (tracked, ephemeral)
+    }
+
+    #[tokio::test]
+    async fn promql_alert_rejects_users_without_dataset_query_access() {
+        let _serial = TEST_SERIAL.lock().await;
+        init_auth_maps();
+
+        let stream_name = format!("metrics-secret-{}", Ulid::new()).to_lowercase();
+        let staging_dir = tempfile::tempdir().unwrap();
+        let options = Arc::new(Options {
+            local_staging_path: staging_dir.path().to_path_buf(),
+            mode: Mode::All,
+            ..Options::default()
+        });
+        let metadata = LogStreamMetadata {
+            stream_type: StreamType::UserDefined,
+            log_source: vec![LogSourceEntry::new(LogSource::Json, HashSet::new())],
+            ..LogStreamMetadata::default()
+        };
+        let stream = Stream::new(options, &stream_name, metadata, None, &None);
+        PARSEABLE
+            .streams
+            .write()
+            .unwrap()
+            .entry(DEFAULT_TENANT.to_owned())
+            .or_default()
+            .insert(stream_name.clone(), stream);
+
+        let alert = promql_alert_for(&stream_name);
+
+        let denied_privileges = [
+            DefaultPrivilege::Ingestor {
+                resource: Some(ParseableResourceType::All),
+            },
+            DefaultPrivilege::Reader {
+                resource: Some(ParseableResourceType::Stream("other-metrics".to_owned())),
+            },
+            DefaultPrivilege::Reader {
+                resource: Some(ParseableResourceType::Llm("*".to_owned())),
+            },
+        ];
+
+        for privilege in denied_privileges {
+            let (tracked, ephemeral) = sessions_for_privilege(privilege.clone());
+            assert!(
+                user_auth_for_alert_config(&tracked, &alert).await.is_err(),
+                "tracked session with {privilege:?} must not authorize PromQL alert"
+            );
+            assert!(
+                user_auth_for_alert_config(&ephemeral, &alert)
+                    .await
+                    .is_err(),
+                "ephemeral session with {privilege:?} must not authorize PromQL alert"
+            );
+        }
+
+        let (allowed_tracked, allowed_ephemeral) =
+            sessions_for_privilege(DefaultPrivilege::Reader {
+                resource: Some(ParseableResourceType::Stream(stream_name.clone())),
+            });
+        let tracked_res = user_auth_for_alert_config(&allowed_tracked, &alert).await;
+        let ephemeral_res = user_auth_for_alert_config(&allowed_ephemeral, &alert).await;
+
+        if let Some(streams) = PARSEABLE.streams.write().unwrap().get_mut(DEFAULT_TENANT) {
+            streams.remove(&stream_name);
+        }
+
+        assert!(
+            tracked_res.is_ok(),
+            "tracked authorized reader failed: {tracked_res:?}"
+        );
+        assert!(
+            ephemeral_res.is_ok(),
+            "ephemeral authorized reader failed: {ephemeral_res:?}"
         );
     }
 }

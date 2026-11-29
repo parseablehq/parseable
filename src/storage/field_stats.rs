@@ -34,9 +34,12 @@ use crate::metadata::SchemaVersion;
 use crate::option::Mode;
 use crate::parseable::DEFAULT_TENANT;
 use crate::parseable::PARSEABLE;
+use crate::rbac::Users;
+use crate::rbac::role::Permission;
 use crate::storage::ObjectStorageError;
 use crate::storage::StreamType;
 use crate::tenants::TENANT_METADATA;
+use crate::utils::actix::extract_session_key_from_req;
 use crate::utils::get_tenant_id_from_request;
 use crate::utils::get_user_from_request;
 use crate::utils::header_parsing::{
@@ -44,6 +47,7 @@ use crate::utils::header_parsing::{
 };
 use crate::utils::json::flatten::FlattenLimits;
 use crate::utils::json::flatten::validate_custom_partition;
+use crate::utils::user_auth_for_datasets;
 use actix_web::HttpRequest;
 use actix_web::HttpResponse;
 use actix_web::Responder;
@@ -1248,6 +1252,19 @@ pub struct QueryRow {
     distinct_value_count: f64,
 }
 
+/// Rejects a statistics request for a dataset the caller cannot query.
+async fn authorize_stats_dataset(
+    permissions: &[Permission],
+    dataset_name: &str,
+    tenant_id: &Option<String>,
+) -> Result<(), QueryError> {
+    // One outward response whether the dataset is forbidden or does not
+    // exist, so the endpoint does not reveal which names are in use.
+    user_auth_for_datasets(permissions, &[dataset_name.to_owned()], tenant_id)
+        .await
+        .map_err(|_| QueryError::Unauthorized)
+}
+
 /// API handler to get the field stats for a dataset
 /// If `fields` is empty, stats for all fields will be returned
 /// If `fields` is provided, stats for those fields will be returned
@@ -1258,6 +1275,16 @@ pub async fn get_dataset_stats(
     let offset = dataset_stats_request.offset.unwrap_or(0);
     let limit = dataset_stats_request.limit.unwrap_or(5);
     let tenant_id = get_tenant_id_from_request(&req)?;
+    // The route only requires Query on some dataset. The statistics are read
+    // from the shared internal stats stream, which every reader may query, so
+    // the caller must also be allowed to query the dataset they describe.
+    let session_key = extract_session_key_from_req(&req).map_err(|_| QueryError::Unauthorized)?;
+    authorize_stats_dataset(
+        &Users.get_permissions(&session_key),
+        &dataset_stats_request.dataset_name,
+        &tenant_id,
+    )
+    .await?;
     let sql = if dataset_stats_request.fields.is_empty() {
         build_stats_sql(&dataset_stats_request.dataset_name, None, offset, limit)
     } else {
@@ -2940,4 +2967,50 @@ fn legacy_collect_field_counts(
     }
 
     Some((field_name.to_string(), field_count))
+}
+
+#[cfg(test)]
+mod stats_dataset_authorization_tests {
+    use super::authorize_stats_dataset;
+    use crate::handlers::http::query::QueryError;
+    use crate::rbac::role::{Action, ParseableResourceType, Permission};
+
+    #[tokio::test]
+    async fn named_stream_reader_cannot_read_stats_of_another_dataset() {
+        crate::parseable::install_default_test_parseable();
+        let permissions = [Permission::Resource(
+            Action::Query,
+            Some(ParseableResourceType::Stream("allowed-stream".to_owned())),
+        )];
+
+        let result = authorize_stats_dataset(&permissions, "some-other-stream", &None).await;
+
+        assert!(matches!(result, Err(QueryError::Unauthorized)));
+    }
+
+    #[tokio::test]
+    async fn ingest_only_role_cannot_read_stats() {
+        let permissions = [Permission::Resource(
+            Action::Ingest,
+            Some(ParseableResourceType::All),
+        )];
+
+        let result = authorize_stats_dataset(&permissions, "any-stream", &None).await;
+
+        assert!(matches!(result, Err(QueryError::Unauthorized)));
+    }
+
+    #[tokio::test]
+    async fn all_datasets_reader_can_read_stats() {
+        let permissions = [Permission::Resource(
+            Action::Query,
+            Some(ParseableResourceType::All),
+        )];
+
+        assert!(
+            authorize_stats_dataset(&permissions, "any-stream", &None)
+                .await
+                .is_ok()
+        );
+    }
 }
