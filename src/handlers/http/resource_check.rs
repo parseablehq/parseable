@@ -37,9 +37,7 @@ use tokio::{
 use tracing::{info, trace, warn};
 
 use crate::analytics::{SYS_INFO, refresh_process_info};
-use crate::metrics::{
-    record_disk_metrics, record_process_cpu_usage_cores, record_process_metrics_sample,
-};
+use crate::metrics::{record_disk_metrics, record_process_cpu_time, record_process_metrics_sample};
 use crate::parseable::PARSEABLE;
 
 const PROCESS_METRICS_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
@@ -178,6 +176,11 @@ pub fn cpu_limit_cores() -> f64 {
     }
 }
 
+struct CpuTimeReading {
+    at: std::time::Instant,
+    cpu_time: std::time::Duration,
+}
+
 async fn sample_process_metrics() {
     // Refreshing and reading `/proc` blocks, so all of it runs off the
     // async workers.
@@ -190,21 +193,39 @@ async fn sample_process_metrics() {
             } else {
                 sys.total_memory()
             };
-            sys.process(pid)
-                .map(|process| (process.cpu_usage() as f64, process.memory(), total_mem))
+            sys.process(pid).map(|process| {
+                (
+                    process.cpu_usage() as f64,
+                    process.memory(),
+                    total_mem,
+                    // The CPU time the process has used since it started, as
+                    // of the refresh above, and when that was. Unlike the
+                    // percentage, which is relative to the refresh before
+                    // this one whoever made it, a counter read with its own
+                    // clock gives the same rate however often others refresh.
+                    CpuTimeReading {
+                        at: std::time::Instant::now(),
+                        cpu_time: std::time::Duration::from_millis(process.accumulated_cpu_time()),
+                    },
+                )
+            })
         });
 
-        process_metrics.map(|(cpu_usage, memory_bytes, total_mem)| {
-            (cpu_usage, memory_bytes, total_mem, cpu_limit_cores())
+        process_metrics.map(|(cpu_usage, memory_bytes, total_mem, cpu_time)| {
+            (
+                cpu_usage,
+                memory_bytes,
+                total_mem,
+                cpu_limit_cores(),
+                cpu_time,
+            )
         })
     })
     .await
     .unwrap();
-    if let Some((cpu_usage, memory_bytes, total_mem, cpu_limit_cores)) = process_metrics {
+    if let Some((cpu_usage, memory_bytes, total_mem, cpu_limit_cores, cpu_time)) = process_metrics {
         record_process_metrics_sample(cpu_usage, memory_bytes, total_mem, cpu_limit_cores);
-        // The process sample is a percentage of one logical CPU, so it is
-        // above 100 when the process uses more than one.
-        record_process_cpu_usage_cores(cpu_usage / 100.0);
+        record_process_cpu_time(cpu_time.at, cpu_time.cpu_time);
     }
 
     let staging_path = PARSEABLE.options.staging_dir().clone();
