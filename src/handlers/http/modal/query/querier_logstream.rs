@@ -20,7 +20,7 @@ use core::str;
 use std::{collections::HashMap, fs};
 
 use actix_web::http::StatusCode;
-use actix_web::http::header::{HeaderMap, HeaderName, HeaderValue};
+use actix_web::http::header::{HeaderName, HeaderValue};
 use actix_web::{
     HttpRequest, Responder,
     web::{self, Path},
@@ -159,16 +159,14 @@ pub async fn put_stream(
         }
         None => Vec::new(),
     };
-    check_sync_userid_fallback(
-        req.headers(),
-        &intracluster_headers,
-        &PARSEABLE.options.username,
-    )?;
+    check_sync_userid_fallback(&intracluster_headers, &PARSEABLE.options.username)?;
 
     let _guard = CREATE_STREAM_LOCK.lock().await;
     let mut headers = PARSEABLE
         .create_update_stream(req.headers(), &body, &stream_name, &tenant_id)
         .await?;
+    // Forwarding headers come from this node only, never from the caller.
+    cluster::strip_forwarding_headers(&mut headers);
     for (name, value) in intracluster_headers {
         headers.insert(name, value);
     }
@@ -207,16 +205,15 @@ fn intracluster_stream_headers(
 
 /// `sync_streams_with_ingestors` sends the configured username as the user id
 /// when the forwarded headers carry none. Check that it can be encoded before
-/// the stream is mutated, using the same helper so the two can't drift.
+/// the stream is mutated, using the same helper so the two can't drift. A
+/// user id the caller sent does not count: it is not forwarded.
 fn check_sync_userid_fallback(
-    req_headers: &HeaderMap,
     intracluster_headers: &[(HeaderName, HeaderValue)],
     username: &str,
 ) -> Result<(), HeaderBuildError> {
-    let has_userid = req_headers.contains_key(INTRA_CLUSTER_USERID)
-        || intracluster_headers
-            .iter()
-            .any(|(name, _)| name == INTRA_CLUSTER_USERID);
+    let has_userid = intracluster_headers
+        .iter()
+        .any(|(name, _)| name == INTRA_CLUSTER_USERID);
     cluster::fallback_intracluster_userid(has_userid, username).map(|_| ())
 }
 
@@ -418,18 +415,48 @@ mod tests {
         }
     }
 
-    fn userid_header(value: &'static str) -> HeaderMap {
+    #[test]
+    fn stream_sync_never_forwards_forwarding_headers_the_caller_sent() {
+        use actix_web::http::header::HeaderMap;
+
         let mut headers = HeaderMap::new();
-        headers.insert(
-            HeaderName::from_static(INTRA_CLUSTER_USERID),
-            HeaderValue::from_static(value),
-        );
-        headers
+        for (name, value) in [
+            (INTRA_CLUSTER_USERID, "mallory"),
+            ("intra-cluster-tenant", "other-tenant"),
+            ("intra-cluster-service", "true"),
+            (CLUSTER_SECRET_HEADER, "a-guess"),
+            ("x-amz-firehose-common-attributes", "{}"),
+            ("authorization", "Basic abc"),
+            ("x-p-log-source", "json"),
+        ] {
+            headers.insert(
+                HeaderName::from_static(name),
+                HeaderValue::from_static(value),
+            );
+        }
+        cluster::strip_forwarding_headers(&mut headers);
+        let mut names: Vec<_> = headers
+            .keys()
+            .map(|name| name.as_str().to_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["authorization", "x-p-log-source"]);
+
+        // The ingestors receive this node's forwarding headers and no others.
+        let tenant = Some("acme".to_owned());
+        for (name, value) in intracluster_stream_headers("hash", &tenant, "alice").unwrap() {
+            headers.insert(name, value);
+        }
+        assert_eq!(headers.get(INTRA_CLUSTER_USERID).unwrap(), "alice");
+        assert_eq!(headers.get("intra-cluster-tenant").unwrap(), "acme");
+        assert_eq!(headers.get(CLUSTER_SECRET_HEADER).unwrap(), "hash");
+        assert!(headers.get("intra-cluster-service").is_none());
+        assert!(headers.get("x-amz-firehose-common-attributes").is_none());
     }
 
     #[test]
     fn sync_userid_fallback_accepts_valid_username() {
-        check_sync_userid_fallback(&HeaderMap::new(), &[], "admin").unwrap();
+        check_sync_userid_fallback(&[], "admin").unwrap();
     }
 
     #[test]
@@ -437,16 +464,15 @@ mod tests {
         // no cluster secret and no user id on the request: the sync would send
         // the configured username, so it must fail here before the stream changes
         for username in ["ad\nmin", "ad\u{7f}min", "josé", "用户"] {
-            let err = check_sync_userid_fallback(&HeaderMap::new(), &[], username).unwrap_err();
+            let err = check_sync_userid_fallback(&[], username).unwrap_err();
             assert_internal_500(err, "configured username", username);
         }
     }
 
     #[test]
     fn sync_userid_fallback_skipped_when_userid_present() {
-        // the sync keeps an already-present user id, so the username is never sent
-        check_sync_userid_fallback(&userid_header("alice"), &[], "ad\nmin").unwrap();
+        // the sync sends this node's own user id header, so the username is never sent
         let intracluster = intracluster_stream_headers("hash", &None, "alice").unwrap();
-        check_sync_userid_fallback(&HeaderMap::new(), &intracluster, "josé").unwrap();
+        check_sync_userid_fallback(&intracluster, "josé").unwrap();
     }
 }

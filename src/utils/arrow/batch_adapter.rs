@@ -18,7 +18,9 @@
 
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::array::new_null_array;
-use datafusion::arrow::datatypes::Schema;
+use datafusion::arrow::compute::cast;
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::record_batch::RecordBatch;
 
 use std::collections::{HashMap, HashSet};
@@ -65,7 +67,13 @@ impl BatchAdapter {
         self.plan_builds
     }
 
-    pub(crate) fn adapt(&mut self, batch: &RecordBatch) -> RecordBatch {
+    /// Presents `batch` under the table schema, by column name.
+    ///
+    /// Fails, naming the field, when a column of the batch cannot stand for
+    /// the table's column of that name, such as rows staged with another type
+    /// for a field than the stream now has. A query that captures such rows
+    /// from staging memory gets this error instead of a panic.
+    pub(crate) fn adapt(&mut self, batch: &RecordBatch) -> Result<RecordBatch, ArrowError> {
         let source_schema = batch.schema_ref();
         let same_layout = self.last_plan.as_ref().is_some_and(|plan| {
             // Arrow Fields is an immutable Arc<[FieldRef]>. Schema clones
@@ -103,11 +111,13 @@ impl BatchAdapter {
             });
         }
 
-        let cols = match &self.last_plan.as_ref().unwrap().columns {
+        let table_schema = &self.table_schema;
+        let mapping = &self.last_plan.as_ref().unwrap().columns;
+        let select = || match mapping {
             ColumnMapping::Identity => batch.columns().to_vec(),
             ColumnMapping::Indices(indices) => indices
                 .iter()
-                .zip(self.table_schema.fields())
+                .zip(table_schema.fields())
                 .map(|(index, field)| match index {
                     Some(index) => Arc::clone(batch.column(*index)),
                     None => new_null_array(field.data_type(), batch.num_rows()),
@@ -116,8 +126,117 @@ impl BatchAdapter {
         };
         // Cache only the mapping: every batch still validates its actual arrays
         // and receives fresh typed null arrays sized for its own row count.
-        RecordBatch::try_new(Arc::clone(&self.table_schema), cols).unwrap()
+        present(table_schema, select, batch)
     }
+}
+
+/// Builds the batch the columns `select` yields form under `table_schema`.
+/// When Arrow refuses it, columns whose type differs from the table's only by
+/// a nested widening (see `widens_losslessly`) are relabelled and it is tried
+/// once more; what still does not fit is reported with the field that stands
+/// in the way. `select` is called again only for that retry, so a batch that
+/// fits costs what it did before. `source` is the batch the columns come from.
+fn present(
+    table_schema: &Arc<Schema>,
+    select: impl Fn() -> Vec<ArrayRef>,
+    source: &RecordBatch,
+) -> Result<RecordBatch, ArrowError> {
+    let error = match RecordBatch::try_new(Arc::clone(table_schema), select()) {
+        Ok(batch) => return Ok(batch),
+        Err(error) => error,
+    };
+    let columns = select();
+    let widens = |column: &ArrayRef, field: &Arc<Field>| {
+        column.data_type() != field.data_type()
+            && widens_losslessly(column.data_type(), field.data_type())
+    };
+    if columns.len() != table_schema.fields().len()
+        || !columns
+            .iter()
+            .zip(table_schema.fields())
+            .any(|(column, field)| widens(column, field))
+    {
+        return Err(mismatch_error(table_schema, source, error));
+    }
+    let columns = columns
+        .into_iter()
+        .zip(table_schema.fields())
+        .map(|(column, field)| {
+            if widens(&column, field) {
+                cast(&column, field.data_type())
+            } else {
+                Ok(column)
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| mismatch_error(table_schema, source, error))?;
+    RecordBatch::try_new(Arc::clone(table_schema), columns)
+        .map_err(|error| mismatch_error(table_schema, source, error))
+}
+
+/// Whether an array of type `from` holds exactly the values a column of type
+/// `to` would, so that it can be relabelled without changing or losing data.
+///
+/// That is the case when the types are equal, or are the same list or struct
+/// shape and differ only in what Arrow widens when it merges two schemas: a
+/// nested field allowed to be null where the other is not, or a list item
+/// under another name. A struct with other, more or fewer children, and any
+/// change of a leaf type, is not.
+pub fn widens_losslessly(from: &DataType, to: &DataType) -> bool {
+    fn child(from: &Field, to: &Field) -> bool {
+        (to.is_nullable() || !from.is_nullable())
+            && widens_losslessly(from.data_type(), to.data_type())
+    }
+    if from == to {
+        return true;
+    }
+    match (from, to) {
+        (DataType::List(from), DataType::List(to))
+        | (DataType::LargeList(from), DataType::LargeList(to)) => child(from, to),
+        (DataType::Struct(from), DataType::Struct(to)) => {
+            from.len() == to.len()
+                && from
+                    .iter()
+                    .zip(to.iter())
+                    .all(|(from, to)| from.name() == to.name() && child(from, to))
+        }
+        _ => false,
+    }
+}
+
+/// Says which field keeps `batch` from being presented under `table_schema`,
+/// for an error Arrow reports by column position only. Falls back to Arrow's
+/// own error when no field explains it.
+fn mismatch_error(table_schema: &Schema, batch: &RecordBatch, error: ArrowError) -> ArrowError {
+    let source = batch.schema_ref();
+    for field in table_schema.fields() {
+        // The first column of that name, as the adapters resolve it.
+        let Some((index, _)) = source.fields().find(field.name()) else {
+            if !field.is_nullable() && batch.num_rows() > 0 {
+                return ArrowError::SchemaError(format!(
+                    "field {} is not nullable and the rows have no such column",
+                    field.name()
+                ));
+            }
+            continue;
+        };
+        let column = batch.column(index);
+        if column.data_type() != field.data_type() {
+            return ArrowError::SchemaError(format!(
+                "field {}: the rows have type {}, the schema has {}",
+                field.name(),
+                column.data_type(),
+                field.data_type()
+            ));
+        }
+        if !field.is_nullable() && column.null_count() > 0 {
+            return ArrowError::SchemaError(format!(
+                "field {} is not nullable and the rows hold nulls",
+                field.name()
+            ));
+        }
+    }
+    error
 }
 
 // This function takes a new event's record batch and the
@@ -128,6 +247,20 @@ impl BatchAdapter {
 // This is necessary because all the record batches in a log
 // stream need to have all the fields.
 pub fn adapt_batch(table_schema: Arc<Schema>, batch: &RecordBatch) -> RecordBatch {
+    try_adapt_batch(table_schema, batch).unwrap()
+}
+
+/// `adapt_batch` that reports a batch it cannot present under `table_schema`
+/// (a column of another type than the table's, or nulls for a field that does
+/// not allow them) as an error naming the field, instead of panicking. Staging
+/// conversion uses this: the batches come from files, not from this process.
+///
+/// A column whose type differs from the table's only by a nested widening is
+/// not such a batch: it is relabelled (`widens_losslessly`).
+pub fn try_adapt_batch(
+    table_schema: Arc<Schema>,
+    batch: &RecordBatch,
+) -> Result<RecordBatch, ArrowError> {
     let batch_schema = &*batch.schema();
 
     // When the batch already has the table's field names in the same order,
@@ -135,7 +268,7 @@ pub fn adapt_batch(table_schema: Arc<Schema>, batch: &RecordBatch) -> RecordBatc
     // for field `i` and never build a null array. Hand the same columns to the
     // same `try_new` directly, which skips the O(fields²) lookup.
     if has_same_unique_field_names(&table_schema, batch_schema) {
-        return RecordBatch::try_new(table_schema, batch.columns().to_vec()).unwrap();
+        return present(&table_schema, || batch.columns().to_vec(), batch);
     }
 
     // Arrow permits duplicate names. Match column_with_name's first occurrence
@@ -146,16 +279,19 @@ pub fn adapt_batch(table_schema: Arc<Schema>, batch: &RecordBatch) -> RecordBatc
         first_index.entry(field.name().as_str()).or_insert(index);
     }
 
-    let mut cols: Vec<ArrayRef> = Vec::with_capacity(table_schema.fields().len());
-    for table_field in table_schema.fields() {
-        if let Some(&batch_idx) = first_index.get(table_field.name().as_str()) {
-            cols.push(Arc::clone(batch.column(batch_idx)));
-        } else {
-            cols.push(new_null_array(table_field.data_type(), batch.num_rows()))
-        }
-    }
-
-    RecordBatch::try_new(table_schema, cols).unwrap()
+    let select = || {
+        table_schema
+            .fields()
+            .iter()
+            .map(
+                |table_field| match first_index.get(table_field.name().as_str()) {
+                    Some(&batch_idx) => Arc::clone(batch.column(batch_idx)),
+                    None => new_null_array(table_field.data_type(), batch.num_rows()),
+                },
+            )
+            .collect::<Vec<ArrayRef>>()
+    };
+    present(&table_schema, select, batch)
 }
 
 // True when both schemas list the same field names in the same order and no
@@ -232,7 +368,10 @@ mod tests {
         adapter: &mut BatchAdapter,
         batch: &RecordBatch,
     ) -> Option<RecordBatch> {
-        let new = catch_unwind(AssertUnwindSafe(|| adapter.adapt(batch))).ok();
+        // Where the legacy function panics, the adapter returns an error.
+        let new = catch_unwind(AssertUnwindSafe(|| adapter.adapt(batch)))
+            .expect("the adapter reports a mismatch as an error")
+            .ok();
         assert_output_matches_legacy(new, adapter.schema(), batch)
     }
 
@@ -341,6 +480,109 @@ mod tests {
         let out = assert_matches_legacy(&table, &batch).unwrap();
         assert_eq!(out.schema().metadata(), table.metadata());
         assert_eq!(out.schema().field(0).metadata(), table.field(0).metadata());
+    }
+
+    /// Rows staged with another type for a field than the table has reach the
+    /// adapter when a query captures staging memory. That is an error for the
+    /// query, not a panic, and the adapter stays usable.
+    #[test]
+    fn plan_adapter_reports_a_type_mismatch_as_an_error() {
+        let table = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
+        let mismatched = batch_of(vec![int_field("a", true)], vec![int_col(&[Some(1)])]);
+        let fitting = batch_of(
+            vec![Field::new("a", DataType::Int64, true)],
+            vec![Arc::new(Int64Array::from(vec![2]))],
+        );
+        let mut adapter = BatchAdapter::new(table.clone());
+        let error = adapter.adapt(&mismatched).unwrap_err().to_string();
+        assert!(
+            error.contains("field a") && error.contains("Int32") && error.contains("Int64"),
+            "{error}"
+        );
+        assert_eq!(adapter.adapt(&fitting).unwrap().num_rows(), 1);
+        assert!(adapter.adapt(&mismatched).is_err());
+
+        // The conversion adapter reports the same instead of panicking, where
+        // `adapt_batch` keeps its panic for callers that own both sides.
+        let error = try_adapt_batch(table.clone(), &mismatched)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("field a"), "{error}");
+        assert!(try_adapt_batch(table, &fitting).is_ok());
+    }
+
+    /// A column that differs from the table's only by a nested widening is
+    /// relabelled, not refused: a list whose items may not be null under a
+    /// table field whose items may, and the same inside a struct. A struct
+    /// with other children, or another leaf type, is still refused.
+    #[test]
+    fn nested_widening_is_relabelled_and_other_nested_differences_are_refused() {
+        use datafusion::arrow::array::{ListArray, StructArray};
+        use datafusion::arrow::datatypes::Int32Type;
+
+        let list_type = |item_nullable: bool, item: DataType| {
+            DataType::List(Arc::new(Field::new("item", item, item_nullable)))
+        };
+        let list = |item_nullable: bool| -> ArrayRef {
+            let list =
+                ListArray::from_iter_primitive::<Int32Type, _, _>([Some([Some(1), Some(2)])]);
+            let (_, offsets, values, nulls) = list.into_parts();
+            Arc::new(ListArray::new(
+                Arc::new(Field::new("item", DataType::Int32, item_nullable)),
+                offsets,
+                values,
+                nulls,
+            ))
+        };
+        let narrow = list_type(false, DataType::Int32);
+        let wide = list_type(true, DataType::Int32);
+        assert!(widens_losslessly(&narrow, &wide));
+        assert!(!widens_losslessly(&wide, &narrow));
+        assert!(!widens_losslessly(
+            &narrow,
+            &list_type(true, DataType::Int64)
+        ));
+        let child = |name: &str, nullable: bool| Field::new(name, DataType::Int32, nullable);
+        let one = DataType::Struct(vec![child("a", false)].into());
+        assert!(widens_losslessly(
+            &one,
+            &DataType::Struct(vec![child("a", true)].into())
+        ));
+        assert!(!widens_losslessly(
+            &one,
+            &DataType::Struct(vec![child("a", true), child("b", true)].into())
+        ));
+        assert!(!widens_losslessly(
+            &one,
+            &DataType::Struct(vec![child("b", true)].into())
+        ));
+
+        let table = Arc::new(Schema::new(vec![Field::new("tags", wide.clone(), true)]));
+        let batch = batch_of(vec![Field::new("tags", narrow, true)], vec![list(false)]);
+        for adapted in [
+            try_adapt_batch(table.clone(), &batch).unwrap(),
+            BatchAdapter::new(table.clone()).adapt(&batch).unwrap(),
+        ] {
+            assert_eq!(adapted.schema(), table);
+            assert_eq!(adapted.column(0).data_type(), &wide);
+            assert_eq!(adapted.column(0).as_ref(), list(true).as_ref());
+        }
+
+        let strukt: ArrayRef = Arc::new(StructArray::from(vec![(
+            Arc::new(child("a", true)),
+            int_col(&[Some(1)]),
+        )]));
+        let wider = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            DataType::Struct(vec![child("a", true), child("b", true)].into()),
+            true,
+        )]));
+        let batch = batch_of(
+            vec![Field::new("s", strukt.data_type().clone(), true)],
+            vec![strukt],
+        );
+        let error = try_adapt_batch(wider, &batch).unwrap_err().to_string();
+        assert!(error.contains("field s"), "{error}");
     }
 
     #[test]

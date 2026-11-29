@@ -596,6 +596,8 @@ pub(super) enum JournalFault {
     Schema,
     SourceUnlink,
     JournalRemoval,
+    /// Moving a conflicting source into quarantine.
+    QuarantineMove,
 }
 
 #[cfg(test)]

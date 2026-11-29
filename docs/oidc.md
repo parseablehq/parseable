@@ -68,6 +68,12 @@ grants, because refreshed grants are not synchronized to every node.
 The group view explains existing exact-name role mappings; it does not provision
 Pocket ID groups or enable Enterprise native-group CRUD.
 
+In a multi-tenant cluster, requests that one node forwards to another on behalf
+of an OIDC user (dataset statistics and trace queries on Prism, the OTel
+generator) are refused with `401` while the receiving node does not know that
+user. See [Forwarded requests between nodes](cluster-forwarded-requests.md),
+which also gives the node order for upgrades.
+
 New OAuth identities use a Parseable ID derived from the validated issuer and
 subject. ID-token and userinfo subjects must agree. Native users are never linked
 by matching email, display name, or subject. Legacy OAuth records without an

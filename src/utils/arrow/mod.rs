@@ -22,8 +22,10 @@ use std::{
     sync::Arc,
 };
 
-use arrow::compute::take_record_batch;
-use arrow_array::{ArrayRef, RecordBatch, StringArray, TimestampMillisecondArray, UInt64Array};
+use arrow::compute::{CastOptions, cast_with_options, take, take_record_batch};
+use arrow_array::{
+    Array, ArrayRef, RecordBatch, StringArray, TimestampMillisecondArray, UInt32Array, UInt64Array,
+};
 use arrow_schema::{ArrowError, DataType, Field, Schema, TimeUnit};
 use chrono::{DateTime, Utc};
 use itertools::Itertools;
@@ -32,7 +34,7 @@ pub mod batch_adapter;
 pub mod flight;
 
 use anyhow::Result;
-pub use batch_adapter::adapt_batch;
+pub use batch_adapter::{adapt_batch, try_adapt_batch, widens_losslessly};
 use serde_json::{Map, Value};
 
 use crate::event::DEFAULT_TIMESTAMP_KEY;
@@ -96,10 +98,24 @@ pub fn get_timestamp_array(p_timestamp: DateTime<Utc>, size: usize) -> Timestamp
     TimestampMillisecondArray::from_value(p_timestamp.timestamp_millis(), size)
 }
 
+/// Adds the ingestion timestamp and the custom fields of a request (the
+/// `x-p-<name>` headers and the generated `p_` fields) to an event's batch.
+///
+/// A custom field is a text column, and is skipped when the body already has
+/// a field of that name. `stream_schema` is the stream's schema: where it
+/// already has a field of that name with a type text does not merge into
+/// (`level: Float64` and a header `x-p-level`), the batch must not carry the
+/// name as text. A staged column that contradicts the stream's schema cannot
+/// be converted with the rest of the stream's data. So the value is stored in
+/// the stream's type when it can be represented in it (`x-p-level: 30`), and
+/// otherwise the custom field is left out of this event (the caller counts
+/// it with `count_custom_fields_not_applied`). The body's data is unaffected
+/// either way, and the request is not rejected.
 pub fn add_parseable_fields(
     rb: RecordBatch,
     p_timestamp: DateTime<Utc>,
     p_custom_fields: &HashMap<String, String>,
+    stream_schema: &HashMap<String, Arc<Field>>,
 ) -> Result<RecordBatch, ArrowError> {
     // Return Result for proper error handling
 
@@ -133,20 +149,93 @@ pub fn add_parseable_fields(
 
     //ignore the duplicate fields, no need to add them again
     for key in sorted_keys {
-        if !field_names.contains(key) {
-            fields.push(Field::new(key, DataType::Utf8, true));
-            field_names.insert(key.to_string());
-
-            let value = p_custom_fields.get(key).unwrap();
-            columns.push(Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
-                value, row_count,
-            ))) as ArrayRef);
+        if field_names.contains(key) {
+            continue;
         }
+        let value = p_custom_fields.get(key).unwrap();
+        let text = Field::new(key, DataType::Utf8, true);
+        let typed = stream_schema.get(key).filter(|existing| {
+            existing.data_type() != &DataType::Utf8
+                && Field::clone(existing).try_merge(&text).is_err()
+        });
+        let (field, column) = match typed {
+            // The usual case: the stream has no such field, or has it as text.
+            None => (
+                text,
+                Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
+                    value, row_count,
+                ))) as ArrayRef,
+            ),
+            Some(existing) => match custom_field_value_as(value, existing.data_type(), row_count) {
+                Some(column) => (Field::new(key, existing.data_type().clone(), true), column),
+                // Counted by `count_custom_fields_not_applied`, where the
+                // stream is known.
+                None => continue,
+            },
+        };
+        fields.push(field);
+        field_names.insert(key.to_string());
+        columns.push(column);
     }
 
     // Create the new schema and batch
     let new_schema = Arc::new(Schema::new(fields));
     RecordBatch::try_new(new_schema, columns)
+}
+
+/// Counts, per stream, the custom fields `add_parseable_fields` left out of
+/// `rb`: those of `p_custom_fields` the batch has no column for. A custom
+/// field is otherwise always a column, its own or the body's of that name.
+pub fn count_custom_fields_not_applied(
+    rb: &RecordBatch,
+    p_custom_fields: &HashMap<String, String>,
+    stream_name: &str,
+    tenant_id: &Option<String>,
+) {
+    let schema = rb.schema_ref();
+    let not_applied = p_custom_fields
+        .keys()
+        .filter(|key| schema.fields().find(key).is_none())
+        .count();
+    if not_applied > 0 {
+        crate::metrics::HEADER_FIELDS_NOT_APPLIED
+            .with_label_values(&[
+                stream_name,
+                tenant_id
+                    .as_deref()
+                    .unwrap_or(crate::parseable::DEFAULT_TENANT),
+            ])
+            .inc_by(not_applied as u64);
+    }
+}
+
+/// A column of `rows` copies of a custom field's text `value` in `data_type`,
+/// when the value can be represented in that type: a number for a numeric
+/// field, `true` or `false` for a boolean one, a timestamp or date for those.
+/// `None` when it cannot, or for a type a header's text does not stand for.
+fn custom_field_value_as(value: &str, data_type: &DataType, rows: usize) -> Option<ArrayRef> {
+    if !(data_type.is_numeric()
+        || matches!(
+            data_type,
+            DataType::Boolean
+                | DataType::LargeUtf8
+                | DataType::Timestamp(_, _)
+                | DataType::Date32
+                | DataType::Date64
+        ))
+    {
+        return None;
+    }
+    let text = StringArray::from(vec![value]);
+    let options = CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    let one = cast_with_options(&text, data_type, &options).ok()?;
+    if one.null_count() > 0 {
+        return None;
+    }
+    take(&one, &UInt32Array::from(vec![0_u32; rows]), None).ok()
 }
 
 pub fn reverse(rb: &RecordBatch) -> RecordBatch {

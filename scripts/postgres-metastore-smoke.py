@@ -15,7 +15,11 @@ import hmac
 import xml.etree.ElementTree as ET
 import os
 from pathlib import Path
+import random
+import re
 import socket
+import ssl
+import struct
 import subprocess as sp
 import time
 import urllib.request
@@ -35,6 +39,9 @@ modes = ['object-store', 'postgres-tls', 'postgres'] if selection == 'all' else 
 containers = []
 server = None
 auxiliary = None
+log = None  # log of the main server of the mode in progress; None between modes
+auxiliary_log = None  # log of that mode's auxiliary ingest server
+captured_attempt = None  # (label, output) of a captured start-up attempt until its assertions have passed
 
 commands = []
 processes = []
@@ -43,7 +50,25 @@ http_requests = []
 def redacted_json(value):
     return redacted_text(json.dumps(value, indent=2))
 
+# Everything the harness prints on failure or leaves for the artifact goes
+# through redacted_text(). This is best-effort hygiene: the credentials are
+# throwaway fixture constants committed in this repository, and the rules cover
+# the usual forms a child process might echo, not every possible encoding.
+SECRET_PATTERNS = [
+    # scheme://user:password@host keeps the user and drops the password.
+    (re.compile(r'''(?<=://)([^\s/:@"'\\]+):[^\s/@"'\\]+@'''), r'\1:<redacted>@'),
+    # NAME=value where the name says it is a secret: docker -e arguments, DSN keywords, query strings.
+    (re.compile(r'''\b(\w*(?:PASSWORD|PASSWD|SECRET|TOKEN)\w*)=(?:\\?["'][^"'\\]*\\?["']|[^\s"'\\&]+)''', re.IGNORECASE), r'\1=<redacted>'),
+    (re.compile(r'\b(Authorization:?\s*(?:Basic|Bearer)\s+)[A-Za-z0-9+/=._~-]+', re.IGNORECASE), r'\1<redacted>'),
+]
+# Fixture values that are a credential wherever they appear.
+FIXTURE_SECRETS = ['smoke-pass', base64.b64encode(b'admin:smoke-pass').decode(), 'minioadmin']
+
 def redacted_text(text):
+    for pattern, replacement in SECRET_PATTERNS:
+        text = pattern.sub(replacement, text)
+    for secret in FIXTURE_SECRETS:
+        text = text.replace(secret, '<redacted>')
     replacements = [(str(ROOT) + '/', ''), (str(ROOT), '.'),
                     (str(Path.home()), '<home>')]
     hostname = socket.gethostname()
@@ -88,6 +113,106 @@ def wait_for_staging_drain(staging):
         return time.monotonic() - quiet_since >= 2
     wait_for(drained, 300)
 
+def exit_description(code):
+    if code >= 0:
+        return f'exit status {code}'
+    try:
+        return 'killed by ' + signal.Signals(-code).name
+    except ValueError:
+        return f'killed by signal {-code}'
+
+class ServerExited(RuntimeError):
+    """A server ended while the harness still needed it; log_path is that server's own log."""
+    def __init__(self, message, log_path):
+        super().__init__(message)
+        self.log_path = log_path
+
+def ensure_running(process, log_path, role='server'):
+    """Stop waiting on a server that is gone, and say how it went.
+
+    wait_for() lets RuntimeError through, so this ends the wait at once; the
+    failure path then prints the end of that server's log.
+    """
+    code = process.poll()
+    if code is not None:
+        raise ServerExited(f'{role} exited early ({exit_description(code)}); inspect {log_path}', log_path)
+
+SECTION = '===== smoke harness: '
+
+def begin_section(handle, title):
+    """Head the output of the process about to write to this log.
+
+    One log collects several launches; the heading lets a failure print the
+    output of the last launch alone.
+    """
+    handle.write(f'{SECTION}{title} =====\n')
+    handle.flush()
+
+def report_tail(name, text, lines=80):
+    """Put the redacted end of some server output in the job output."""
+    sys.stdout.flush()
+    name = redacted_text(str(name))
+    tail = redacted_text('\n'.join(text.splitlines()[-lines:])) or '<empty>'
+    print(f'----- last {lines} lines of {name} -----\n{tail}\n----- end of {name} -----',
+          file=sys.stderr, flush=True)
+
+def report_log_tail(path, lines=80, limit=65536):
+    """Put the end of the last launch in a log in the job output; the artifact has all of it."""
+    try:
+        with open(path, 'rb') as source:
+            source.seek(0, os.SEEK_END)
+            source.seek(max(0, source.tell() - limit))
+            text = source.read().decode(errors='replace')
+    except OSError as error:
+        text = f'<cannot read log: {error}>'
+    text = text[max(text.rfind(SECTION), 0):]
+    report_tail(path, text, lines)
+
+def redacted_excepthook(kind, value, trace):
+    """Print the final traceback redacted: assertion messages carry child output."""
+    sys.stderr.write(redacted_text(''.join(traceback.format_exception(kind, value, trace))))
+
+def wait_for_postgres_tls(pgport, ca, server_name, container=None, seconds=60):
+    """Return once PostgreSQL completes a verified TLS handshake on its published port.
+
+    pg_reload_conf() only signals the postmaster, so ssl=on is not in effect
+    when it returns. This asks for TLS the way a client does (SSLRequest, then
+    a handshake checked against the fixture CA and server_name) until the
+    server agrees. It connects to 127.0.0.1, the address docker publishes on,
+    and every step of every attempt shares one deadline.
+    """
+    context = ssl.create_default_context(cafile=str(ca))
+    # Chain and host name are what the server under test checks; the fixture
+    # certificates are not written to pass RFC 5280 strict mode.
+    context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+    deadline = time.monotonic() + seconds
+    def left():
+        return max(deadline - time.monotonic(), 0.001)
+    last_error = None
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(('127.0.0.1', pgport), timeout=left()) as raw:
+                raw.sendall(struct.pack('!ii', 8, 80877103))  # SSLRequest
+                raw.settimeout(left())
+                answer = raw.recv(1)
+                if answer != b'S':
+                    raise ConnectionError(f'PostgreSQL answered {answer!r} to SSLRequest; TLS is not active yet')
+                with context.wrap_socket(raw, server_hostname=server_name, do_handshake_on_connect=False) as secured:
+                    secured.settimeout(left())
+                    secured.do_handshake()
+            return
+        except OSError as error:  # refused, reset, timed out, not TLS yet, certificate not accepted
+            last_error = error
+        time.sleep(min(1, max(deadline - time.monotonic(), 0)))
+    if container is not None:
+        try:
+            logs = sp.run(['docker', 'logs', '--tail', '80', container], text=True, stdout=sp.PIPE, stderr=sp.STDOUT, timeout=10)
+            report_tail(f'docker logs {container}', logs.stdout)
+        except (sp.SubprocessError, OSError):
+            pass
+    raise RuntimeError(f'PostgreSQL did not accept a TLS connection verified as {server_name} on 127.0.0.1:{pgport} '
+                       f'within {seconds}s of pg_reload_conf(): {last_error!r}') from last_error
+
 def cleanup():
     global auxiliary
     try:
@@ -102,6 +227,22 @@ def cleanup():
         stop()
     finally:
         if sys.exc_info()[0] is not None:
+            # Print the failing process's own output: the log of a server that
+            # exited, else a captured start-up attempt still being judged. For
+            # any other failure in a mode the culprit is not known, so each
+            # running server's last launch is printed from its own log.
+            # Between modes none of these exists and nothing is printed.
+            failure = sys.exc_info()[1]
+            active_logs = [handle for handle in (log, auxiliary_log) if handle is not None]
+            for handle in active_logs:
+                handle.close()
+            if isinstance(failure, ServerExited):
+                report_log_tail(failure.log_path)
+            elif captured_attempt is not None:
+                report_tail('start-up attempt ' + captured_attempt[0], captured_attempt[1])
+            else:
+                for handle in active_logs:
+                    report_log_tail(handle.name)
             results['container_logs'] = {}
             for name in containers:
                 attempt = sp.run(['docker','logs',name],text=True,stdout=sp.PIPE,stderr=sp.STDOUT,timeout=10)
@@ -131,11 +272,19 @@ def cleanup():
 def interrupted(signum, frame):
     raise SystemExit(128 + signum)
 if globals().get('__name__') == '__main__':
+    sys.excepthook = redacted_excepthook
     atexit.register(cleanup)
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
 
-def startup_attempt(environment, timeout):
+def startup_attempt(environment, timeout, label):
+    """Run a server that is expected to refuse to start and capture what it prints.
+
+    The output is the failure diagnostic, also when the attempt hangs and is
+    killed, until the caller has checked it and clears captured_attempt.
+    """
+    global captured_attempt
+    captured_attempt = None
     process = sp.Popen([str(Path(os.environ.get('CARGO_TARGET_DIR', ROOT/'target'))/'debug/parseable'), 's3-store'],
                        env=environment, cwd=ROOT, stdout=sp.PIPE, stderr=sp.STDOUT, text=True)
     processes.append(process)
@@ -143,14 +292,49 @@ def startup_attempt(environment, timeout):
         output, _ = process.communicate(timeout=timeout)
     except sp.TimeoutExpired:
         process.kill()
-        process.communicate()
+        output, _ = process.communicate()
+        captured_attempt = (label + f' (killed after {timeout}s)', output)
         raise
+    captured_attempt = (label, output)
     return sp.CompletedProcess(process.args, process.returncode, output)
 
+reserved_ports = set()
+
 def port():
-    with socket.socket() as s:
-        s.bind(('127.0.0.1', 0))
-        return s.getsockname()[1]
+    """A free port that nothing takes before the harness's own late bind.
+
+    The number is handed to `docker run -p` or to a server that binds only
+    after its start-up work. A port probed with bind(0) comes from the
+    kernel's ephemeral range, so in that gap a later port() call can be given
+    the same number and an outgoing connection can take it as its source
+    port; either makes the late bind fail with "address in use". Ports outside
+    the ephemeral range are taken only by an explicit bind, so choose there
+    and never return a number twice.
+    """
+    try:
+        low, high = (int(v) for v in Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split())
+    except (OSError, ValueError):
+        low, high = 32768, 65535  # no Linux sysctl: stay below every common default
+    candidates = [p for p in range(10000, 65536) if not low <= p <= high and p not in reserved_ports]
+    random.shuffle(candidates)
+    for candidate in candidates:
+        with socket.socket() as probe:
+            try:
+                # No SO_REUSEADDR and every IPv4 address: any socket on the port refuses this.
+                probe.bind(('', candidate))
+            except OSError:
+                continue
+        reserved_ports.add(candidate)
+        return candidate
+    # The ephemeral range covers every candidate on this host; only repeats can be avoided.
+    for _ in range(1000):
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', 0))
+            candidate = probe.getsockname()[1]
+        if candidate not in reserved_ports:
+            reserved_ports.add(candidate)
+            return candidate
+    raise RuntimeError('no free loopback port')
 
 def container(image, *args, **env):
     name = 'parseable-pg-smoke-' + str(os.getpid()) + '-' + str(len(containers))
@@ -251,6 +435,8 @@ try:
     run('docker', 'exec', pg, 'sh', '-c', 'chown postgres:postgres /var/lib/postgresql/data/server.* && chmod 600 /var/lib/postgresql/data/server.key')
     run('docker', 'exec', pg, 'psql', '-U', 'postgres', '-d', 'parseable', '-c', "ALTER SYSTEM SET ssl='on';")
     run('docker', 'exec', pg, 'psql', '-U', 'postgres', '-d', 'parseable', '-c', 'SELECT pg_reload_conf();')
+    if 'postgres-tls' in modes:
+        wait_for_postgres_tls(pgport, tls/'ca.crt', 'localhost', container=pg)
     results['source_commit'] = run('git', 'rev-parse', 'HEAD')
     results['binary_sha256'] = hashlib.sha256((Path(os.environ.get('CARGO_TARGET_DIR', ROOT/'target'))/'debug/parseable').read_bytes()).hexdigest()
     results['source_diff_sha256'] = hashlib.sha256(run('git', 'diff', 'HEAD').encode()).hexdigest()
@@ -279,6 +465,7 @@ try:
         log = open(OUT / (mode + '.log'), 'w')
         def start():
             global server
+            begin_section(log, f'{mode} server start, P_MODE={env.get("P_MODE", "all")}')
             server = sp.Popen([str(Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'target')) / 'debug/parseable'), 's3-store'], env=env, cwd=ROOT, stdout=log, stderr=log)
             processes.append(server)
         def request(path, method='GET', body=None, headers=None, timeout=90):
@@ -301,8 +488,7 @@ try:
             except urllib.error.HTTPError as error:
                 return error.code
         def ready():
-            if server.poll() is not None:
-                raise RuntimeError('server exited; inspect ' + str(log.name))
+            ensure_running(server, log.name)
             request('/liveness')
             return True
         results[mode] = {}
@@ -314,12 +500,13 @@ try:
             run('openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', str(tls/'wrong.key'), '-out', str(tls/'wrong.crt'), '-days', '2', '-subj', '/CN=Wrong CA')
             rejected['P_METASTORE_POSTGRES_CA'] = str(tls/'wrong.crt')
             prior_logs = postgres_logs(pg)
-            attempt = startup_attempt(rejected, 30)
+            attempt = startup_attempt(rejected, 30, 'untrusted-ca')
             rejection_logs = postgres_logs(pg)[len(prior_logs):]
             commands.append(dict(argv=attempt.args, exit_code=attempt.returncode))
             assert attempt.returncode != 0
             assert 'error performing tls handshake' in attempt.stdout.lower(), attempt.stdout
             assert 'unknown ca' in rejection_logs.lower(), (attempt.stdout, rejection_logs)
+            captured_attempt = None
             start()
             wait_for(ready)
             results[mode]['trusted_ca_restart'] = True
@@ -363,7 +550,9 @@ try:
         auxiliary_port = port()
         auxiliary_env.update(P_INGESTOR_ENDPOINT=f'127.0.0.1:{auxiliary_port}', P_ADDR=f'127.0.0.1:{auxiliary_port}', P_GRPC_PORT=str(port()), P_FLIGHT_PORT=str(port()),
                              P_STAGING_DIR=str(OUT/(mode+'-aux-'+str(os.getpid()))))
-        auxiliary = sp.Popen([str(Path(os.environ.get('CARGO_TARGET_DIR', ROOT/'target'))/'debug/parseable'), 's3-store'], env=auxiliary_env, stdout=log, stderr=log)
+        auxiliary_log = open(OUT / (mode + '-auxiliary.log'), 'w')
+        begin_section(auxiliary_log, f'{mode} auxiliary ingest server start')
+        auxiliary = sp.Popen([str(Path(os.environ.get('CARGO_TARGET_DIR', ROOT/'target'))/'debug/parseable'), 's3-store'], env=auxiliary_env, stdout=auxiliary_log, stderr=auxiliary_log)
         processes.append(auxiliary)
         def aux_request(path, method='GET', body=None, headers=None):
             original_base = base
@@ -376,7 +565,10 @@ try:
                 'Content-Type': 'application/json', **(headers or {})})
             with urllib.request.urlopen(req, timeout=30) as response:
                 return response.read().decode()
-        wait_for(lambda: aux_request('/liveness') == '')
+        def auxiliary_ready():
+            ensure_running(auxiliary, auxiliary_log.name, 'auxiliary ingest server')
+            return aux_request('/liveness') == ''
+        wait_for(auxiliary_ready)
         aux_request('/ingest', 'POST', [{'message':'lazy reload', 'value':9}], {'X-P-Stream':'lazy'})
         wait_for(lambda: published('lazy'), 240)
         # Snapshot publication is polled before the first cold-load request.
@@ -498,6 +690,8 @@ try:
             auxiliary.wait()
         auxiliary = None
         log.close()
+        auxiliary_log.close()
+        log = auxiliary_log = None
     # Startup rejections reuse the plaintext PostgreSQL loop environment and
     # database, so they run only when that mode ran (last, in 'all' order).
     # Single object-store or postgres-tls runs (parallel CI legs) skip them.
@@ -515,11 +709,12 @@ try:
                 rejected_env['P_METASTORE_POSTGRES_ID'] = 'wrong-backend'
             else:
                 rejected_env['P_METASTORE_POSTGRES_URL'] = f'postgresql://postgres:smoke@127.0.0.1:{port()}/parseable?sslmode=disable'
-            attempt = startup_attempt(rejected_env, 20)
+            attempt = startup_attempt(rejected_env, 20, case)
             commands.append(dict(argv=attempt.args, exit_code=attempt.returncode))
             assert attempt.returncode != 0, (case, attempt.stdout)
             assert 'PostgreSQL' in attempt.stdout, (case, attempt.stdout)
             failures[case] = attempt.stdout
+            captured_attempt = None
             if case == 'future-schema':
                 run('docker', 'exec', pg, 'psql', '-U', 'postgres', '-d', database, '-c',
                     'UPDATE parseable_backend SET schema_version=3;')

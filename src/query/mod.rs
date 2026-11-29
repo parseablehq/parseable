@@ -19,6 +19,7 @@
 mod filter_optimizer;
 mod latest_n;
 mod listing_table_builder;
+pub mod read_only;
 pub mod stream_schema_provider;
 
 use actix_web::Either;
@@ -27,7 +28,6 @@ use chrono::NaiveDateTime;
 use chrono::{DateTime, Duration, Utc};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::SchemaProvider;
-use datafusion::common::TableReference;
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::error::DataFusionError;
 use datafusion::execution::disk_manager::DiskManager;
@@ -44,9 +44,6 @@ use datafusion::physical_plan::{
     ExecutionPlan, ExecutionPlanProperties, collect_partitioned, execute_stream_partitioned,
 };
 use datafusion::prelude::*;
-use datafusion::sql::parser::DFParser;
-use datafusion::sql::resolve::resolve_table_references;
-use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
 use futures::Stream;
 use futures::StreamExt;
 use futures::TryStreamExt;
@@ -67,6 +64,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tracing::Instrument;
 
 use self::error::ExecuteError;
+pub use self::read_only::ReadOnlySql;
 pub use self::stream_schema_provider::PartialTimeFilter;
 use self::stream_schema_provider::{
     GlobalSchemaProvider, HotTierStreamKey, MANIFEST_FETCH_CONCURRENCY,
@@ -110,6 +108,25 @@ pub static ADDITIONAL_PHYSICAL_OPTIMIZER_RULES: Lazy<
 
 pub static QUERY_SESSION_STATE: Lazy<SessionState> =
     Lazy::new(|| Query::create_session_state(PARSEABLE.storage()));
+
+fn execution_batch_size() -> usize {
+    let batch_size = PARSEABLE.options.execution_batch_size;
+    // The server options tests run with are `Options::default()`, whose batch
+    // size is zero; DataFusion refuses that. Tests plan against the real
+    // session, so give it a usable size there.
+    #[cfg(test)]
+    let batch_size = batch_size.max(1);
+    batch_size
+}
+
+fn sql_timeout_secs() -> u64 {
+    let sql_timeout = PARSEABLE.options.sql_timeout;
+    // As for the batch size: the options tests run with have a zero timeout,
+    // under which no query that has to wait for anything can finish.
+    #[cfg(test)]
+    let sql_timeout = if sql_timeout == 0 { 60 } else { sql_timeout };
+    sql_timeout
+}
 
 /// Dedicated multi-threaded runtime to run all queries on
 pub static QUERY_RUNTIME: Lazy<Runtime> =
@@ -264,12 +281,13 @@ pub async fn execute(query: Query, is_streaming: bool, tenant_id: &Option<String
         enough_available_memory().await?;
     }
     let mut task = AbortQueryOnDrop(QUERY_RUNTIME.spawn(async move {
+        let sql_timeout = sql_timeout_secs();
         tokio::time::timeout(
-            std::time::Duration::from_secs(PARSEABLE.options.sql_timeout),
+            std::time::Duration::from_secs(sql_timeout),
             query.execute(is_streaming, &id),
         )
         .await
-        .map_err(|e| ExecuteError::Timeout(e, PARSEABLE.options.sql_timeout))?
+        .map_err(|e| ExecuteError::Timeout(e, sql_timeout))?
     }));
     (&mut task.0)
         .await
@@ -376,7 +394,7 @@ impl Query {
             .with_collect_statistics(true)
             //batch size has been made configurable via environment variable
             //default value is 20000
-            .with_batch_size(PARSEABLE.options.execution_batch_size)
+            .with_batch_size(execution_batch_size())
             .with_target_partitions(PARSEABLE.options.target_partitions as usize);
 
         // Pushdown filters allows DF to push the filters as far down in the plan as possible
@@ -458,6 +476,9 @@ impl Query {
         )
     )]
     pub async fn execute(&self, is_streaming: bool, tenant_id: &Option<String>) -> QueryResult {
+        // Last line of defence for the read-only policy: whatever produced
+        // this plan, nothing that writes or changes the session is executed.
+        read_only::verify_read_only_plan(&self.raw_logical_plan)?;
         // The catalog session is process-wide. Attach a fresh validation view
         // only to this execution, retaining it through planning and streaming.
         let ctx = request_context(QUERY_SESSION.get_ctx().state());
@@ -560,6 +581,7 @@ impl Query {
         &self,
         tenant_id: &Option<String>,
     ) -> Result<DataFrame, ExecuteError> {
+        read_only::verify_read_only_plan(&self.raw_logical_plan)?;
         let df = QUERY_SESSION
             .get_ctx()
             .execute_logical_plan(self.final_logical_plan(tenant_id))
@@ -1011,21 +1033,9 @@ pub struct CountsResponse {
     pub records: Vec<CountsRecord>,
 }
 
-fn table_references(sql: &str) -> Result<Vec<TableReference>, anyhow::Error> {
-    let normalized_sql = sql.replace('`', "\"");
-    let dialect = &PostgreSqlDialect {};
-    let statement = DFParser::parse_sql_with_dialect(&normalized_sql, dialect)?
-        .pop_back()
-        .ok_or(anyhow::anyhow!("Failed to parse sql"))?;
-    let (table_refs, _) = resolve_table_references(&statement, true)?;
-    Ok(table_refs)
-}
-
+/// Bare table names read by `sql`, which must be one read-only statement.
 pub fn resolve_stream_names(sql: &str) -> Result<Vec<String>, anyhow::Error> {
-    Ok(table_references(sql)?
-        .iter()
-        .map(|table| table.table().to_string())
-        .collect())
+    Ok(ReadOnlySql::parse(sql)?.stream_names())
 }
 
 /// Catalog every stream table is registered in.
@@ -1033,30 +1043,14 @@ const STREAM_CATALOG: &str = "datafusion";
 /// Schema of the default tenant.
 const DEFAULT_TENANT_SCHEMA: &str = "public";
 
-/// Table names referenced by `sql`, for a caller confined to one tenant.
-///
-/// Each tenant is a schema in one shared catalog, and access is decided on the
-/// bare table name inside the caller's tenant. A reference qualified with
-/// another schema or catalog would pass that check and still be planned
-/// against the other tenant's table, so it is rejected here, before planning.
+/// Table names referenced by `sql`, for a caller confined to one tenant. See
+/// [`ReadOnlySql::stream_names_for_tenant`]; `sql` must be one read-only
+/// statement.
 pub fn resolve_stream_names_for_tenant(
     sql: &str,
     tenant_id: &Option<String>,
 ) -> Result<Vec<String>, anyhow::Error> {
-    let own_schema = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT_SCHEMA);
-    table_references(sql)?
-        .iter()
-        .map(|table| {
-            let foreign_catalog = table.catalog().is_some_and(|c| c != STREAM_CATALOG);
-            let foreign_schema = table.schema().is_some_and(|s| s != own_schema);
-            if foreign_catalog || foreign_schema {
-                return Err(anyhow::anyhow!(
-                    "table reference `{table}` is outside the caller's namespace"
-                ));
-            }
-            Ok(table.table().to_string())
-        })
-        .collect()
+    ReadOnlySql::parse(sql)?.stream_names_for_tenant(tenant_id)
 }
 
 pub async fn get_manifest_list(

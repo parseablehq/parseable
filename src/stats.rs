@@ -28,8 +28,10 @@ use tracing::warn;
 use crate::metrics::{
     DELETED_EVENTS_STORAGE_SIZE, EVENTS_DELETED, EVENTS_DELETED_SIZE, EVENTS_INGESTED,
     EVENTS_INGESTED_DATE, EVENTS_INGESTED_SIZE, EVENTS_INGESTED_SIZE_DATE,
-    EVENTS_STORAGE_SIZE_DATE, LIFETIME_EVENTS_INGESTED, LIFETIME_EVENTS_INGESTED_SIZE,
-    LIFETIME_EVENTS_STORAGE_SIZE, STORAGE_SIZE,
+    EVENTS_STORAGE_SIZE_DATE, HEADER_FIELDS_NOT_APPLIED, LIFETIME_EVENTS_INGESTED,
+    LIFETIME_EVENTS_INGESTED_SIZE, LIFETIME_EVENTS_STORAGE_SIZE, STAGED_SCHEMA_CONFLICTS,
+    STAGING_QUARANTINE_BYTES, STAGING_QUARANTINE_FILES, STAGING_QUARANTINED_FILES,
+    STAGING_QUARANTINED_ROWS, STORAGE_SIZE,
 };
 use crate::option::Mode;
 use crate::parseable::{DEFAULT_TENANT, PARSEABLE};
@@ -206,11 +208,27 @@ pub fn delete_stats(
     remove_label_values(&LIFETIME_EVENTS_INGESTED_SIZE, &event_labels);
     remove_label_values(&LIFETIME_EVENTS_STORAGE_SIZE, &storage_size_labels);
 
+    remove_staged_schema_labels(stream_name, tenant_id);
+
     delete_with_label_prefix(&EVENTS_INGESTED_DATE, &event_labels);
     delete_with_label_prefix(&EVENTS_INGESTED_SIZE_DATE, &event_labels);
     delete_with_label_prefix(&EVENTS_STORAGE_SIZE_DATE, &storage_size_labels);
 
     Ok(())
+}
+
+/// Removes the stream's series of the staged-schema metrics. What its
+/// quarantine directory held went with its staging directory, and a stream
+/// created later under the same name must not continue the old counts. A
+/// stream that never had a conflict has no such series, which is not an error.
+fn remove_staged_schema_labels(stream_name: &str, tenant_id: &Option<String>) {
+    let labels = [stream_name, tenant_id.as_deref().unwrap_or(DEFAULT_TENANT)];
+    let _ = STAGING_QUARANTINE_FILES.remove_label_values(&labels);
+    let _ = STAGING_QUARANTINE_BYTES.remove_label_values(&labels);
+    let _ = STAGING_QUARANTINED_FILES.remove_label_values(&labels);
+    let _ = STAGING_QUARANTINED_ROWS.remove_label_values(&labels);
+    let _ = STAGED_SCHEMA_CONFLICTS.remove_label_values(&labels);
+    let _ = HEADER_FIELDS_NOT_APPLIED.remove_label_values(&labels);
 }
 
 #[inline]
@@ -276,4 +294,50 @@ pub fn storage_size_labels_date<'a>(
     tenant_id: &'a str,
 ) -> [&'a str; 5] {
     ["data", stream_name, "parquet", date, tenant_id]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The staged-schema metrics of a deleted stream are removed with its
+    /// other stats; they used to stay, and a stream created later under the
+    /// same name continued the old counts.
+    #[test]
+    fn deleting_a_stream_removes_its_staged_schema_series() {
+        let name = "stats-staged-schema-series";
+        let series = || {
+            [
+                STAGING_QUARANTINE_FILES.collect(),
+                STAGING_QUARANTINE_BYTES.collect(),
+                STAGING_QUARANTINED_FILES.collect(),
+                STAGING_QUARANTINED_ROWS.collect(),
+                STAGED_SCHEMA_CONFLICTS.collect(),
+                HEADER_FIELDS_NOT_APPLIED.collect(),
+            ]
+            .iter()
+            .flatten()
+            .flat_map(|family| family.get_metric())
+            .filter(|metric| {
+                metric
+                    .get_label()
+                    .iter()
+                    .any(|label| label.get_value() == name)
+            })
+            .count()
+        };
+        let labels = [name, DEFAULT_TENANT];
+        STAGING_QUARANTINE_FILES.with_label_values(&labels).set(1);
+        STAGING_QUARANTINE_BYTES.with_label_values(&labels).set(1);
+        STAGING_QUARANTINED_FILES.with_label_values(&labels).inc();
+        STAGING_QUARANTINED_ROWS.with_label_values(&labels).inc();
+        STAGED_SCHEMA_CONFLICTS.with_label_values(&labels).inc();
+        HEADER_FIELDS_NOT_APPLIED.with_label_values(&labels).inc();
+        assert_eq!(series(), 6);
+
+        remove_staged_schema_labels(name, &None);
+        assert_eq!(series(), 0);
+        // A stream without such series is not an error.
+        remove_staged_schema_labels(name, &None);
+    }
 }

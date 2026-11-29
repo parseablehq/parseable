@@ -154,6 +154,22 @@ returns at most 10 columns, choosing common observability fields such as
 `p_timestamp`, `service.name`, `severity_text`, `body` and `trace_id` before
 other fields.
 
+The SQL API (`POST /api/v1/query`), Arrow Flight, saved SQL filters and SQL
+alerts apply the same read-only rule, without the tool limits above. One
+statement is accepted, and it must be a query (`SELECT`, `WITH`, `VALUES`, set
+operations) or `EXPLAIN` of a query. Everything else is refused with HTTP 400
+(`INVALID_ARGUMENT` on Flight) before any dataset is loaded: `CREATE`, `DROP`,
+`INSERT`, `UPDATE`, `DELETE`, `COPY`, `SET`, `SHOW`, `DESCRIBE`, the `TABLE name`
+shorthand, `SELECT ... INTO`, more than one statement, and any of these nested
+in a query or under `EXPLAIN`. Use `GET /api/v1/logstream/{name}/schema` in
+place of `DESCRIBE`. A SQL alert's query must be a plain query: `EXPLAIN` is
+refused there.
+
+A query that reads no dataset, such as `SELECT 1` or `VALUES (1)`, is served by
+`POST /api/v1/query` like any other read and needs no dataset grant. Arrow
+Flight refuses it (`ABORTED`), because a Flight query is fetched for a dataset,
+and a SQL alert must read a dataset.
+
 ## Dataset and time resolution
 
 `list_datasets`, `resolve_dataset` and `discover_datasets` omit internal

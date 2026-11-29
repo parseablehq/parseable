@@ -31,7 +31,7 @@ use crate::{
     option::Mode,
     parseable::{DEFAULT_TENANT, PARSEABLE, StreamNotFound},
     query::CountConditions,
-    rbac::map::SessionKey,
+    rbac::{Users, map::SessionKey},
     tenants::TENANT_METADATA,
     utils::{
         actix::extract_session_key_from_req,
@@ -39,6 +39,7 @@ use crate::{
         get_tenant_id_from_request, get_user_from_request,
         header_parsing::ParseHeaderError,
         time::{TimeRange, parse_start_time_expression, parse_time_expression, truncate_to_minute},
+        user_auth_for_datasets,
     },
 };
 
@@ -234,6 +235,7 @@ async fn list_traces_with_target(
         ));
     }
 
+    authorize_trace_dataset(&target, &body.dataset, tenant_id).await?;
     create_streams_for_distributed(vec![body.dataset.clone()], tenant_id)
         .await
         .map_err(|error| TraceError::BadRequest(error.to_string()))?;
@@ -316,6 +318,7 @@ async fn get_trace_detail_with_target(
         return Err(TraceError::BadRequest("traceId is required".to_string()));
     }
 
+    authorize_trace_dataset(&target, &body.dataset, tenant_id).await?;
     create_streams_for_distributed(vec![body.dataset.clone()], tenant_id)
         .await
         .map_err(|error| TraceError::BadRequest(error.to_string()))?;
@@ -737,10 +740,30 @@ ORDER BY sl.level, d."span_start_time_unix_nano""#
     )
 }
 
+/// Where a trace query runs, and for whom. The session is the requesting
+/// user's on both: this node checks the dataset grant with it before it
+/// loads or describes the dataset, whether or not a querier runs the SQL.
 #[derive(Clone)]
 enum TraceQueryTarget {
     Local(SessionKey),
-    Remote(HeaderMap),
+    Remote(SessionKey, HeaderMap),
+}
+
+/// The caller must be allowed to query the dataset before this node loads
+/// it, reads its schema, or says anything about its fields.
+async fn authorize_trace_dataset(
+    target: &TraceQueryTarget,
+    dataset: &str,
+    tenant_id: &Option<String>,
+) -> Result<(), TraceError> {
+    let (TraceQueryTarget::Local(session_key) | TraceQueryTarget::Remote(session_key, _)) = target;
+    user_auth_for_datasets(
+        &Users.get_permissions(session_key),
+        &[dataset.to_owned()],
+        tenant_id,
+    )
+    .await
+    .map_err(|error| TraceError::Query(QueryError::ActixError(error)))
 }
 
 fn query_target(
@@ -751,9 +774,10 @@ fn query_target(
         Mode::All | Mode::Query => Ok(TraceQueryTarget::Local(
             extract_session_key_from_req(req).map_err(QueryError::ActixError)?,
         )),
-        Mode::Prism => Ok(TraceQueryTarget::Remote(build_auth_headers(
-            req, tenant_id,
-        )?)),
+        Mode::Prism => Ok(TraceQueryTarget::Remote(
+            extract_session_key_from_req(req).map_err(QueryError::ActixError)?,
+            build_auth_headers(req, tenant_id)?,
+        )),
         mode => Err(TraceError::BadRequest(format!(
             "Trace queries are not available in {mode:?} mode"
         ))),
@@ -766,9 +790,11 @@ fn internal_query_target(
 ) -> Result<TraceQueryTarget, TraceError> {
     match PARSEABLE.options.mode {
         Mode::All | Mode::Query => Ok(TraceQueryTarget::Local(session_key.clone())),
-        Mode::Prism => query_auth.map(TraceQueryTarget::Remote).ok_or_else(|| {
-            TraceError::Internal("Missing query-node authentication headers".to_string())
-        }),
+        Mode::Prism => query_auth
+            .map(|query_auth| TraceQueryTarget::Remote(session_key.clone(), query_auth))
+            .ok_or_else(|| {
+                TraceError::Internal("Missing query-node authentication headers".to_string())
+            }),
         mode => Err(TraceError::BadRequest(format!(
             "Trace queries are not available in {mode:?} mode"
         ))),
@@ -806,7 +832,7 @@ async fn execute_trace_query(
                 .map_err(|error| TraceError::BadRequest(error.to_string()))?;
             Ok(records.into_iter().map(Value::Object).collect())
         }
-        TraceQueryTarget::Remote(auth) => {
+        TraceQueryTarget::Remote(_, auth) => {
             let (response, _) = send_query_request(Some(auth), &request, tenant_id)
                 .await
                 .map_err(|error| {
@@ -1309,5 +1335,83 @@ mod header_error_tests {
         };
         assert!(matches!(err, TraceError::BadRequest(_)));
         assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
+    }
+}
+
+/// Trace list and detail check the caller's access to the dataset before
+/// they load it or say anything about its fields.
+#[cfg(test)]
+mod dataset_grant_tests {
+    use std::sync::Arc;
+
+    use parking_lot::RwLock;
+    use ulid::Ulid;
+
+    use super::*;
+    use crate::parseable::cold_load_attempted;
+    use crate::rbac::map::{
+        EphemeralSession, ROLES, Roles, SESSIONS, Sessions, TEST_SERIAL, USER_GROUPS, USERS,
+        UserGroups,
+    };
+    use crate::rbac::role::{Action, ParseableResourceType, Permission};
+
+    fn reader_of(stream: &str) -> SessionKey {
+        crate::parseable::install_default_test_parseable();
+        USERS.get_or_init(|| RwLock::new(crate::rbac::map::Users::default()));
+        SESSIONS.get_or_init(|| RwLock::new(Sessions::default()));
+        USER_GROUPS.get_or_init(|| RwLock::new(UserGroups::default()));
+        ROLES.get_or_init(|| RwLock::new(Roles::default()));
+        SessionKey::Ephemeral(Arc::new(EphemeralSession {
+            id: Ulid::new(),
+            userid: format!("trace-reader-{}", Ulid::new()).to_lowercase(),
+            tenant: DEFAULT_TENANT.to_owned(),
+            expires_at: Utc::now() + Duration::minutes(5),
+            permissions: vec![Permission::Resource(
+                Action::Query,
+                Some(ParseableResourceType::Stream(stream.to_owned())),
+            )],
+        }))
+    }
+
+    #[tokio::test]
+    async fn trace_list_and_detail_refuse_a_dataset_the_caller_cannot_query_before_loading_it() {
+        let _serial = TEST_SERIAL.lock().await;
+        let id = Ulid::new().to_string().to_lowercase();
+        let granted = format!("tracesgranted{id}");
+        let forbidden = format!("tracesforbidden{id}");
+        let key = reader_of(&granted);
+
+        let list: TraceListRequest = serde_json::from_value(serde_json::json!({
+            "dataset": forbidden,
+            "startTime": "2026-01-01T00:00:00Z",
+            "endTime": "2026-01-01T01:00:00Z",
+        }))
+        .unwrap();
+        let error = list_traces_internal(list, &None, &key, None)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("does not have access"),
+            "{error}"
+        );
+
+        let detail: TraceDetailRequest = serde_json::from_value(serde_json::json!({
+            "dataset": forbidden,
+            "traceId": "0af7651916cd43dd8448eb211c80319c",
+            "startTime": "2026-01-01T00:00:00Z",
+            "endTime": "2026-01-01T01:00:00Z",
+        }))
+        .unwrap();
+        let error = get_trace_detail_internal(detail, &None, &key, None)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("does not have access"),
+            "{error}"
+        );
+
+        // Neither request loaded the dataset or learned whether it exists.
+        assert!(!cold_load_attempted(&forbidden));
+        assert!(!PARSEABLE.streams.contains(&forbidden, &None));
     }
 }

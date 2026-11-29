@@ -37,7 +37,7 @@ use tracing::{error, info_span};
 
 use crate::{
     event::DEFAULT_TIMESTAMP_KEY,
-    utils::arrow::{adapt_batch, reverse},
+    utils::arrow::{reverse, try_adapt_batch},
 };
 
 #[derive(Debug)]
@@ -205,14 +205,22 @@ impl MergedForwardRecordReader {
         self.file_plans.into_iter()
     }
 
-    /// Returns the union of schemas exposed by all readable Arrow streams.
-    pub fn merged_schema(&self) -> Schema {
+    /// Returns the union of schemas exposed by all readable Arrow streams, or
+    /// the merge error when two files give one field incompatible types.
+    pub fn merged_schema(&self) -> Result<Schema, ArrowError> {
         Schema::try_merge(
             self.file_plans
                 .iter()
                 .map(|plan| plan.schema.as_ref().clone()),
         )
-        .unwrap()
+    }
+
+    /// The schema each readable file declares, in file order.
+    pub(crate) fn file_schemas(&self) -> Vec<Arc<Schema>> {
+        self.file_plans
+            .iter()
+            .map(|plan| Arc::clone(&plan.schema))
+            .collect()
     }
 }
 
@@ -275,17 +283,24 @@ impl MergedReverseRecordReader {
             },
         )
         .map(|batch| batch.map(|batch| reverse(&batch)))
-        .map(move |batch| batch.map(|batch| adapt_batch(schema.clone(), &batch)))
+        // A batch that cannot be presented under `schema` is an error for the
+        // conversion to handle, like a batch that cannot be decoded.
+        .map(move |batch| batch.and_then(|batch| try_adapt_batch(schema.clone(), &batch)))
     }
 
-    /// Returns the union of schemas exposed by all readable Arrow streams.
-    pub fn merged_schema(&self) -> Schema {
+    /// Returns the union of schemas exposed by all readable Arrow streams, or
+    /// the merge error when two files give one field incompatible types.
+    pub fn merged_schema(&self) -> Result<Schema, ArrowError> {
         Schema::try_merge(
             self.readers
                 .iter()
                 .map(|reader| reader.schema().as_ref().clone()),
         )
-        .unwrap()
+    }
+
+    /// The schema each readable file declares, in file order.
+    pub(crate) fn file_schemas(&self) -> Vec<Arc<Schema>> {
+        self.readers.iter().map(|reader| reader.schema()).collect()
     }
 }
 
@@ -961,6 +976,59 @@ mod tests {
             writer.write(batch).expect("Failed to write batch");
         }
 
+        Ok(())
+    }
+
+    /// Two sealed files giving one field incompatible types must be reported,
+    /// not panic the conversion that merges them.
+    #[test]
+    fn merged_schema_reports_incompatible_files() -> io::Result<()> {
+        let dir = TempDir::new().unwrap();
+        let schema_of = |value: DataType| {
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("value", value, false),
+            ]))
+        };
+        let numbers = schema_of(DataType::Int64);
+        let text = schema_of(DataType::Utf8);
+        let numbers_path = dir.path().join("numbers.data.arrows");
+        let text_path = dir.path().join("text.data.arrows");
+        write_test_batches(
+            &numbers_path,
+            &numbers,
+            &[RecordBatch::try_new(
+                numbers.clone(),
+                vec![
+                    Arc::new(Int32Array::from(vec![1])),
+                    Arc::new(Int64Array::from(vec![10])),
+                ],
+            )
+            .unwrap()],
+        )?;
+        write_test_batches(
+            &text_path,
+            &text,
+            &[RecordBatch::try_new(
+                text.clone(),
+                vec![
+                    Arc::new(Int32Array::from(vec![2])),
+                    Arc::new(StringArray::from(vec!["ten"])),
+                ],
+            )
+            .unwrap()],
+        )?;
+        let files = [numbers_path, text_path];
+        let reverse = MergedReverseRecordReader::try_new(&files);
+        assert_eq!(reverse.readable_files.len(), 2);
+        assert!(reverse.merged_schema().is_err());
+        let forward = MergedForwardRecordReader::try_new(&files);
+        assert_eq!(forward.readable_files.len(), 2);
+        assert!(forward.merged_schema().is_err());
+
+        // Each file alone still merges.
+        let alone = MergedReverseRecordReader::try_new(&files[..1]);
+        assert_eq!(alone.merged_schema().unwrap(), *numbers);
         Ok(())
     }
 

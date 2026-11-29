@@ -190,6 +190,31 @@ pub(crate) fn install_default_test_parseable() {
     Lazy::force(&PARSEABLE);
 }
 
+/// Test-only: names of streams that were not in memory when something tried
+/// to load them from storage. Tests use it to show that a refused request
+/// never got as far as a load; they use unique stream names, so concurrent
+/// tests do not disturb each other.
+#[cfg(test)]
+static COLD_LOAD_ATTEMPTS: Lazy<std::sync::Mutex<Vec<String>>> = Lazy::new(Default::default);
+
+#[cfg(test)]
+fn record_cold_load_attempt(stream_name: &str) {
+    COLD_LOAD_ATTEMPTS
+        .lock()
+        .expect("cold load log is not poisoned")
+        .push(stream_name.to_owned());
+}
+
+/// Test-only: whether a load from storage was attempted for `stream_name`.
+#[cfg(test)]
+pub(crate) fn cold_load_attempted(stream_name: &str) -> bool {
+    COLD_LOAD_ATTEMPTS
+        .lock()
+        .expect("cold load log is not poisoned")
+        .iter()
+        .any(|attempted| attempted == stream_name)
+}
+
 /// Serializes the creation of each stream on this node, see `create_stream`.
 static STREAM_CREATIONS: Lazy<crate::utils::keyed_lock::KeyedLocks<(String, String)>> =
     Lazy::new(Default::default);
@@ -437,6 +462,8 @@ impl Parseable {
         if self.streams.contains(stream_name, tenant_id) {
             return true;
         }
+        #[cfg(test)]
+        record_cold_load_attempt(stream_name);
         (self.options.mode == Mode::Query || self.options.mode == Mode::Prism)
             && self
                 .create_stream_and_schema_from_storage(stream_name, tenant_id)
@@ -627,6 +654,8 @@ impl Parseable {
         stream_name: &str,
         tenant_id: &Option<String>,
     ) -> Result<bool, StreamError> {
+        #[cfg(test)]
+        record_cold_load_attempt(stream_name);
         let storage = self.storage.get_object_store();
         // A deletion in progress (or left unfinished by a crashed node) must
         // never be resurrected by a concurrent lazy reload.

@@ -61,7 +61,7 @@ use crate::alerts::target::{NotificationConfig, TARGETS};
 use crate::handlers::http::fetch_schema;
 use crate::metastore::MetastoreError;
 use crate::parseable::{DEFAULT_TENANT, PARSEABLE, StreamNotFound};
-use crate::query::{QUERY_SESSION, resolve_stream_names};
+use crate::query::{QUERY_SESSION, ReadOnlySql, resolve_stream_names};
 use crate::rbac::map::{SessionKey, sessions};
 use crate::rbac::{Response, Users, role::Action};
 use crate::sse::{SSE_HANDLER, SSEAlertInfo, SSEEvent};
@@ -851,21 +851,31 @@ impl AlertConfig {
     }
 }
 
-/// Check if a query is an aggregate query that returns a single value without executing it
-pub async fn get_number_of_agg_exprs(
+/// Plans alert SQL after the read-only policy and the tenant scope check,
+/// from the one statement both were decided on.
+async fn plan_alert_sql(
     query: &str,
     tenant_id: &Option<String>,
-) -> Result<usize, AlertError> {
+) -> Result<LogicalPlan, anyhow::Error> {
+    let sql = ReadOnlySql::parse(query)?.require_plain_query()?;
+    sql.stream_names_for_tenant(tenant_id)?;
     let mut session_state = QUERY_SESSION.get_ctx().state();
     session_state
         .config_mut()
         .options_mut()
         .catalog
         .default_schema = tenant_id.as_deref().unwrap_or("public").to_owned();
+    Ok(sql.into_logical_plan(&session_state).await?)
+}
 
-    // Parse the query into a logical plan
-    let logical_plan = session_state
-        .create_logical_plan(query)
+/// Check if a query is an aggregate query that returns a single value without executing it
+pub async fn get_number_of_agg_exprs(
+    query: &str,
+    tenant_id: &Option<String>,
+) -> Result<usize, AlertError> {
+    // Parse the query into a logical plan. Alert SQL is caller-supplied: only
+    // one read-only statement inside the alert's tenant is planned.
+    let logical_plan = plan_alert_sql(query, tenant_id)
         .await
         .map_err(|err| AlertError::CustomError(format!("Failed to parse query: {err}")))?;
 
@@ -992,16 +1002,9 @@ pub async fn get_aggregate_projection(
     query: &str,
     tenant_id: &Option<String>,
 ) -> Result<String, AlertError> {
-    let mut session_state = QUERY_SESSION.get_ctx().state();
-    session_state
-        .config_mut()
-        .options_mut()
-        .catalog
-        .default_schema = tenant_id.as_deref().unwrap_or("public").to_owned();
-
-    // Parse the query into a logical plan
-    let logical_plan = session_state
-        .create_logical_plan(query)
+    // Parse the query into a logical plan. Alert SQL is caller-supplied: only
+    // one read-only statement inside the alert's tenant is planned.
+    let logical_plan = plan_alert_sql(query, tenant_id)
         .await
         .map_err(|err| AlertError::CustomError(format!("Failed to parse query: {err}")))?;
 
