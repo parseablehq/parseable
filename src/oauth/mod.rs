@@ -4,7 +4,7 @@ pub mod oidc_client;
 pub mod provider;
 
 pub use discovery::{
-    DiscoveryError, DiscoveryPolicy, OidcSlot, OidcState, SharedOAuthProvider, discover_or_retry,
+    DiscoveryPolicy, DiscoveryTask, OidcSlot, OidcState, SharedOAuthProvider, start_discovery,
 };
 pub use oidc_client::{GlobalClient, connect_oidc};
 pub use provider::{

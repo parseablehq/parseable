@@ -2553,14 +2553,24 @@ mod api_key_auth_tests {
     async fn expired_oidc_session_is_unavailable_not_revoked_while_discovery_is_pending() {
         let _state = auth_state().await;
         let userid = format!("oidc-pending-{}", Ulid::new());
-        let oauth_user = user::User::new_oauth(
+        // A session the provider could renew: bound to an issuer and holding a
+        // refresh token.
+        let bearer = json!({
+            "access_token": "access",
+            "token_type": "Bearer",
+            "refresh_token": "refresh",
+        });
+        let mut oauth_user = user::User::new_oauth(
             userid.clone(),
             HashSet::from([ROLE.to_owned()]),
             user::UserInfo::default(),
-            None,
+            Some(serde_json::from_value(bearer).unwrap()),
             None,
             false,
         );
+        if let UserType::OAuth(oauth) = &mut oauth_user.ty {
+            oauth.issuer = Some("https://idp.example/".to_owned());
+        }
         mut_users().insert(oauth_user.clone());
         let key = SessionKey::SessionId(Ulid::new());
         Users.new_session(&oauth_user, key.clone(), TimeDelta::seconds(-1));

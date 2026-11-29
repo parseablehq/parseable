@@ -38,9 +38,7 @@ use crate::{
     cli::Options,
     hottier::{GLOBAL_HOTTIER, HotTierManager, StreamHotTier},
     metastore::metastore_traits::MetastoreObject,
-    oauth::{
-        DiscoveryError, DiscoveryPolicy, OAuthProvider, OidcSlot, connect_oidc, discover_or_retry,
-    },
+    oauth::{DiscoveryPolicy, OidcSlot, start_discovery},
     option::Mode,
     parseable::{DEFAULT_TENANT, PARSEABLE},
     storage::{ObjectStorageProvider, PARSEABLE_ROOT_DIRECTORY},
@@ -95,27 +93,16 @@ pub trait ParseableServer {
     where
         Self: Sized,
     {
-        if let Some(config) = oidc_client {
-            // An unreachable provider no longer fails startup: the server
-            // starts with OIDC pending and discovery is retried in the
-            // background. Only a configuration that can never work is fatal.
-            let issuer = config.issuer.to_string();
-            discover_or_retry(
-                &OIDC_CLIENT,
-                issuer,
-                DiscoveryPolicy::default(),
-                move || {
-                    let config = config.clone();
-                    async move {
-                        connect_oidc(config)
-                            .await
-                            .map(|client| Box::new(client) as Box<dyn OAuthProvider>)
-                            .map_err(DiscoveryError::from)
-                    }
-                },
-            )
-            .await?;
-        }
+        // An unreachable provider no longer fails startup: the server starts
+        // with OIDC pending and discovery is retried in the background. Only
+        // an issuer that is not an http(s) URL is fatal. The retries stop
+        // when this is dropped: at shutdown, or if startup fails below.
+        let _oidc_discovery = match oidc_client {
+            Some(config) => {
+                Some(start_discovery(&OIDC_CLIENT, config, DiscoveryPolicy::default()).await?)
+            }
+            None => None,
+        };
 
         // get the ssl stuff
         let ssl = get_ssl_acceptor(

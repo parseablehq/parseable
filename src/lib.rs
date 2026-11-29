@@ -138,6 +138,10 @@ pub static INTRA_CLUSTER_CLIENT: Lazy<Client> = Lazy::new(|| {
 #[cfg(test)]
 pub(crate) mod test_alloc;
 
+// A real socket for tests of HTTP clients, see `test_http::serve`
+#[cfg(test)]
+pub(crate) mod test_http;
+
 // Keep the native build contract covered without network or frontend tooling.
 #[cfg(test)]
 #[path = "../build_support/native_ui.rs"]
