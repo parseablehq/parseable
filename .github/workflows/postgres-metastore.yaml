@@ -193,9 +193,20 @@ jobs:
           P_SMOKE_MODE: ${{ matrix.smoke-mode || 'all' }}
           P_MIGRATION_TLS: ${{ matrix.migration-tls || '0' }}
         run: python3 ${{ matrix.script }}
+      - name: Host memory, disk and kernel kills after a failure
+        if: failure()
+        run: |
+          # A server killed by the kernel (out of memory) leaves nothing in its own log.
+          free -h || true
+          df -h / || true
+          sudo dmesg --ctime | grep -iE 'out of memory|oom-kill|killed process' | tail -n 20 || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: postgres-metastore-evidence-${{ matrix.suite }}
+          # .postgres-smoke is a hidden directory, which this action skips unless
+          # told otherwise. Keep the evidence paths explicit: the directory also
+          # holds the fixture's throwaway TLS private keys (tls/, migration-tls/).
+          include-hidden-files: true
           path: ${{ matrix.evidence }}
           if-no-files-found: error

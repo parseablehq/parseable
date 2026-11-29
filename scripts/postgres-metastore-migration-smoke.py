@@ -11,12 +11,16 @@ import base64
 import datetime as dt
 import urllib.request
 import signal
+import sys
 
 # Load only reusable definitions, never the existing smoke's executable driver.
 namespace = {'__file__': str(Path(__file__).with_name('postgres-metastore-smoke.py'))}
 source = Path(namespace['__file__']).read_text().split('\ntry:\n    pgport, s3port')[0]
 exec(compile(source, namespace['__file__'], 'exec'), namespace)
 run, port, container, wait_for, list_keys = [namespace[k] for k in ('run','port','container','wait_for','list_keys')]
+ensure_running, report_log_tail = namespace['ensure_running'], namespace['report_log_tail']
+sys.excepthook = namespace['redacted_excepthook']
+def section(title): namespace['begin_section'](log, title)
 root, out = namespace['ROOT'], namespace['OUT']
 binary = str(Path(os.environ.get('CARGO_TARGET_DIR', root/'target'))/'debug/parseable')
 server = None
@@ -60,6 +64,7 @@ try:
         run('docker', 'exec', pg, 'sh', '-c', 'chown postgres:postgres /var/lib/postgresql/data/server.* && chmod 600 /var/lib/postgresql/data/server.key')
         run('docker', 'exec', pg, 'psql', '-U', 'postgres', '-d', 'migration', '-c', "ALTER SYSTEM SET ssl='on';")
         run('docker', 'exec', pg, 'psql', '-U', 'postgres', '-d', 'migration', '-c', 'SELECT pg_reload_conf();')
+        namespace['wait_for_postgres_tls'](pgport, tls/'ca.crt', '127.0.0.1', container=pg)
 
         env['P_METASTORE_POSTGRES_CA'] = str(tls/'ca.crt')
         pgurl = pgurl.replace('sslmode=disable', 'sslmode=require')
@@ -72,9 +77,10 @@ try:
         with urllib.request.urlopen(req,timeout=90) as response: return response.read().decode()
     def start():
         global server
+        section('server start')
         server = sp.Popen([binary,'s3-store'],env=env,stdout=log,stderr=log)
         def ready():
-            if server.poll() is not None: raise RuntimeError('server exited: '+str(log.name))
+            ensure_running(server, log.name)
             request('/liveness'); return True
         wait_for(ready)
     def wait_for_staging_drain():
@@ -91,19 +97,31 @@ try:
             return time.monotonic() - quiet_since >= 2
         wait_for(drained, 300)
     def migrate(action,*flags,expected=0):
+        section(' '.join(['migration', action, *flags]))
         result = sp.run([binary,'s3-store','--metadata-migration',action,'--acknowledge-server-stopped',*flags],
             env=dict(env,P_METASTORE_POSTGRES_URL=pgurl),stdout=log,stderr=log,timeout=180)
         namespace['commands'].append(dict(argv=result.args, exit_code=result.returncode, expected_success=expected == 0))
         assert (result.returncode == 0) == (expected == 0), (action,result.returncode)
     def sql(statement):
         return run('docker','exec',pg,'psql','-U','postgres','-d','migration','-qAt','-c',statement)
+    def captured(title, argv, **options):
+        """Run a child whose output the assertions read, and keep that output in the log under its own heading."""
+        section(title)
+        try:
+            result = sp.run(argv,text=True,stdout=sp.PIPE,stderr=sp.STDOUT,timeout=30,**options)
+        except sp.TimeoutExpired as hung:
+            # What a hung child printed (bytes here even in text mode) still goes to the log.
+            partial = hung.output or ''
+            log.write(partial.decode(errors='replace') if isinstance(partial, bytes) else partial); log.flush()
+            raise
+        log.write(result.stdout); log.flush()
+        return result
     def refuse(label, postgres, overrides=None):
         attempt_env = dict(env)
         attempt_env.pop('P_METASTORE_POSTGRES_URL', None)
         if postgres: attempt_env['P_METASTORE_POSTGRES_URL'] = pgurl
         attempt_env.update(overrides or {})
-        rejected = sp.run([binary,'s3-store'],env=attempt_env,text=True,stdout=sp.PIPE,stderr=sp.STDOUT,timeout=30)
-        log.write(rejected.stdout); log.flush()
+        rejected = captured(f'refusal {label}, postgres={postgres}', [binary,'s3-store'], env=attempt_env)
         assert rejected.returncode != 0, (label, postgres)
         assert any(word in rejected.stdout.lower() for word in ['migration', 'exported', 'paired']), rejected.stdout
         namespace['commands'].append(dict(argv=rejected.args, exit_code=rejected.returncode, refusal_state=label, postgres=postgres))
@@ -154,8 +172,8 @@ try:
     print('object-store fixture uploaded; starting offline import',flush=True)
     migrate('verify',expected=1)
     missing_env = dict(env, P_METASTORE_POSTGRES_URL=pgurl, P_STAGING_DIR='missing-relative-staging')
-    attempt = sp.run([binary, 's3-store', '--metadata-migration', 'import', '--dry-run', '--acknowledge-server-stopped'],
-        cwd=out, env=missing_env, text=True, stdout=sp.PIPE, stderr=sp.STDOUT, timeout=30)
+    attempt = captured('import --dry-run with a missing staging directory',
+        [binary, 's3-store', '--metadata-migration', 'import', '--dry-run', '--acknowledge-server-stopped'], cwd=out, env=missing_env)
     assert attempt.returncode != 0 and 'staging directory must exist' in attempt.stdout, attempt.stdout
     config_dir = out / 'migration-env-fixture'
     config_dir.mkdir(exist_ok=True)
@@ -163,8 +181,8 @@ try:
     (config_dir / '.parseable.env').write_text('P_STAGING_DIR=./staging\n')
     fixture_env = dict(env, P_METASTORE_POSTGRES_URL=pgurl)
     fixture_env.pop('P_STAGING_DIR')
-    attempt = sp.run([binary, 's3-store', '--metadata-migration', 'import', '--dry-run', '--acknowledge-server-stopped'],
-        cwd=config_dir, env=fixture_env, text=True, stdout=sp.PIPE, stderr=sp.STDOUT, timeout=30)
+    attempt = captured('import --dry-run with staging from .parseable.env',
+        [binary, 's3-store', '--metadata-migration', 'import', '--dry-run', '--acknowledge-server-stopped'], cwd=config_dir, env=fixture_env)
     assert attempt.returncode == 0, attempt.stdout
     assert 'Resolved staging directory: ' + str((config_dir / 'staging').resolve()) in attempt.stdout, attempt.stdout
     assert 'Environment file: ' + str(config_dir / '.parseable.env') in attempt.stdout, attempt.stdout
@@ -173,6 +191,7 @@ try:
     # Upload actual S3 metadata objects so interruption is observable on MinIO's XL layout.
     for i in range(500):
         namespace['get_key'](env['P_S3_URL'], 'migration', f'.settings/migration-fixtures/{i}.json', body=b'{}')
+    section('import to be interrupted')
     interrupted=sp.Popen([binary,'s3-store','--metadata-migration','import','--acknowledge-server-stopped'],
         env=dict(env,P_METASTORE_POSTGRES_URL=pgurl),stdout=log,stderr=log)
     transfer_processes.append(interrupted)
@@ -199,6 +218,7 @@ try:
     object_delete(pair_key)
     refuse('unpaired-boolean-override', True, {'P_METASTORE_POSTGRES_ALLOW_UNPAIRED':'true'})
     object_write(pair_key, backend_id.encode())
+    section('server start without the PostgreSQL URL after import')
     rejected=sp.run([binary,'s3-store'],env=env,stdout=log,stderr=log,timeout=30)
     assert rejected.returncode != 0
     env['P_METASTORE_POSTGRES_URL']=pgurl
@@ -232,6 +252,7 @@ try:
     refuse_both('export-state-before-object-writes')
     sql("UPDATE parseable_transfer SET state='ready'")
     object_delete(busy_key)
+    section('export to be interrupted')
     export=sp.Popen([binary,'s3-store','--metadata-migration','export','--acknowledge-server-stopped'],env=env,stdout=log,stderr=log)
     transfer_processes.append(export)
     deadline=time.monotonic()+120
@@ -257,6 +278,7 @@ try:
     (root / 'docs/validation' / ('postgres-migration-tls.json' if os.environ.get('P_MIGRATION_TLS') == '1' else 'postgres-migration.json')).write_text(evidence + '\n')
     print('migration MinIO round trip passed',flush=True)
 finally:
+    failed = sys.exc_info()[0] is not None
     stop()
     for process in transfer_processes:
         if process.poll() is None:
@@ -265,4 +287,5 @@ finally:
     log.close()
     log_path = Path(log.name)
     log_path.write_text(namespace['redacted_text'](log_path.read_text(errors='replace')))
+    if failed and log_path.stat().st_size: report_log_tail(log_path)  # empty: no child was launched
     for name in reversed(namespace['containers']): sp.run(['docker','rm','-fv',name],stdout=sp.DEVNULL)
