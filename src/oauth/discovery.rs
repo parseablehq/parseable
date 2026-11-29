@@ -25,7 +25,11 @@ use std::{
 
 use futures::FutureExt;
 use once_cell::sync::OnceCell;
-use tokio::{sync::RwLock, task::JoinHandle, time::Instant};
+use tokio::{
+    sync::RwLock,
+    task::{AbortHandle, JoinHandle},
+    time::Instant,
+};
 use tracing::{error, warn};
 use url::Url;
 
@@ -121,18 +125,87 @@ pub fn issuer_host(issuer: &Url) -> String {
     }
 }
 
-/// Why a discovery attempt failed, as text that is safe to log and identical
-/// from one attempt to the next while the cause stays the same.
+/// The stable kind of a failed attempt. Log throttling keys on this alone:
+/// the detail that goes with it (a status code, the position of a JSON
+/// error, the text of a cause) can change from attempt to attempt while the
+/// provider is failing in the same way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureCategory {
+    Timeout,
+    Dns,
+    Tls,
+    Connect,
+    /// The request failed after the connection was made.
+    Request,
+    HttpStatus,
+    /// The answer broke off or could not be read.
+    Body,
+    InvalidDocument,
+    UnusableUrl,
+    Redirect,
+    /// The provider answered with an OAuth error object.
+    OAuthError,
+    Panic,
+    /// Nothing a provider is known to cause.
+    Other,
+}
+
+impl FailureCategory {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Timeout => "timed out",
+            Self::Dns => "DNS lookup failed",
+            Self::Tls => "TLS handshake failed",
+            Self::Connect => "connection failed",
+            Self::Request => "request failed",
+            Self::HttpStatus => "HTTP error status",
+            Self::Body => "the answer could not be read",
+            Self::InvalidDocument => "not a valid document",
+            Self::UnusableUrl => "its URL cannot be requested",
+            Self::Redirect => "redirected too many times",
+            Self::OAuthError => "OAuth error",
+            Self::Panic => "the attempt panicked",
+            Self::Other => "unexpected error",
+        }
+    }
+
+    /// Not a failure a provider is expected to cause: reported as an error
+    /// rather than a warning.
+    fn is_unexpected(self) -> bool {
+        matches!(self, Self::Panic | Self::Other)
+    }
+}
+
+/// What the failed request was part of. Discovery knows which of its two
+/// requests a URL belongs to; a session refresh does not.
+#[derive(Clone, Copy)]
+enum Exchange {
+    Discovery,
+    Session,
+}
+
+/// Why a request to the provider failed, in a form that is safe to log.
 ///
 /// It is built from the kind of the error, never from its message: `reqwest`
 /// prints the request URL, which may be the provider's `jwks_uri` with a
 /// signature in its query, and a JSON error can quote the document.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiscoveryFailure(String);
+pub struct DiscoveryFailure {
+    category: FailureCategory,
+    target: Option<&'static str>,
+    detail: Option<String>,
+}
 
 impl fmt::Display for DiscoveryFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        if let Some(target) = self.target {
+            write!(f, "{target}: ")?;
+        }
+        f.write_str(self.category.label())?;
+        if let Some(detail) = &self.detail {
+            write!(f, " ({detail})")?;
+        }
+        Ok(())
     }
 }
 
@@ -140,45 +213,135 @@ const DISCOVERY_DOCUMENT_PATH: &str = "/.well-known/openid-configuration";
 
 impl From<openid::error::Error> for DiscoveryFailure {
     fn from(error: openid::error::Error) -> Self {
-        use openid::error::Error;
-        Self(match &error {
-            Error::Http(http) => {
-                // Discovery makes two requests: the issuer's document, then the
-                // key set the document points to.
-                let target = match http.url() {
-                    Some(url) if url.path().ends_with(DISCOVERY_DOCUMENT_PATH) => {
-                        "discovery document"
-                    }
-                    Some(_) => "key set (jwks_uri)",
-                    None => "provider",
-                };
-                format!("{target}: {}", http_problem(http))
-            }
-            Error::Json(json) => format!("provider: not a valid document ({})", json_problem(json)),
-            Error::Jose(_) => "key set (jwks_uri): the keys cannot be used".to_owned(),
-            Error::Insecure(_) => "provider: an advertised endpoint is not https".to_owned(),
-            _ => "provider: unexpected discovery error".to_owned(),
-        })
+        Self::of(&error, Exchange::Discovery)
     }
 }
 
-fn http_problem(error: &openid::error::Http) -> String {
-    if let Some(status) = error.status() {
-        format!("HTTP {}", status.as_u16())
-    } else if error.is_timeout() {
-        "timed out".to_owned()
-    } else if error.is_decode() {
-        let json = causes(error).find_map(|cause| cause.downcast_ref::<serde_json::Error>());
-        match json {
-            Some(json) => format!("not a valid document ({})", json_problem(json)),
-            None => "not a valid document".to_owned(),
+impl DiscoveryFailure {
+    fn new(category: FailureCategory, detail: Option<String>) -> Self {
+        Self {
+            category,
+            target: None,
+            detail,
         }
-    } else if error.is_builder() {
-        "its URL cannot be requested".to_owned()
-    } else if error.is_redirect() {
-        "redirected too many times".to_owned()
-    } else {
-        transport_problem(error)
+    }
+
+    pub fn category(&self) -> FailureCategory {
+        self.category
+    }
+
+    /// For the log line of a failed session refresh, which can rediscover the
+    /// provider (key rotation) and so meet the same URLs as discovery.
+    pub fn of_session_error(error: &anyhow::Error) -> Self {
+        if let Some(error) = error.downcast_ref::<openid::error::Error>() {
+            Self::of(error, Exchange::Session)
+        } else if let Some(error) = error.downcast_ref::<openid::error::ClientError>() {
+            Self::of_client(error, Exchange::Session)
+        } else {
+            Self::new(FailureCategory::Other, None)
+        }
+    }
+
+    fn of(error: &openid::error::Error, exchange: Exchange) -> Self {
+        use openid::error::Error;
+        match error {
+            Error::Http(http) => Self::of_http(http, exchange),
+            Error::Json(json) => {
+                Self::new(FailureCategory::InvalidDocument, Some(json_problem(json)))
+            }
+            Error::ClientError(client) => Self::of_client(client, exchange),
+            // Nothing discovery or a refresh is known to return. The variant
+            // is named; its message, which can hold a URL, is not printed.
+            other => {
+                let variant = match other {
+                    Error::Jose(_) => "Jose",
+                    Error::Decode(_) => "Decode",
+                    Error::Validation(_) => "Validation",
+                    Error::Userinfo(_) => "Userinfo",
+                    Error::Introspection(_) => "Introspection",
+                    Error::Insecure(_) => "Insecure",
+                    Error::MissingOpenidScope => "MissingOpenidScope",
+                    Error::CannotBeABase => "CannotBeABase",
+                    _ => "unlisted",
+                };
+                Self::new(FailureCategory::Other, Some(variant.to_owned()))
+            }
+        }
+    }
+
+    fn of_client(error: &openid::error::ClientError, exchange: Exchange) -> Self {
+        use openid::error::ClientError;
+        match error {
+            ClientError::Reqwest(http) => Self::of_http(http, exchange),
+            ClientError::Json(json) => {
+                Self::new(FailureCategory::InvalidDocument, Some(json_problem(json)))
+            }
+            ClientError::OAuth2(oauth) => {
+                Self::new(FailureCategory::OAuthError, Some(oauth_code(&oauth.error)))
+            }
+            _ => Self::new(FailureCategory::Other, None),
+        }
+    }
+
+    /// The category comes from what `reqwest` and the TLS library expose as
+    /// types and predicates. Text is matched only where neither does: Hyper
+    /// marks a failed lookup with the words "dns error" and nothing else.
+    fn of_http(error: &openid::error::Http, exchange: Exchange) -> Self {
+        let target = match (exchange, error.url()) {
+            (Exchange::Discovery, Some(url)) if url.path().ends_with(DISCOVERY_DOCUMENT_PATH) => {
+                Some("discovery document")
+            }
+            // The key set, unless the request for the document was redirected.
+            (Exchange::Discovery, Some(_)) => Some("key set or redirect target"),
+            _ => None,
+        };
+        let json = causes(error).find_map(|cause| cause.downcast_ref::<serde_json::Error>());
+        let cause_texts: Vec<String> = causes(error)
+            .map(|cause| cause.to_string().to_ascii_lowercase())
+            .collect();
+        let mentions = |words: &[&str]| {
+            cause_texts
+                .iter()
+                .any(|text| words.iter().any(|word| text.contains(word)))
+        };
+        let (category, detail) = if let Some(status) = error.status() {
+            (
+                FailureCategory::HttpStatus,
+                Some(status.as_u16().to_string()),
+            )
+        } else if error.is_timeout() {
+            (FailureCategory::Timeout, None)
+        } else if error.is_builder() {
+            (FailureCategory::UnusableUrl, None)
+        } else if error.is_redirect() {
+            (FailureCategory::Redirect, None)
+        } else if causes(error).any(is_tls_error) {
+            (FailureCategory::Tls, innermost_cause(error))
+        } else if mentions(&["dns error", "lookup address"]) {
+            (FailureCategory::Dns, innermost_cause(error))
+        } else if error.is_connect() {
+            // A TLS failure the type check above did not recognise.
+            let category = if mentions(&["certificate", "tls", "handshake"]) {
+                FailureCategory::Tls
+            } else {
+                FailureCategory::Connect
+            };
+            (category, innermost_cause(error))
+        } else if let (true, Some(json)) = (error.is_decode(), json) {
+            (FailureCategory::InvalidDocument, Some(json_problem(json)))
+        } else if error.is_decode() || error.is_body() {
+            // `reqwest` reports a body that broke off as a decode error too.
+            (FailureCategory::Body, innermost_cause(error))
+        } else if error.is_request() {
+            (FailureCategory::Request, innermost_cause(error))
+        } else {
+            (FailureCategory::Other, None)
+        };
+        Self {
+            category,
+            target,
+            detail,
+        }
     }
 }
 
@@ -192,39 +355,56 @@ fn json_problem(error: &serde_json::Error) -> String {
     )
 }
 
+/// The code of an OAuth error answer. An unregistered code is the provider's
+/// own text, so it is printed only if it looks like a code.
+fn oauth_code(code: &openid::OAuth2ErrorCode) -> String {
+    match code {
+        openid::OAuth2ErrorCode::Unrecognized(text) => {
+            let code_like =
+                text.len() <= 40 && text.chars().all(|c| c.is_ascii_lowercase() || c == '_');
+            if code_like {
+                text.clone()
+            } else {
+                "unrecognized".to_owned()
+            }
+        }
+        registered => format!("{registered:?}"),
+    }
+}
+
 fn causes<'a>(
     error: &'a (dyn std::error::Error + 'static),
 ) -> impl Iterator<Item = &'a (dyn std::error::Error + 'static)> {
     std::iter::successors(error.source(), |cause| cause.source())
 }
 
-/// Tells DNS, TLS and other connection failures apart. The class comes from
-/// the causes below `reqwest`'s own error, the detail is the innermost one:
-/// the resolver's, the socket's or the TLS library's message, none of which
-/// quotes the URL. The detail is dropped if it looks like it does anyway.
-fn transport_problem(error: &openid::error::Http) -> String {
-    let mut class = "connection failed";
-    let mut detail = None;
-    for cause in causes(error) {
-        let text = cause.to_string();
-        let lower = text.to_ascii_lowercase();
-        if class == "connection failed" {
-            if lower.contains("dns") || lower.contains("lookup address") {
-                class = "DNS lookup failed";
-            } else if ["certificate", "tls", "handshake"]
-                .iter()
-                .any(|word| lower.contains(word))
-            {
-                class = "TLS handshake failed";
-            }
+/// A `rustls` error, bare or inside the I/O errors the TLS stream and the
+/// connector each wrap it in. Those have to be opened one by one: the
+/// `source()` of an I/O error skips the error it holds.
+fn is_tls_error(cause: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = cause;
+    loop {
+        if current.is::<rustls::Error>() {
+            return true;
         }
-        detail = Some(text);
+        let held = current
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref);
+        match held {
+            Some(held) => current = held,
+            None => return false,
+        }
     }
-    let plain = |text: &String| text.len() <= 200 && !text.contains(['@', '?', '/']);
-    match detail.filter(plain) {
-        Some(detail) => format!("{class} ({detail})"),
-        None => class.to_owned(),
-    }
+}
+
+/// The message of the innermost cause below `reqwest`'s own error: the
+/// resolver's, the socket's or the TLS library's, which do not quote the
+/// URL. It is dropped if it looks as if it does anyway.
+fn innermost_cause(error: &openid::error::Http) -> Option<String> {
+    causes(error)
+        .last()
+        .map(|cause| cause.to_string())
+        .filter(|text| text.len() <= 200 && !text.contains(['@', '?', '/']))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -274,28 +454,28 @@ impl Backoff {
     }
 }
 
-/// Decides which failed attempts are worth a log line: a changed reason
+/// Decides which failed attempts are worth a log line: a changed category
 /// always, an unchanged one once per interval. Retrying never stops, so
 /// logging every attempt would add a line a minute for as long as the
 /// provider stays away.
 struct FailureLog {
-    reason: String,
+    category: FailureCategory,
     logged_at: Instant,
 }
 
 impl FailureLog {
-    fn new(reason: String, now: Instant) -> Self {
+    fn new(category: FailureCategory, now: Instant) -> Self {
         Self {
-            reason,
+            category,
             logged_at: now,
         }
     }
 
-    fn should_log(&mut self, reason: &str, now: Instant, interval: Duration) -> bool {
-        if reason == self.reason && now.duration_since(self.logged_at) < interval {
+    fn should_log(&mut self, category: FailureCategory, now: Instant, interval: Duration) -> bool {
+        if category == self.category && now.duration_since(self.logged_at) < interval {
             return false;
         }
-        self.reason = reason.to_owned();
+        self.category = category;
         self.logged_at = now;
         true
     }
@@ -316,17 +496,40 @@ where
 {
     match tokio::time::timeout(limit, discovery).await {
         Ok(result) => result,
-        Err(_) => Err(DiscoveryFailure(format!("no answer within {limit:?}"))),
+        Err(_) => Err(DiscoveryFailure::new(
+            FailureCategory::Timeout,
+            Some(format!("no answer within {limit:?}")),
+        )),
     }
 }
 
 /// The background discovery, if the first attempt failed. Dropping it stops
-/// the retries, so they end with the server instead of outliving it.
+/// the retries, so they cannot outlive the server they belong to.
 #[must_use = "dropping this stops the background discovery"]
 pub struct DiscoveryTask(Option<JoinHandle<()>>);
 
+impl DiscoveryTask {
+    /// A handle for stopping the retries from another task, such as the one
+    /// that waits for the shutdown signal.
+    pub fn stopper(&self) -> DiscoveryStopper {
+        DiscoveryStopper(self.0.as_ref().map(JoinHandle::abort_handle))
+    }
+}
+
 impl Drop for DiscoveryTask {
     fn drop(&mut self) {
+        if let Some(task) = &self.0 {
+            task.abort();
+        }
+    }
+}
+
+pub struct DiscoveryStopper(Option<AbortHandle>);
+
+impl DiscoveryStopper {
+    /// Ends the retries, an attempt in flight included. Does nothing if
+    /// they have ended already.
+    pub fn stop(&self) {
         if let Some(task) = &self.0 {
             task.abort();
         }
@@ -358,7 +561,7 @@ pub async fn start_discovery(
 /// Tries discovery once. On success the client is installed before this
 /// returns. On any failure the slot stays `Pending`, this returns so startup
 /// continues, and discovery is retried in the background until it succeeds or
-/// the returned task is dropped.
+/// the returned task is stopped or dropped.
 pub async fn discover_or_retry<C, Fut>(
     slot: &'static OidcSlot,
     issuer_host: String,
@@ -377,29 +580,42 @@ where
             DiscoveryTask(None)
         }
         Err(failure) => {
-            let reason = failure.to_string();
-            warn!(
-                issuer_host,
-                "OIDC discovery failed: {reason}. Starting without OIDC login; it answers 503 \
-                 until the provider is discovered. Retrying in the background."
-            );
-            let retries = retry_discovery(slot, issuer_host, policy, connect, reason);
-            DiscoveryTask(Some(tokio::spawn(retries)))
+            let outlook = "Starting without OIDC login; it answers 503 until the provider is \
+                           discovered. Retrying in the background.";
+            if failure.category.is_unexpected() {
+                error!(issuer_host, "OIDC discovery failed: {failure}. {outlook}");
+            } else {
+                warn!(issuer_host, "OIDC discovery failed: {failure}. {outlook}");
+            }
+            let retries =
+                retry_discovery(slot, issuer_host.clone(), policy, connect, failure.category);
+            // The loop ends only by installing a client or by being stopped.
+            // Should it ever end by a panic of its own, that is said once
+            // instead of leaving OIDC pending without a trace.
+            let supervised = async move {
+                if AssertUnwindSafe(retries).catch_unwind().await.is_err() {
+                    error!(
+                        issuer_host,
+                        "OIDC discovery stopped unexpectedly; SSO stays unavailable until \
+                         Parseable is restarted"
+                    );
+                }
+            };
+            DiscoveryTask(Some(tokio::spawn(supervised)))
         }
     }
 }
 
 /// Retries for as long as the server runs: a provider that comes back after
 /// hours must not need a restart of Parseable. The delay between attempts is
-/// capped by the policy. The loop ends only by installing a client or by
-/// being stopped; a failed attempt of any kind, a panic included, is logged
-/// and followed by the next one.
+/// capped by the policy. A failed attempt of any kind, a panic included, is
+/// reported and followed by the next one.
 async fn retry_discovery<C, Fut>(
     slot: &OidcSlot,
     issuer_host: String,
     policy: DiscoveryPolicy,
     mut connect: C,
-    first_failure: String,
+    first_failure: FailureCategory,
 ) where
     C: FnMut() -> Fut,
     Fut: Future<Output = Result<Box<dyn OAuthProvider>, DiscoveryFailure>>,
@@ -414,7 +630,7 @@ async fn retry_discovery<C, Fut>(
         // `connect` is called inside the guarded future, so a panic while
         // building the request is caught like one while awaiting it.
         let guarded = AssertUnwindSafe(async { attempt(connect(), policy.retry_timeout).await });
-        let (reason, panicked) = match guarded.catch_unwind().await {
+        let failure = match guarded.catch_unwind().await {
             Ok(Ok(provider)) => {
                 slot.install(provider);
                 // A warning, not info: release builds log from WARN up by
@@ -425,22 +641,22 @@ async fn retry_discovery<C, Fut>(
                 );
                 return;
             }
-            Ok(Err(failure)) => (failure.to_string(), false),
+            Ok(Err(failure)) => failure,
             // The panic message is left to the panic hook: it is not known to
             // be free of URLs.
-            Err(_) => ("the discovery attempt panicked".to_owned(), true),
+            Err(_) => DiscoveryFailure::new(FailureCategory::Panic, None),
         };
-        if log.should_log(&reason, Instant::now(), policy.log_interval) {
+        if log.should_log(failure.category, Instant::now(), policy.log_interval) {
             let failing_for_secs = started.elapsed().as_secs();
-            if panicked {
+            if failure.category.is_unexpected() {
                 error!(
                     issuer_host,
-                    attempts, failing_for_secs, "OIDC discovery is still failing: {reason}"
+                    attempts, failing_for_secs, "OIDC discovery is still failing: {failure}"
                 );
             } else {
                 warn!(
                     issuer_host,
-                    attempts, failing_for_secs, "OIDC discovery is still failing: {reason}"
+                    attempts, failing_for_secs, "OIDC discovery is still failing: {failure}"
                 );
             }
         }
@@ -529,7 +745,7 @@ pub(crate) mod tests {
     }
 
     fn refused() -> DiscoveryFailure {
-        DiscoveryFailure("discovery document: connection failed".to_owned())
+        DiscoveryFailure::new(FailureCategory::Connect, None)
     }
 
     fn fake_provider() -> Result<Box<dyn OAuthProvider>, DiscoveryFailure> {
@@ -608,20 +824,81 @@ pub(crate) mod tests {
     fn an_unchanged_failure_is_logged_once_per_interval() {
         let interval = Duration::from_secs(600);
         let start = Instant::now();
-        let mut log = FailureLog::new("refused".to_owned(), start);
+        let mut log = FailureLog::new(FailureCategory::Connect, start);
         // A day of attempts one minute apart, all failing the same way.
         let logged = (1..=1440u64)
             .filter(|minute| {
                 let now = start + Duration::from_secs(minute * 60);
-                log.should_log("refused", now, interval)
+                log.should_log(FailureCategory::Connect, now, interval)
             })
             .count();
         assert_eq!(logged, 144);
 
-        // A different reason is reported at once, then throttled like any other.
+        // A different kind of failure is reported at once, then throttled
+        // like any other.
         let now = start + Duration::from_secs(1441 * 60);
-        assert!(log.should_log("404 Not Found", now, interval));
-        assert!(!log.should_log("404 Not Found", now + Duration::from_secs(60), interval));
+        assert!(log.should_log(FailureCategory::HttpStatus, now, interval));
+        let later = now + Duration::from_secs(60);
+        assert!(!log.should_log(FailureCategory::HttpStatus, later, interval));
+    }
+
+    // A provider that flaps between 502, 503 and 404, or whose broken document
+    // changes length, is failing in one way: the detail differs, the category
+    // does not, and only the category decides whether a line is logged.
+    #[test]
+    fn throttling_ignores_the_detail_of_a_failure() {
+        let status = |code: u16| DiscoveryFailure {
+            category: FailureCategory::HttpStatus,
+            target: Some("discovery document"),
+            detail: Some(code.to_string()),
+        };
+        assert_eq!(
+            status(502).to_string(),
+            "discovery document: HTTP error status (502)"
+        );
+        assert_ne!(status(502), status(503));
+        assert_eq!(status(502).category(), status(503).category());
+
+        let start = Instant::now();
+        let mut log = FailureLog::new(status(502).category(), start);
+        let logged = [503, 404, 502, 503]
+            .into_iter()
+            .zip(1u64..)
+            .filter(|(code, minute)| {
+                let now = start + Duration::from_secs(minute * 60);
+                log.should_log(status(*code).category(), now, Duration::from_secs(600))
+            })
+            .count();
+        assert_eq!(logged, 0);
+    }
+
+    #[test]
+    fn only_failures_no_provider_is_known_to_cause_are_errors() {
+        use FailureCategory::*;
+        for category in [
+            Timeout,
+            Dns,
+            Tls,
+            Connect,
+            Request,
+            HttpStatus,
+            Body,
+            InvalidDocument,
+            UnusableUrl,
+            Redirect,
+            OAuthError,
+        ] {
+            assert!(!category.is_unexpected(), "{category:?}");
+        }
+        assert!(Panic.is_unexpected());
+        assert!(Other.is_unexpected());
+
+        // An error class discovery is not known to return is "other": named
+        // by its variant, without its message.
+        let insecure = Url::parse("http://user:hunter2@idp.example/keys?signature=abc").unwrap();
+        let failure = DiscoveryFailure::from(openid::error::Error::Insecure(insecure));
+        assert_eq!(failure.category(), Other);
+        assert_eq!(failure.to_string(), "unexpected error (Insecure)");
     }
 
     #[test]
@@ -797,6 +1074,7 @@ pub(crate) mod tests {
                 .await
                 .expect_err("nothing is listening"),
         );
+        assert_eq!(failure.category(), FailureCategory::Connect);
         let reason = failure.to_string();
         assert!(
             reason.starts_with("discovery document: connection failed"),
@@ -830,19 +1108,155 @@ pub(crate) mod tests {
             }
         })
         .await;
-        for (provider, expected) in [
-            (&missing, "discovery document: HTTP 404"),
+        // An answer that breaks off: 100 bytes announced, a few sent.
+        let truncated = crate::test_http::serve_raw(
+            "HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{\"issuer\": \"hunter2",
+        )
+        .await;
+        use FailureCategory::*;
+        for (provider, category, expected) in [
+            (
+                &missing,
+                HttpStatus,
+                "discovery document: HTTP error status (404)",
+            ),
             (
                 &html,
-                // A response that cannot be parsed no longer says which request it answered.
-                "provider: not a valid document (JSON Syntax error at line 1 column 1)",
+                InvalidDocument,
+                // A parse error does not say which request it belongs to.
+                "not a valid document (JSON Syntax error at line 1 column 1)",
             ),
-            (&no_keys, "key set (jwks_uri): HTTP 403"),
+            (
+                &no_keys,
+                HttpStatus,
+                "key set or redirect target: HTTP error status (403)",
+            ),
+            (&truncated, Body, "the answer could not be read"),
         ] {
             let error = connect_oidc(config(&provider.base_url))
                 .await
                 .expect_err("discovery cannot succeed");
-            assert_eq!(DiscoveryFailure::from(error).to_string(), expected);
+            let failure = DiscoveryFailure::from(error);
+            assert_eq!(failure.category(), category);
+            let reason = failure.to_string();
+            assert!(reason.starts_with(expected), "{reason}");
+            for leak in ["hunter2", "127.0.0.1", "http:"] {
+                assert!(!reason.contains(leak), "{reason}");
+            }
+        }
+    }
+
+    // A TLS failure is recognised by its type. This one has none of the words
+    // the text match looks for: the server answers a TLS hello in plain HTTP.
+    #[tokio::test]
+    async fn a_tls_failure_is_classified_by_the_type_of_its_cause() {
+        let plain = crate::test_http::serve_raw("HTTP/1.1 400 Bad Request\r\n\r\n").await;
+        let issuer = plain.base_url.replacen("http://", "https://", 1);
+        let error = connect_oidc(config(&issuer))
+            .await
+            .expect_err("the server does not speak TLS");
+        let failure = DiscoveryFailure::from(error);
+        assert_eq!(failure.category(), FailureCategory::Tls, "{failure}");
+        let reason = failure.to_string();
+        assert!(
+            reason.starts_with("discovery document: TLS handshake failed"),
+            "{reason}"
+        );
+        assert!(!reason.contains("127.0.0.1"), "{reason}");
+    }
+
+    // A session refresh can rediscover the provider to rotate its keys, and
+    // its failure is logged by the middleware. The same error that discovery
+    // would meet must not put the signed key-set URL in that line.
+    #[tokio::test]
+    async fn a_session_refresh_failure_is_described_without_the_providers_urls() {
+        let no_keys = crate::test_http::serve_with_base(|base_url, path| {
+            if path.ends_with(DISCOVERY_DOCUMENT_PATH) {
+                let jwks_uri = format!("{base_url}keys?signature=hunter2");
+                Some((200, discovery_document(base_url, &jwks_uri)))
+            } else {
+                Some((403, "denied".to_owned()))
+            }
+        })
+        .await;
+        let error = connect_oidc(config(&no_keys.base_url))
+            .await
+            .expect_err("the key set is refused");
+        // What the refresh path hands to its log line.
+        let error = anyhow::Error::from(error);
+        assert!(error.to_string().contains("signature=hunter2"));
+        let failure = DiscoveryFailure::of_session_error(&error);
+        assert_eq!(failure.to_string(), "HTTP error status (403)");
+
+        let refused = openid::error::ClientError::OAuth2(openid::OAuth2Error {
+            error: openid::OAuth2ErrorCode::from("temporarily_unavailable"),
+            error_description: Some("see https://idp.example/?token=hunter2".to_owned()),
+            error_uri: None,
+        });
+        let failure = DiscoveryFailure::of_session_error(&anyhow::Error::from(refused));
+        assert_eq!(failure.to_string(), "OAuth error (temporarily_unavailable)");
+        let unknown = DiscoveryFailure::of_session_error(&anyhow::anyhow!("https://x/?k=hunter2"));
+        assert_eq!(unknown.to_string(), "unexpected error");
+    }
+
+    // What the server does when shutdown begins, and when it stops for any
+    // other reason: the retries end at once, an attempt in flight included.
+    #[tokio::test]
+    async fn stopping_the_task_cancels_an_attempt_in_flight() {
+        struct SetOnDrop(Arc<AtomicBool>);
+        impl Drop for SetOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        async fn wait_for(flag: &AtomicBool) {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while !flag.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("the flag should be set");
+        }
+
+        for stop_by_drop in [false, true] {
+            let slot = leaked_slot();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let in_flight = Arc::new(AtomicBool::new(false));
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let policy = DiscoveryPolicy {
+                retry_timeout: Duration::from_secs(3600),
+                ..fast_policy()
+            };
+            let task = {
+                let (attempts, in_flight, cancelled) =
+                    (attempts.clone(), in_flight.clone(), cancelled.clone());
+                discover_or_retry(slot, "idp.example".to_owned(), policy, move || {
+                    let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                    let (in_flight, cancelled) = (in_flight.clone(), cancelled.clone());
+                    async move {
+                        if attempt == 1 {
+                            return Err(refused());
+                        }
+                        // The second attempt never answers.
+                        let _cancelled = SetOnDrop(cancelled);
+                        in_flight.store(true, Ordering::SeqCst);
+                        std::future::pending::<Result<Box<dyn OAuthProvider>, DiscoveryFailure>>()
+                            .await
+                    }
+                })
+                .await
+            };
+            wait_for(&in_flight).await;
+            assert!(!cancelled.load(Ordering::SeqCst));
+            if stop_by_drop {
+                drop(task);
+            } else {
+                task.stopper().stop();
+            }
+            wait_for(&cancelled).await;
+            assert_eq!(attempts.load(Ordering::SeqCst), 2);
+            assert!(matches!(slot.state(), OidcState::Pending));
         }
     }
 
@@ -872,7 +1286,10 @@ pub(crate) mod tests {
             .await
             .expect_err("the key set URL cannot be requested");
         let reason = DiscoveryFailure::from(error).to_string();
-        assert_eq!(reason, "key set (jwks_uri): its URL cannot be requested");
+        assert_eq!(
+            reason,
+            "key set or redirect target: its URL cannot be requested"
+        );
 
         let slot = leaked_slot();
         let _task = start_discovery(slot, config(&provider.base_url), local_provider_policy())

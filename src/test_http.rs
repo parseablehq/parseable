@@ -78,3 +78,31 @@ where
     });
     server
 }
+
+/// Sends `response` as it is to whatever arrives, then closes: for answers no
+/// well-behaved server gives, such as plain HTTP to a TLS hello or a body
+/// shorter than announced.
+pub(crate) async fn serve_raw(response: &'static str) -> TestServer {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/", listener.local_addr().unwrap());
+    let connections = Arc::new(AtomicUsize::new(0));
+    let server = TestServer {
+        base_url,
+        connections: connections.clone(),
+    };
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            connections.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                // Wait for the client to speak first, whatever it says.
+                let mut buffer = [0u8; 4096];
+                if matches!(socket.read(&mut buffer).await, Ok(0) | Err(_)) {
+                    return;
+                }
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    server
+}

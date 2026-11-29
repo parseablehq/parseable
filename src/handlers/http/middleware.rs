@@ -46,7 +46,7 @@ use crate::{
             traces::TraceError,
         },
     },
-    oauth::{OidcSlot, OidcState},
+    oauth::{DiscoveryFailure, OidcSlot, OidcState},
     option::Mode,
     parseable::{DEFAULT_TENANT, PARSEABLE},
     rbac::{
@@ -752,7 +752,10 @@ async fn refresh_oauth_session(
                 if AuthorizationRevoked::is_revoked(&error) {
                     revoke()
                 } else {
-                    tracing::warn!("OIDC session refresh failed transiently: {error}");
+                    // Not the error's own text: a refresh can rediscover the
+                    // provider, and that text quotes the URL it requested.
+                    let reason = DiscoveryFailure::of_session_error(&error);
+                    tracing::warn!("OIDC session refresh failed transiently: {reason}");
                     unavailable()
                 }
             })?,
