@@ -66,7 +66,11 @@ struct TimeBounds {
 
 impl TimeBounds {
     fn spans_full_day(&self) -> bool {
-        self.end_hour - self.start_hour >= 24
+        self.end_hour.saturating_sub(self.start_hour) >= 24
+            || (self.start_hour == 0
+                && self.start_minute == 0
+                && self.end_hour == 23
+                && self.end_minute == 60)
     }
 }
 
@@ -317,7 +321,8 @@ impl TimeRange {
             start_minute: self.start.minute(),
             end_date: self.end.date_naive(),
             end_hour: self.end.hour(),
-            end_minute: self.end.minute() + u32::from(self.end.second() > 0),
+            end_minute: self.end.minute()
+                + u32::from(self.end.second() > 0 || self.end.nanosecond() > 0),
         }
     }
 
@@ -1178,6 +1183,17 @@ mod tests {
             "date=2022-06-11/hour=23/minute=59/",
             "date=2022-06-12/hour=00/minute=00/"
         ]
+    )]
+    #[case::full_day_subsecond_end_collapses_to_date_prefix(
+        "2022-06-11T00:00:00+00:00", "2022-06-12T23:59:59.999999999+00:00",
+        &[
+            "date=2022-06-11/",
+            "date=2022-06-12/"
+        ]
+    )]
+    #[case::subsecond_end_within_first_second_includes_minute(
+        "2022-06-11T16:30:00+00:00", "2022-06-11T16:30:00.999999999+00:00",
+        &["date=2022-06-11/hour=16/minute=30/"]
     )]
     fn prefix_generation(#[case] start: &str, #[case] end: &str, #[case] right: &[&str]) {
         let time_period = time_period_from_str(start, end);

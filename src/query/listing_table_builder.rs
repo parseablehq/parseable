@@ -16,9 +16,10 @@
  *
  */
 
-use std::{ops::Bound, sync::Arc};
+use std::{collections::HashSet, ops::Bound, sync::Arc};
 
 use arrow_schema::{Schema, SchemaRef};
+use chrono::TimeDelta;
 use datafusion::{
     catalog::Session,
     common::Statistics,
@@ -35,12 +36,18 @@ use datafusion::{
     physical_expr::LexOrdering,
     physical_plan::ExecutionPlan,
 };
+use futures_util::{StreamExt, TryStreamExt};
 use itertools::Itertools;
 use object_store::{ObjectMeta, ObjectStore};
 
-use crate::{OBJECT_STORE_DATA_GRANULARITY, storage::ObjectStorage, utils::time::TimeRange};
+use crate::{
+    OBJECT_STORE_DATA_GRANULARITY, metastore::metadata_cache::MetadataCache,
+    storage::ObjectStorage, utils::time::TimeRange,
+};
 
 use super::PartialTimeFilter;
+
+const LEGACY_LISTING_CONCURRENCY: usize = 16;
 
 // Listing Table Builder for querying old data
 #[derive(Debug, Default)]
@@ -57,65 +64,165 @@ impl ListingTableBuilder {
         }
     }
 
+    #[cfg(test)]
     pub async fn populate_via_listing(
         self,
         storage: Arc<dyn ObjectStorage>,
         time_filters: &[PartialTimeFilter],
     ) -> Result<Self, DataFusionError> {
-        // Extract the minimum start time from the time filters.
-        let start_time = time_filters
+        self.populate_via_listing_with_cache(storage, time_filters, None)
+            .await
+    }
+
+    pub async fn populate_via_listing_with_cache(
+        self,
+        storage: Arc<dyn ObjectStorage>,
+        time_filters: &[PartialTimeFilter],
+        cache: Option<&MetadataCache>,
+    ) -> Result<Self, DataFusionError> {
+        // Extract the widest lower bound: minimum timestamp, preferring Included (`false`)
+        // over Excluded (`true`) at equal timestamps.
+        let start_bound = time_filters
             .iter()
             .filter_map(|filter| match filter {
-                PartialTimeFilter::Low(Bound::Excluded(x))
-                | PartialTimeFilter::Low(Bound::Included(x)) => Some(x),
+                PartialTimeFilter::Low(Bound::Included(ts)) => Some((*ts, false)),
+                PartialTimeFilter::Low(Bound::Excluded(ts)) => Some((*ts, true)),
                 _ => None,
             })
             .min();
 
-        // Extract the maximum end time from the time filters.
-        let end_time = time_filters
+        // Extract the widest upper bound: maximum timestamp, preferring Included (`true`)
+        // over Excluded (`false`) at equal timestamps.
+        let end_bound = time_filters
             .iter()
             .filter_map(|filter| match filter {
-                PartialTimeFilter::High(Bound::Excluded(x))
-                | PartialTimeFilter::High(Bound::Included(x)) => Some(x),
+                PartialTimeFilter::High(Bound::Included(ts)) => Some((*ts, true)),
+                PartialTimeFilter::High(Bound::Excluded(ts)) => Some((*ts, false)),
                 _ => None,
             })
             .max();
 
-        let Some((start_time, end_time)) = start_time.zip(end_time) else {
+        let Some(((start_ts, start_excluded), (end_ts, end_included))) = start_bound.zip(end_bound)
+        else {
             return Err(DataFusionError::NotImplemented(
                 "The time predicate is not supported because of possibly querying older data."
                     .to_string(),
             ));
         };
 
-        // Generate prefixes for the given time range
-        let prefixes = TimeRange::new(start_time.and_utc(), end_time.and_utc())
+        let effective_start = if start_excluded {
+            let Some(next) = start_ts.checked_add_signed(TimeDelta::nanoseconds(1)) else {
+                return Ok(Self {
+                    stream: self.stream,
+                    listing: Vec::new(),
+                });
+            };
+            next
+        } else {
+            start_ts
+        };
+
+        let effective_end = if !end_included {
+            let Some(prev) = end_ts.checked_sub_signed(TimeDelta::nanoseconds(1)) else {
+                return Ok(Self {
+                    stream: self.stream,
+                    listing: Vec::new(),
+                });
+            };
+            prev
+        } else {
+            end_ts
+        };
+
+        if effective_start > effective_end {
+            return Ok(Self {
+                stream: self.stream,
+                listing: Vec::new(),
+            });
+        }
+
+        // Generate prefixes for the given time range.
+        let prefixes = TimeRange::new(effective_start.and_utc(), effective_end.and_utc())
             .generate_prefixes(OBJECT_STORE_DATA_GRANULARITY);
 
-        // Build all prefixes as relative paths
+        if prefixes.is_empty() {
+            return Ok(Self {
+                stream: self.stream,
+                listing: Vec::new(),
+            });
+        }
+
+        // Pre-filter generated prefixes against existing `date=YYYY-MM-DD` directories so
+        // missing historical dates do not fan out into dozens of empty LIST requests.
+        // Tenant is always `None` here to match legacy data layout and `list_dirs_relative`.
+        let dates = match cache {
+            Some(cache) => {
+                cache
+                    .stream_dates(&self.stream, &None, || async {
+                        storage
+                            .list_dates(&self.stream, &None)
+                            .await
+                            .map_err(|e| DataFusionError::External(Box::new(e)))
+                    })
+                    .await?
+            }
+            None => Arc::new(
+                storage
+                    .list_dates(&self.stream, &None)
+                    .await
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?,
+            ),
+        };
+
+        let existing_dates: HashSet<&str> = dates.iter().map(|d| d.trim_matches('/')).collect();
+
+        // Build surviving prefixes as relative paths.
         let prefixes: Vec<_> = prefixes
             .into_iter()
+            .filter(|prefix| {
+                prefix
+                    .split('/')
+                    .next()
+                    .is_some_and(|date_segment| existing_dates.contains(date_segment))
+            })
             .map(|prefix| {
                 relative_path::RelativePathBuf::from(format!("{}/{}", self.stream, prefix))
             })
             .collect();
 
-        // Use storage.list_dirs_relative for all prefixes and flatten results
-        let mut listing = Vec::new();
-        for prefix in prefixes {
-            // None because no new data will be created using this method
-            match storage.list_dirs_relative(&prefix, &None).await {
-                Ok(paths) => {
-                    listing.extend(paths.into_iter().map(|p| prefix.join(p).to_string()));
-                }
-                Err(e) => {
-                    return Err(DataFusionError::External(Box::new(e)));
-                }
-            }
+        if prefixes.is_empty() {
+            return Ok(Self {
+                stream: self.stream,
+                listing: Vec::new(),
+            });
         }
 
-        let listing = listing.into_iter().sorted().rev().collect_vec();
+        // List remaining legacy prefixes with bounded concurrency and flatten results.
+        let listing = futures_util::stream::iter(prefixes)
+            .map(|prefix| {
+                let storage = storage.clone();
+                async move {
+                    // None because no new data will be created using this method
+                    let paths = storage
+                        .list_dirs_relative(&prefix, &None)
+                        .await
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    Ok::<_, DataFusionError>(
+                        paths
+                            .into_iter()
+                            .map(|p| prefix.join(p).to_string())
+                            .collect::<Vec<_>>(),
+                    )
+                }
+            })
+            .buffered(LEGACY_LISTING_CONCURRENCY)
+            .try_collect::<Vec<_>>()
+            .await?
+            .into_iter()
+            .flatten()
+            .sorted()
+            .rev()
+            .collect_vec();
 
         Ok(Self {
             stream: self.stream,
@@ -224,5 +331,501 @@ impl FileFormat for UnorderedParquetFormat {
 
     fn file_source(&self, table_schema: TableSchema) -> Arc<dyn FileSource> {
         self.0.file_source(table_schema)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::HashSet,
+        path::{Path, PathBuf},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    use bytes::Bytes;
+    use chrono::NaiveDate;
+    use object_store::{ListResult, ObjectMeta, buffered::BufReader};
+    use relative_path::{RelativePath, RelativePathBuf};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::{
+        parseable::LogStream,
+        storage::{LocalFS, ObjectStorageError},
+    };
+
+    #[derive(Debug)]
+    struct RecordingStorage {
+        inner: Arc<dyn ObjectStorage>,
+        override_dates: Option<Vec<String>>,
+        list_dates_delay: Duration,
+        list_dates_calls: AtomicUsize,
+        list_dirs_relative_calls: Mutex<Vec<String>>,
+    }
+
+    impl RecordingStorage {
+        fn wrapping(inner: Arc<dyn ObjectStorage>) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                override_dates: None,
+                list_dates_delay: Duration::ZERO,
+                list_dates_calls: AtomicUsize::new(0),
+                list_dirs_relative_calls: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn with_override_dates(
+            inner: Arc<dyn ObjectStorage>,
+            dates: Vec<String>,
+            delay: Duration,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                override_dates: Some(dates),
+                list_dates_delay: delay,
+                list_dates_calls: AtomicUsize::new(0),
+                list_dirs_relative_calls: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn list_dates_count(&self) -> usize {
+            self.list_dates_calls.load(Ordering::SeqCst)
+        }
+
+        fn list_dirs_relative_prefixes(&self) -> Vec<String> {
+            self.list_dirs_relative_calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStorage for RecordingStorage {
+        async fn get_buffered_reader(
+            &self,
+            path: &RelativePath,
+            tenant_id: &Option<String>,
+        ) -> Result<BufReader, ObjectStorageError> {
+            self.inner.get_buffered_reader(path, tenant_id).await
+        }
+
+        async fn head(
+            &self,
+            path: &RelativePath,
+            tenant_id: &Option<String>,
+        ) -> Result<ObjectMeta, ObjectStorageError> {
+            self.inner.head(path, tenant_id).await
+        }
+
+        async fn parallel_chunked_download(
+            &self,
+            path: &RelativePath,
+            tenant_id: &Option<String>,
+            write_path: PathBuf,
+        ) -> Result<(), ObjectStorageError> {
+            self.inner
+                .parallel_chunked_download(path, tenant_id, write_path)
+                .await
+        }
+
+        async fn get_object(
+            &self,
+            path: &RelativePath,
+            tenant_id: &Option<String>,
+        ) -> Result<Bytes, ObjectStorageError> {
+            self.inner.get_object(path, tenant_id).await
+        }
+
+        async fn get_object_ranged(
+            &self,
+            path: &RelativePath,
+            tenant_id: &Option<String>,
+        ) -> Result<Bytes, ObjectStorageError> {
+            self.inner.get_object_ranged(path, tenant_id).await
+        }
+
+        async fn get_objects(
+            &self,
+            base_path: Option<&RelativePath>,
+            filter_fun: Box<dyn Fn(String) -> bool + Send>,
+            tenant_id: &Option<String>,
+        ) -> Result<Vec<Bytes>, ObjectStorageError> {
+            self.inner
+                .get_objects(base_path, filter_fun, tenant_id)
+                .await
+        }
+
+        async fn upload_multipart(
+            &self,
+            key: &RelativePath,
+            path: &Path,
+            tenant_id: &Option<String>,
+        ) -> Result<(), ObjectStorageError> {
+            self.inner.upload_multipart(key, path, tenant_id).await
+        }
+
+        async fn put_object(
+            &self,
+            path: &RelativePath,
+            resource: Bytes,
+            tenant_id: &Option<String>,
+        ) -> Result<(), ObjectStorageError> {
+            self.inner.put_object(path, resource, tenant_id).await
+        }
+
+        async fn delete_prefix(
+            &self,
+            path: &RelativePath,
+            tenant_id: &Option<String>,
+        ) -> Result<(), ObjectStorageError> {
+            self.inner.delete_prefix(path, tenant_id).await
+        }
+
+        async fn check(&self, tenant_id: &Option<String>) -> Result<(), ObjectStorageError> {
+            self.inner.check(tenant_id).await
+        }
+
+        async fn delete_stream(
+            &self,
+            stream_name: &str,
+            tenant_id: &Option<String>,
+        ) -> Result<(), ObjectStorageError> {
+            self.inner.delete_stream(stream_name, tenant_id).await
+        }
+
+        async fn list_streams(&self) -> Result<HashSet<LogStream>, ObjectStorageError> {
+            self.inner.list_streams().await
+        }
+
+        async fn list_old_streams(&self) -> Result<HashSet<LogStream>, ObjectStorageError> {
+            self.inner.list_old_streams().await
+        }
+
+        async fn list_dirs(
+            &self,
+            tenant_id: &Option<String>,
+        ) -> Result<Vec<String>, ObjectStorageError> {
+            self.inner.list_dirs(tenant_id).await
+        }
+
+        async fn list_dirs_relative(
+            &self,
+            relative_path: &RelativePath,
+            tenant_id: &Option<String>,
+        ) -> Result<Vec<String>, ObjectStorageError> {
+            self.list_dirs_relative_calls
+                .lock()
+                .unwrap()
+                .push(relative_path.to_string());
+            self.inner
+                .list_dirs_relative(relative_path, tenant_id)
+                .await
+        }
+
+        async fn list_dates(
+            &self,
+            stream_name: &str,
+            tenant_id: &Option<String>,
+        ) -> Result<Vec<String>, ObjectStorageError> {
+            self.list_dates_calls.fetch_add(1, Ordering::SeqCst);
+            if !self.list_dates_delay.is_zero() {
+                tokio::time::sleep(self.list_dates_delay).await;
+            }
+            if let Some(dates) = &self.override_dates {
+                return Ok(dates.clone());
+            }
+            self.inner.list_dates(stream_name, tenant_id).await
+        }
+
+        async fn list_hours(
+            &self,
+            stream_name: &str,
+            date: &str,
+            tenant_id: &Option<String>,
+        ) -> Result<Vec<String>, ObjectStorageError> {
+            self.inner.list_hours(stream_name, date, tenant_id).await
+        }
+
+        async fn list_minutes(
+            &self,
+            stream_name: &str,
+            date: &str,
+            hour: &str,
+            tenant_id: &Option<String>,
+        ) -> Result<Vec<String>, ObjectStorageError> {
+            self.inner
+                .list_minutes(stream_name, date, hour, tenant_id)
+                .await
+        }
+
+        async fn upload_file(
+            &self,
+            key: &str,
+            path: &Path,
+            tenant_id: &Option<String>,
+        ) -> Result<(), ObjectStorageError> {
+            self.inner.upload_file(key, path, tenant_id).await
+        }
+
+        async fn delete_object(
+            &self,
+            path: &RelativePath,
+            tenant_id: &Option<String>,
+        ) -> Result<(), ObjectStorageError> {
+            self.inner.delete_object(path, tenant_id).await
+        }
+
+        async fn get_ingestor_meta_file_paths(
+            &self,
+            tenant_id: &Option<String>,
+        ) -> Result<Vec<RelativePathBuf>, ObjectStorageError> {
+            self.inner.get_ingestor_meta_file_paths(tenant_id).await
+        }
+
+        async fn try_delete_node_meta(
+            &self,
+            node_filename: String,
+            tenant_id: &Option<String>,
+        ) -> Result<(), ObjectStorageError> {
+            self.inner
+                .try_delete_node_meta(node_filename, tenant_id)
+                .await
+        }
+
+        fn query_prefixes(&self, prefixes: Vec<String>) -> Vec<ListingTableUrl> {
+            self.inner.query_prefixes(prefixes)
+        }
+
+        fn absolute_url(&self, prefix: &RelativePath) -> object_store::path::Path {
+            self.inner.absolute_url(prefix)
+        }
+
+        fn store_url(&self) -> url::Url {
+            self.inner.store_url()
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<object_store::path::Path>,
+        ) -> Result<ListResult, ObjectStorageError> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        fn get_bucket_name(&self) -> String {
+            self.inner.get_bucket_name()
+        }
+    }
+
+    fn dt(y: i32, m: u32, d: u32, hh: u32, mm: u32, ss: u32) -> chrono::NaiveDateTime {
+        NaiveDate::from_ymd_opt(y, m, d)
+            .unwrap()
+            .and_hms_opt(hh, mm, ss)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn excluded_upper_bound_does_not_probe_boundary_date() {
+        let dir = TempDir::new().unwrap();
+        let stream_dir = dir.path().join("logs");
+        std::fs::create_dir_all(stream_dir.join("date=2026-11-29/hour=00/minute=00")).unwrap();
+        let inner: Arc<dyn ObjectStorage> = Arc::new(LocalFS::new(dir.path().to_path_buf()));
+        let storage = RecordingStorage::wrapping(inner);
+
+        let filters = [
+            PartialTimeFilter::Low(Bound::Included(dt(2026, 11, 28, 23, 59, 0))),
+            PartialTimeFilter::High(Bound::Excluded(dt(2026, 11, 29, 0, 0, 0))),
+        ];
+
+        let builder = ListingTableBuilder::new("logs".to_owned())
+            .populate_via_listing(storage.clone(), &filters)
+            .await
+            .unwrap();
+
+        assert!(builder.listing.is_empty());
+        assert_eq!(storage.list_dates_count(), 1);
+        assert!(storage.list_dirs_relative_prefixes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn empty_and_inverted_bounds_make_zero_storage_calls() {
+        let dir = TempDir::new().unwrap();
+        let inner: Arc<dyn ObjectStorage> = Arc::new(LocalFS::new(dir.path().to_path_buf()));
+        let t = dt(2026, 11, 29, 0, 0, 0);
+        let earlier = dt(2026, 11, 28, 0, 0, 0);
+
+        let cases = [
+            vec![
+                PartialTimeFilter::Low(Bound::Included(t)),
+                PartialTimeFilter::High(Bound::Excluded(t)),
+            ],
+            vec![
+                PartialTimeFilter::Low(Bound::Excluded(t)),
+                PartialTimeFilter::High(Bound::Included(t)),
+            ],
+            vec![
+                PartialTimeFilter::Low(Bound::Excluded(t)),
+                PartialTimeFilter::High(Bound::Excluded(t)),
+            ],
+            vec![
+                PartialTimeFilter::Low(Bound::Included(t)),
+                PartialTimeFilter::High(Bound::Included(earlier)),
+            ],
+        ];
+
+        for filters in cases {
+            let storage = RecordingStorage::wrapping(inner.clone());
+            let builder = ListingTableBuilder::new("logs".to_owned())
+                .populate_via_listing(storage.clone(), &filters)
+                .await
+                .unwrap();
+
+            assert!(builder.listing.is_empty(), "filters: {filters:?}");
+            assert_eq!(storage.list_dates_count(), 0, "filters: {filters:?}");
+            assert!(
+                storage.list_dirs_relative_prefixes().is_empty(),
+                "filters: {filters:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn equal_timestamp_prefers_included_over_excluded() {
+        let dir = TempDir::new().unwrap();
+        let stream_dir = dir.path().join("logs");
+        std::fs::create_dir_all(stream_dir.join("date=2026-11-28/hour=12/minute=00")).unwrap();
+        let inner: Arc<dyn ObjectStorage> = Arc::new(LocalFS::new(dir.path().to_path_buf()));
+        let storage = RecordingStorage::wrapping(inner);
+
+        // Both Included and Excluded at the same max timestamp: Included wins, so
+        // 2026-11-28 12:00:01 (Included) is not reduced below 12:00:01 and the minute
+        // prefix is listed rather than treating the range as empty.
+        let ts = dt(2026, 11, 28, 12, 0, 1);
+        let filters = [
+            PartialTimeFilter::Low(Bound::Excluded(ts)),
+            PartialTimeFilter::Low(Bound::Included(ts)),
+            PartialTimeFilter::High(Bound::Excluded(ts)),
+            PartialTimeFilter::High(Bound::Included(ts)),
+        ];
+
+        let builder = ListingTableBuilder::new("logs".to_owned())
+            .populate_via_listing(storage.clone(), &filters)
+            .await
+            .unwrap();
+
+        assert_eq!(storage.list_dates_count(), 1);
+        assert_eq!(
+            storage.list_dirs_relative_prefixes(),
+            vec!["logs/date=2026-11-28/hour=12/minute=00/"]
+        );
+        // No subdirectories exist beneath minute=00, so listing stays empty while proving
+        // the range was not discarded as empty.
+        assert!(builder.listing.is_empty());
+    }
+
+    #[tokio::test]
+    async fn missing_historical_dates_make_one_list_dates_and_zero_list_dirs_relative() {
+        let dir = TempDir::new().unwrap();
+        let inner: Arc<dyn ObjectStorage> = Arc::new(LocalFS::new(dir.path().to_path_buf()));
+        // Include a trailing slash to verify `.trim_matches('/')` normalization.
+        let storage = RecordingStorage::with_override_dates(
+            inner,
+            vec!["date=2026-11-29/".to_owned()],
+            Duration::ZERO,
+        );
+
+        let filters = [
+            PartialTimeFilter::Low(Bound::Included(dt(2026, 11, 27, 4, 28, 0))),
+            PartialTimeFilter::High(Bound::Excluded(dt(2026, 11, 29, 0, 0, 0))),
+        ];
+
+        let builder = ListingTableBuilder::new("logs".to_owned())
+            .populate_via_listing(storage.clone(), &filters)
+            .await
+            .unwrap();
+
+        assert!(builder.listing.is_empty());
+        assert_eq!(storage.list_dates_count(), 1);
+        assert!(storage.list_dirs_relative_prefixes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn genuine_legacy_date_is_listed_and_returned_accurately() {
+        let dir = TempDir::new().unwrap();
+        let stream_dir = dir.path().join("logs");
+        std::fs::create_dir_all(stream_dir.join("date=2026-11-28/hour=05/minute=10")).unwrap();
+        std::fs::create_dir_all(stream_dir.join("date=2026-11-28/hour=19/minute=00")).unwrap();
+        std::fs::create_dir_all(stream_dir.join("date=2026-11-29/hour=00/minute=00")).unwrap();
+
+        let inner: Arc<dyn ObjectStorage> = Arc::new(LocalFS::new(dir.path().to_path_buf()));
+        let storage = RecordingStorage::wrapping(inner);
+
+        // Query covers 2026-11-27 (missing) and 2026-11-28 (exists), excluding 2026-11-29.
+        let filters = [
+            PartialTimeFilter::Low(Bound::Included(dt(2026, 11, 27, 4, 28, 0))),
+            PartialTimeFilter::High(Bound::Excluded(dt(2026, 11, 29, 0, 0, 0))),
+        ];
+
+        let builder = ListingTableBuilder::new("logs".to_owned())
+            .populate_via_listing(storage.clone(), &filters)
+            .await
+            .unwrap();
+
+        assert_eq!(storage.list_dates_count(), 1);
+        // Only the existing full-day `date=2026-11-28/` prefix is probed; neither the 51
+        // prefixes for missing `2026-11-27` nor the excluded `2026-11-29` are touched.
+        assert_eq!(
+            storage.list_dirs_relative_prefixes(),
+            vec!["logs/date=2026-11-28/"]
+        );
+        assert_eq!(
+            builder.listing,
+            vec![
+                "logs/date=2026-11-28/hour=19".to_owned(),
+                "logs/date=2026-11-28/hour=05".to_owned(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_listing_coalesces_concurrent_queries_and_invalidates() {
+        let dir = TempDir::new().unwrap();
+        let inner: Arc<dyn ObjectStorage> = Arc::new(LocalFS::new(dir.path().to_path_buf()));
+        let storage = RecordingStorage::with_override_dates(
+            inner,
+            vec!["date=2026-11-29".to_owned()],
+            Duration::from_millis(20),
+        );
+        let cache = Arc::new(MetadataCache::new(Duration::from_secs(60)));
+        let filters = vec![
+            PartialTimeFilter::Low(Bound::Included(dt(2026, 11, 27, 4, 28, 0))),
+            PartialTimeFilter::High(Bound::Excluded(dt(2026, 11, 29, 0, 0, 0))),
+        ];
+
+        let tasks = (0..8).map(|_| {
+            let storage = storage.clone();
+            let cache = cache.clone();
+            let filters = filters.clone();
+            tokio::spawn(async move {
+                ListingTableBuilder::new("logs".to_owned())
+                    .populate_via_listing_with_cache(storage, &filters, Some(&cache))
+                    .await
+                    .unwrap()
+            })
+        });
+
+        for task in tasks {
+            assert!(task.await.unwrap().listing.is_empty());
+        }
+        assert_eq!(storage.list_dates_count(), 1);
+        assert!(storage.list_dirs_relative_prefixes().is_empty());
+
+        cache.invalidate_stream("logs", &None);
+        ListingTableBuilder::new("logs".to_owned())
+            .populate_via_listing_with_cache(storage.clone(), &filters, Some(&cache))
+            .await
+            .unwrap();
+        assert_eq!(storage.list_dates_count(), 2);
     }
 }

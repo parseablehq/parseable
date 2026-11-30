@@ -663,7 +663,11 @@ impl StandardTableProvider {
         limit: Option<usize>,
     ) -> Result<(), DataFusionError> {
         ListingTableBuilder::new(self.stream.to_owned())
-            .populate_via_listing(glob_storage.clone(), time_filters)
+            .populate_via_listing_with_cache(
+                glob_storage.clone(),
+                time_filters,
+                Some(&METADATA_CACHE),
+            )
             .and_then(|builder| async {
                 let table =
                     builder.build(self.schema.clone(), |x| glob_storage.query_prefixes(x))?;

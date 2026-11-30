@@ -219,6 +219,7 @@ impl<K: Eq + Hash + Clone, T> SlotMap<K, T> {
 struct Inner {
     formats: SlotMap<StreamKey, ObjectStoreFormat>,
     all_stream_jsons: SlotMap<StreamKey, Vec<Bytes>>,
+    stream_dates: SlotMap<StreamKey, Vec<String>>,
     manifests: SlotMap<(StreamKey, String), Option<Manifest>>,
     listings: SlotMap<Option<String>, HashSet<String>>,
 }
@@ -236,6 +237,7 @@ impl MetadataCache {
             inner: Mutex::new(Inner {
                 formats: SlotMap::new(MAX_STREAMS),
                 all_stream_jsons: SlotMap::new(MAX_STREAMS),
+                stream_dates: SlotMap::new(MAX_STREAMS),
                 manifests: SlotMap::new(MAX_MANIFESTS),
                 listings: SlotMap::new(MAX_STREAMS),
             }),
@@ -302,6 +304,25 @@ impl MetadataCache {
         let key = StreamKey::new(stream, tenant);
         self.get_or_load(
             |inner, ttl, now| inner.all_stream_jsons.slot(&key, ttl, now),
+            load,
+        )
+        .await
+    }
+
+    /// Date partition directories (`date=YYYY-MM-DD`) of `stream` in object storage.
+    pub async fn stream_dates<E, F, Fut>(
+        &self,
+        stream: &str,
+        tenant: &Option<String>,
+        load: F,
+    ) -> Result<Arc<Vec<String>>, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Vec<String>, E>>,
+    {
+        let key = StreamKey::new(stream, tenant);
+        self.get_or_load(
+            |inner, ttl, now| inner.stream_dates.slot(&key, ttl, now),
             load,
         )
         .await
@@ -396,14 +417,15 @@ impl MetadataCache {
     }
 
     /// The stream's metadata changed on this node: drop its format, stream
-    /// JSONs and manifests. The tenant listing is dropped too when it might
-    /// not contain the stream (stream creation) or is still loading.
+    /// JSONs, cached dates, and manifests. The tenant listing is dropped too
+    /// when it might not contain the stream (stream creation) or is still loading.
     pub fn invalidate_stream(&self, stream: &str, tenant: &Option<String>) {
         let key = StreamKey::new(stream, tenant);
-        let (old_format, old_jsons, old_manifests, old_listing) = {
+        let (old_format, old_jsons, old_dates, old_manifests, old_listing) = {
             let mut inner = self.inner.lock().unwrap();
             let old_format = inner.formats.slots.remove(&key);
             let old_jsons = inner.all_stream_jsons.slots.remove(&key);
+            let old_dates = inner.stream_dates.slots.remove(&key);
             let manifest_keys: Vec<_> = inner
                 .manifests
                 .slots
@@ -428,9 +450,9 @@ impl MetadataCache {
             } else {
                 None
             };
-            (old_format, old_jsons, old_manifests, old_listing)
+            (old_format, old_jsons, old_dates, old_manifests, old_listing)
         };
-        drop((old_format, old_jsons, old_manifests, old_listing));
+        drop((old_format, old_jsons, old_dates, old_manifests, old_listing));
     }
 
     /// The stream was deleted (or marked for deletion) on this node.
@@ -735,5 +757,91 @@ mod tests {
         drop(lease_a);
         let got = waiter.await.unwrap().unwrap();
         assert_eq!(got.as_ref().as_ref().unwrap().files[0].num_rows, 7);
+    }
+
+    #[tokio::test]
+    async fn stream_dates_coalesces_concurrent_calls_and_invalidates() {
+        let cache = Arc::new(MetadataCache::new(Duration::from_secs(60)));
+        let loads = Arc::new(AtomicUsize::new(0));
+
+        let tasks = (0..12).map(|_| {
+            let cache = cache.clone();
+            let loads = loads.clone();
+            tokio::spawn(async move {
+                cache
+                    .stream_dates("logs", &None, || async {
+                        loads.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        R::Ok(vec!["date=2026-11-29".to_owned()])
+                    })
+                    .await
+                    .unwrap()
+            })
+        });
+        for task in tasks {
+            assert_eq!(task.await.unwrap().as_slice(), ["date=2026-11-29"]);
+        }
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+
+        // Other streams and tenants are unaffected by invalidating "logs".
+        cache
+            .stream_dates("other", &None, || async {
+                R::Ok(vec!["date=2026-11-28".to_owned()])
+            })
+            .await
+            .unwrap();
+        let tenant = Some("acme".to_owned());
+        cache
+            .stream_dates("logs", &tenant, || async {
+                R::Ok(vec!["date=2026-11-27".to_owned()])
+            })
+            .await
+            .unwrap();
+
+        cache.invalidate_stream("logs", &None);
+
+        let reloaded = cache
+            .stream_dates("logs", &None, || async {
+                loads.fetch_add(1, Ordering::SeqCst);
+                R::Ok(vec![
+                    "date=2026-11-28".to_owned(),
+                    "date=2026-11-29".to_owned(),
+                ])
+            })
+            .await
+            .unwrap();
+        assert_eq!(reloaded.as_slice(), ["date=2026-11-28", "date=2026-11-29"]);
+        assert_eq!(loads.load(Ordering::SeqCst), 2);
+
+        // Unrelated entries stay cached.
+        let other = cache
+            .stream_dates("other", &None, || async {
+                R::Ok(vec!["unexpected".to_owned()])
+            })
+            .await
+            .unwrap();
+        assert_eq!(other.as_slice(), ["date=2026-11-28"]);
+        let tenant_dates = cache
+            .stream_dates("logs", &tenant, || async {
+                R::Ok(vec!["unexpected".to_owned()])
+            })
+            .await
+            .unwrap();
+        assert_eq!(tenant_dates.as_slice(), ["date=2026-11-27"]);
+
+        // Errors are never cached.
+        let err = cache
+            .stream_dates("err_stream", &None, || async {
+                R::<Vec<String>>::Err("s3 timeout".into())
+            })
+            .await;
+        assert_eq!(err.unwrap_err(), "s3 timeout");
+        let recovered = cache
+            .stream_dates("err_stream", &None, || async {
+                R::Ok(vec!["date=2026-11-29".to_owned()])
+            })
+            .await
+            .unwrap();
+        assert_eq!(recovered.as_slice(), ["date=2026-11-29"]);
     }
 }
