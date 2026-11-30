@@ -180,7 +180,7 @@ impl StagingDiskSource {
         self.len <= self.start
     }
 
-    fn validate_file_len(&self) -> Result<(), StagingError> {
+    pub(crate) fn validate_file_len(&self) -> Result<(), StagingError> {
         let actual_len = self
             .file
             .metadata()
@@ -222,14 +222,15 @@ impl StagingDiskSource {
     }
 
     /// Builds a `StreamReader` over pre-validated IPC message ranges of this
-    /// file (starting with the schema message), reading only `projection`
-    /// columns when specified.
+    /// file (starting with the schema message), re-checking file length at
+    /// execution time and reading only `projection` columns when specified.
     pub(crate) fn reader_for_ranges(
         &self,
-        ranges: Vec<(u64, usize)>,
+        ranges: Arc<[(u64, usize)]>,
         projection: Option<Vec<usize>>,
         buffer_bytes: usize,
     ) -> Result<StagingDiskReader, StagingError> {
+        self.validate_file_len()?;
         stream_reader_for_ranges(
             BoundedFile::new(Arc::clone(&self.file), self.len),
             ranges,

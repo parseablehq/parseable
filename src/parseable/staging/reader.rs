@@ -401,7 +401,8 @@ fn get_default_timestamp_millis(batch: &RecordBatch) -> i64 {
 #[derive(Debug)]
 pub struct MessageRangeReader<R: Read + Seek> {
     reader: R,
-    ranges: IntoIter<(u64, usize)>,
+    ranges: Arc<[(u64, usize)]>,
+    next_index: usize,
     current_offset: u64,
     remaining: usize,
     positioned: bool,
@@ -410,12 +411,16 @@ pub struct MessageRangeReader<R: Read + Seek> {
 
 impl<R: Read + Seek> MessageRangeReader<R> {
     fn new(reader: R, ranges: Vec<(u64, usize)>) -> Self {
-        let mut ranges = ranges.into_iter();
-        let first = ranges.next();
+        Self::from_shared(reader, Arc::from(ranges))
+    }
+
+    fn from_shared(reader: R, ranges: Arc<[(u64, usize)]>) -> Self {
+        let first = ranges.first().copied();
         let (current_offset, remaining) = first.unwrap_or_default();
         Self {
             reader,
             ranges,
+            next_index: usize::from(first.is_some()),
             current_offset,
             remaining,
             positioned: false,
@@ -424,8 +429,9 @@ impl<R: Read + Seek> MessageRangeReader<R> {
     }
 
     fn advance(&mut self) {
-        match self.ranges.next() {
+        match self.ranges.get(self.next_index).copied() {
             Some((offset, size)) => {
+                self.next_index += 1;
                 self.current_offset = offset;
                 self.remaining = size;
                 self.positioned = false;
@@ -456,8 +462,12 @@ impl<R: Read + Seek> Read for MessageRangeReader<R> {
         let max_read = self.remaining.min(buf.len());
         let read = self.reader.read(&mut buf[..max_read])?;
         if read == 0 {
+            // Use `InvalidData` (not `UnexpectedEof`): `arrow-ipc`'s StreamReader
+            // interprets `UnexpectedEof` at a message header boundary as normal
+            // end-of-stream, which would turn a post-plan file truncation into a
+            // silent short scan.
             return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
+                io::ErrorKind::InvalidData,
                 "Arrow IPC message ended before its declared boundary",
             ));
         }
@@ -489,11 +499,23 @@ pub(crate) struct ValidatedPrefixPlan {
     pub(crate) has_dictionaries: bool,
 }
 
+/// Raw scanned message metadata produced by `complete_messages_with_rows`.
+struct ScannedIpcMessage {
+    header: MessageHeader,
+    offset: usize,
+    size: usize,
+    rows: Option<usize>,
+}
+
 /// Finds all complete IPC messages and their declared row counts (for
-/// `RecordBatch` messages), excluding a crash-truncated tail.
-fn complete_messages_with_rows<T: Read + Seek>(
+/// `RecordBatch` messages), excluding a crash-truncated tail. When
+/// `retain_from > 0`, non-dictionary record batches starting strictly before
+/// `retain_from` are validated for boundary/EOF integrity and then discarded
+/// on the fly instead of retained in memory.
+fn scan_complete_messages<T: Read + Seek>(
     reader: &mut T,
-) -> Result<Vec<(MessageHeader, usize, usize, Option<usize>)>, io::Error> {
+    retain_from: u64,
+) -> Result<(Vec<ScannedIpcMessage>, u64, bool), io::Error> {
     let file_len = reader.seek(SeekFrom::End(0))?;
     reader.rewind()?;
     // The scan leaves `reader` at an arbitrary position: every caller seeks
@@ -502,6 +524,9 @@ fn complete_messages_with_rows<T: Read + Seek>(
 
     let mut offset: usize = 0;
     let mut messages = Vec::new();
+    let mut saw_record_batch = false;
+    let mut saw_retain_boundary = retain_from == 0;
+    let mut message_count = 0usize;
 
     loop {
         let remaining = file_len.saturating_sub(offset as u64);
@@ -519,11 +544,31 @@ fn complete_messages_with_rows<T: Read + Seek>(
                 if next_offset as u64 > file_len {
                     break;
                 }
-                messages.push((header, offset, size, rows));
+                if message_count > 0 && offset as u64 == retain_from {
+                    saw_retain_boundary = true;
+                }
+                if header == MessageHeader::RecordBatch {
+                    saw_record_batch = true;
+                }
+                // Always retain the schema message, any dictionary batch (which
+                // later batches may reference), and every message at or after
+                // `retain_from`.
+                if message_count == 0
+                    || header == MessageHeader::DictionaryBatch
+                    || offset as u64 >= retain_from
+                {
+                    messages.push(ScannedIpcMessage {
+                        header,
+                        offset,
+                        size,
+                        rows,
+                    });
+                }
+                message_count += 1;
                 offset = next_offset;
             }
             Ok(None) => break,
-            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof && !messages.is_empty() => {
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof && message_count > 0 => {
                 break;
             }
             Err(err) => return Err(err),
@@ -532,7 +577,7 @@ fn complete_messages_with_rows<T: Read + Seek>(
 
     if messages
         .first()
-        .is_none_or(|(header, _, _, _)| *header != MessageHeader::Schema)
+        .is_none_or(|msg| msg.header != MessageHeader::Schema)
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -540,26 +585,24 @@ fn complete_messages_with_rows<T: Read + Seek>(
         ));
     }
 
-    if !messages
-        .iter()
-        .any(|(header, _, _, _)| *header == MessageHeader::RecordBatch)
-    {
+    if !saw_record_batch {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Arrow stream has no complete record batch",
         ));
     }
 
-    Ok(messages)
+    Ok((messages, offset as u64, saw_retain_boundary))
 }
 
 /// Finds all complete IPC messages, excluding a crash-truncated tail.
 fn complete_messages<T: Read + Seek>(
     reader: &mut T,
 ) -> Result<Vec<(MessageHeader, usize, usize)>, io::Error> {
-    Ok(complete_messages_with_rows(reader)?
+    let (messages, _, _) = scan_complete_messages(reader, 0)?;
+    Ok(messages
         .into_iter()
-        .map(|(header, offset, size, _)| (header, offset, size))
+        .map(|msg| (msg.header, msg.offset, msg.size))
         .collect())
 }
 
@@ -570,10 +613,7 @@ pub(crate) fn plan_exact_prefix<R: Read + Seek>(
     start: u64,
     expected_len: u64,
 ) -> Result<ValidatedPrefixPlan, io::Error> {
-    let mut messages = complete_messages_with_rows(&mut reader)?;
-    let end = messages
-        .last()
-        .map_or(0, |(_, offset, size, _)| (offset + size) as u64);
+    let (messages, end, saw_start_boundary) = scan_complete_messages(&mut reader, start)?;
     if end != expected_len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -582,44 +622,31 @@ pub(crate) fn plan_exact_prefix<R: Read + Seek>(
             ),
         ));
     }
-    if start > 0 {
-        let starts_at_boundary = messages
-            .iter()
-            .skip(1)
-            .any(|(_, offset, _, _)| *offset as u64 == start);
-        if !starts_at_boundary || start >= expected_len {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Arrow stream has no message boundary at {start} below {expected_len}"),
-            ));
-        }
-        let mut index = 0;
-        messages.retain(|(header, offset, _, _)| {
-            index += 1;
-            // Preserve the schema message and any dictionary batches emitted
-            // before `start`, since subsequent record batches may reference them.
-            index == 1 || *header == MessageHeader::DictionaryBatch || *offset as u64 >= start
-        });
+    if start > 0 && (!saw_start_boundary || start >= expected_len) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Arrow stream has no message boundary at {start} below {expected_len}"),
+        ));
     }
 
-    let (_, schema_offset, schema_size, _) = messages[0];
-    let schema_range = (schema_offset as u64, schema_size);
+    let schema_range = (messages[0].offset as u64, messages[0].size);
+    let schema_size = messages[0].size;
     let mut has_dictionaries = false;
     let mut planned = Vec::with_capacity(messages.len().saturating_sub(1));
-    for (header, offset, size, rows) in messages.into_iter().skip(1) {
-        match header {
+    for msg in messages.into_iter().skip(1) {
+        match msg.header {
             MessageHeader::RecordBatch => {
                 planned.push(ValidatedIpcMessage {
-                    offset: offset as u64,
-                    size,
-                    rows,
+                    offset: msg.offset as u64,
+                    size: msg.size,
+                    rows: msg.rows,
                 });
             }
             MessageHeader::DictionaryBatch => {
                 has_dictionaries = true;
                 planned.push(ValidatedIpcMessage {
-                    offset: offset as u64,
-                    size,
+                    offset: msg.offset as u64,
+                    size: msg.size,
                     rows: None,
                 });
             }
@@ -661,13 +688,16 @@ pub(crate) fn plan_exact_prefix<R: Read + Seek>(
 /// projection so unprojected buffers are skipped without decompression.
 pub(crate) fn stream_reader_for_ranges<R: Read + Seek>(
     mut reader: R,
-    ranges: Vec<(u64, usize)>,
+    ranges: Arc<[(u64, usize)]>,
     projection: Option<Vec<usize>>,
     buffer_bytes: usize,
 ) -> Result<StreamReader<BufReader<MessageRangeReader<R>>>, io::Error> {
     reader.rewind()?;
     StreamReader::try_new(
-        BufReader::with_capacity(buffer_bytes, MessageRangeReader::new(reader, ranges)),
+        BufReader::with_capacity(
+            buffer_bytes,
+            MessageRangeReader::from_shared(reader, ranges),
+        ),
         projection,
     )
     .map_err(|e| {
@@ -695,49 +725,14 @@ pub(crate) fn exact_prefix_reader<R: Read + Seek>(
     expected_len: u64,
     reverse: bool,
 ) -> Result<StreamReader<BufReader<MessageRangeReader<R>>>, io::Error> {
-    let mut messages = complete_messages(&mut reader)?;
-    let end = messages
-        .last()
-        .map_or(0, |(_, offset, size)| (offset + size) as u64);
-    if end != expected_len {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "Arrow stream has {end} bytes of complete messages, expected exactly {expected_len}"
-            ),
-        ));
+    let mut plan = plan_exact_prefix(&mut reader, start, expected_len)?;
+    if reverse && !plan.has_dictionaries {
+        plan.messages.reverse();
     }
-    if start > 0 {
-        let starts_at_boundary = messages
-            .iter()
-            .skip(1)
-            .any(|(_, offset, _)| *offset as u64 == start);
-        if !starts_at_boundary || start >= expected_len {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Arrow stream has no message boundary at {start} below {expected_len}"),
-            ));
-        }
-        let mut index = 0;
-        messages.retain(|(header, offset, _)| {
-            index += 1;
-            // Preserve the schema message and any dictionary batches emitted
-            // before `start`, since subsequent record batches may reference them.
-            index == 1 || *header == MessageHeader::DictionaryBatch || *offset as u64 >= start
-        });
-    }
-    if reverse
-        && !messages
-            .iter()
-            .any(|(header, _, _)| *header == MessageHeader::DictionaryBatch)
-    {
-        messages[1..].reverse();
-    }
-    let ranges = messages
-        .into_iter()
-        .map(|(_, offset, size)| (offset as u64, size))
-        .collect();
-    stream_reader_for_ranges(reader, ranges, None, MESSAGE_READ_BUFFER_BYTES)
+    let mut ranges = Vec::with_capacity(plan.messages.len() + 1);
+    ranges.push(plan.schema_range);
+    ranges.extend(plan.messages.into_iter().map(|m| (m.offset, m.size)));
+    stream_reader_for_ranges(reader, Arc::from(ranges), None, MESSAGE_READ_BUFFER_BYTES)
 }
 
 /// Builds a forward Arrow stream reader over only complete IPC messages.

@@ -1349,6 +1349,13 @@ const STAGING_DISK_PARTITION_READ_BUFFER_BYTES: usize = 64 * 1024;
 /// batches across multiple DataFusion partitions.
 const STAGING_DISK_MIN_SPLIT_BYTES: usize = 1024 * 1024;
 
+/// Minimal projection covering both requested output columns and filter columns.
+struct NeededProjection {
+    schema: SchemaRef,
+    needed_indices: Option<Vec<usize>>,
+    remapped_projection: Option<Vec<usize>>,
+}
+
 /// Computes the minimal schema covering both `projection` and any column
 /// referenced by `filters`, along with the retained column indices (when fewer
 /// than all columns are needed) and the remapped `projection` indices.
@@ -1356,9 +1363,13 @@ fn needed_column_projection(
     schema: &SchemaRef,
     projection: Option<&Vec<usize>>,
     filters: &[Expr],
-) -> DataFusionResult<(SchemaRef, Option<Vec<usize>>, Option<Vec<usize>>)> {
+) -> DataFusionResult<NeededProjection> {
     let Some(projection) = projection else {
-        return Ok((schema.clone(), None, None));
+        return Ok(NeededProjection {
+            schema: schema.clone(),
+            needed_indices: None,
+            remapped_projection: None,
+        });
     };
     let mut needed = projection.clone();
     for column in filters.iter().flat_map(Expr::column_refs) {
@@ -1368,7 +1379,11 @@ fn needed_column_projection(
     needed.dedup();
 
     if needed.iter().copied().eq(0..schema.fields().len()) {
-        return Ok((schema.clone(), None, Some(projection.clone())));
+        return Ok(NeededProjection {
+            schema: schema.clone(),
+            needed_indices: None,
+            remapped_projection: Some(projection.clone()),
+        });
     }
     let projected_schema = Arc::new(schema.project(&needed)?);
     let remapped = projection
@@ -1379,41 +1394,140 @@ fn needed_column_projection(
                 .expect("projected column is retained")
         })
         .collect();
-    Ok((projected_schema, Some(needed), Some(remapped)))
+    Ok(NeededProjection {
+        schema: projected_schema,
+        needed_indices: Some(needed),
+        remapped_projection: Some(remapped),
+    })
 }
 
-/// Maps `projected_schema` field names to sorted column indices in `file_schema`.
-/// Returns `None` when `file_schema` has duplicate field names (falling back to
-/// full-file decode) or `Some(indices)` when column projection can be pushed
-/// directly into Arrow IPC `StreamReader`.
-fn ipc_projection_for_file(file_schema: &Schema, projected_schema: &Schema) -> Option<Vec<usize>> {
-    let mut seen_names = std::collections::HashSet::with_capacity(file_schema.fields().len());
-    for field in file_schema.fields() {
-        if !seen_names.insert(field.name().as_str()) {
-            return None;
+/// Column projection to push into Arrow IPC `StreamReader` for a single file.
+#[derive(Debug, Clone)]
+enum IpcProjection {
+    /// Decode every column without passing a projection to `StreamReader`
+    /// (avoids Arrow's per-batch projected-field scan on `SELECT *` and
+    /// preserves duplicate-name fallback semantics).
+    Full,
+    /// Decode only the specified sorted column indices from the file.
+    Columns(Vec<usize>),
+    /// No columns from this file are needed; only validated row counts are
+    /// required (empty `COUNT(*)` projection or all-missing nullable columns).
+    Empty,
+}
+
+/// Maps `projected_schema` field names to sorted column indices in `file_schema`
+/// in O(N + M) time using a single name-to-index map.
+fn ipc_projection_for_file(file_schema: &Schema, projected_schema: &Schema) -> IpcProjection {
+    if projected_schema.fields().is_empty() {
+        return IpcProjection::Empty;
+    }
+    let mut file_indices = HashMap::with_capacity(file_schema.fields().len());
+    for (idx, field) in file_schema.fields().iter().enumerate() {
+        if file_indices.insert(field.name().as_str(), idx).is_some() {
+            return IpcProjection::Full;
         }
     }
     let mut indices = Vec::with_capacity(projected_schema.fields().len());
     for field in projected_schema.fields() {
-        if let Ok(idx) = file_schema.index_of(field.name()) {
+        if let Some(&idx) = file_indices.get(field.name().as_str()) {
             indices.push(idx);
         }
     }
+    if indices.is_empty() {
+        return IpcProjection::Empty;
+    }
     indices.sort_unstable();
     indices.dedup();
-    Some(indices)
+    if indices.len() == file_schema.fields().len() {
+        return IpcProjection::Full;
+    }
+    IpcProjection::Columns(indices)
+}
+
+/// Validates that a staged file's full schema adapts cleanly into the stream's
+/// full `table_schema`, ensuring full, narrow, and empty (`COUNT(*)`)
+/// projections fail closed identically on incompatible types or missing
+/// non-nullable fields.
+fn validate_file_schema_for_table(
+    table_schema: &SchemaRef,
+    file_schema: &SchemaRef,
+    has_rows: bool,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    let mut full_adapter = BatchAdapter::new(table_schema.clone());
+    let empty = RecordBatch::new_empty(file_schema.clone());
+    full_adapter.adapt(&empty).map(|_| ()).map_err(|err| {
+        format!(
+            "staged rows in {:?} do not fit the stream schema: {err}",
+            path
+        )
+    })?;
+    if has_rows {
+        let file_fields: std::collections::HashSet<&str> = file_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        for field in table_schema.fields() {
+            if !field.is_nullable() && !file_fields.contains(field.name().as_str()) {
+                return Err(format!(
+                    "staged rows in {:?} do not fit the stream schema: missing non-nullable column \"{}\"",
+                    path,
+                    field.name()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sums validated per-batch row counts with checked arithmetic so a corrupt
+/// IPC header never overflows or allocates upfront.
+fn checked_total_rows(
+    messages: &[crate::parseable::staging::reader::ValidatedIpcMessage],
+    path: &std::path::Path,
+) -> Result<u64, String> {
+    let mut total = 0u64;
+    for rows in messages.iter().filter_map(|m| m.rows) {
+        let rows = u64::try_from(rows).map_err(|_| {
+            format!(
+                "Cannot read staging rows: staging file {:?} has invalid batch row count {rows}",
+                path
+            )
+        })?;
+        total = total.checked_add(rows).ok_or_else(|| {
+            format!(
+                "Cannot read staging rows: staging file {:?} row count overflowed",
+                path
+            )
+        })?;
+    }
+    Ok(total)
+}
+
+/// Sets a cancellation flag if an async planning future is dropped before its
+/// blocking indexing task finishes.
+struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 #[derive(Debug, Clone)]
 enum StagingDiskWork {
     Failed(String),
+    /// Planned lazily during execution (used for limited queries so `LIMIT 1`
+    /// never scans cold trailing files upfront).
+    LazySource(StagingDiskSource),
     RowCounts {
-        path: std::path::PathBuf,
-        row_counts: Vec<usize>,
+        source: StagingDiskSource,
+        total_rows: u64,
     },
     Ranges {
         source: StagingDiskSource,
-        ranges: Vec<(u64, usize)>,
+        ranges: Arc<[(u64, usize)]>,
         ipc_projection: Option<Vec<usize>>,
         byte_weight: usize,
     },
@@ -1423,7 +1537,12 @@ impl StagingDiskWork {
     fn byte_weight(&self) -> usize {
         match self {
             Self::Failed(_) => 0,
-            Self::RowCounts { row_counts, .. } => row_counts.len(),
+            Self::LazySource(source) => {
+                usize::try_from(source.len().saturating_sub(source.start())).unwrap_or(usize::MAX)
+            }
+            Self::RowCounts { total_rows, .. } => {
+                usize::try_from(*total_rows).unwrap_or(usize::MAX)
+            }
             Self::Ranges { byte_weight, .. } => *byte_weight,
         }
     }
@@ -1464,34 +1583,6 @@ fn split_ipc_messages_by_bytes(
     chunks
 }
 
-/// Groups validated per-batch row counts into batches of at most `batch_size`
-/// rows so empty-projection (`COUNT(*)`) and all-null scans emit fewer batches.
-fn coalesce_row_counts(
-    messages: &[crate::parseable::staging::reader::ValidatedIpcMessage],
-    batch_size: usize,
-) -> Vec<usize> {
-    let batch_size = batch_size.max(1);
-    let mut out = Vec::new();
-    let mut acc = 0usize;
-    for rows in messages.iter().filter_map(|m| m.rows) {
-        let mut remaining = rows;
-        while remaining > 0 {
-            let space = batch_size - acc;
-            let take = remaining.min(space);
-            acc += take;
-            remaining -= take;
-            if acc == batch_size {
-                out.push(acc);
-                acc = 0;
-            }
-        }
-    }
-    if acc > 0 {
-        out.push(acc);
-    }
-    out
-}
-
 /// A scan over staging files whose rows the memory cache does not hold,
 /// pushing column projections down into Arrow IPC decoding, counting rows from
 /// validated IPC headers when no columns are needed, and splitting large files
@@ -1507,25 +1598,55 @@ async fn staging_disk_plan(
     if sources.is_empty() {
         return Ok(None);
     }
-    let (projected_schema, _needed, disk_projection) =
-        needed_column_projection(&schema, projection, filters)?;
+    let needed_proj = needed_column_projection(&schema, projection, filters)?;
+    let projected_schema = needed_proj.schema;
+    let disk_projection = needed_proj.remapped_projection;
     let reverse_rows = limit.is_some();
-    let max_partitions = if reverse_rows {
-        1
-    } else {
-        state
-            .config_options()
-            .execution
-            .target_partitions
-            .min(num_cpus::get())
-            .max(1)
-    };
     let batch_size = usize::from(state.config_options().execution.batch_size).clamp(1, 65_536);
 
+    // Limited queries stay single-partition and plan each file lazily during
+    // execution so `LIMIT N` stops as soon as the newest files satisfy the
+    // fetch without indexing trailing cold files upfront.
+    if reverse_rows {
+        let partition = Arc::new(StagingDiskPartition {
+            table_schema: schema,
+            schema: projected_schema.clone(),
+            work: sources
+                .into_iter()
+                .map(StagingDiskWork::LazySource)
+                .collect(),
+            reverse_rows: true,
+            batch_size,
+        }) as Arc<dyn PartitionStream>;
+        let table = StreamingTable::try_new(projected_schema, vec![partition])?;
+        return scan_enforcing_exact_filters(
+            &table,
+            state,
+            disk_projection.as_ref(),
+            filters,
+            limit,
+        )
+        .await
+        .map(Some);
+    }
+
+    let max_partitions = state
+        .config_options()
+        .execution
+        .target_partitions
+        .min(num_cpus::get())
+        .max(1);
+
+    let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel_flag));
+    let table_schema_for_plan = schema.clone();
     let projected_for_plan = projected_schema.clone();
     let work_units = tokio::task::spawn_blocking(move || {
         let mut units = Vec::with_capacity(sources.len());
         for source in sources {
+            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
             let plan = match source.plan_prefix() {
                 Ok(plan) => plan,
                 Err(err) => {
@@ -1535,21 +1656,37 @@ async fn staging_disk_plan(
                     continue;
                 }
             };
-            let ipc_projection = ipc_projection_for_file(&plan.schema, &projected_for_plan);
-            let needs_no_body = projected_for_plan.fields().is_empty()
-                || ipc_projection.as_ref().is_some_and(Vec::is_empty);
-            if needs_no_body {
-                let row_counts = coalesce_row_counts(&plan.messages, batch_size);
-                if !row_counts.is_empty() {
-                    units.push(StagingDiskWork::RowCounts {
-                        path: source.path().to_path_buf(),
-                        row_counts,
-                    });
-                }
+            if !plan.messages.iter().any(|m| m.rows.is_some()) {
                 continue;
             }
+            let has_rows = plan.messages.iter().any(|m| m.rows.is_some_and(|r| r > 0));
+            if let Err(err) = validate_file_schema_for_table(
+                &table_schema_for_plan,
+                &plan.schema,
+                has_rows,
+                source.path(),
+            ) {
+                units.push(StagingDiskWork::Failed(err));
+                continue;
+            }
+            let ipc_projection = match ipc_projection_for_file(&plan.schema, &projected_for_plan) {
+                IpcProjection::Empty => {
+                    match checked_total_rows(&plan.messages, source.path()) {
+                        Ok(total_rows) if total_rows > 0 => {
+                            units.push(StagingDiskWork::RowCounts { source, total_rows });
+                        }
+                        Ok(_) => {}
+                        Err(err) => units.push(StagingDiskWork::Failed(err)),
+                    }
+                    continue;
+                }
+                IpcProjection::Full => None,
+                IpcProjection::Columns(cols) => Some(cols),
+            };
 
             let mut messages = plan.messages;
+            // Dictionary-encoded streams keep forward IPC order so dictionary
+            // definitions precede the batches referencing them.
             if !plan.has_dictionaries {
                 messages.reverse();
             }
@@ -1570,7 +1707,7 @@ async fn staging_disk_plan(
                 ranges.extend(chunk);
                 units.push(StagingDiskWork::Ranges {
                     source: source.clone(),
-                    ranges,
+                    ranges: Arc::from(ranges),
                     ipc_projection: ipc_projection.clone(),
                     byte_weight,
                 });
@@ -1616,9 +1753,11 @@ async fn staging_disk_plan(
         .filter(|b| !b.is_empty())
         .map(|work| {
             Arc::new(StagingDiskPartition {
+                table_schema: schema.clone(),
                 schema: projected_schema.clone(),
                 work,
-                reverse_rows,
+                reverse_rows: false,
+                batch_size,
             }) as Arc<dyn PartitionStream>
         })
         .collect();
@@ -1628,13 +1767,100 @@ async fn staging_disk_plan(
         .map(Some)
 }
 
+/// Emits lazy row-count-only batches (for `COUNT(*)` or all-missing nullable
+/// projections) after re-verifying the file's length at execution time.
+/// Returns `Ok(false)` if the receiver dropped (cancelled or `LIMIT` reached).
+fn emit_row_count_batches(
+    source: &StagingDiskSource,
+    mut remaining_rows: u64,
+    batch_size: usize,
+    schema: &SchemaRef,
+    empty_schema: &SchemaRef,
+    adapter: &mut BatchAdapter,
+    tx: &tokio::sync::mpsc::Sender<DataFusionResult<RecordBatch>>,
+) -> DataFusionResult<bool> {
+    source
+        .validate_file_len()
+        .map_err(|err| DataFusionError::Execution(format!("Cannot read staging rows: {err}")))?;
+    let chunk_cap = u64::try_from(batch_size.max(1)).unwrap_or(u64::MAX);
+    while remaining_rows > 0 {
+        let rows = remaining_rows.min(chunk_cap) as usize;
+        remaining_rows -= rows as u64;
+        let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(rows));
+        let batch = if schema.fields().is_empty() {
+            RecordBatch::try_new_with_options(schema.clone(), vec![], &options)
+                .map_err(DataFusionError::from)?
+        } else {
+            let empty = RecordBatch::try_new_with_options(empty_schema.clone(), vec![], &options)
+                .map_err(DataFusionError::from)?;
+            adapter.adapt(&empty).map_err(|err| {
+                DataFusionError::Execution(format!(
+                    "staged rows in {:?} do not fit the stream schema: {err}",
+                    source.path()
+                ))
+            })?
+        };
+        if tx.blocking_send(Ok(batch)).is_err() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Decodes and emits pre-validated IPC message ranges for a single file slice.
+/// Returns `Ok(false)` if the receiver dropped (cancelled or `LIMIT` reached).
+fn emit_range_batches(
+    source: &StagingDiskSource,
+    ranges: Arc<[(u64, usize)]>,
+    ipc_projection: Option<Vec<usize>>,
+    reverse_rows: bool,
+    adapter: &mut BatchAdapter,
+    tx: &tokio::sync::mpsc::Sender<DataFusionResult<RecordBatch>>,
+) -> DataFusionResult<bool> {
+    let reader = source
+        .reader_for_ranges(
+            ranges,
+            ipc_projection,
+            STAGING_DISK_PARTITION_READ_BUFFER_BYTES,
+        )
+        .map_err(|err| DataFusionError::Execution(format!("Cannot read staging rows: {err}")))?;
+    for batch in reader {
+        let batch = batch.map_err(|err| {
+            DataFusionError::Execution(format!(
+                "Cannot read staging rows: {}",
+                source.decode_error(err)
+            ))
+        })?;
+        let batch = adapter.adapt(&batch).map_err(|err| {
+            DataFusionError::Execution(format!(
+                "staged rows in {:?} do not fit the stream schema: {err}",
+                source.path()
+            ))
+        })?;
+        // Preserve newest-row-first order for limited scans without an explicit
+        // ORDER BY; unlimited scans run across parallel partitions where
+        // DataFusion owns any requested SQL ordering.
+        let batch = if reverse_rows && batch.num_rows() > 1 && batch.num_columns() > 0 {
+            crate::utils::arrow::reverse(&batch)
+        } else {
+            batch
+        };
+        if tx.blocking_send(Ok(batch)).is_err() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The acknowledged rows of one or more staging file slices, projected and
 /// adapted to the scan's reduced schema. Any I/O or decode error fails closed.
 #[derive(Debug)]
 struct StagingDiskPartition {
+    table_schema: SchemaRef,
     schema: SchemaRef,
     work: Vec<StagingDiskWork>,
     reverse_rows: bool,
+    batch_size: usize,
 }
 
 impl PartitionStream for StagingDiskPartition {
@@ -1646,90 +1872,99 @@ impl PartitionStream for StagingDiskPartition {
         let mut builder = RecordBatchReceiverStream::builder(self.schema.clone(), 2);
         let tx = builder.tx();
         let work = self.work.clone();
+        let table_schema = self.table_schema.clone();
         let schema = self.schema.clone();
         let reverse_rows = self.reverse_rows;
+        let batch_size = self.batch_size;
         builder.spawn_blocking(move || {
             let empty_schema = Arc::new(Schema::empty());
             let mut adapter = BatchAdapter::new(schema.clone());
-            'work: for unit in work {
-                match unit {
+            for unit in work {
+                let keep_going = match unit {
                     StagingDiskWork::Failed(err) => {
                         return Err(DataFusionError::Execution(err));
                     }
-                    StagingDiskWork::RowCounts { path, row_counts } => {
-                        for rows in row_counts {
-                            let options =
-                                arrow_array::RecordBatchOptions::new().with_row_count(Some(rows));
-                            let batch = if schema.fields().is_empty() {
-                                RecordBatch::try_new_with_options(schema.clone(), vec![], &options)
-                                    .map_err(DataFusionError::from)?
-                            } else {
-                                let empty = RecordBatch::try_new_with_options(
-                                    empty_schema.clone(),
-                                    vec![],
-                                    &options,
-                                )
-                                .map_err(DataFusionError::from)?;
-                                adapter.adapt(&empty).map_err(|err| {
-                                    DataFusionError::Execution(format!(
-                                        "staged rows in {:?} do not fit the stream schema: {err}",
-                                        path
-                                    ))
-                                })?
-                            };
-                            if tx.blocking_send(Ok(batch)).is_err() {
-                                break 'work;
+                    StagingDiskWork::LazySource(source) => {
+                        let plan = source.plan_prefix().map_err(|err| {
+                            DataFusionError::Execution(format!("Cannot read staging rows: {err}"))
+                        })?;
+                        if !plan.messages.iter().any(|m| m.rows.is_some()) {
+                            continue;
+                        }
+                        let has_rows = plan.messages.iter().any(|m| m.rows.is_some_and(|r| r > 0));
+                        validate_file_schema_for_table(
+                            &table_schema,
+                            &plan.schema,
+                            has_rows,
+                            source.path(),
+                        )
+                        .map_err(DataFusionError::Execution)?;
+                        match ipc_projection_for_file(&plan.schema, &schema) {
+                            IpcProjection::Empty => {
+                                let total_rows = checked_total_rows(&plan.messages, source.path())
+                                    .map_err(DataFusionError::Execution)?;
+                                emit_row_count_batches(
+                                    &source,
+                                    total_rows,
+                                    batch_size,
+                                    &schema,
+                                    &empty_schema,
+                                    &mut adapter,
+                                    &tx,
+                                )?
+                            }
+                            proj @ (IpcProjection::Full | IpcProjection::Columns(_)) => {
+                                let ipc_projection = match proj {
+                                    IpcProjection::Full => None,
+                                    IpcProjection::Columns(cols) => Some(cols),
+                                    IpcProjection::Empty => unreachable!(),
+                                };
+                                let mut messages = plan.messages;
+                                // Dictionary-encoded streams keep forward IPC order so
+                                // dictionary definitions precede referencing batches.
+                                if !plan.has_dictionaries {
+                                    messages.reverse();
+                                }
+                                let mut ranges = Vec::with_capacity(messages.len() + 1);
+                                ranges.push(plan.schema_range);
+                                ranges.extend(messages.into_iter().map(|m| (m.offset, m.size)));
+                                emit_range_batches(
+                                    &source,
+                                    Arc::from(ranges),
+                                    ipc_projection,
+                                    reverse_rows,
+                                    &mut adapter,
+                                    &tx,
+                                )?
                             }
                         }
                     }
+                    StagingDiskWork::RowCounts { source, total_rows } => emit_row_count_batches(
+                        &source,
+                        total_rows,
+                        batch_size,
+                        &schema,
+                        &empty_schema,
+                        &mut adapter,
+                        &tx,
+                    )?,
                     StagingDiskWork::Ranges {
                         source,
                         ranges,
                         ipc_projection,
                         ..
-                    } => {
-                        let reader = source
-                            .reader_for_ranges(
-                                ranges,
-                                ipc_projection,
-                                STAGING_DISK_PARTITION_READ_BUFFER_BYTES,
-                            )
-                            .map_err(|err| {
-                                DataFusionError::Execution(format!(
-                                    "Cannot read staging rows: {err}"
-                                ))
-                            })?;
-                        for batch in reader {
-                            let batch = batch.map_err(|err| {
-                                DataFusionError::Execution(format!(
-                                    "Cannot read staging rows: {}",
-                                    source.decode_error(err)
-                                ))
-                            })?;
-                            let batch = adapter.adapt(&batch).map_err(|err| {
-                                DataFusionError::Execution(format!(
-                                    "staged rows in {:?} do not fit the stream schema: {err}",
-                                    source.path()
-                                ))
-                            })?;
-                            // Preserve newest-row-first order for limited scans
-                            // without an explicit ORDER BY; unlimited scans run
-                            // across parallel partitions where DataFusion owns
-                            // any requested SQL ordering.
-                            let batch = if reverse_rows
-                                && batch.num_rows() > 1
-                                && batch.num_columns() > 0
-                            {
-                                crate::utils::arrow::reverse(&batch)
-                            } else {
-                                batch
-                            };
-                            if tx.blocking_send(Ok(batch)).is_err() {
-                                // The query was cancelled or finished early.
-                                break 'work;
-                            }
-                        }
-                    }
+                    } => emit_range_batches(
+                        &source,
+                        ranges,
+                        ipc_projection,
+                        reverse_rows,
+                        &mut adapter,
+                        &tx,
+                    )?,
+                };
+                if !keep_going {
+                    // The query was cancelled or finished early.
+                    break;
                 }
             }
             Ok(())
@@ -1745,10 +1980,9 @@ fn projected_reversed_mem_table(
     filters: &[Expr],
     target_partitions: usize,
 ) -> DataFusionResult<(MemTable, Option<Vec<usize>>)> {
-    let (projected_schema, needed, mem_projection) =
-        needed_column_projection(&schema, projection, filters)?;
-    if let Some(needed) = needed {
-        schema = projected_schema;
+    let needed_proj = needed_column_projection(&schema, projection, filters)?;
+    if let Some(needed) = needed_proj.needed_indices {
+        schema = needed_proj.schema;
         // Arrow projects by cloning column references. Only columns that
         // survive this step enter the reverse/take kernel.
         for batch in &mut records {
@@ -1757,7 +1991,7 @@ fn projected_reversed_mem_table(
     }
 
     let table = partitioned_reversed_mem_table(records, schema, target_partitions)?;
-    Ok((table, mem_projection))
+    Ok((table, needed_proj.remapped_projection))
 }
 
 fn partitioned_reversed_mem_table(
@@ -3733,6 +3967,100 @@ mod staging_disk_tests {
             }
         }
         assert_eq!(errors, 8);
+        drop(writer);
+    }
+
+    #[tokio::test]
+    async fn staging_disk_plan_fails_closed_uniformly_across_full_narrow_and_empty_projections() {
+        let dir = TempDir::new().unwrap();
+        let (_writer, capture) = disk_only_capture(&dir, 30);
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+
+        // Incompatible column type (`name` is Utf8 in staged file, Int64 in table schema)
+        // AND missing non-nullable column: full, narrow (unrelated valid `id`), and empty
+        // (`COUNT(*)`) projections must ALL fail closed identically.
+        let incompatible_type_schema = Arc::new(Schema::new(vec![
+            Field::new("name", DataType::Int64, true),
+            Field::new("id", DataType::Int32, true),
+        ]));
+        let missing_non_null_schema = Arc::new(Schema::new(vec![
+            Field::new("name", DataType::Utf8, true),
+            Field::new("id", DataType::Int32, true),
+            Field::new("required_col", DataType::Int64, false),
+        ]));
+
+        for bad_schema in [incompatible_type_schema, missing_non_null_schema] {
+            for proj in [None, Some(vec![1]), Some(vec![])] {
+                let plan = staging_disk_plan(
+                    bad_schema.clone(),
+                    capture.disk.clone(),
+                    &state,
+                    proj.as_ref(),
+                    &[],
+                    None,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert!(
+                    collect(plan, ctx.task_ctx()).await.is_err(),
+                    "projection {proj:?} should fail closed against incompatible schema {bad_schema:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn staging_disk_plan_rejects_post_plan_truncation_for_ranges_and_row_counts() {
+        let dir = TempDir::new().unwrap();
+        let (writer, capture) = disk_only_capture(&dir, 30);
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+
+        // Plan BOTH a normal range scan AND an empty-projection (`COUNT(*)`) scan
+        // while the file is still intact.
+        let range_plan = staging_disk_plan(
+            table_schema(),
+            capture.disk.clone(),
+            &state,
+            Some(&vec![2]),
+            &[],
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let count_plan = staging_disk_plan(
+            table_schema(),
+            capture.disk,
+            &state,
+            Some(&vec![]),
+            &[],
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        // Truncate one captured file AFTER planning and BEFORE execution.
+        let path = writer.disk.values().next().unwrap().path().to_path_buf();
+        let len = std::fs::metadata(&path).unwrap().len();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(len / 2)
+            .unwrap();
+
+        assert!(
+            collect(range_plan, ctx.task_ctx()).await.is_err(),
+            "post-plan truncation must fail closed on range scan"
+        );
+        assert!(
+            collect(count_plan, ctx.task_ctx()).await.is_err(),
+            "post-plan truncation must fail closed on empty-projection count scan"
+        );
         drop(writer);
     }
 }

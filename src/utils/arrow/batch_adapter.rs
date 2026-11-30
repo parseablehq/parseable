@@ -76,11 +76,17 @@ impl BatchAdapter {
     pub(crate) fn adapt(&mut self, batch: &RecordBatch) -> Result<RecordBatch, ArrowError> {
         let source_schema = batch.schema_ref();
         let same_layout = self.last_plan.as_ref().is_some_and(|plan| {
-            // Arrow Fields is an immutable Arc<[FieldRef]>. Schema clones
-            // share it, even when their Schema Arcs or metadata differ.
+            // Arrow Fields is an immutable Arc<[FieldRef]>. Schema clones share
+            // it directly, and projected IPC batches clone the exact same
+            // FieldRef Arcs into a freshly allocated Fields slice.
             let previous = plan.source_schema.fields();
             let current = source_schema.fields();
-            previous.len() == current.len() && previous.as_ptr() == current.as_ptr()
+            previous.len() == current.len()
+                && (previous.as_ptr() == current.as_ptr()
+                    || previous
+                        .iter()
+                        .zip(current.iter())
+                        .all(|(a, b)| Arc::ptr_eq(a, b)))
         });
         if !same_layout {
             #[cfg(test)]
