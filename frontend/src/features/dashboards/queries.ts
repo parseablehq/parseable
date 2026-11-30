@@ -37,6 +37,7 @@ async function settled<T extends readonly unknown[]>(
   };
 }
 export const DASHBOARD_QUERY_CONCURRENCY = 8;
+export const DEFAULT_MAX_SETTLED_DEDUP_ENTRIES = 64;
 
 type DeduplicatorEntry<T> = {
   controller: AbortController;
@@ -58,9 +59,14 @@ export type QueryDeduplicator = {
  * Per-view request deduplicator keyed by client identity and normalized query key.
  * Multiple tiles sharing an identical in-flight or same-cycle query reuse one
  * underlying request, which is only aborted if every active subscriber aborts.
- * Rejections are evicted on settlement so retries always execute fresh requests.
+ * Rejections are evicted on settlement so retries always execute fresh requests,
+ * and settled results are LRU-bounded so editing SQL or changing variables cannot
+ * retain unbounded response payloads.
  */
-export function createQueryDeduplicator(): QueryDeduplicator {
+export function createQueryDeduplicator({
+  maxSettled = DEFAULT_MAX_SETTLED_DEDUP_ENTRIES,
+}: { maxSettled?: number } = {}): QueryDeduplicator {
+  const limit = Math.max(0, maxSettled);
   const caches = new WeakMap<object, Map<string, DeduplicatorEntry<unknown>>>();
   const cacheFor = (client: object) => {
     let cache = caches.get(client);
@@ -69,6 +75,19 @@ export function createQueryDeduplicator(): QueryDeduplicator {
       caches.set(client, cache);
     }
     return cache;
+  };
+  const pruneSettled = (cache: Map<string, DeduplicatorEntry<unknown>>) => {
+    let settledCount = 0;
+    for (const entry of cache.values()) {
+      if (entry.settled) settledCount++;
+    }
+    if (settledCount <= limit) return;
+    for (const [entryKey, entry] of cache.entries()) {
+      if (!entry.settled) continue;
+      cache.delete(entryKey);
+      settledCount--;
+      if (settledCount <= limit) break;
+    }
   };
   return {
     run<T>(
@@ -92,6 +111,16 @@ export function createQueryDeduplicator(): QueryDeduplicator {
         created.promise = raw.then(
           (value) => {
             created.settled = true;
+            if (cache.get(key) === created) {
+              if (limit === 0) {
+                cache.delete(key);
+              } else {
+                // Move newly settled entry to most-recently-used position before pruning.
+                cache.delete(key);
+                cache.set(key, created as DeduplicatorEntry<unknown>);
+                pruneSettled(cache);
+              }
+            }
             return value;
           },
           (error) => {
@@ -107,6 +136,9 @@ export function createQueryDeduplicator(): QueryDeduplicator {
       }
       const active = entry;
       if (active.settled) {
+        // Refresh LRU recency on settled hit.
+        cache.delete(key);
+        cache.set(key, active as DeduplicatorEntry<unknown>);
         return active.promise.then((value) => {
           signal.throwIfAborted();
           return value;

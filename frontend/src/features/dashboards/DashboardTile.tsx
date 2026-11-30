@@ -122,7 +122,8 @@ export function DashboardTile({
       : {}),
   };
   const queryable = supported && !unavailable && !locked && ready;
-  const deferred = queryable && !visible;
+  const waitingOnVariables = supported && !unavailable && !locked && !ready && !variableError;
+  const deferred = (queryable || waitingOnVariables) && !visible;
   // Refreshing a rolling range may reuse a successful snapshot, but changing
   // the query, selection, or range definition must never show unrelated data.
   const resultKey = JSON.stringify({ ...queryInputs, range: tile.timeRange ?? range });
@@ -180,6 +181,7 @@ export function DashboardTile({
       aria-busy={queryable && visible && results.loading}
       data-tile-id={tile.tile_id}
       data-tile-deferred={deferred ? 'true' : undefined}
+      data-tile-pending={waitingOnVariables ? 'true' : undefined}
       style={{
         gridColumn: `${layout.x + 1} / span ${layout.w}`,
         gridRow: `${layout.y + 1} / span ${layout.h}`,

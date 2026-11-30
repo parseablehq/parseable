@@ -449,4 +449,61 @@ describe('dashboard query deduplication', () => {
     expect(query).toHaveBeenCalledTimes(2);
     expect(retried.rows).toEqual([{ events: 42 }]);
   });
+
+  it('bounds settled results with LRU eviction while preserving active in-flight sharing', async () => {
+    const dedup = createQueryDeduplicator({ maxSettled: 2 });
+    let resolveInFlight!: (rows: Array<{ events: number }>) => void;
+    const query = vi.fn(({ sql }: { sql: string }) => {
+      if (sql.includes('inflight')) {
+        return new Promise<Array<{ events: number }>>((resolve) => {
+          resolveInFlight = resolve;
+        });
+      }
+      return Promise.resolve([{ events: 1 }]);
+    });
+    const client = { ...mockClient(), query } as unknown as ParseableClient;
+    const makeTile = (id: string, sql: string): DashboardTile => ({
+      tile_id: id,
+      tileType: 'code',
+      chartQuery: sql,
+      dbName: ['logs'],
+    });
+    const tileInFlight = makeTile('inf', 'SELECT inflight FROM logs');
+    const tile1 = makeTile('t1', 'SELECT 1 FROM logs');
+    const tile2 = makeTile('t2', 'SELECT 2 FROM logs');
+    const tile3 = makeTile('t3', 'SELECT 3 FROM logs');
+
+    // Start an in-flight query and keep it pending while settling 3 other distinct queries.
+    const infA = loadTile(client, tileInFlight, [], {}, bounds, run, signal, {
+      dedup,
+      revision: 0,
+    });
+    await loadTile(client, tile1, [], {}, bounds, run, signal, { dedup, revision: 0 });
+    await loadTile(client, tile2, [], {}, bounds, run, signal, { dedup, revision: 0 });
+    // Touch tile1 so tile2 becomes the least-recently-used settled entry.
+    await loadTile(client, tile1, [], {}, bounds, run, signal, { dedup, revision: 0 });
+    expect(query).toHaveBeenCalledTimes(3); // inflight + tile1 + tile2
+
+    // Settling tile3 evicts tile2 (LRU), keeping tile1, tile3, and the active in-flight entry.
+    await loadTile(client, tile3, [], {}, bounds, run, signal, { dedup, revision: 0 });
+    expect(query).toHaveBeenCalledTimes(4);
+
+    // A second subscriber joining the in-flight query still shares it (no extra call).
+    const infB = loadTile(client, tileInFlight, [], {}, bounds, run, signal, {
+      dedup,
+      revision: 0,
+    });
+    expect(query).toHaveBeenCalledTimes(4);
+
+    // tile1 is still cached; tile2 was evicted and must re-execute.
+    await loadTile(client, tile1, [], {}, bounds, run, signal, { dedup, revision: 0 });
+    expect(query).toHaveBeenCalledTimes(4);
+    await loadTile(client, tile2, [], {}, bounds, run, signal, { dedup, revision: 0 });
+    expect(query).toHaveBeenCalledTimes(5);
+
+    resolveInFlight([{ events: 99 }]);
+    const [resA, resB] = await Promise.all([infA, infB]);
+    expect(resA.rows).toEqual([{ events: 99 }]);
+    expect(resB.rows).toEqual([{ events: 99 }]);
+  });
 });

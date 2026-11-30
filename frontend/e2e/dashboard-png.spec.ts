@@ -115,3 +115,123 @@ test('presentation hides editing and shell, keeps charts mounted and restores fo
   expect((await readFile((await file.path())!)).byteLength).toBeGreaterThan(1000);
   await expect(page.getByText('Dashboard PNG downloaded.', { exact: true })).toBeVisible();
 });
+
+test('PNG export waits for pending dashboard variables and unlocked tile queries', async ({
+  page,
+}) => {
+  let releaseVariable!: () => void;
+  const variableHeld = new Promise<void>((resolve) => {
+    releaseVariable = resolve;
+  });
+  let variableRequested!: () => void;
+  const variableSeen = new Promise<void>((resolve) => {
+    variableRequested = resolve;
+  });
+  let tileQueryCount = 0;
+
+  await page.context().addCookies([
+    { name: 'user_id', value: 'admin', url: String(test.info().project.use.baseURL) },
+    { name: 'username', value: 'admin', url: String(test.info().project.use.baseURL) },
+  ]);
+  await page.route('**/api/v1/about', (route) =>
+    route.fulfill({
+      json: {
+        capabilities: {
+          promql: false,
+          promqlDashboard: false,
+          promqlMetadata: false,
+          promqlAlerts: false,
+        },
+      },
+    }),
+  );
+  await page.route('**/api/v1/users/admin', (route) =>
+    route.fulfill({ json: { id: 'admin', username: 'admin' } }),
+  );
+  await page.route('**/api/v1/user/admin/role', (route) =>
+    route.fulfill({
+      json: {
+        roles: { root: { actions: [{ privilege: 'admin' }], roleType: 'internal' } },
+        groupRoles: {},
+      },
+    }),
+  );
+  await page.route('**/api/v1/logstream', (route) => route.fulfill({ json: [{ name: 'logs' }] }));
+  const dashId = '01JZ8Y3KQ4V9M2X7T5R1B6N0EX';
+  const tileId = '01JZ8Y5R7B2K9WQ0X4F6M1T3HE';
+  await page.route(`**/api/v1/dashboards/${dashId}`, (route) =>
+    route.fulfill({
+      json: {
+        dashboardId: dashId,
+        title: 'Variable Export Check',
+        author: 'admin',
+        created: '2026-10-10T08:00:00Z',
+        modified: '2026-10-10T08:00:01Z',
+        version: 'v1',
+        tenantId: null,
+        dashboardType: 'Dashboard',
+        variables: [
+          {
+            name: 'env',
+            label: 'Env',
+            type: 'sql',
+            dataset: 'logs',
+            sqlQuery: 'SELECT DISTINCT env FROM logs',
+          },
+        ],
+        tiles: [
+          {
+            tile_id: tileId,
+            title: 'Events by env',
+            tileType: 'code',
+            chartType: 'query-value',
+            dbName: ['logs'],
+            chartQuery: "SELECT COUNT(*) AS total FROM logs WHERE env = '${env}'",
+            layout: { x: 0, y: 0, w: 6, h: 4 },
+          },
+        ],
+      },
+    }),
+  );
+  await page.route('**/api/v1/query', async (route) => {
+    const body = route.request().postDataJSON() as { query?: string };
+    if (body?.query?.includes('SELECT DISTINCT env')) {
+      variableRequested();
+      await variableHeld;
+      await route.fulfill({ json: [{ env: 'prod' }] });
+      return;
+    }
+    tileQueryCount++;
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    await route.fulfill({ json: [{ total: 777 }] });
+  });
+
+  await page.goto(`/dashboards/${dashId}`);
+  await variableSeen;
+  await expect(page.locator(`[data-tile-id="${tileId}"]`)).toHaveAttribute(
+    'data-tile-pending',
+    'true',
+  );
+
+  let downloadedEarly = false;
+  const downloadPromise = page.waitForEvent('download').then((dl) => {
+    if (tileQueryCount === 0) downloadedEarly = true;
+    return dl;
+  });
+
+  await page.getByRole('button', { name: 'Dashboard actions', exact: true }).click();
+  await page.getByRole('menuitem', { name: /^Export PNG/ }).click();
+
+  // Wait briefly while the variable query is still held open; export must not complete yet.
+  await page.waitForTimeout(350);
+  expect(tileQueryCount).toBe(0);
+  expect(downloadedEarly).toBe(false);
+
+  // Release the variable query; tile query unlocks and PNG completes only afterward.
+  releaseVariable();
+  const dl = await downloadPromise;
+  expect(tileQueryCount).toBe(1);
+  expect(downloadedEarly).toBe(false);
+  expect(dl.suggestedFilename()).toBe('Variable Export Check.png');
+  await expect(page.getByText('777')).toBeVisible();
+});

@@ -70,7 +70,11 @@ function DashboardFields({ original }: { original: Dashboard }) {
   const editing = writable && !mutation.pending && !presentation.presenting;
   const limit = useMemo(() => createLimiter(DASHBOARD_QUERY_CONCURRENCY), [client]);
   const rangeKey = JSON.stringify(url.range);
-  const dedup = useMemo(() => createQueryDeduplicator(), [client, url.revision, rangeKey]);
+  const valuesKey = JSON.stringify(url.values);
+  const dedup = useMemo(
+    () => createQueryDeduplicator(),
+    [client, url.revision, rangeKey, valuesKey],
+  );
   const tileFocus = useRowDeletionFocus(
     (draft.tiles ?? []).map((tile) => tile.tile_id),
     false,
