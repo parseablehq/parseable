@@ -194,7 +194,8 @@ impl<K: Eq + Hash + Clone, T> SlotMap<K, T> {
             let expired_keys: Vec<K> = self
                 .slots
                 .iter()
-                .filter_map(|(k, slot)| Self::expired(slot, ttl, now).then(|| k.clone()))
+                .filter(|(_, slot)| Self::expired(slot, ttl, now))
+                .map(|(k, _)| k.clone())
                 .collect();
             for expired_key in expired_keys {
                 if let Some(old) = self.slots.remove(&expired_key) {

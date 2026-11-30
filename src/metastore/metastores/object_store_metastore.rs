@@ -800,6 +800,7 @@ mod tests {
     #[tokio::test]
     async fn metadata_writes_invalidate_the_process_metadata_cache() {
         use crate::metastore::metadata_cache::METADATA_CACHE;
+        crate::parseable::install_default_test_parseable();
         if !METADATA_CACHE.enabled() {
             return;
         }

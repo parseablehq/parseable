@@ -902,17 +902,16 @@ async fn collect_from_snapshot_cached(
         {
             continue;
         }
-        if share_manifests {
-            if let Some((slot, lease)) =
+        if share_manifests
+            && let Some((slot, lease)) =
                 METADATA_CACHE.reserve_manifest_slot(stream_name, tenant_id, &item.manifest_path)
-            {
-                reserved_slots.insert(item.manifest_path.clone(), slot);
-                if let Some(lease) = lease {
-                    uncached.push(item.manifest_path.clone());
-                    batch_leases.insert(item.manifest_path.clone(), lease);
-                }
-                continue;
+        {
+            reserved_slots.insert(item.manifest_path.clone(), slot);
+            if let Some(lease) = lease {
+                uncached.push(item.manifest_path.clone());
+                batch_leases.insert(item.manifest_path.clone(), lease);
             }
+            continue;
         }
         uncached.push(item.manifest_path.clone());
     }
