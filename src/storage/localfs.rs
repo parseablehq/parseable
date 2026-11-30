@@ -247,6 +247,53 @@ impl LocalFS {
         .await
         .map_err(ObjectStorageError::from)?
     }
+
+    async fn upload_multipart_with_link<L>(
+        &self,
+        key: &RelativePath,
+        path: &Path,
+        tenant_id: &Option<String>,
+        link: L,
+    ) -> Result<(), ObjectStorageError>
+    where
+        L: FnOnce(&Path, &Path) -> std::io::Result<()> + Send + 'static,
+    {
+        let mut file = if !is_dashboard_metadata(key) {
+            let to_path = self.path_in_root(key);
+            match hard_link_into_new_file_with(path, &to_path, link).await? {
+                HardLinkResult::Linked => {
+                    record_local_put_metrics(tenant_id);
+                    return Ok(());
+                }
+                HardLinkResult::UseCopyFallback(source) => {
+                    match copy_into_new_file(source, &to_path).await? {
+                        None => {
+                            record_local_put_metrics(tenant_id);
+                            return Ok(());
+                        }
+                        Some(source) => source,
+                    }
+                }
+                HardLinkResult::UseBufferedFallback(source) => source,
+            }
+        } else {
+            OpenOptions::new().read(true).open(path).await?
+        };
+        let mut data = Vec::new();
+        file.read_to_end(&mut data).await?;
+        self.put_object(key, data.into(), tenant_id).await
+    }
+}
+
+fn record_local_put_metrics(tenant_id: &Option<String>) {
+    let tenant_str = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
+    increment_files_scanned_in_object_store_calls_by_date(
+        "PUT",
+        1,
+        &Utc::now().date_naive().to_string(),
+        tenant_str,
+    );
+    increment_object_store_calls_by_date("PUT", &Utc::now().date_naive().to_string(), tenant_str);
 }
 
 #[async_trait]
@@ -280,31 +327,10 @@ impl ObjectStorage for LocalFS {
         path: &Path,
         tenant_id: &Option<String>,
     ) -> Result<(), ObjectStorageError> {
-        let mut file = OpenOptions::new().read(true).open(path).await?;
-        if !is_dashboard_metadata(key) {
-            let to_path = self.path_in_root(key);
-            match copy_into_new_file(file, &to_path).await? {
-                None => {
-                    let tenant_str = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
-                    increment_files_scanned_in_object_store_calls_by_date(
-                        "PUT",
-                        1,
-                        &Utc::now().date_naive().to_string(),
-                        tenant_str,
-                    );
-                    increment_object_store_calls_by_date(
-                        "PUT",
-                        &Utc::now().date_naive().to_string(),
-                        tenant_str,
-                    );
-                    return Ok(());
-                }
-                Some(source) => file = source,
-            }
-        }
-        let mut data = Vec::new();
-        file.read_to_end(&mut data).await?;
-        self.put_object(key, data.into(), tenant_id).await
+        self.upload_multipart_with_link(key, path, tenant_id, |src, dst| {
+            std::fs::hard_link(src, dst)
+        })
+        .await
     }
 
     async fn get_buffered_reader(
@@ -1239,6 +1265,27 @@ async fn dir_name(entry: DirEntry) -> Result<Option<String>, ObjectStorageError>
 // Reserved for operation-owned copies. No object suffix (in particular .parquet)
 // is retained, so query file discovery cannot mistake these for published data.
 const UPLOAD_TEMP_PREFIX: &str = ".parseable-upload-";
+const UPLOAD_COPY_BUFFER_SIZE: usize = 256 * 1024;
+
+fn copy_file_buffered(
+    source: &mut std::fs::File,
+    dest: &mut std::fs::File,
+) -> std::io::Result<u64> {
+    use std::io::{Read, Write};
+
+    let mut buf = vec![0u8; UPLOAD_COPY_BUFFER_SIZE];
+    let mut total = 0u64;
+    loop {
+        let read = match source.read(&mut buf) {
+            Ok(0) => return Ok(total),
+            Ok(read) => read,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        dest.write_all(&buf[..read])?;
+        total += read as u64;
+    }
+}
 
 /// Streams a regular source into an operation-private, same-directory file and
 /// publishes it with a no-replace hard link. Only the private name is cleaned up.
@@ -1256,7 +1303,7 @@ async fn copy_into_new_file(
     copy_into_new_file_with(
         source,
         to_path,
-        std::io::copy,
+        copy_file_buffered,
         |temp, final_path| std::fs::hard_link(temp, final_path),
         |_, _| {},
     )
@@ -1394,6 +1441,118 @@ impl Drop for UploadTemp {
 }
 
 // END localfs-copy helper
+
+enum HardLinkResult {
+    Linked,
+    UseCopyFallback(fs::File),
+    UseBufferedFallback(fs::File),
+}
+
+enum HardLinkBlockingOutcome {
+    Linked,
+    UseCopyFallback(std::fs::File),
+    UseBufferedFallback(std::fs::File),
+}
+
+/// Zero-copy fast path for publishing an immutable regular file into a new
+/// destination on the same filesystem via `hard_link`.
+///
+/// Preserves existing `upload_multipart` error priority and fallback semantics:
+/// - Source open failures return immediately without creating destination directories.
+/// - Non-regular sources, pre-existing destinations (including symlinks/directories),
+///   parent creation failures, and concurrent `AlreadyExists` races fall back directly
+///   to the buffered read + `put_object` path.
+/// - Symlink sources and other `hard_link` failures (e.g. cross-device `EXDEV`,
+///   `Unsupported`, `PermissionDenied`) fall back to streaming `copy_into_new_file`.
+/// - On success, syncs the destination parent directory so the new directory entry is
+///   durable before callers unlink `src_path`.
+async fn hard_link_into_new_file_with<L>(
+    src_path: &Path,
+    to_path: &Path,
+    link: L,
+) -> Result<HardLinkResult, ObjectStorageError>
+where
+    L: FnOnce(&Path, &Path) -> std::io::Result<()> + Send + 'static,
+{
+    let src_path = src_path.to_path_buf();
+    let to_path = to_path.to_path_buf();
+    let outcome = tokio::task::spawn_blocking(move || -> Result<_, ObjectStorageError> {
+        let source = std::fs::OpenOptions::new().read(true).open(&src_path)?;
+        let Ok(src_fd_meta) = source.metadata() else {
+            return Ok(HardLinkBlockingOutcome::UseBufferedFallback(source));
+        };
+        if !src_fd_meta.is_file() {
+            return Ok(HardLinkBlockingOutcome::UseBufferedFallback(source));
+        }
+        // symlink_metadata also catches dangling symlinks. Any lookup error
+        // other than NotFound belongs to the buffered path, after it has read
+        // the source (preserving source-read-error priority).
+        match std::fs::symlink_metadata(&to_path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Ok(HardLinkBlockingOutcome::UseBufferedFallback(source)),
+        }
+        // Only hard-link when src_path itself is a regular file (not a symlink)
+        // referring to the exact inode we opened; otherwise stream via copy.
+        let Ok(src_path_meta) = std::fs::symlink_metadata(&src_path) else {
+            return Ok(HardLinkBlockingOutcome::UseCopyFallback(source));
+        };
+        if !src_path_meta.file_type().is_file() {
+            return Ok(HardLinkBlockingOutcome::UseCopyFallback(source));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if src_fd_meta.dev() != src_path_meta.dev() || src_fd_meta.ino() != src_path_meta.ino()
+            {
+                return Ok(HardLinkBlockingOutcome::UseCopyFallback(source));
+            }
+        }
+        let Some(parent) = to_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return Ok(HardLinkBlockingOutcome::UseBufferedFallback(source));
+        };
+        if std::fs::create_dir_all(parent).is_err() {
+            // Preserve source-read-error priority over parent/setup errors.
+            return Ok(HardLinkBlockingOutcome::UseBufferedFallback(source));
+        }
+        match link(&src_path, &to_path) {
+            Ok(()) => {
+                drop(source);
+                sync_upload_parent_directory(parent)?;
+                Ok(HardLinkBlockingOutcome::Linked)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                Ok(HardLinkBlockingOutcome::UseBufferedFallback(source))
+            }
+            Err(_) => Ok(HardLinkBlockingOutcome::UseCopyFallback(source)),
+        }
+    })
+    .await??;
+
+    Ok(match outcome {
+        HardLinkBlockingOutcome::Linked => HardLinkResult::Linked,
+        HardLinkBlockingOutcome::UseCopyFallback(file) => {
+            HardLinkResult::UseCopyFallback(fs::File::from_std(file))
+        }
+        HardLinkBlockingOutcome::UseBufferedFallback(file) => {
+            HardLinkResult::UseBufferedFallback(fs::File::from_std(file))
+        }
+    })
+}
+
+fn sync_upload_parent_directory(directory: &Path) -> Result<(), ObjectStorageError> {
+    match sync_directory(directory) {
+        Ok(()) => Ok(()),
+        Err(ObjectStorageError::IoError(err))
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
 
 impl From<fs_extra::error::Error> for ObjectStorageError {
     fn from(e: fs_extra::error::Error) -> Self {
@@ -3219,5 +3378,212 @@ mod upload_multipart_tests {
             std::fs::read(dir.path().join("blocked")).unwrap(),
             b"not a directory"
         );
+    }
+
+    #[tokio::test]
+    async fn same_fs_upload_hard_links_zero_copy_and_survives_source_unlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let store = dir.path().join("data");
+        std::fs::create_dir_all(&staging).unwrap();
+        let source = staging.join("part-0001.parquet");
+        let data = pattern(600 * 1024 + 13);
+        std::fs::write(&source, &data).unwrap();
+        #[cfg(unix)]
+        let src_meta = std::fs::metadata(&source).unwrap();
+
+        upload(&store, "logs/date=2026-11-30/part-0001.parquet", &source)
+            .await
+            .unwrap();
+
+        let object = store.join("logs/date=2026-11-30/part-0001.parquet");
+        assert_eq!(std::fs::read(&object).unwrap(), data);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let dst_meta = std::fs::metadata(&object).unwrap();
+            assert_eq!(dst_meta.dev(), src_meta.dev());
+            assert_eq!(dst_meta.ino(), src_meta.ino());
+            assert!(dst_meta.nlink() >= 2);
+        }
+
+        // Unlinking the staged source must leave the published object intact.
+        std::fs::remove_file(&source).unwrap();
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(&object).unwrap(), data);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let dst_meta = std::fs::metadata(&object).unwrap();
+            assert_eq!(dst_meta.ino(), src_meta.ino());
+            assert_eq!(dst_meta.nlink(), 1);
+        }
+        assert_no_upload_temps(object.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn existing_destination_is_not_clobbered_by_hard_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.parquet");
+        let data = pattern(128 * 1024 + 7);
+        std::fs::write(&source, &data).unwrap();
+        #[cfg(unix)]
+        let src_ino = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&source).unwrap().ino()
+        };
+
+        // Case 1: destination already exists before upload starts.
+        let store1 = dir.path().join("store1");
+        std::fs::create_dir_all(store1.join("stream")).unwrap();
+        let existing = store1.join("stream/existing.parquet");
+        std::fs::write(&existing, b"previous object contents").unwrap();
+        #[cfg(unix)]
+        let existing_ino = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&existing).unwrap().ino()
+        };
+
+        upload(&store1, "stream/existing.parquet", &source)
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(&existing).unwrap(), data);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let after_ino = std::fs::metadata(&existing).unwrap().ino();
+            assert_eq!(after_ino, existing_ino);
+            assert_ne!(after_ino, src_ino);
+        }
+
+        // Case 2: concurrent destination appears right before hard_link (AlreadyExists).
+        let store2 = dir.path().join("store2");
+        let alias = dir.path().join("alias");
+        std::fs::write(&alias, b"raced destination").unwrap();
+        #[cfg(unix)]
+        let alias_ino = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&alias).unwrap().ino()
+        };
+        let raced_alias = alias.clone();
+        let storage2 = LocalFS::new(store2.clone());
+        storage2
+            .upload_multipart_with_link(
+                RelativePath::new("stream/raced.parquet"),
+                &source,
+                &None,
+                move |src, dst| {
+                    std::fs::hard_link(&raced_alias, dst)?;
+                    // Now hard_link returns AlreadyExists, triggering buffered fallback.
+                    std::fs::hard_link(src, dst)
+                },
+            )
+            .await
+            .unwrap();
+
+        let raced_object = store2.join("stream/raced.parquet");
+        assert_eq!(std::fs::read(&raced_object).unwrap(), data);
+        assert_eq!(std::fs::read(&alias).unwrap(), data);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let after_ino = std::fs::metadata(&raced_object).unwrap().ino();
+            assert_eq!(after_ino, alias_ino);
+            assert_ne!(after_ino, src_ino);
+        }
+        assert_no_upload_temps(raced_object.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn cross_device_and_failing_hard_link_falls_back_to_copy() {
+        let error_kinds = [
+            std::io::ErrorKind::CrossesDevices,
+            std::io::ErrorKind::Unsupported,
+            std::io::ErrorKind::PermissionDenied,
+        ];
+        // Exceed the 256 KiB copy buffer so multi-chunk streaming copy is exercised.
+        let data = pattern(600 * 1024 + 17);
+
+        for (idx, kind) in error_kinds.into_iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join(format!("source-{idx}.parquet"));
+            std::fs::write(&source, &data).unwrap();
+            #[cfg(unix)]
+            let src_ino = {
+                use std::os::unix::fs::MetadataExt;
+                std::fs::metadata(&source).unwrap().ino()
+            };
+
+            let store = dir.path().join("store");
+            let storage = LocalFS::new(store.clone());
+            storage
+                .upload_multipart_with_link(
+                    RelativePath::new("stream/date=2026-11-30/part.parquet"),
+                    &source,
+                    &None,
+                    move |_, _| Err(std::io::Error::from(kind)),
+                )
+                .await
+                .unwrap();
+
+            let object = store.join("stream/date=2026-11-30/part.parquet");
+            assert_eq!(std::fs::read(&object).unwrap(), data);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                assert_ne!(std::fs::metadata(&object).unwrap().ino(), src_ino);
+            }
+            assert_no_upload_temps(object.parent().unwrap());
+
+            std::fs::remove_file(&source).unwrap();
+            assert_eq!(std::fs::read(&object).unwrap(), data);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_source_falls_back_to_copy_creating_regular_destination() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.parquet");
+        let source_link = dir.path().join("source-link.parquet");
+        let data = pattern(300 * 1024 + 3);
+        std::fs::write(&target, &data).unwrap();
+        std::os::unix::fs::symlink(&target, &source_link).unwrap();
+
+        let store = dir.path().join("store");
+        upload(&store, "stream/date=x/from-link.parquet", &source_link)
+            .await
+            .unwrap();
+
+        let object = store.join("stream/date=x/from-link.parquet");
+        let meta = std::fs::symlink_metadata(&object).unwrap();
+        assert!(meta.file_type().is_file());
+        assert!(!meta.file_type().is_symlink());
+        assert_ne!(meta.ino(), std::fs::metadata(&target).unwrap().ino());
+        assert_eq!(std::fs::read(&object).unwrap(), data);
+        assert_no_upload_temps(object.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dashboard_metadata_upload_bypasses_hard_link() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("dashboard.json");
+        std::fs::write(&source, br#"{"title":"Test"}"#).unwrap();
+        let src_ino = std::fs::metadata(&source).unwrap().ino();
+
+        let store = dir.path().join("store");
+        upload(&store, ".users/owner/dashboards/test.json", &source)
+            .await
+            .unwrap();
+
+        let object = store.join(".users/owner/dashboards/test.json");
+        assert_eq!(std::fs::read(&object).unwrap(), br#"{"title":"Test"}"#);
+        assert_ne!(std::fs::metadata(&object).unwrap().ino(), src_ino);
     }
 }
