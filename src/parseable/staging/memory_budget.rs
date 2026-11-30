@@ -30,7 +30,6 @@ use std::sync::{
 };
 
 use once_cell::sync::Lazy;
-use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 use tracing::{info, warn};
 
 pub const MEMORY_STAGING_MAX_BYTES_VAR: &str = "P_MEMORY_STAGING_MAX_BYTES";
@@ -53,6 +52,7 @@ pub struct StagingMemoryBudget {
     used: AtomicUsize,
     limit: AtomicUsize,
     shedding: AtomicBool,
+    external_pressure: AtomicBool,
 }
 
 impl StagingMemoryBudget {
@@ -61,7 +61,15 @@ impl StagingMemoryBudget {
             used: AtomicUsize::new(0),
             limit: AtomicUsize::new(limit),
             shedding: AtomicBool::new(false),
+            external_pressure: AtomicBool::new(false),
         })
+    }
+
+    pub fn set_external_pressure(&self, active: bool) {
+        self.external_pressure.store(active, Ordering::Release);
+        if active {
+            self.shedding.store(true, Ordering::Release);
+        }
     }
 
     pub fn used(&self) -> usize {
@@ -99,10 +107,55 @@ impl StagingMemoryBudget {
             });
     }
 
+    /// Atomically reserves `incoming` bytes against the budget if within the
+    /// limit (and not under external memory pressure). Returns `true` when
+    /// `incoming` has already been added to `used`; the caller must track and
+    /// reconcile it.
+    pub(crate) fn try_reserve(&self, incoming: usize) -> bool {
+        if self.external_pressure.load(Ordering::Acquire) {
+            return false;
+        }
+        let limit = self.limit();
+        if limit == 0 {
+            return false;
+        }
+        let resume = limit / 100 * RESUME_PERCENT + limit % 100 * RESUME_PERCENT / 100;
+        let reserved = self
+            .used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                let after = used.saturating_add(incoming);
+                if after > limit {
+                    return None;
+                }
+                if self.shedding.load(Ordering::Acquire) && after > resume {
+                    return None;
+                }
+                Some(after)
+            });
+        match reserved {
+            Ok(_) => {
+                if self.shedding.load(Ordering::Acquire) {
+                    self.shedding.store(false, Ordering::Release);
+                }
+                true
+            }
+            Err(used) => {
+                if used.saturating_add(incoming) > limit {
+                    self.shedding.store(true, Ordering::Release);
+                }
+                false
+            }
+        }
+    }
+
     /// Whether `incoming` more bytes may be cached. Over the limit the budget
     /// sheds until usage falls below `RESUME_PERCENT` of it, so a stream at
     /// the limit does not flap between caching and evicting on every batch.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn admit(&self, incoming: usize) -> bool {
+        if self.external_pressure.load(Ordering::Acquire) {
+            return false;
+        }
         let limit = self.limit();
         if limit == 0 {
             return false;
@@ -128,6 +181,19 @@ impl StagingMemoryBudget {
     }
 }
 
+/// CLI/env wrapper for `P_MEMORY_STAGING_MAX_BYTES` supporting numeric bytes,
+/// `0` (disk-only), and `auto` / empty string (automatic 25% sizing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryStagingBudget(pub Option<usize>);
+
+impl std::str::FromStr for MemoryStagingBudget {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        parse_budget(value).map(Self)
+    }
+}
+
 /// Parses a `P_MEMORY_STAGING_MAX_BYTES` value: a byte count, `0` for
 /// disk-only staging reads, or empty/`auto` for the automatic size.
 pub fn parse_budget(value: &str) -> Result<Option<usize>, String> {
@@ -141,16 +207,9 @@ pub fn parse_budget(value: &str) -> Result<Option<usize>, String> {
         .map_err(|err| format!("invalid {MEMORY_STAGING_MAX_BYTES_VAR} {value:?}: {err}"))
 }
 
-/// `DEFAULT_BUDGET_PERCENT` of the cgroup memory limit, or of host memory.
+/// `DEFAULT_BUDGET_PERCENT` of the effective cgroup/host memory limit.
 pub fn auto_budget_bytes() -> usize {
-    let sys = System::new_with_specifics(
-        RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()),
-    );
-    let total = sys
-        .cgroup_limits()
-        .map(|cgroup| cgroup.total_memory)
-        .filter(|total| *total > 0)
-        .unwrap_or_else(|| sys.total_memory());
+    let total = crate::handlers::http::resource_check::effective_memory_limit_bytes();
     if total == 0 {
         return FALLBACK_BUDGET_BYTES;
     }
@@ -189,6 +248,12 @@ pub fn total_memory_staging_bytes() -> usize {
 /// The configured memory staging budget in bytes; `0` means disk-only.
 pub fn memory_staging_budget_bytes() -> usize {
     GLOBAL_BUDGET.limit()
+}
+
+/// Signals external process/cgroup memory pressure (e.g. soft watermark) so
+/// `MemWriter` stops re-caching batches until pressure clears.
+pub fn set_memory_staging_external_pressure(active: bool) {
+    GLOBAL_BUDGET.set_external_pressure(active);
 }
 
 /// Applies an explicit budget, or the automatic one for `None`.

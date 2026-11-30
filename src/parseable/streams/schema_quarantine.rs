@@ -442,9 +442,18 @@ impl Stream {
             // Counted before the move so a failed move leaves no trace.
             let source_rows = sealed_arrow_rows(source);
             let source_bytes = source.metadata().map(|meta| meta.len()).unwrap_or(0);
-            let destination = self
-                .fail_journal_io(JournalFault::QuarantineMove)
-                .and_then(|()| Self::move_to_quarantine(source, &incident));
+            let destination = self.fail_journal_io(JournalFault::QuarantineMove).and_then(|()| {
+                // Hold the publication write lock across the rename and
+                // pending release so a failed move leaves pending intact and a
+                // succeeded move never exposes `NotFound` to concurrent queries.
+                let _publication = self
+                    .publication
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let dest = Self::move_to_quarantine(source, &incident)?;
+                self.release_pending(std::slice::from_ref(source));
+                Ok(dest)
+            });
             match destination {
                 Ok(destination) => {
                     rows += source_rows;
@@ -461,22 +470,10 @@ impl Stream {
                 }
             }
         }
-
         let moved_sources: Vec<PathBuf> = moved
             .iter()
             .map(|(source, _, _)| (*source).clone())
             .collect();
-        // The rows of the moved files are in no Parquet file and never will be
-        // through conversion: stop serving them from memory. Rows staged with
-        // a type the stream does not have would otherwise fail every query
-        // that captures this stream's staging memory.
-        {
-            let _publication = self
-                .publication
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            self.release_pending(&moved_sources);
-        }
         let tenant = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
         if moved.is_empty() {
             // Nothing moved: leave no empty directory behind.

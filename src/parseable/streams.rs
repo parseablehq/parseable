@@ -463,6 +463,9 @@ pub struct Stream {
     /// Shared copy of `metadata.schema` last handed out by `ingest_snapshot`,
     /// so ingest requests share one map instead of each deep-cloning it.
     schema_snapshot: RwLock<SchemaSnapshot>,
+    /// Serializes root-directory `.arrows` discovery + `rekey_pending` + `rename`
+    /// across overlapping conversion cycles so two cycles never race on the same file.
+    root_move_lock: Mutex<()>,
     // Serializes inventory with journal install/removal, without holding claims
     // across a full scan or any durability barrier. Lock order: inventory, claims.
     journal_inventory: Mutex<()>,
@@ -1029,7 +1032,9 @@ impl Stream {
         // budget is process-wide and read from the environment until then.
         static BUDGET_CONFIGURED: std::sync::Once = std::sync::Once::new();
         BUDGET_CONFIGURED.call_once(|| {
-            if let Some(bytes) = options.memory_staging_max_bytes {
+            if let Some(memory_budget::MemoryStagingBudget(Some(bytes))) =
+                options.memory_staging_max_bytes
+            {
                 memory_budget::configure_memory_staging_budget(Some(bytes));
             }
         });
@@ -1046,6 +1051,7 @@ impl Stream {
             part_lifecycle: RwLock::new(()),
             schema_writer: Mutex::new(None),
             schema_snapshot: RwLock::default(),
+            root_move_lock: Mutex::new(()),
             journal_inventory: Mutex::new(()),
             conversion_claims: Arc::default(),
             #[cfg(test)]
@@ -1602,6 +1608,10 @@ impl Stream {
 
     /// Moves eligible arrow files to the inprocess folder and groups them by parquet path.
     fn move_arrow_files(&self, arrow_files: Vec<PathBuf>, inprocess_dir: &Path) {
+        let _root_move = self
+            .root_move_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut moves = Vec::with_capacity(arrow_files.len());
         for arrow_file_path in arrow_files {
             match arrow_file_path.metadata() {
@@ -3104,7 +3114,7 @@ impl Stream {
         let bytes_written = part_path.metadata().ok().map(|m| m.len());
         let publish_wait =
             self.publish_parquet(&part_path, &parquet_path, &readable_arrow_files)?;
-        info!(stream = %self.stream_name, output = %parquet_path.display(), encode_close_ms = encode_ms, sync_all_ms = sync_ms, journal_ms, publish_wait_ms = publish_wait.as_millis() as u64, bytes_written, groups_converted = 1, "Converted Arrow group");
+        debug!(stream = %self.stream_name, output = %parquet_path.display(), encode_close_ms = encode_ms, sync_all_ms = sync_ms, journal_ms, publish_wait_ms = publish_wait.as_millis() as u64, bytes_written, groups_converted = 1, "Converted Arrow group");
         if let Some(metadata) = artifacts.parquet_metadata {
             crate::catalog::manifest::cache_parquet_metadata(&parquet_path, metadata);
         }
@@ -4499,9 +4509,17 @@ impl Streams {
                 completions.push(rx);
             }
             for rx in completions {
-                if let Err(err) = rx.await.map_err(std::io::Error::other)? {
-                    error!(%err, "Stream conversion failed");
-                    failure.get_or_insert(err);
+                match rx.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        error!(%err, "Stream conversion failed");
+                        failure.get_or_insert(err);
+                    }
+                    Err(err) => {
+                        let io_err = StagingError::from(std::io::Error::other(err));
+                        error!(%io_err, "Stream conversion channel closed");
+                        failure.get_or_insert(io_err);
+                    }
                 }
             }
             failure.map_or(Ok(()), Err)

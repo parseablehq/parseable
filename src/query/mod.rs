@@ -246,13 +246,17 @@ async fn enough_available_memory() -> Result<(), ExecuteError> {
     let threshold_pct = PARSEABLE.options.memory_utilization_threshold as f64;
     let f = async {
         loop {
-            let within_limit = tokio::task::spawn_blocking(
-                crate::handlers::http::resource_check::read_memory_snapshot,
-            )
-            .await
-            .ok()
-            .flatten()
-            .is_none_or(|snapshot| snapshot.utilization_pct() < threshold_pct);
+            let within_limit = match crate::handlers::http::resource_check::cached_memory_snapshot()
+            {
+                Some(snapshot) => snapshot.utilization_pct() < threshold_pct,
+                None => tokio::task::spawn_blocking(
+                    crate::handlers::http::resource_check::read_memory_snapshot,
+                )
+                .await
+                .ok()
+                .flatten()
+                .is_none_or(|snapshot| snapshot.utilization_pct() < threshold_pct),
+            };
             if within_limit {
                 return;
             }
@@ -275,7 +279,8 @@ pub fn clear_small_file_cache() -> usize {
 /// Resolves the DataFusion memory pool `(pool_size_bytes, fraction)` for a query
 /// session. In combined `Mode::All` nodes, the default pool is capped at 50% of
 /// the effective memory limit so ingest, staging, and Parquet conversion retain
-/// deterministic headroom. Dedicated `Mode::Query` nodes keep 85%.
+/// deterministic headroom. Dedicated `Mode::Query` nodes default to 70% so full
+/// query pools stay strictly below the 75% soft memory-pressure watermark.
 pub(crate) fn resolve_query_memory_pool(
     configured_pool_size: Option<usize>,
     mode: Mode,
@@ -286,7 +291,7 @@ pub(crate) fn resolve_query_memory_pool(
         None => {
             let fraction = match mode {
                 Mode::All => 0.50,
-                _ => 0.85,
+                _ => 0.70,
             };
             (effective_memory_limit_bytes as usize, fraction)
         }
@@ -2474,11 +2479,11 @@ mod memory_pool_tests {
         );
         assert_eq!(
             resolve_query_memory_pool(None, Mode::Query, limit),
-            (limit as usize, 0.85)
+            (limit as usize, 0.70)
         );
         assert_eq!(
             resolve_query_memory_pool(None, Mode::Ingest, limit),
-            (limit as usize, 0.85)
+            (limit as usize, 0.70)
         );
         // Explicit P_QUERY_MEMORY_LIMIT overrides mode defaults.
         let explicit = 2 * 1024 * 1024 * 1024usize;

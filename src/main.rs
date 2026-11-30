@@ -159,6 +159,11 @@ async fn main() -> anyhow::Result<()> {
         record_process_metrics_sample(cpu_usage, memory_bytes, total_mem, cpu_limit_cores);
     }
     record_jemalloc_metrics();
+    parseable::handlers::http::resource_check::register_memory_pressure_hook(|| {
+        parseable::parseable::PARSEABLE
+            .streams
+            .evict_pending_or_segments(0);
+    });
 
     // Start servers
     #[cfg(feature = "kafka")]

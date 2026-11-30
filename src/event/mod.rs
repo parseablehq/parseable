@@ -254,7 +254,9 @@ pub(crate) fn commit_schema_to_metadata(
     let mut current = metadata.write().expect(LOCK_EXPECT);
     let merged = merge(&current.schema)?;
     let changed = merged != current.schema;
-    *current.schema_mut() = merged;
+    if changed {
+        *current.schema_mut() = merged;
+    }
     Ok(changed)
 }
 

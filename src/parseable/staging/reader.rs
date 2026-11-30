@@ -434,7 +434,8 @@ fn complete_messages<T: Read + Seek>(
     let mut messages = Vec::new();
 
     loop {
-        match find_limit_and_type(reader) {
+        let remaining = file_len.saturating_sub(offset as u64);
+        match find_limit_and_type(reader, remaining) {
             Ok(Some((header, size))) => {
                 let next_offset = offset.checked_add(size).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "Arrow message size overflow")
@@ -521,9 +522,11 @@ pub(crate) fn exact_prefix_reader<R: Read + Seek>(
             ));
         }
         let mut index = 0;
-        messages.retain(|(_, offset, _)| {
+        messages.retain(|(header, offset, _)| {
             index += 1;
-            index == 1 || *offset as u64 >= start
+            // Preserve the schema message and any dictionary batches emitted
+            // before `start`, since subsequent record batches may reference them.
+            index == 1 || *header == MessageHeader::DictionaryBatch || *offset as u64 >= start
         });
     }
     if reverse
@@ -571,13 +574,21 @@ pub fn get_forward_reader<T: Read + Seek>(
 }
 
 /// Builds a reverse Arrow stream reader from complete IPC messages.
+/// Preserves forward order when dictionary messages are present so batches do
+/// not arrive before the dictionaries they reference.
 pub fn get_reverse_reader<T: Read + Seek>(
     mut reader: T,
 ) -> Result<StreamReader<BufReader<MessageRangeReader<T>>>, io::Error> {
     let mut messages = complete_messages(&mut reader)?;
 
-    // Reverse everything leaving the first because it has schema message.
-    messages[1..].reverse();
+    // Reverse everything leaving the first because it has schema message,
+    // unless dictionary messages require original IPC order.
+    if !messages
+        .iter()
+        .any(|(header, _, _)| *header == MessageHeader::DictionaryBatch)
+    {
+        messages[1..].reverse();
+    }
     let messages = messages
         .into_iter()
         .map(|(_, offset, size)| (offset as u64, size))
@@ -598,9 +609,14 @@ pub fn get_reverse_reader<T: Read + Seek>(
     })
 }
 
+/// Hard upper bound on a single IPC FlatBuffer metadata payload to prevent
+/// corrupt length fields from triggering multi-GiB allocations.
+const MAX_IPC_METADATA_BYTES: usize = 64 * 1024 * 1024;
+
 /// Returns the IPC message type and its padded byte length.
 fn find_limit_and_type(
     reader: &mut (impl Read + Seek),
+    remaining_bytes: u64,
 ) -> Result<Option<(MessageHeader, usize)>, io::Error> {
     let mut size = 0;
     let marker = reader.read_u32::<LittleEndian>()?;
@@ -618,6 +634,19 @@ fn find_limit_and_type(
 
     if metadata_size == 0x00000000 {
         return Ok(None);
+    }
+
+    if metadata_size > MAX_IPC_METADATA_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Arrow IPC metadata length {metadata_size} exceeds maximum"),
+        ));
+    }
+    if (metadata_size as u64) > remaining_bytes.saturating_sub(size as u64) {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "Arrow IPC metadata truncated before end of file",
+        ));
     }
 
     let mut message = vec![0u8; metadata_size];
@@ -719,7 +748,10 @@ mod tests {
         let mut cursor = Cursor::new(bytes.as_slice());
         let mut offset = 0usize;
         let mut last_record_batch = None;
-        while let Some((header, size)) = find_limit_and_type(&mut cursor).unwrap() {
+        let total = bytes.len() as u64;
+        while let Some((header, size)) =
+            find_limit_and_type(&mut cursor, total.saturating_sub(offset as u64)).unwrap()
+        {
             if header == MessageHeader::RecordBatch {
                 last_record_batch = Some((offset, size));
             }
@@ -787,13 +819,14 @@ mod tests {
                 .unwrap(),
             batches
         );
-        // Reverse staging readers cannot replay dictionary replacements in reverse
-        // order. DiskWriter deliberately retains legacy encoding for these schemas.
-        assert!(
+        // Reverse staging readers preserve forward order when dictionary
+        // messages are present so valid dictionary-encoded files decode cleanly.
+        assert_eq!(
             get_reverse_reader(Cursor::new(&bytes))
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
-                .is_err()
+                .unwrap(),
+            batches
         );
     }
 

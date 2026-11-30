@@ -25,7 +25,6 @@ use arrow_array::{
 };
 use arrow_schema::{ArrowError, DataType, Field, Schema, TimeUnit};
 use chrono::{DateTime, Utc};
-use itertools::Itertools;
 
 pub mod batch_adapter;
 pub mod flight;
@@ -130,15 +129,13 @@ pub fn add_parseable_fields(
         true,
     )));
     fields.extend(schema.fields().iter().cloned());
-    let mut columns = rb.columns().iter().map(Arc::clone).collect_vec();
-    columns.insert(
-        0,
-        Arc::new(get_timestamp_array(p_timestamp, row_count)) as ArrayRef,
-    );
+    let mut columns = Vec::with_capacity(1 + rb.num_columns() + sorted_keys.len());
+    columns.push(Arc::new(get_timestamp_array(p_timestamp, row_count)) as ArrayRef);
+    columns.extend(rb.columns().iter().cloned());
 
     //ignore the duplicate fields, no need to add them again
     for key in sorted_keys {
-        if schema.fields().find(key).is_some() {
+        if key == DEFAULT_TIMESTAMP_KEY || schema.fields().find(key).is_some() {
             continue;
         }
         let value = p_custom_fields.get(key).unwrap();

@@ -1243,8 +1243,8 @@ pub fn reversed_mem_table(
     partitioned_reversed_mem_table(records, schema, 1)
 }
 
-/// A scan over staging files whose rows the memory cache does not hold, one
-/// partition per file, enforcing exact filters like the in-memory scan.
+/// A scan over staging files whose rows the memory cache does not hold,
+/// bucketed into bounded partitions, enforcing exact filters like the in-memory scan.
 async fn staging_disk_plan(
     schema: SchemaRef,
     sources: Vec<StagingDiskSource>,
@@ -1256,12 +1256,28 @@ async fn staging_disk_plan(
     if sources.is_empty() {
         return Ok(None);
     }
-    let partitions = sources
+    let max_partitions = if limit.is_some() {
+        1
+    } else {
+        state
+            .config_options()
+            .execution
+            .target_partitions
+            .min(num_cpus::get())
+            .max(1)
+    };
+    let num_buckets = sources.len().min(max_partitions);
+    let mut buckets: Vec<Vec<StagingDiskSource>> = (0..num_buckets).map(|_| Vec::new()).collect();
+    for (idx, source) in sources.into_iter().enumerate() {
+        buckets[idx % num_buckets].push(source);
+    }
+    let partitions = buckets
         .into_iter()
-        .map(|source| {
+        .filter(|b| !b.is_empty())
+        .map(|bucket| {
             Arc::new(StagingDiskPartition {
                 schema: schema.clone(),
-                source,
+                sources: bucket,
             }) as Arc<dyn PartitionStream>
         })
         .collect();
@@ -1271,13 +1287,13 @@ async fn staging_disk_plan(
         .map(Some)
 }
 
-/// The acknowledged rows of one staging file, streamed newest batch first
-/// and adapted to the table schema. Any I/O or decode error fails the query:
-/// a short read would otherwise silently drop acknowledged rows.
+/// The acknowledged rows of one or more staging files, streamed newest batch
+/// first and adapted to the table schema. Any I/O or decode error fails the
+/// query: a short read would otherwise silently drop acknowledged rows.
 #[derive(Debug)]
 struct StagingDiskPartition {
     schema: SchemaRef,
-    source: StagingDiskSource,
+    sources: Vec<StagingDiskSource>,
 }
 
 impl PartitionStream for StagingDiskPartition {
@@ -1288,35 +1304,37 @@ impl PartitionStream for StagingDiskPartition {
     fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
         let mut builder = RecordBatchReceiverStream::builder(self.schema.clone(), 2);
         let tx = builder.tx();
-        let source = self.source.clone();
+        let sources = self.sources.clone();
         let schema = self.schema.clone();
         builder.spawn_blocking(move || {
-            let reader = source.reader(true).map_err(|err| {
-                DataFusionError::Execution(format!("Cannot read staging rows: {err}"))
-            })?;
             let mut adapter = BatchAdapter::new(schema);
-            for batch in reader {
-                let batch = batch.map_err(|err| {
-                    DataFusionError::Execution(format!(
-                        "Cannot read staging rows: {}",
-                        source.decode_error(err)
-                    ))
+            'sources: for source in sources {
+                let reader = source.reader(true).map_err(|err| {
+                    DataFusionError::Execution(format!("Cannot read staging rows: {err}"))
                 })?;
-                let batch = adapter.adapt(&batch).map_err(|err| {
-                    DataFusionError::Execution(format!(
-                        "staged rows in {:?} do not fit the stream schema: {err}",
-                        source.path()
-                    ))
-                })?;
-                // Newest rows first, like the in-memory staging scan.
-                let batch = if batch.num_rows() > 1 && batch.num_columns() > 0 {
-                    crate::utils::arrow::reverse(&batch)
-                } else {
-                    batch
-                };
-                if tx.blocking_send(Ok(batch)).is_err() {
-                    // The query was cancelled or finished early.
-                    break;
+                for batch in reader {
+                    let batch = batch.map_err(|err| {
+                        DataFusionError::Execution(format!(
+                            "Cannot read staging rows: {}",
+                            source.decode_error(err)
+                        ))
+                    })?;
+                    let batch = adapter.adapt(&batch).map_err(|err| {
+                        DataFusionError::Execution(format!(
+                            "staged rows in {:?} do not fit the stream schema: {err}",
+                            source.path()
+                        ))
+                    })?;
+                    // Newest rows first, like the in-memory staging scan.
+                    let batch = if batch.num_rows() > 1 && batch.num_columns() > 0 {
+                        crate::utils::arrow::reverse(&batch)
+                    } else {
+                        batch
+                    };
+                    if tx.blocking_send(Ok(batch)).is_err() {
+                        // The query was cancelled or finished early.
+                        break 'sources;
+                    }
                 }
             }
             Ok(())

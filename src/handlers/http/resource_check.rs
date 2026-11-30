@@ -142,7 +142,11 @@ impl MemoryPressureController {
     pub fn new(soft_threshold_pct: f64, hard_threshold_pct: f64) -> Self {
         let hard_threshold_pct = hard_threshold_pct.clamp(0.0, 100.0);
         let soft_threshold_pct = soft_threshold_pct.clamp(0.0, hard_threshold_pct);
-        let recover_threshold_pct = (hard_threshold_pct - HARD_WATERMARK_HYSTERESIS_PCT).max(0.0);
+        let recover_threshold_pct = if hard_threshold_pct <= HARD_WATERMARK_HYSTERESIS_PCT {
+            hard_threshold_pct * 0.5
+        } else {
+            hard_threshold_pct - HARD_WATERMARK_HYSTERESIS_PCT
+        };
         Self {
             soft_threshold_pct,
             hard_threshold_pct,
@@ -161,9 +165,14 @@ impl MemoryPressureController {
 
     pub fn evaluate(&mut self, usage_pct: f64) -> PressureAction {
         if self.rejecting {
-            if usage_pct < self.recover_threshold_pct {
+            let recovered = if self.recover_threshold_pct == 0.0 {
+                usage_pct <= 0.0
+            } else {
+                usage_pct < self.recover_threshold_pct
+            };
+            if recovered {
                 self.rejecting = false;
-                if usage_pct >= self.soft_threshold_pct {
+                if usage_pct >= self.soft_threshold_pct && self.soft_threshold_pct > 0.0 {
                     PressureAction::SoftTrim
                 } else {
                     PressureAction::Normal
@@ -539,34 +548,83 @@ fn parse_proc_statm_rss(raw: &str, page_size: u64) -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
+fn unescape_mount_field(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..i + 4].iter().all(|b| (b'0'..=b'7').contains(b))
+        {
+            let val = ((bytes[i + 1] - b'0') << 6)
+                | ((bytes[i + 2] - b'0') << 3)
+                | (bytes[i + 3] - b'0');
+            out.push(val);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
+}
+
+#[cfg(target_os = "linux")]
 fn resolve_cgroup_memory_files_from(
     cgroups: &[CgroupEntry],
     mounts: &[MountEntry],
 ) -> Option<CgroupMemoryFiles> {
-    if let (Some(cgroup), Some(mount)) = (
+    let v2 = if let (Some(cgroup), Some(mount)) = (
         cgroups.iter().find(|group| group.hierarchy == 0),
         mounts.iter().find(|mount| mount.fs_type == "cgroup2"),
     ) {
-        return cgroup_directory(&cgroup.pathname, &mount.root, &mount.mount_point).map(
-            |directory| CgroupMemoryFiles::V2 {
+        let root = unescape_mount_field(&mount.root);
+        let mount_point = PathBuf::from(unescape_mount_field(&mount.mount_point.to_string_lossy()));
+        cgroup_directory(&cgroup.pathname, &root, &mount_point).map(|directory| {
+            CgroupMemoryFiles::V2 {
                 directory,
-                mount_point: mount.mount_point.clone(),
-            },
-        );
-    }
+                mount_point,
+            }
+        })
+    } else {
+        None
+    };
 
-    let cgroup = cgroups
+    let v1 = cgroups
         .iter()
-        .find(|group| group.controllers.iter().any(|item| item == "memory"))?;
-    let mount = mounts
-        .iter()
-        .find(|mount| mount.fs_type == "cgroup" && mount.has_memory_controller)?;
-    cgroup_directory(&cgroup.pathname, &mount.root, &mount.mount_point).map(|directory| {
-        CgroupMemoryFiles::V1 {
-            directory,
-            mount_point: mount.mount_point.clone(),
+        .find(|group| group.controllers.iter().any(|item| item == "memory"))
+        .and_then(|cgroup| {
+            let mount = mounts
+                .iter()
+                .find(|mount| mount.fs_type == "cgroup" && mount.has_memory_controller)?;
+            let root = unescape_mount_field(&mount.root);
+            let mount_point =
+                PathBuf::from(unescape_mount_field(&mount.mount_point.to_string_lossy()));
+            cgroup_directory(&cgroup.pathname, &root, &mount_point).map(|directory| {
+                CgroupMemoryFiles::V1 {
+                    directory,
+                    mount_point,
+                }
+            })
+        });
+
+    // On hybrid hosts (unified v2 mount + v1 memory controller), prefer v2 only
+    // when v1 does not own the memory controller, or when v2 exposes memory.max.
+    match (v2, v1) {
+        (Some(v2_files), None) => Some(v2_files),
+        (None, Some(v1_files)) => Some(v1_files),
+        (Some(v2_files), Some(v1_files)) => {
+            if let CgroupMemoryFiles::V2 { ref directory, .. } = v2_files
+                && directory.join(CGROUP_V2_MEMORY_MAX_FILE).exists()
+            {
+                Some(v2_files)
+            } else {
+                Some(v1_files)
+            }
         }
-    })
+        (None, None) => None,
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -608,7 +666,7 @@ fn read_cgroup_memory(
             directory,
             mount_point,
         } => {
-            let mut tightest: Option<(u64, PathBuf)> = None;
+            let mut most_pressured: Option<MemorySnapshot> = None;
             let mut saw_any_limit_file = false;
             let mut current_dir = Some(directory.as_path());
             let mut depth = 0usize;
@@ -620,10 +678,40 @@ fn read_cgroup_memory(
                 depth += 1;
                 if let Ok(raw_max) = std::fs::read_to_string(dir.join(CGROUP_V2_MEMORY_MAX_FILE)) {
                     saw_any_limit_file = true;
-                    if let Some(limit) = parse_cgroup_v2_memory_limit(&raw_max)?
-                        && tightest.as_ref().is_none_or(|(best, _)| limit < *best)
-                    {
-                        tightest = Some((limit, dir.to_path_buf()));
+                    if let Some(limit) = parse_cgroup_v2_memory_limit(&raw_max)? {
+                        let effective_limit = if host_mem_total > 0 {
+                            limit.min(host_mem_total)
+                        } else {
+                            limit
+                        };
+                        if let Ok(raw_cur) =
+                            std::fs::read_to_string(dir.join(CGROUP_V2_MEMORY_CURRENT_FILE))
+                            && let Ok(current) = raw_cur.trim().parse::<u64>()
+                        {
+                            let (anon, inactive_file) = match std::fs::read_to_string(
+                                dir.join(CGROUP_MEMORY_STAT_FILE),
+                            ) {
+                                Ok(stat) => (
+                                    parse_memory_stat_field(&stat, "anon").unwrap_or(0),
+                                    parse_memory_stat_field(&stat, "inactive_file").unwrap_or(0),
+                                ),
+                                Err(_) => (0, 0),
+                            };
+                            let used_bytes = current.saturating_sub(inactive_file).max(anon);
+                            let candidate = MemorySnapshot {
+                                used_bytes,
+                                limit_bytes: effective_limit,
+                            };
+                            let replace = most_pressured.is_none_or(|best| {
+                                let c_pct = candidate.utilization_pct();
+                                let b_pct = best.utilization_pct();
+                                c_pct > b_pct
+                                    || (c_pct == b_pct && candidate.limit_bytes < best.limit_bytes)
+                            });
+                            if replace {
+                                most_pressured = Some(candidate);
+                            }
+                        }
                     }
                 }
                 if dir == mount_point {
@@ -632,46 +720,19 @@ fn read_cgroup_memory(
                 current_dir = dir.parent();
             }
 
-            let Some((limit, constraining_dir)) = tightest else {
-                return if saw_any_limit_file {
-                    Ok(None)
-                } else {
-                    Err(())
-                };
-            };
-
-            let effective_limit = if host_mem_total > 0 {
-                limit.min(host_mem_total)
+            if let Some(snapshot) = most_pressured {
+                Ok(Some(snapshot))
+            } else if saw_any_limit_file {
+                Ok(None)
             } else {
-                limit
-            };
-            let current =
-                std::fs::read_to_string(constraining_dir.join(CGROUP_V2_MEMORY_CURRENT_FILE))
-                    .map_err(|_| ())?
-                    .trim()
-                    .parse::<u64>()
-                    .map_err(|_| ())?;
-            let (anon, inactive_file) =
-                match std::fs::read_to_string(constraining_dir.join(CGROUP_MEMORY_STAT_FILE)) {
-                    Ok(stat) => (
-                        parse_memory_stat_field(&stat, "anon").unwrap_or(0),
-                        parse_memory_stat_field(&stat, "inactive_file").unwrap_or(0),
-                    ),
-                    Err(_) => (0, 0),
-                };
-            // Working set excludes reclaimable inactive page cache while never
-            // under-reporting anonymous heap/stack allocations.
-            let used_bytes = current.saturating_sub(inactive_file).max(anon);
-            Ok(Some(MemorySnapshot {
-                used_bytes,
-                limit_bytes: effective_limit,
-            }))
+                Err(())
+            }
         }
         CgroupMemoryFiles::V1 {
             directory,
             mount_point,
         } => {
-            let mut tightest: Option<(u64, PathBuf)> = None;
+            let mut most_pressured: Option<MemorySnapshot> = None;
             let mut saw_any_limit_file = false;
             let mut current_dir = Some(directory.as_path());
             let mut depth = 0usize;
@@ -685,10 +746,39 @@ fn read_cgroup_memory(
                     std::fs::read_to_string(dir.join(CGROUP_V1_MEMORY_LIMIT_FILE))
                 {
                     saw_any_limit_file = true;
-                    if let Some(limit) = parse_cgroup_v1_memory_limit(&raw_limit)?
-                        && tightest.as_ref().is_none_or(|(best, _)| limit < *best)
-                    {
-                        tightest = Some((limit, dir.to_path_buf()));
+                    if let Some(limit) = parse_cgroup_v1_memory_limit(&raw_limit)? {
+                        let effective_limit = if host_mem_total > 0 {
+                            limit.min(host_mem_total)
+                        } else {
+                            limit
+                        };
+                        if let Ok(raw_usage) =
+                            std::fs::read_to_string(dir.join(CGROUP_V1_MEMORY_USAGE_FILE))
+                            && let Ok(usage) = raw_usage.trim().parse::<u64>()
+                        {
+                            let cache = match std::fs::read_to_string(
+                                dir.join(CGROUP_MEMORY_STAT_FILE),
+                            ) {
+                                Ok(stat) => parse_memory_stat_field(&stat, "total_cache")
+                                    .or_else(|| parse_memory_stat_field(&stat, "cache"))
+                                    .unwrap_or(0),
+                                Err(_) => 0,
+                            };
+                            let used_bytes = usage.saturating_sub(cache);
+                            let candidate = MemorySnapshot {
+                                used_bytes,
+                                limit_bytes: effective_limit,
+                            };
+                            let replace = most_pressured.is_none_or(|best| {
+                                let c_pct = candidate.utilization_pct();
+                                let b_pct = best.utilization_pct();
+                                c_pct > b_pct
+                                    || (c_pct == b_pct && candidate.limit_bytes < best.limit_bytes)
+                            });
+                            if replace {
+                                most_pressured = Some(candidate);
+                            }
+                        }
                     }
                 }
                 if dir == mount_point {
@@ -697,38 +787,61 @@ fn read_cgroup_memory(
                 current_dir = dir.parent();
             }
 
-            let Some((limit, constraining_dir)) = tightest else {
-                return if saw_any_limit_file {
-                    Ok(None)
-                } else {
-                    Err(())
-                };
-            };
-
-            let effective_limit = if host_mem_total > 0 {
-                limit.min(host_mem_total)
+            if let Some(snapshot) = most_pressured {
+                Ok(Some(snapshot))
+            } else if saw_any_limit_file {
+                Ok(None)
             } else {
-                limit
-            };
-            let usage = std::fs::read_to_string(constraining_dir.join(CGROUP_V1_MEMORY_USAGE_FILE))
-                .map_err(|_| ())?
-                .trim()
-                .parse::<u64>()
-                .map_err(|_| ())?;
-            let cache =
-                match std::fs::read_to_string(constraining_dir.join(CGROUP_MEMORY_STAT_FILE)) {
-                    Ok(stat) => parse_memory_stat_field(&stat, "total_cache")
-                        .or_else(|| parse_memory_stat_field(&stat, "cache"))
-                        .unwrap_or(0),
-                    Err(_) => 0,
-                };
-            let used_bytes = usage.saturating_sub(cache);
-            Ok(Some(MemorySnapshot {
-                used_bytes,
-                limit_bytes: effective_limit,
-            }))
+                Err(())
+            }
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn read_cgroup_min_limit(files: &CgroupMemoryFiles, host_mem_total: u64) -> Option<u64> {
+    let mut min_limit: Option<u64> = None;
+    let (directory, mount_point, is_v2) = match files {
+        CgroupMemoryFiles::V2 {
+            directory,
+            mount_point,
+        } => (directory.as_path(), mount_point.as_path(), true),
+        CgroupMemoryFiles::V1 {
+            directory,
+            mount_point,
+        } => (directory.as_path(), mount_point.as_path(), false),
+    };
+    let mut current_dir = Some(directory);
+    let mut depth = 0usize;
+    while let Some(dir) = current_dir {
+        if !dir.starts_with(mount_point) || depth >= MAX_CGROUP_ANCESTOR_DEPTH {
+            break;
+        }
+        depth += 1;
+        let parsed = if is_v2 {
+            std::fs::read_to_string(dir.join(CGROUP_V2_MEMORY_MAX_FILE))
+                .ok()
+                .and_then(|raw| parse_cgroup_v2_memory_limit(&raw).ok().flatten())
+        } else {
+            std::fs::read_to_string(dir.join(CGROUP_V1_MEMORY_LIMIT_FILE))
+                .ok()
+                .and_then(|raw| parse_cgroup_v1_memory_limit(&raw).ok().flatten())
+        };
+        if let Some(limit) = parsed {
+            min_limit = Some(min_limit.map_or(limit, |best| best.min(limit)));
+        }
+        if dir == mount_point {
+            break;
+        }
+        current_dir = dir.parent();
+    }
+    min_limit.map(|limit| {
+        if host_mem_total > 0 {
+            limit.min(host_mem_total)
+        } else {
+            limit
+        }
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -756,13 +869,9 @@ fn host_mem_total_bytes() -> u64 {
 #[cfg(target_os = "linux")]
 fn read_linux_memory_snapshot() -> Option<MemorySnapshot> {
     let host_total = host_mem_total_bytes();
-    let files = match CGROUP_MEMORY_FILES.get() {
-        Some(files) => files.as_ref(),
-        None => match resolve_cgroup_memory_files() {
-            Ok(resolved) => CGROUP_MEMORY_FILES.get_or_init(|| resolved).as_ref(),
-            Err(()) => None,
-        },
-    };
+    let files = CGROUP_MEMORY_FILES
+        .get_or_init(|| resolve_cgroup_memory_files().ok().flatten())
+        .as_ref();
     if let Some(files) = files
         && let Ok(Some(snapshot)) = read_cgroup_memory(files, host_total)
     {
@@ -826,16 +935,53 @@ impl MemoryUsageReader {
     }
 }
 
+static LAST_MEMORY_SNAPSHOT: std::sync::Mutex<Option<(Instant, MemorySnapshot)>> =
+    std::sync::Mutex::new(None);
+
+fn update_cached_memory_snapshot(snapshot: MemorySnapshot) {
+    if let Ok(mut guard) = LAST_MEMORY_SNAPSHOT.lock() {
+        *guard = Some((Instant::now(), snapshot));
+    }
+}
+
+/// Returns the most recent memory snapshot if sampled within the last second,
+/// avoiding redundant blocking `/proc` or cgroup scans on concurrent queries.
+pub fn cached_memory_snapshot() -> Option<MemorySnapshot> {
+    let guard = LAST_MEMORY_SNAPSHOT.lock().ok()?;
+    let (sampled_at, snapshot) = (*guard)?;
+    (sampled_at.elapsed() <= Duration::from_secs(1)).then_some(snapshot)
+}
+
 /// Reads current memory usage and effective memory limit without rebuilding
 /// `sysinfo::System` on Linux.
 pub fn read_memory_snapshot() -> Option<MemorySnapshot> {
     let mut reader = MemoryUsageReader::default();
-    reader.read()
+    let snapshot = reader.read();
+    if let Some(s) = snapshot {
+        update_cached_memory_snapshot(s);
+    }
+    snapshot
 }
 
-/// Returns the effective memory limit in bytes (cgroup v2/v1 limit clamped by
-/// host `MemTotal`, or host `MemTotal` when unlimited or outside a cgroup).
+/// Returns the effective memory limit in bytes (smallest finite cgroup v2/v1
+/// ancestor limit clamped by host `MemTotal`, or host `MemTotal` when unlimited).
 pub fn effective_memory_limit_bytes() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let host_total = host_mem_total_bytes();
+        let files = CGROUP_MEMORY_FILES
+            .get_or_init(|| resolve_cgroup_memory_files().ok().flatten())
+            .as_ref();
+        if let Some(files) = files
+            && let Some(limit) = read_cgroup_min_limit(files, host_total)
+            && limit > 0
+        {
+            return limit;
+        }
+        if host_total > 0 {
+            return host_total;
+        }
+    }
     read_memory_snapshot()
         .map(|snapshot| snapshot.limit_bytes)
         .filter(|limit| *limit > 0)
@@ -941,6 +1087,7 @@ pub fn spawn_resource_monitor(shutdown_rx: tokio::sync::oneshot::Receiver<()>) {
                     let Some(snapshot) = sampled else {
                         continue;
                     };
+                    update_cached_memory_snapshot(snapshot);
 
                     let usage_pct = snapshot.utilization_pct();
                     let was_rejecting = controller.is_rejecting();
@@ -951,7 +1098,7 @@ pub fn spawn_resource_monitor(shutdown_rx: tokio::sync::oneshot::Receiver<()>) {
 
                     match action {
                         PressureAction::Normal => {
-                            last_soft_relief = None;
+                            crate::parseable::set_memory_staging_external_pressure(false);
                             if was_rejecting {
                                 SERVER_OK.store(true, std::sync::atomic::Ordering::SeqCst);
                                 info!(
@@ -961,6 +1108,7 @@ pub fn spawn_resource_monitor(shutdown_rx: tokio::sync::oneshot::Receiver<()>) {
                             }
                         }
                         PressureAction::SoftTrim => {
+                            crate::parseable::set_memory_staging_external_pressure(true);
                             if was_rejecting {
                                 SERVER_OK.store(true, std::sync::atomic::Ordering::SeqCst);
                                 info!(
@@ -974,6 +1122,7 @@ pub fn spawn_resource_monitor(shutdown_rx: tokio::sync::oneshot::Receiver<()>) {
                             }
                         }
                         PressureAction::HardReject => {
+                            crate::parseable::set_memory_staging_external_pressure(true);
                             if !was_rejecting {
                                 SERVER_OK.store(false, std::sync::atomic::Ordering::SeqCst);
                                 warn!(
@@ -1239,12 +1388,14 @@ mod tests {
             }))
         );
 
-        // Clamped by host MemTotal when container limit exceeds host RAM.
+        // Clamped by host MemTotal when container limit exceeds host RAM;
+        // both pod (1000M) and container (600M) clamp to host_mem, so the
+        // higher-pressure ancestor (pod, 1000M / 512 MiB) is reported.
         let host_mem = 512 * 1024 * 1024u64;
         assert_eq!(
             read_cgroup_memory(&v2, host_mem),
             Ok(Some(MemorySnapshot {
-                used_bytes: 600_000_000,
+                used_bytes: 1_000_000_000,
                 limit_bytes: host_mem,
             }))
         );

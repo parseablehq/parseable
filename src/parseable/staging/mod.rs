@@ -29,7 +29,7 @@ pub mod writer;
 pub use disk_source::{StagingCapture, StagingDiskSource};
 pub use memory_budget::{
     StagingMemoryBudget, configure_memory_staging_budget, memory_staging_budget_bytes,
-    total_memory_staging_bytes,
+    set_memory_staging_external_pressure, total_memory_staging_bytes,
 };
 
 #[derive(Debug, thiserror::Error)]

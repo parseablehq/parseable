@@ -136,7 +136,7 @@ impl Default for LogStreamMetadata {
 
 impl LogStreamMetadata {
     pub fn schema_mut(&mut self) -> &mut HashMap<String, Arc<Field>> {
-        self.schema_revision += 1;
+        self.schema_revision = self.schema_revision.wrapping_add(1);
         &mut self.schema
     }
 

@@ -33,7 +33,8 @@ use once_cell::sync::{Lazy, OnceCell};
 use regex::Regex;
 pub use staging::{
     StagingCapture, StagingDiskSource, StagingError, StagingMemoryBudget,
-    configure_memory_staging_budget, memory_staging_budget_bytes, total_memory_staging_bytes,
+    configure_memory_staging_budget, memory_staging_budget_bytes,
+    set_memory_staging_external_pressure, total_memory_staging_bytes,
 };
 use streams::StreamRef;
 pub use streams::{Stream, StreamNotFound, Streams};

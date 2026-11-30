@@ -502,9 +502,9 @@ pub struct Options {
     #[arg(
         long,
         env = "P_MEMORY_STAGING_MAX_BYTES",
-        help = "Maximum bytes of Arrow batches cached in memory across all streams to serve queries of staged (not yet converted) rows. Rows over the budget are read from their staging files instead. 0 disables the cache. Defaults to 25% of the cgroup memory limit, or of host memory"
+        help = "Maximum bytes of Arrow batches cached in memory across all streams to serve queries of staged (not yet converted) rows. Rows over the budget are read from their staging files instead. 0 disables the cache, auto/empty uses 25% of effective memory"
     )]
-    pub memory_staging_max_bytes: Option<usize>,
+    pub memory_staging_max_bytes: Option<crate::parseable::staging::memory_budget::MemoryStagingBudget>,
 
     #[arg(
         long,
@@ -639,6 +639,8 @@ pub struct Options {
         long,
         env = "P_RESOURCE_CHECK_ENABLED",
         default_value = "true",
+        num_args = 0..=1,
+        default_missing_value = "true",
         action = clap::ArgAction::Set,
         help = "Flag to enable resource check"
     )]

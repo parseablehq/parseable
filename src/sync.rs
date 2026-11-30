@@ -319,6 +319,7 @@ pub fn local_sync() -> (
                 Some(interval) => interval_at(Instant::now() + interval, interval),
                 None => interval_at(next_minute(), LOCAL_SYNC_INTERVAL),
             };
+            sync_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut active_cycles = JoinSet::new();
 
             loop {
@@ -379,7 +380,9 @@ pub(crate) async fn conversion_slot_or_rotate(
     if let Ok(permit) = slots.clone().try_acquire_owned() {
         return Some(permit);
     }
-    let rotation = Arc::clone(&ROTATION_ONLY).lock_owned().await;
+    let Ok(rotation) = Arc::clone(&ROTATION_ONLY).try_lock_owned() else {
+        return None;
+    };
     if let Err(err) = task::spawn_blocking(move || {
         let _rotation = rotation;
         rotate();

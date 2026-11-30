@@ -49,7 +49,7 @@ struct Turn<'a>(&'a PushQueue);
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock().unwrap();
+        let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
         while let Some(next) = state.jobs.front() {
             if next.reply.send(Signal::Lead).is_ok() {
                 return;
@@ -57,7 +57,11 @@ impl Drop for Turn<'_> {
             state.bytes -= state.jobs.pop_front().unwrap().bytes;
         }
         state.busy = false;
-        self.0.space.notify_all();
+        let has_waiters = state.next_ticket != state.serving;
+        drop(state);
+        if has_waiters {
+            self.0.space.notify_all();
+        }
     }
 }
 
@@ -74,7 +78,7 @@ impl Stream {
             .lifecycle
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut state = queue.state.lock().unwrap();
+        let mut state = queue.state.lock().unwrap_or_else(PoisonError::into_inner);
         let waiting = state.next_ticket != state.serving;
         let bytes = if state.busy || waiting {
             record.get_array_memory_size()
@@ -87,7 +91,10 @@ impl Stream {
             let ticket = state.next_ticket;
             state.next_ticket = ticket.wrapping_add(1);
             while ticket != state.serving || (state.busy && !state.has_capacity(bytes)) {
-                state = queue.space.wait(state).unwrap();
+                state = queue
+                    .space
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
             }
             state.serving = ticket.wrapping_add(1);
             queue.space.notify_all();
@@ -135,13 +142,27 @@ impl Stream {
             let _ = first.reply.send(Signal::Done(write(&first.record)));
             return;
         }
-        let result = arrow::compute::concat_batches(
+        let combined = match arrow::compute::concat_batches(
             first.record.schema_ref(),
             group.iter().map(|job| &job.record),
-        )
-        .map_err(StagingError::from)
-        .and_then(|batch| write(&batch));
-        let result = result.map_err(Arc::new);
+        ) {
+            Ok(batch) => batch,
+            Err(_) => {
+                // Fall back to individual writes if concatenation fails (e.g.
+                // dictionary key or offset overflow) so innocent callers succeed.
+                for job in group {
+                    let res = self.write_push(
+                        job.disk.as_deref(),
+                        &job.key,
+                        &job.record,
+                        job.timestamp,
+                    );
+                    let _ = job.reply.send(Signal::Done(res));
+                }
+                return;
+            }
+        };
+        let result = write(&combined).map_err(Arc::new);
         for job in group {
             let status = result.clone().map_err(StagingError::CombinedPush);
             let _ = job.reply.send(Signal::Done(status));
@@ -159,7 +180,7 @@ impl Job {
 
 impl PushQueue {
     fn take_turn(&self) -> Vec<Job> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let mut jobs = Vec::with_capacity(TURN_JOBS);
         let mut bytes = 0;
         while let Some(next) = state.jobs.front() {
@@ -171,8 +192,11 @@ impl PushQueue {
             jobs.push(job);
         }
         state.bytes -= bytes;
+        let has_waiters = state.next_ticket != state.serving;
         drop(state);
-        self.space.notify_all();
+        if has_waiters {
+            self.space.notify_all();
+        }
         jobs
     }
 }

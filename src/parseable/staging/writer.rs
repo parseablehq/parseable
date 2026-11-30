@@ -147,6 +147,38 @@ impl Writer {
     /// The returned key is the sibling's when one took the batch, and memory
     /// segments must be keyed by it as well: a segment follows the file of the
     /// writer with its key.
+    fn write_or_retire(&mut self, key: &str, rb: &RecordBatch) -> Result<(), StagingError> {
+        let res = self
+            .disk
+            .get_mut(key)
+            .expect("caller verified writer presence")
+            .write(rb);
+        if res.is_err() {
+            // Retire a writer on its first write/flush error so no later append
+            // can drain partial bytes from the failed call into an acknowledged
+            // prefix. Preserve any already-acknowledged prefix in `pending` so
+            // earlier rows stay queryable until recovery/conversion.
+            if let Some(writer) = self.disk.remove(key) {
+                let acknowledged = writer.acknowledged_len();
+                let path = writer.path().to_path_buf();
+                if let Some(mem) = self.mem.as_mut()
+                    && let Some(mut segment) = mem.segments.remove(key)
+                {
+                    let start = segment.disk.as_ref().map_or(0, |d| d.start);
+                    segment.drop_cached();
+                    if acknowledged > start {
+                        mem.pending.entry(path).or_default().push(PendingSource {
+                            start,
+                            len: acknowledged,
+                            previous: None,
+                        });
+                    }
+                }
+            }
+        }
+        res
+    }
+
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub(crate) fn push_disk_ref<'a>(
         &mut self,
@@ -155,30 +187,47 @@ impl Writer {
         file_path: PathBuf,
         range: TimeRange,
     ) -> Result<Cow<'a, str>, StagingError> {
-        let sibling = match self.disk.get_mut(filename) {
-            Some(writer) if writer.has_schema(rb.schema_ref()) => {
-                writer.write(rb)?;
-                return Ok(Cow::Borrowed(filename));
-            }
+        enum Action {
+            WriteExisting,
+            WriteReordered(RecordBatch),
+            TrySibling(Option<String>),
+            OpenNew,
+        }
+        let action = match self.disk.get(filename) {
+            Some(writer) if writer.has_schema(rb.schema_ref()) => Action::WriteExisting,
             Some(writer) => {
                 if let Some(reordered) = writer.in_writer_order(rb) {
-                    writer.write(&reordered)?;
-                    return Ok(Cow::Borrowed(filename));
+                    Action::WriteReordered(reordered)
+                } else {
+                    Action::TrySibling(writer.siblings.get(rb.schema_ref()).cloned())
                 }
-                writer.siblings.get(rb.schema_ref()).cloned()
             }
-            None => {
+            None => Action::OpenNew,
+        };
+        let sibling = match action {
+            Action::WriteExisting => {
+                self.write_or_retire(filename, rb)?;
+                return Ok(Cow::Borrowed(filename));
+            }
+            Action::WriteReordered(reordered) => {
+                self.write_or_retire(filename, &reordered)?;
+                return Ok(Cow::Borrowed(filename));
+            }
+            Action::OpenNew => {
                 self.open_disk_writer(filename.to_owned(), rb, file_path, range)?;
                 return Ok(Cow::Borrowed(filename));
             }
+            Action::TrySibling(sibling) => sibling,
         };
         // A recorded sibling is used only while its writer is still open with
         // this schema: `disk` is public and its entries can be removed.
         if let Some(key) = sibling
-            && let Some(writer) = self.disk.get_mut(&key)
-            && writer.has_schema(rb.schema_ref())
+            && self
+                .disk
+                .get(&key)
+                .is_some_and(|writer| writer.has_schema(rb.schema_ref()))
         {
-            writer.write(rb)?;
+            self.write_or_retire(&key, rb)?;
             return Ok(Cow::Owned(key));
         }
         // Open a new sibling under the first free key. This walks the keys in
@@ -670,14 +719,21 @@ impl Drop for DiskWriter {
 /// `.arrows.part` becomes `.arrows` while preserving a per-file ULID.
 fn sealed_arrow_path(part: &Path) -> PathBuf {
     let mut arrow_path = part.with_extension("");
-    // If file exists, append a random string before .date to avoid overwriting
-    if arrow_path.exists() {
-        let file_name = arrow_path.file_name().unwrap().to_string_lossy();
-        let date_pos = file_name
-            .find(".date")
-            .expect("File name should contain .date");
+    // If file exists (e.g. an earlier rotation-only tick left a sealed `.arrows`
+    // file in the root), generate a unique prefix before `.date` until free so
+    // `seal_detached`'s rename can never clobber existing rows.
+    let base_name = arrow_path
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let date_pos = base_name.find(".date");
+    while std::fs::symlink_metadata(&arrow_path).is_ok() {
         let random_suffix = Alphanumeric.sample_string(&mut rand::thread_rng(), 8);
-        let new_name = format!("{}{}", random_suffix, &file_name[date_pos..]);
+        let new_name = match date_pos {
+            Some(pos) => format!("{random_suffix}{}", &base_name[pos..]),
+            None => format!("{random_suffix}.{base_name}"),
+        };
         arrow_path.set_file_name(new_name);
     }
     arrow_path
@@ -873,8 +929,21 @@ impl<const N: usize> MemWriter<N> {
                 });
             }
         }
-        if self.budget.admit(rb.get_array_memory_size()) {
-            self.push(schema_key, rb)
+        let incoming = rb.get_array_memory_size();
+        if self.budget.try_reserve(incoming) {
+            self.accounted = self.accounted.saturating_add(incoming);
+            if let Err(err) = self.push(schema_key, rb) {
+                // Disk append already succeeded; fall back to serving this
+                // segment from disk rather than failing an already-committed
+                // write and causing client retries to duplicate rows.
+                tracing::warn!(
+                    path = %path.display(),
+                    %err,
+                    "In-memory staging cache update failed after disk append; falling back to disk reads"
+                );
+                self.evict_to_disk();
+            }
+            Ok(())
         } else {
             self.evict_to_disk();
             Ok(())
@@ -909,8 +978,9 @@ impl<const N: usize> MemWriter<N> {
 
     pub fn push(&mut self, schema_key: &str, rb: &RecordBatch) -> Result<(), StagingError> {
         if !self.schema_map.contains(schema_key) {
+            let merged = Schema::try_merge([self.schema.clone(), (*rb.schema()).clone()])?;
+            self.schema = merged;
             self.schema_map.insert(schema_key.to_owned());
-            self.schema = Schema::try_merge([self.schema.clone(), (*rb.schema()).clone()])?;
         }
 
         let had_buffered = !self.mutable_buffer.inner.is_empty();
@@ -938,14 +1008,17 @@ impl<const N: usize> MemWriter<N> {
         // An oversized input is split into slices sharing its buffers:
         // charge those buffers once, not once per slice.
         let own_slices_from = if oversized {
-            self.read_bytes = self.read_bytes.saturating_add(rb.get_array_memory_size());
             usize::from(had_buffered)
         } else {
             usize::MAX
         };
+        let mut charged_oversized = false;
         for (index, chunk) in chunks.into_iter().enumerate() {
             let record = concat_records(&mut adapter, &chunk)?;
-            if index < own_slices_from {
+            if oversized && !charged_oversized && index >= own_slices_from {
+                self.read_bytes = self.read_bytes.saturating_add(rb.get_array_memory_size());
+                charged_oversized = true;
+            } else if index < own_slices_from {
                 self.read_bytes = self
                     .read_bytes
                     .saturating_add(record.get_array_memory_size());

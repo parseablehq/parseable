@@ -647,7 +647,9 @@ fn known_scalar_schema(
     if values.is_empty() {
         return None;
     }
-    let mut seen = rustc_hash::FxHashMap::default();
+    let initial_cap = values[0].as_object().map_or(0, serde_json::Map::len);
+    let mut seen =
+        rustc_hash::FxHashMap::with_capacity_and_hasher(initial_cap, Default::default());
     for value in values {
         for (name, val) in value.as_object()? {
             if name.starts_with('@') {
@@ -656,12 +658,13 @@ fn known_scalar_schema(
             let field = match seen.entry(name.as_str()) {
                 std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    *entry.insert(stream_schema.get(name)?)
+                    let field = stream_schema.get(name)?;
+                    if field.name() != name || !is_known_scalar_type(field.data_type()) {
+                        return None;
+                    }
+                    *entry.insert(field)
                 }
             };
-            if field.name() != name || !is_known_scalar_type(field.data_type()) {
-                return None;
-            }
             match val {
                 Value::Null => {}
                 Value::Array(_) | Value::Object(_) => return None,

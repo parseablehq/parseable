@@ -389,6 +389,28 @@ pub static JEMALLOC_ALLOCATED_BYTES: Lazy<Gauge> = Lazy::new(|| {
     .expect("metric can be created")
 });
 
+pub static MEMORY_STAGING_BYTES: Lazy<Gauge> = Lazy::new(|| {
+    Gauge::with_opts(
+        Opts::new(
+            "memory_staging_bytes",
+            "Total Arrow heap bytes currently cached by in-memory staging across all streams",
+        )
+        .namespace(METRICS_NAMESPACE),
+    )
+    .expect("metric can be created")
+});
+
+pub static MEMORY_STAGING_BUDGET_BYTES: Lazy<Gauge> = Lazy::new(|| {
+    Gauge::with_opts(
+        Opts::new(
+            "memory_staging_budget_bytes",
+            "Configured global memory staging cache budget in bytes",
+        )
+        .namespace(METRICS_NAMESPACE),
+    )
+    .expect("metric can be created")
+});
+
 pub static JEMALLOC_ACTIVE_BYTES: Lazy<Gauge> = Lazy::new(|| {
     Gauge::with_opts(
         Opts::new(
@@ -602,6 +624,8 @@ pub fn record_jemalloc_metrics() {
     if let Some(stats) = crate::utils::allocator::read_jemalloc_stats() {
         record_jemalloc_metrics_sample(stats);
     }
+    MEMORY_STAGING_BYTES.set(crate::parseable::total_memory_staging_bytes() as f64);
+    MEMORY_STAGING_BUDGET_BYTES.set(crate::parseable::memory_staging_budget_bytes() as f64);
 }
 
 #[cfg(test)]
@@ -1404,6 +1428,8 @@ fn custom_metrics(registry: &Registry) {
         &*JEMALLOC_RESIDENT_BYTES,
         &*JEMALLOC_RETAINED_BYTES,
         &*JEMALLOC_MAPPED_BYTES,
+        &*MEMORY_STAGING_BYTES,
+        &*MEMORY_STAGING_BUDGET_BYTES,
     ] {
         registry
             .register(Box::new(metric.clone()))
