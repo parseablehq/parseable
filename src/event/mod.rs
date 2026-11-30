@@ -33,7 +33,7 @@ use crate::{
     handlers::TelemetryType,
     metadata::{LogStreamMetadata, update_stats},
     metrics::{increment_events_ingested_by_date, increment_events_ingested_size_by_date},
-    parseable::{DEFAULT_TENANT, PARSEABLE, StagingError, StreamNotFound},
+    parseable::{DEFAULT_TENANT, PARSEABLE, StagingError, StreamNotFound, StreamRef},
     storage::StreamType,
     tenants::TenantNotFound,
 };
@@ -66,8 +66,16 @@ impl Event {
     /// Processes the event, holding user-defined streams to the configured
     /// dataset field limit.
     pub fn process(self) -> Result<(), EventError> {
+        let stream = PARSEABLE.get_or_create_stream(&self.stream_name, &self.tenant_id);
+        self.process_on_stream(&stream)
+    }
+
+    /// Processes the event on an already-resolved stream handle, holding
+    /// user-defined streams to the configured dataset field limit without
+    /// re-looking up the stream in `PARSEABLE.streams`.
+    pub fn process_on_stream(self, stream: &StreamRef) -> Result<(), EventError> {
         let limit = PARSEABLE.options.dataset_fields_allowed_limit;
-        self.process_with_field_limit(limit, true)
+        self.process_with_field_limit_on_stream(stream, limit, true)
     }
 
     /// Processes the event without enforcing the dataset field limit.
@@ -80,11 +88,22 @@ impl Event {
     /// together with `commit_ingested_schemas`, so that a request yielding
     /// several events cannot fail on the limit after some were staged.
     pub fn process_without_field_limit(self) -> Result<(), EventError> {
-        self.process_with_field_limit(usize::MAX, true)
+        let stream = PARSEABLE.get_or_create_stream(&self.stream_name, &self.tenant_id);
+        self.process_without_field_limit_on_stream(&stream)
+    }
+
+    /// Like `process_without_field_limit`, using an already-resolved stream
+    /// handle instead of re-looking up `PARSEABLE.streams`.
+    pub fn process_without_field_limit_on_stream(
+        self,
+        stream: &StreamRef,
+    ) -> Result<(), EventError> {
+        self.process_with_field_limit_on_stream(stream, usize::MAX, true)
     }
 
     pub(crate) fn stage_without_observers(self) -> Result<(), EventError> {
-        self.process_with_field_limit(usize::MAX, false)
+        let stream = PARSEABLE.get_or_create_stream(&self.stream_name, &self.tenant_id);
+        self.process_with_field_limit_on_stream(&stream, usize::MAX, false)
     }
 
     #[instrument(
@@ -98,8 +117,9 @@ impl Event {
         )
     )]
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
-    fn process_with_field_limit(
+    pub fn process_with_field_limit_on_stream(
         self,
+        stream: &StreamRef,
         field_limit: usize,
         observers: bool,
     ) -> Result<(), EventError> {
@@ -115,11 +135,12 @@ impl Event {
             }
         }
 
-        let stream = PARSEABLE.get_or_create_stream(&self.stream_name, &self.tenant_id);
-
         // User ingestion is held to the given field limit; internal
         // streams have fixed schemas and are exempt.
-        let schema_committed = if self.stream_type == StreamType::UserDefined {
+        let stage_schema = if self.stream_type == StreamType::UserDefined {
+            // `commit_ingested_schema` already returns `false` for static
+            // schemas, so a `true` return implies `!static_schema_flag`
+            // without an extra `metadata.read()` lock.
             commit_ingested_schema(
                 &self.stream_name,
                 &stream.metadata,
@@ -128,12 +149,12 @@ impl Event {
                 self.is_first_event,
             )?
         } else if self.is_first_event {
-            commit_schema(&self.stream_name, self.rb.schema(), &self.tenant_id)?;
-            true
+            commit_schema_to_metadata(&stream.metadata, &self.rb.schema())?;
+            !stream.get_static_schema_flag()
         } else {
             false
         };
-        if schema_committed && !stream.get_static_schema_flag() {
+        if stage_schema {
             stream.stage_schema_file(stream.get_schema().as_ref().clone())?;
         }
 
@@ -170,17 +191,20 @@ impl Event {
     }
 
     pub fn process_unchecked(&self) -> Result<(), EventError> {
+        let stream = PARSEABLE.get_or_create_stream(&self.stream_name, &self.tenant_id);
+        self.process_unchecked_on_stream(&stream)
+    }
+
+    pub fn process_unchecked_on_stream(&self, stream: &StreamRef) -> Result<(), EventError> {
         let key = get_schema_key(&self.rb.schema().fields);
 
-        PARSEABLE
-            .get_or_create_stream(&self.stream_name, &self.tenant_id)
-            .push(
-                &key,
-                &self.rb,
-                self.parsed_timestamp,
-                &self.custom_partition_values,
-                self.stream_type,
-            )?;
+        stream.push(
+            &key,
+            &self.rb,
+            self.parsed_timestamp,
+            &self.custom_partition_values,
+            self.stream_type,
+        )?;
 
         Ok(())
     }
@@ -1251,5 +1275,288 @@ mod tests {
             }
         });
         assert_eq!(field_names(&stream).len(), LIMIT);
+    }
+
+    #[test]
+    fn process_on_stream_matches_process_including_field_limits_and_schema_staging() {
+        use crate::{
+            cli::Options,
+            handlers::TelemetryType,
+            parseable::{PARSEABLE, Stream, install_default_test_parseable},
+            storage::StreamType,
+        };
+
+        install_default_test_parseable();
+
+        let make_event = |stream_name: &str,
+                          rb: arrow_array::RecordBatch,
+                          is_first_event: bool,
+                          stream_type: StreamType| super::Event {
+            stream_name: stream_name.to_owned(),
+            rb,
+            origin_format: "json",
+            origin_size: 42,
+            is_first_event,
+            parsed_timestamp: Utc::now().naive_utc(),
+            time_partition: None,
+            custom_partition_values: HashMap::new(),
+            stream_type,
+            telemetry_type: TelemetryType::Logs,
+            tenant_id: None,
+        };
+
+        // Part A: Parity between `Event::process` / `Event::process_without_field_limit`
+        // and their `_on_stream` counterparts on registered streams.
+        let suffix = ulid::Ulid::new().to_string().to_lowercase();
+        let name_process = format!("evt_proc_{suffix}");
+        let name_on_stream = format!("evt_on_stream_{suffix}");
+        let dir_process = temp_dir::TempDir::new().unwrap();
+        let dir_on_stream = temp_dir::TempDir::new().unwrap();
+        let stream_process = Stream::new(
+            Arc::new(Options {
+                local_staging_path: dir_process.path().to_path_buf(),
+                ..Default::default()
+            }),
+            &name_process,
+            LogStreamMetadata {
+                schema_version: SchemaVersion::V1,
+                ..Default::default()
+            },
+            None,
+            &None,
+        );
+        let stream_on_stream = Stream::new(
+            Arc::new(Options {
+                local_staging_path: dir_on_stream.path().to_path_buf(),
+                ..Default::default()
+            }),
+            &name_on_stream,
+            LogStreamMetadata {
+                schema_version: SchemaVersion::V1,
+                ..Default::default()
+            },
+            None,
+            &None,
+        );
+        {
+            let mut map = PARSEABLE.streams.write().unwrap();
+            let tenant_map = map
+                .entry(crate::parseable::DEFAULT_TENANT.to_owned())
+                .or_default();
+            tenant_map.insert(name_process.clone(), stream_process.clone());
+            tenant_map.insert(name_on_stream.clone(), stream_on_stream.clone());
+        }
+
+        // `Event::process` and `Event::process_on_stream` must agree identically
+        // against `PARSEABLE.options.dataset_fields_allowed_limit`.
+        let initial_rb = event_batch(&stream_process.metadata, json!({"msg": "hello"}), &[]);
+        let res_process = make_event(
+            &name_process,
+            initial_rb.clone(),
+            true,
+            StreamType::UserDefined,
+        )
+        .process();
+        let res_on_stream = make_event(
+            &name_on_stream,
+            initial_rb.clone(),
+            true,
+            StreamType::UserDefined,
+        )
+        .process_on_stream(&stream_on_stream);
+        match (&res_process, &res_on_stream) {
+            (Ok(()), Ok(())) => {
+                assert_eq!(stream_process.get_schema(), stream_on_stream.get_schema());
+                assert_eq!(
+                    stream_process.get_schemas_if_present().unwrap(),
+                    stream_on_stream.get_schemas_if_present().unwrap()
+                );
+            }
+            (
+                Err(EventError::FieldsCountLimitExceeded(_, t1, l1)),
+                Err(EventError::FieldsCountLimitExceeded(_, t2, l2)),
+            ) => {
+                assert_eq!((t1, l1), (t2, l2));
+            }
+            other => panic!("process vs process_on_stream diverged: {other:?}"),
+        }
+
+        // `process_without_field_limit` vs `process_without_field_limit_on_stream`
+        // always commits, stages the schema file, and pushes rows identically.
+        make_event(
+            &name_process,
+            initial_rb.clone(),
+            true,
+            StreamType::UserDefined,
+        )
+        .process_without_field_limit()
+        .unwrap();
+        make_event(&name_on_stream, initial_rb, true, StreamType::UserDefined)
+            .process_without_field_limit_on_stream(&stream_on_stream)
+            .unwrap();
+
+        assert_eq!(stream_process.get_schema(), stream_on_stream.get_schema());
+        assert_eq!(
+            stream_process.get_schemas_if_present().unwrap(),
+            stream_on_stream.get_schemas_if_present().unwrap()
+        );
+        assert!(
+            !stream_on_stream
+                .get_schemas_if_present()
+                .unwrap()
+                .is_empty(),
+            "schema file must be staged after first-event commit"
+        );
+
+        // Second event with an additional header field (non-first event)
+        let second_rb = event_batch(
+            &stream_process.metadata,
+            json!({"msg": "world"}),
+            &[("env", "prod")],
+        );
+        make_event(
+            &name_process,
+            second_rb.clone(),
+            false,
+            StreamType::UserDefined,
+        )
+        .process_without_field_limit()
+        .unwrap();
+        make_event(&name_on_stream, second_rb, false, StreamType::UserDefined)
+            .process_without_field_limit_on_stream(&stream_on_stream)
+            .unwrap();
+
+        assert_eq!(stream_process.get_schema(), stream_on_stream.get_schema());
+        assert!(stream_on_stream.get_schema().field_with_name("env").is_ok());
+
+        PARSEABLE.streams.delete(&name_process, &None);
+        PARSEABLE.streams.delete(&name_on_stream, &None);
+
+        // Part B: Standalone stream (never registered in PARSEABLE.streams)
+        // proves `process_with_field_limit_on_stream` skips PARSEABLE lookup,
+        // enforces field limits, respects static schema, and stages schema files.
+        let dir = temp_dir::TempDir::new().unwrap();
+        let standalone = Stream::new(
+            Arc::new(Options {
+                local_staging_path: dir.path().to_path_buf(),
+                ..Default::default()
+            }),
+            "standalone_dynamic",
+            LogStreamMetadata {
+                schema_version: SchemaVersion::V1,
+                ..Default::default()
+            },
+            None,
+            &None,
+        );
+
+        // 3 fields (p_timestamp + f0 + f1) fits within limit 3
+        let rb3 = event_batch(&standalone.metadata, record("f", 2), &[]);
+        make_event("standalone_dynamic", rb3, true, StreamType::UserDefined)
+            .process_with_field_limit_on_stream(&standalone, 3, false)
+            .unwrap();
+        assert_eq!(standalone.get_schema_len(), 3);
+        assert!(
+            !standalone.get_schemas_if_present().unwrap().is_empty(),
+            "dynamic schema commit must stage schema file"
+        );
+
+        // Adding a 4th field exceeds limit 3 and leaves schema unchanged
+        let rb4 = event_batch(&standalone.metadata, record("g", 1), &[]);
+        let err = make_event(
+            "standalone_dynamic",
+            rb4.clone(),
+            true,
+            StreamType::UserDefined,
+        )
+        .process_with_field_limit_on_stream(&standalone, 3, false)
+        .unwrap_err();
+        match err {
+            EventError::FieldsCountLimitExceeded(name, total, limit) => {
+                assert_eq!((name.as_str(), total, limit), ("standalone_dynamic", 4, 3));
+            }
+            other => panic!("expected FieldsCountLimitExceeded, got {other:?}"),
+        }
+        assert_eq!(standalone.get_schema_len(), 3);
+
+        // `process_without_field_limit_on_stream` bypasses the limit on the same stream
+        make_event("standalone_dynamic", rb4, true, StreamType::UserDefined)
+            .process_without_field_limit_on_stream(&standalone)
+            .unwrap();
+        assert_eq!(standalone.get_schema_len(), 4);
+
+        // Static schema stream: never grows or stages schema file, still checks stored len
+        let static_dir = temp_dir::TempDir::new().unwrap();
+        let static_meta = metadata(vec![p_timestamp(), Field::new("msg", DataType::Utf8, true)]);
+        let static_stream = Stream::new(
+            Arc::new(Options {
+                local_staging_path: static_dir.path().to_path_buf(),
+                ..Default::default()
+            }),
+            "standalone_static",
+            LogStreamMetadata {
+                schema: static_meta.read().unwrap().schema.clone(),
+                static_schema_flag: true,
+                schema_version: SchemaVersion::V1,
+                ..Default::default()
+            },
+            None,
+            &None,
+        );
+        let static_rb = event_batch(
+            &static_stream.metadata,
+            json!({"msg": "ok"}),
+            &[("env", "prod")],
+        );
+        make_event(
+            "standalone_static",
+            static_rb.clone(),
+            true,
+            StreamType::UserDefined,
+        )
+        .process_with_field_limit_on_stream(&static_stream, 2, false)
+        .unwrap();
+        assert_eq!(static_stream.get_schema_len(), 2);
+        assert!(
+            static_stream.get_schemas_if_present().unwrap().is_empty(),
+            "static schema stream must not stage a dynamic schema file"
+        );
+        let err = make_event(
+            "standalone_static",
+            static_rb,
+            false,
+            StreamType::UserDefined,
+        )
+        .process_with_field_limit_on_stream(&static_stream, 1, false)
+        .unwrap_err();
+        assert!(matches!(err, EventError::FieldsCountLimitExceeded(_, 2, 1)));
+
+        // Internal stream: exempt from field limit, commits without PARSEABLE.streams
+        let internal_dir = temp_dir::TempDir::new().unwrap();
+        let internal_stream = Stream::new(
+            Arc::new(Options {
+                local_staging_path: internal_dir.path().to_path_buf(),
+                ..Default::default()
+            }),
+            "standalone_internal",
+            LogStreamMetadata {
+                stream_type: StreamType::Internal,
+                schema_version: SchemaVersion::V1,
+                ..Default::default()
+            },
+            None,
+            &None,
+        );
+        let internal_rb = event_batch(&internal_stream.metadata, json!({"msg": "meta"}), &[]);
+        make_event(
+            "standalone_internal",
+            internal_rb,
+            true,
+            StreamType::Internal,
+        )
+        .process_with_field_limit_on_stream(&internal_stream, 0, false)
+        .unwrap();
+        assert_eq!(internal_stream.get_schema_len(), 2);
+        assert!(!internal_stream.get_schemas_if_present().unwrap().is_empty());
     }
 }

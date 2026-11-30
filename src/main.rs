@@ -54,11 +54,21 @@ unsafe impl Sync for MallocConf {}
 /// Compiled-in jemalloc defaults tuned for bounded RSS under bursty ingest and
 /// query workloads. Runtime `_RJEM_MALLOC_CONF` takes higher precedence and
 /// continues to override these defaults.
+///
+/// `background_thread:true` has jemalloc's own threads do the decay purging
+/// (returning freed pages to the OS), so a burst of frees, such as a staging
+/// cache evicted at a minute rollover, is not purged by the next ingest
+/// request on that arena. The `background_threads` feature of
+/// `tikv-jemallocator` already builds jemalloc with this as its default; it
+/// is repeated here so that this list is the whole configuration and stays in
+/// force if that feature is ever dropped.
 #[cfg(all(not(target_env = "msvc"), not(feature = "hotpath")))]
 #[used]
 #[unsafe(export_name = "_rjem_malloc_conf")]
-pub static MALLOC_CONF: MallocConf =
-    MallocConf(c"dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:16,tcache_max:16384".as_ptr());
+pub static MALLOC_CONF: MallocConf = MallocConf(
+    c"dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:16,tcache_max:16384,background_thread:true"
+        .as_ptr(),
+);
 
 #[actix_web::main]
 #[cfg_attr(feature = "hotpath", hotpath::main)]
@@ -252,6 +262,23 @@ mod jemalloc_conf_tests {
         assert_eq!(muzzy_decay_ms, 0);
         assert_eq!(narenas, 16);
         assert_eq!(tcache_max, 16384);
+
+        // Checked on Linux, where jemalloc always has background threads.
+        // Other platforms may be built without them; there is then nothing
+        // to check.
+        // SAFETY: `opt.background_thread` is a `bool` in jemalloc.
+        let requested = unsafe { tikv_jemalloc_ctl::raw::read::<bool>(b"opt.background_thread\0") };
+        if cfg!(target_os = "linux") {
+            assert!(
+                requested.expect("opt.background_thread readable on linux"),
+                "compiled-in background_thread:true was not applied"
+            );
+            // The option is the request; this is the state it results in.
+            assert!(
+                tikv_jemalloc_ctl::background_thread::read().expect("background_thread readable"),
+                "jemalloc background threads are not running"
+            );
+        }
 
         parseable::utils::allocator::purge_all_arenas().expect("purge_all_arenas succeeds");
         let stats = parseable::utils::allocator::read_jemalloc_stats()

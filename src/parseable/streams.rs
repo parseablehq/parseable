@@ -1097,7 +1097,64 @@ impl Stream {
             (self.options.mode != Mode::Query || stream_type == StreamType::Internal).then(|| {
                 self.filename_by_partition(schema_key, parsed_timestamp, custom_partition_values)
             });
-        self.combined_push(disk, schema_key, record, parsed_timestamp)
+        // Encode and compress on the caller's thread, before queueing for the
+        // stream's writer: the callers of a busy stream then encode in
+        // parallel and the writer only copies their bytes.
+        let preencoded = disk
+            .as_ref()
+            .and_then(|_| super::staging::writer::PreEncodedBatch::for_push(record));
+        self.combined_push(disk, schema_key, record, preencoded, parsed_timestamp)
+    }
+
+    /// Encodes `record` for `push_async`, as `push` does for itself: call it
+    /// on a CPU thread, not on the async executor. `None` when the batch is
+    /// left to the writer (small batches, dictionary schemas) or the stream
+    /// stages nothing on disk.
+    pub fn preencode_for_push(
+        &self,
+        record: &RecordBatch,
+        stream_type: StreamType,
+    ) -> Option<super::staging::writer::PreEncodedBatch> {
+        (self.options.mode != Mode::Query || stream_type == StreamType::Internal)
+            .then(|| super::staging::writer::PreEncodedBatch::for_push(record))
+            .flatten()
+    }
+
+    /// `push` for async callers. While another caller holds the stream's
+    /// writer this awaits instead of blocking a thread, and the write itself
+    /// runs on the runtime's blocking pool, never on the calling task.
+    ///
+    /// Nothing is encoded here: pass the result of `preencode_for_push`,
+    /// computed on a CPU thread. Without it the writer encodes the batch
+    /// itself, one batch at a time.
+    ///
+    /// Resolves once the rows are flushed to their staging file, like `push`.
+    /// Once the batch is admitted to the queue it is written even if this
+    /// future is dropped.
+    pub async fn push_async(
+        self: &Arc<Self>,
+        schema_key: &str,
+        record: &RecordBatch,
+        preencoded: Option<super::staging::writer::PreEncodedBatch>,
+        parsed_timestamp: NaiveDateTime,
+        custom_partition_values: &HashMap<String, String>,
+        stream_type: StreamType,
+    ) -> Result<(), StagingError> {
+        let span = info_span!(
+            "stream_push",
+            stream_name = %self.stream_name,
+            num_rows = record.num_rows(),
+        );
+        let disk =
+            (self.options.mode != Mode::Query || stream_type == StreamType::Internal).then(|| {
+                self.filename_by_partition(schema_key, parsed_timestamp, custom_partition_values)
+            });
+        let preencoded = preencoded.filter(|_| disk.is_some());
+        tracing::Instrument::instrument(
+            self.combined_push_async(disk, schema_key, record, preencoded, parsed_timestamp),
+            span,
+        )
+        .await
     }
 
     fn write_push(
@@ -1105,8 +1162,52 @@ impl Stream {
         disk: Option<&str>,
         schema_key: &str,
         record: &RecordBatch,
+        preencoded: Option<&super::staging::writer::PreEncodedBatch>,
         parsed_timestamp: NaiveDateTime,
+        deferred: &mut super::staging::writer::DeferredDrop,
     ) -> Result<(), StagingError> {
+        self.write_pushes(
+            &[push_queue::PendingPush {
+                disk,
+                key: schema_key,
+                record,
+                preencoded,
+                timestamp: parsed_timestamp,
+            }],
+            deferred,
+        )
+        .pop()
+        .unwrap_or(Ok(()))
+    }
+
+    /// Writes the batches of one queue turn under a single hold of the
+    /// writer lock, flushing each staging file once, and returns one result
+    /// per batch. Cached batches the writes evict are moved to `deferred`,
+    /// already released from the memory staging budget: the caller drops it
+    /// after this returns, and after ending its turn, so neither the writer
+    /// lock nor the queue waits for the allocator.
+    fn write_pushes(
+        &self,
+        pushes: &[push_queue::PendingPush<'_>],
+        deferred: &mut super::staging::writer::DeferredDrop,
+    ) -> Vec<Result<(), StagingError>> {
+        use super::staging::writer::{StagedFile, StagedPush};
+        let staged = pushes
+            .iter()
+            .map(|push| StagedPush {
+                file: push.disk.map(|filename| StagedFile {
+                    name: filename,
+                    path: self.data_path.join(filename),
+                    range: TimeRange::granularity_range(
+                        push.timestamp.and_local_timezone(Utc).unwrap(),
+                        OBJECT_STORE_DATA_GRANULARITY,
+                    ),
+                }),
+                schema_key: push.key,
+                batch: push.record,
+                preencoded: push.preencoded,
+            })
+            .collect::<Vec<_>>();
         let mut guard = {
             let _lock_span = info_span!("acquire_writer_lock").entered();
             match self.writer.lock() {
@@ -1116,31 +1217,22 @@ impl Stream {
                         "Writer lock poisoned while ingesting data for stream {}",
                         self.stream_name
                     );
-
-                    return Err(StagingError::PoisonError(PoisonError::new(format!(
+                    let message = format!(
                         "Writer lock poisoned while ingesting data for stream {} - {}",
                         self.stream_name, poisoned
-                    ))));
+                    );
+                    return pushes
+                        .iter()
+                        .map(|_| Err(StagingError::PoisonError(PoisonError::new(message.clone()))))
+                        .collect();
                 }
             }
         };
-        if let Some(filename) = disk {
-            let range = TimeRange::granularity_range(
-                parsed_timestamp.and_local_timezone(Utc).unwrap(),
-                OBJECT_STORE_DATA_GRANULARITY,
-            );
-            let file_path = self.data_path.join(filename);
-
-            // The writer may route the batch to a sibling file; its rows in
-            // memory then belong to that file, not to `filename`. Rows are
-            // cached only while the memory staging budget allows; the rest
-            // are served from the staging file by queries.
-            guard.push_disk_and_memory(filename, schema_key, record, file_path, range)?;
-        } else if let Some(mem) = guard.mem.as_mut() {
-            mem.push(schema_key, record)?;
-        }
-
-        Ok(())
+        // The writer may route a batch to a sibling file; its rows in memory
+        // then belong to that file, not to the push's own. Rows are cached
+        // only while the memory staging budget allows; the rest are served
+        // from the staging file by queries.
+        guard.push_group(staged, deferred)
     }
 
     pub fn filename_by_partition(
@@ -1911,9 +2003,12 @@ impl Stream {
     /// queries then read those rows from the staging files. Returns the
     /// bytes released from the memory staging budget.
     pub fn evict_staging_memory(&self) -> usize {
+        // The bytes leave the budget under the lock; the batches are freed
+        // after it, when `deferred` goes out of scope.
+        let mut deferred = super::staging::writer::DeferredDrop::default();
         self.writer
             .lock()
-            .map(|mut writer| writer.evict_pending_or_segments())
+            .map(|mut writer| writer.evict_pending_or_segments_deferred(&mut deferred))
             .unwrap_or(0)
     }
 
@@ -2031,15 +2126,17 @@ impl Stream {
             .part_lifecycle
             .read()
             .unwrap_or_else(PoisonError::into_inner);
+        // The cached batches of the detached writers: a minute of them can be
+        // gigabytes. Detaching releases their bytes from the memory staging
+        // budget and moves them here; they are freed below, after both locks.
+        let mut detached_cache = super::staging::writer::DeferredDrop::default();
         // Swap out stale writers under the lock, seal them after releasing it.
         // Sealing does I/O (IPC finish + file rename) so sealing
         // outside the lock avoids blocking concurrent push() calls.
         let stale_writers = {
-            let _admission = self
-                .push_queue
-                .lifecycle
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
+            // Admits no push and waits for the admitted ones, so the writers
+            // detached hold every row accepted before this flush.
+            let _admission = self.push_queue.pause();
             let mut writer = self.writer.lock().map_err(|poisoned| {
                 StagingError::PoisonError(PoisonError::new(format!(
                     "Writer lock poisoned while flushing data for stream {} - {}",
@@ -2047,8 +2144,9 @@ impl Stream {
                 )))
             })?;
 
-            writer.detach_flushable_disk_at(forced, clock())
+            writer.detach_flushable_disk_deferred_at(forced, clock(), &mut detached_cache)
         };
+        drop(detached_cache);
         #[cfg(test)]
         self.lifecycle_phase(LifecyclePhase::FlushDetached);
         // Sealing I/O happens here, outside the lock
