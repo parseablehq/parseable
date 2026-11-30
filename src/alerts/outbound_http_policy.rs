@@ -309,11 +309,16 @@ fn validate_loaded_policies(
 ) -> Result<HashMap<String, AlertTargetPolicyConfig>, OutboundPolicyError> {
     let mut loaded = HashMap::new();
     for (tenant_id, policy) in policies {
+        let key = if tenant_id.is_empty() {
+            crate::parseable::DEFAULT_TENANT.to_string()
+        } else {
+            tenant_id
+        };
         if let Err(err) = validate_policy(&policy) {
-            error!("Failed to load outbound HTTP policy for tenant {tenant_id}: {err}");
+            error!("Failed to load outbound HTTP policy for tenant {key}: {err}");
             continue;
         }
-        loaded.insert(tenant_id, policy);
+        loaded.insert(key, policy);
     }
     Ok(loaded)
 }
@@ -835,6 +840,14 @@ mod tests {
         let mut policies = HashMap::new();
         policies.insert("valid".to_string(), AlertTargetPolicyConfig::default());
         policies.insert(
+            String::new(),
+            AlertTargetPolicyConfig {
+                allow_private: true,
+                allowed_domains: vec!["botyard.tail835e0d.ts.net".to_string()],
+                ..Default::default()
+            },
+        );
+        policies.insert(
             "invalid".to_string(),
             AlertTargetPolicyConfig {
                 allowed_cidrs: vec!["bad-cidr".to_string()],
@@ -843,8 +856,10 @@ mod tests {
         );
 
         let loaded = validate_loaded_policies(policies).unwrap();
-
         assert!(loaded.contains_key("valid"));
+        assert!(loaded.contains_key(crate::parseable::DEFAULT_TENANT));
+        assert!(loaded[crate::parseable::DEFAULT_TENANT].allow_private);
+        assert!(!loaded.contains_key(""));
         assert!(!loaded.contains_key("invalid"));
     }
 }
