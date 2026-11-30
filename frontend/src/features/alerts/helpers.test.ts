@@ -503,6 +503,53 @@ describe('target forms', () => {
       password: 'Enter the real password, not the mask.',
     });
   });
+  it('validates and builds webhook HMAC signing fields without resubmitting masks', () => {
+    const maskedSigned = {
+      id: 'wh',
+      name: 'Botyard',
+      type: 'webhook' as const,
+      endpoint: 'https://********',
+      headers: {},
+      skipTlsCheck: false,
+      signingSecret: '********',
+      signingHeader: 'X-Signature',
+    };
+    const form = targetDraft(maskedSigned);
+    expect(form.signingSecret).toBe('');
+    expect(form.signingHeader).toBe('X-Signature');
+    form.endpoint = 'https://botyard.example/hooks/1';
+    expect(validateTarget(form)).toHaveProperty('signingSecret');
+    expect(validateTarget({ ...form, signingSecret: '********' })).toEqual({
+      signingSecret: 'Enter the real signing secret, not the mask.',
+    });
+    expect(
+      validateTarget({ ...form, signingSecret: 'sec', signingHeader: 'Cookie' }),
+    ).toHaveProperty('signingHeader');
+    expect(
+      validateTarget({ ...form, signingSecret: 'sec', signingHeader: 'bad header' }),
+    ).toHaveProperty('signingHeader');
+    expect(
+      validateTarget({ ...form, signingSecret: 'sec', signingHeader: 'X-Hub-Signature-256' }),
+    ).toEqual({});
+    expect(
+      buildTargetPayload({ ...form, signingSecret: 'sec', signingHeader: 'X-Hub-Signature-256' }),
+    ).toEqual({
+      name: 'Botyard',
+      type: 'webhook',
+      endpoint: 'https://botyard.example/hooks/1',
+      skipTlsCheck: false,
+      headers: {},
+      signingSecret: 'sec',
+      signingHeader: 'X-Hub-Signature-256',
+    });
+    expect(buildTargetPayload({ ...form, signingSecret: '', signingHeader: '' })).toEqual({
+      name: 'Botyard',
+      type: 'webhook',
+      endpoint: 'https://botyard.example/hooks/1',
+      skipTlsCheck: false,
+      headers: {},
+    });
+  });
   it('omits TLS and auth fields for Slack', () => {
     const form = {
       ...targetDraft(),

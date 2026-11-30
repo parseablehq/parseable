@@ -200,6 +200,12 @@ export function createDemoAlerts(now = Date.now()): Pick<ParseableClient, Method
       endpoint,
       headers: Object.fromEntries(Object.keys(body.headers ?? {}).map((key) => [key, '********'])),
       skipTlsCheck: body.skipTlsCheck,
+      ...(body.signingSecret
+        ? {
+            signingSecret: '********',
+            signingHeader: body.signingHeader?.trim() || 'X-Signature',
+          }
+        : {}),
     };
   }
   function validateTargetBody(body: AlertTargetRequest) {
@@ -208,6 +214,8 @@ export function createDemoAlerts(now = Date.now()): Pick<ParseableClient, Method
       ...body,
       username: body.type === 'alertManager' ? (body.username ?? '') : '',
       password: body.type === 'alertManager' ? (body.password ?? '') : '',
+      signingSecret: body.type === 'webhook' ? (body.signingSecret ?? '') : '',
+      signingHeader: body.type === 'webhook' ? (body.signingHeader ?? '') : '',
       headers:
         body.type === 'webhook'
           ? Object.entries(body.headers ?? {}).map(([key, value]) => ({

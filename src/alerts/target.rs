@@ -49,6 +49,38 @@ use crate::{
 const MAX_RUNTIME_ERROR_CHARS: usize = 1024;
 const REDACTED_URL_ERROR: &str = "Request failed (URL details redacted)";
 const INVALID_TARGET_CONFIGURATION: &str = "invalid alert target configuration";
+pub const DEFAULT_SIGNING_HEADER: &str = "X-Signature";
+
+/// Computes RFC 2104 HMAC-SHA256(key, message).
+pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let digest = Sha256::digest(key);
+        key_block[..digest.len()].copy_from_slice(&digest);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(message);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    outer.finalize().into()
+}
 
 /// Bound diagnostics and remove URL-bearing details before storage or API output.
 /// Historic reqwest messages can include credentials in paths, query strings or userinfo.
@@ -319,7 +351,7 @@ impl Target {
                 .await?;
             }
             TargetType::Other(target) => {
-                outbound_http_policy::prepare_alert_target(
+                let prepared = outbound_http_policy::prepare_alert_target(
                     tenant_id,
                     &target.endpoint,
                     AlertTargetKind::Webhook,
@@ -327,6 +359,12 @@ impl Target {
                     Some(&target.headers),
                 )
                 .await?;
+                if let Some(signing_header) = target.effective_signing_header() {
+                    outbound_http_policy::validate_signing_header(
+                        signing_header,
+                        prepared.authorization_allowed,
+                    )?;
+                }
             }
             TargetType::AlertManager(target) => {
                 let prepared = outbound_http_policy::prepare_alert_target(
@@ -361,17 +399,23 @@ impl Target {
             TargetType::Other(other_web_hook) => {
                 let safe_headers: HashMap<String, String> = other_web_hook
                     .headers
-                    .into_keys()
-                    .map(|k| (k, "********".to_string()))
+                    .keys()
+                    .map(|k| (k.clone(), "********".to_string()))
                     .collect();
-                json!({
+                let mut masked = json!({
                     "name":self.name,
                     "type":"webhook",
                     "endpoint": format!("{}://********", other_web_hook.endpoint.scheme()),
                     "headers":safe_headers,
                     "skipTlsCheck":other_web_hook.skip_tls_check,
                     "id":self.id
-                })
+                });
+                if let Some(signing_header) = other_web_hook.effective_signing_header() {
+                    let map = masked.as_object_mut().expect("masked target is an object");
+                    map.insert("signingSecret".to_string(), json!("********"));
+                    map.insert("signingHeader".to_string(), json!(signing_header));
+                }
+                masked
             }
             TargetType::AlertManager(alert_manager) => {
                 let endpoint = format!("{}://********", alert_manager.endpoint.scheme());
@@ -433,7 +477,7 @@ impl Target {
                     .json(&serde_json::json!({"text": message}))
             }
             TargetType::Other(target) => {
-                let prepared = outbound_http_policy::prepare_alert_target(
+                let mut prepared = outbound_http_policy::prepare_alert_target(
                     tenant,
                     &target.endpoint,
                     AlertTargetKind::Webhook,
@@ -442,6 +486,9 @@ impl Target {
                 )
                 .await
                 .map_err(|e| e.sanitized_message().to_string())?;
+                target
+                    .sign_request(&mut prepared, message.as_bytes())
+                    .map_err(|e| e.sanitized_message().to_string())?;
                 prepared
                     .client
                     .post(target.endpoint.clone())
@@ -623,12 +670,28 @@ pub struct TargetVerifier {
 impl TryFrom<TargetVerifier> for Target {
     type Error = String;
 
-    fn try_from(value: TargetVerifier) -> Result<Self, Self::Error> {
+    fn try_from(mut value: TargetVerifier) -> Result<Self, Self::Error> {
         let mut timeout = NotificationConfig::default();
 
         // Default is Infinite in case of alertmanager
         if matches!(value.target, TargetType::AlertManager(_)) {
             timeout.times = Retry::Infinite
+        }
+
+        if let TargetType::Other(ref mut hook) = value.target {
+            if let Some(ref secret) = hook.signing_secret
+                && secret.is_empty()
+            {
+                return Err("signingSecret must not be empty".to_string());
+            }
+            hook.signing_header = hook
+                .signing_header
+                .take()
+                .map(|header| header.trim().to_owned())
+                .filter(|header| !header.is_empty());
+            if hook.signing_header.is_some() && hook.signing_secret.is_none() {
+                return Err("signingHeader requires signingSecret".to_string());
+            }
         }
 
         if let Some(notification_config) = value.notification_config {
@@ -749,6 +812,47 @@ pub struct OtherWebHook {
     headers: HashMap<String, String>,
     #[serde(default)]
     skip_tls_check: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signing_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signing_header: Option<String>,
+}
+
+impl OtherWebHook {
+    pub fn effective_signing_header(&self) -> Option<&str> {
+        self.signing_secret.as_ref().map(|_| {
+            self.signing_header
+                .as_deref()
+                .unwrap_or(DEFAULT_SIGNING_HEADER)
+        })
+    }
+
+    fn sign_request(
+        &self,
+        prepared: &mut outbound_http_policy::PreparedAlertTarget,
+        body: &[u8],
+    ) -> Result<(), outbound_http_policy::OutboundPolicyError> {
+        let Some(secret) = self.signing_secret.as_deref() else {
+            return Ok(());
+        };
+        let header = self
+            .signing_header
+            .as_deref()
+            .unwrap_or(DEFAULT_SIGNING_HEADER);
+        let header_name = outbound_http_policy::validate_signing_header(
+            header,
+            prepared.authorization_allowed,
+        )?;
+        let signature = format!(
+            "sha256={}",
+            hex::encode(hmac_sha256(secret.as_bytes(), body))
+        );
+        let header_value = http::HeaderValue::from_str(&signature).map_err(|_| {
+            outbound_http_policy::OutboundPolicyError::InvalidHeaderValue(header.to_owned())
+        })?;
+        prepared.headers.insert(header_name, header_value);
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -759,7 +863,7 @@ impl CallableTarget for OtherWebHook {
             AlertState::NotTriggered => payload.default_resolved_string(),
             AlertState::Disabled => payload.default_disabled_string(),
         };
-        let prepared = match outbound_http_policy::prepare_alert_target(
+        let mut prepared = match outbound_http_policy::prepare_alert_target(
             tenant_id,
             &self.endpoint,
             AlertTargetKind::Webhook,
@@ -777,6 +881,13 @@ impl CallableTarget for OtherWebHook {
                 return;
             }
         };
+        if let Err(err) = self.sign_request(&mut prepared, alert.as_bytes()) {
+            error!(
+                "Webhook alert target rejected by outbound policy:{}",
+                err.sanitized_message()
+            );
+            return;
+        }
         let request = prepared
             .client
             .post(self.endpoint.clone())
@@ -962,6 +1073,8 @@ mod tests {
                 endpoint: "https://example.com/hook".parse().unwrap(),
                 headers: HashMap::new(),
                 skip_tls_check: false,
+                signing_secret: None,
+                signing_header: None,
             }),
         }
     }
@@ -1315,6 +1428,8 @@ mod tests {
             endpoint,
             headers: HashMap::from([("X-Api-Key".into(), "SECRET-HEADER-VALUE".into())]),
             skip_tls_check: false,
+            signing_secret: None,
+            signing_header: None,
         })
     }
 
@@ -1851,5 +1966,144 @@ mod tests {
             masked_str.contains("********"),
             "Expected redaction marker not found!"
         );
+    }
+
+    #[test]
+    fn hmac_sha256_matches_rfc_4231_vectors() {
+        // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+        assert_eq!(
+            hex::encode(hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // RFC 4231 Test Case 1: key = 20 bytes of 0x0b, data = "Hi There"
+        assert_eq!(
+            hex::encode(hmac_sha256(&[0x0b; 20], b"Hi There")),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        // RFC 4231 Test Case 6: key > block size (131 bytes of 0xaa)
+        assert_eq!(
+            hex::encode(hmac_sha256(
+                &[0xaa; 131],
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            )),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+    }
+
+    #[test]
+    fn signed_webhook_masking_round_trip_and_validation() {
+        let tenant = unique_tenant();
+        let target: Target = serde_json::from_value(json!({
+            "name": "botyard-hook",
+            "type": "webhook",
+            "endpoint": "https://botyard.example/hooks/abc",
+            "signingSecret": "SUPER-SIGNING-SECRET",
+            "tenantId": tenant
+        }))
+        .unwrap();
+
+        let masked = target.clone().mask();
+        let masked_str = serde_json::to_string(&masked).unwrap();
+        assert!(!masked_str.contains("SUPER-SIGNING-SECRET"));
+        assert_eq!(masked["signingSecret"], "********");
+        assert_eq!(masked["signingHeader"], DEFAULT_SIGNING_HEADER);
+
+        let stored = serde_json::to_string(&target).unwrap();
+        assert!(stored.contains("SUPER-SIGNING-SECRET"));
+        let restored: Target = serde_json::from_str(&stored).unwrap();
+        assert_eq!(restored.target, target.target);
+
+        for invalid in [
+            json!({"name":"t","type":"webhook","endpoint":"https://h.example","signingSecret":""}),
+            json!({"name":"t","type":"webhook","endpoint":"https://h.example","signingHeader":"X-Custom-Sig"}),
+            json!({"name":"t","type":"webhook","endpoint":"https://h.example","signingSecret":12345}),
+        ] {
+            let err = serde_json::from_value::<Target>(invalid)
+                .unwrap_err()
+                .to_string();
+            assert!(err.starts_with(INVALID_TARGET_CONFIGURATION), "{err}");
+            assert!(!err.contains("12345"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_webhook_delivers_hmac_signature_and_enforces_header_policy() {
+        let tenant = unique_tenant();
+        allow_loopback(&tenant).await;
+
+        let secret = "botyard-test-secret";
+        let (port, server) = serve_once("202 Accepted");
+        let target = named(
+            TargetType::Other(OtherWebHook {
+                endpoint: format!("http://127.0.0.1:{port}/hooks/test")
+                    .parse()
+                    .unwrap(),
+                headers: HashMap::from([("x-signature".into(), "stale-static-value".into())]),
+                skip_tls_check: false,
+                signing_secret: Some(secret.into()),
+                signing_header: None,
+            }),
+            &tenant,
+        );
+        let body = "PromQL alert firing";
+        target
+            .deliver_promql(&target.tenant, body, &[])
+            .await
+            .unwrap();
+        let request = server.join().unwrap();
+        let expected = format!(
+            "x-signature: sha256={}",
+            hex::encode(hmac_sha256(secret.as_bytes(), body.as_bytes()))
+        );
+        assert!(
+            request.to_ascii_lowercase().contains(&expected),
+            "missing signature {expected} in:\n{request}"
+        );
+        assert!(!request.contains("stale-static-value"));
+
+        // Also test CallableTarget::call with a custom signing header.
+        let (port, server) = serve_once("202 Accepted");
+        let hook = OtherWebHook {
+            endpoint: format!("http://127.0.0.1:{port}/hooks/github")
+                .parse()
+                .unwrap(),
+            headers: HashMap::new(),
+            skip_tls_check: false,
+            signing_secret: Some(secret.into()),
+            signing_header: Some("X-Hub-Signature-256".into()),
+        };
+        let ctx = context();
+        hook.call(&Some(tenant.clone()), &ctx).await;
+        let request = server.join().unwrap();
+        let expected = format!(
+            "x-hub-signature-256: sha256={}",
+            hex::encode(hmac_sha256(secret.as_bytes(), ctx.message.as_bytes()))
+        );
+        assert!(
+            request.to_ascii_lowercase().contains(&expected),
+            "missing custom signature {expected} in:\n{request}"
+        );
+
+        // Denied and invalid signing headers are rejected by outbound policy.
+        for bad_header in ["Cookie", "Host", "bad header name"] {
+            let bad = named(
+                TargetType::Other(OtherWebHook {
+                    endpoint: format!("http://127.0.0.1:{port}/hooks/bad")
+                        .parse()
+                        .unwrap(),
+                    headers: HashMap::new(),
+                    skip_tls_check: false,
+                    signing_secret: Some(secret.into()),
+                    signing_header: Some(bad_header.into()),
+                }),
+                &tenant,
+            );
+            assert!(
+                bad.validate_outbound_policy().await.is_err(),
+                "expected {bad_header} to be rejected"
+            );
+        }
+
+        remove_policy(&tenant).await;
     }
 }

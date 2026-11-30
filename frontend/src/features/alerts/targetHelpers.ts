@@ -20,6 +20,8 @@ export type TargetDraft = {
   skipTls: boolean;
   username: string;
   password: string;
+  signingSecret: string;
+  signingHeader: string;
   headers: Array<{ id: string; key: string; value: string }>;
 };
 export function targetDraft(target?: AlertTarget): TargetDraft {
@@ -31,6 +33,8 @@ export function targetDraft(target?: AlertTarget): TargetDraft {
     // Credentials come back masked, so both start empty and must be re-entered together.
     username: '',
     password: '',
+    signingSecret: '',
+    signingHeader: target?.signingHeader ?? '',
     headers: Object.keys(target?.headers ?? {}).map((key) => ({ id: createId(), key, value: '' })),
   };
 }
@@ -104,6 +108,17 @@ export function validateTarget(draft: TargetDraft): Partial<Record<keyof TargetD
   if (draft.type === 'webhook') {
     const header = invalidHeader(draft.headers);
     if (header) errors.headers = header.message;
+    const signingHeader = draft.signingHeader.trim();
+    if (draft.signingSecret === MASKED)
+      errors.signingSecret = 'Enter the real signing secret, not the mask.';
+    if (signingHeader && !draft.signingSecret)
+      errors.signingSecret = 'Enter a signing secret to use a custom signing header.';
+    if (signingHeader) {
+      if (!/^[!#$%&'*+.^_`|~\w-]+$/.test(signingHeader))
+        errors.signingHeader = 'Enter a valid HTTP header name.';
+      else if (deniedHeaders.includes(signingHeader.toLowerCase()))
+        errors.signingHeader = `The ${signingHeader} header is blocked by outbound policy.`;
+    }
   }
   return errors;
 }
@@ -117,6 +132,7 @@ export function buildTargetPayload(draft: TargetDraft): AlertTargetRequest {
       skipTlsCheck: draft.skipTls,
       ...(draft.username ? { username: draft.username, password: draft.password } : {}),
     };
+  const signingHeader = draft.signingHeader.trim();
   return {
     ...base,
     type: 'webhook',
@@ -126,5 +142,11 @@ export function buildTargetPayload(draft: TargetDraft): AlertTargetRequest {
         .filter((header) => header.key.trim())
         .map((header) => [header.key.trim(), header.value]),
     ),
+    ...(draft.signingSecret
+      ? {
+          signingSecret: draft.signingSecret,
+          ...(signingHeader ? { signingHeader } : {}),
+        }
+      : {}),
   };
 }

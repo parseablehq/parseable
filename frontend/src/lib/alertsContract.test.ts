@@ -87,6 +87,11 @@ describe('alerts response contracts', () => {
     ).toBe(true);
     expect(alertTargetStatus(targetFixture)).toBe(false);
     expect(alertTargetStatus({ target: targetFixture, enabled: 'true' })).toBe(false);
+    expect(
+      alertTarget({ ...targetFixture, signingSecret: '********', signingHeader: 'X-Signature' }),
+    ).toBe(true);
+    expect(alertTarget({ ...targetFixture, signingSecret: 123 })).toBe(false);
+    expect(alertTarget({ ...targetFixture, signingHeader: 123 })).toBe(false);
     expect(alertTarget({ ...targetFixture, headers: { token: 123 } })).toBe(false);
     expect(alertTarget({ ...targetFixture, skipTlsCheck: 'true' })).toBe(false);
   });

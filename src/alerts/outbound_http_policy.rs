@@ -481,6 +481,18 @@ fn denied_ipv6(ip: Ipv6Addr) -> bool {
     false
 }
 
+pub fn validate_signing_header(
+    name: &str,
+    authorization_allowed: bool,
+) -> Result<HeaderName, OutboundPolicyError> {
+    let normalized = name.to_ascii_lowercase();
+    if denied_header(&normalized, authorization_allowed) {
+        return Err(OutboundPolicyError::DeniedHeader(name.to_owned()));
+    }
+    HeaderName::from_bytes(name.as_bytes())
+        .map_err(|_| OutboundPolicyError::InvalidHeaderName(name.to_owned()))
+}
+
 fn validate_header(
     headers: Option<&HashMap<String, String>>,
     authorization_allowed: bool,
@@ -490,14 +502,7 @@ fn validate_header(
         return Ok(map);
     };
     for (name, value) in headers {
-        let normalized = name.to_ascii_lowercase();
-        // Block headers that can bypass connection policy or smuggle credentials.
-        if denied_header(&normalized, authorization_allowed) {
-            return Err(OutboundPolicyError::DeniedHeader(name.clone()));
-        }
-        // Validate header name/value are syntactically correct before insertion
-        let header_name = HeaderName::from_bytes(name.as_bytes())
-            .map_err(|_| OutboundPolicyError::InvalidHeaderName(name.clone()))?;
+        let header_name = validate_signing_header(name, authorization_allowed)?;
         let header_value = HeaderValue::from_str(value)
             .map_err(|_| OutboundPolicyError::InvalidHeaderValue(name.clone()))?;
         map.insert(header_name, header_value);
