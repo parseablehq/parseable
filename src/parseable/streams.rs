@@ -30,7 +30,9 @@ use once_cell::sync::{Lazy, OnceCell};
 use parquet::{
     arrow::{
         ArrowWriter,
-        arrow_writer::{ArrowColumnChunk, ArrowRowGroupWriterFactory, compute_leaves},
+        arrow_writer::{
+            ArrowColumnChunk, ArrowColumnWriter, ArrowRowGroupWriterFactory, compute_leaves,
+        },
     },
     basic::Encoding,
     errors::ParquetError,
@@ -214,6 +216,41 @@ static METRIC_ROW_GROUP_ENCODE_IN_FLIGHT: Lazy<usize> = Lazy::new(|| {
         2
     }
 });
+
+const LOG_ROW_GROUP_ENCODE_IN_FLIGHT_VAR: &str = "LOG_ROW_GROUP_ENCODE_IN_FLIGHT";
+/// Caps the row groups of one log Parquet file that are encoded at the same
+/// time. The same number of row groups is read ahead while those are encoded,
+/// so one log conversion holds the decoded rows of at most twice this many
+/// row groups, and for a moment a second copy of those being read while
+/// their rows are reversed. Row groups reach the file in source order
+/// whatever this is.
+static LOG_ROW_GROUP_ENCODE_IN_FLIGHT: Lazy<usize> = Lazy::new(|| {
+    log_row_group_encode_in_flight(
+        std::env::var(LOG_ROW_GROUP_ENCODE_IN_FLIGHT_VAR)
+            .ok()
+            .as_deref(),
+    )
+});
+
+/// Row groups of one log Parquet file encoded at once: a positive override,
+/// else two.
+fn log_row_group_encode_in_flight(var: Option<&str>) -> usize {
+    var.and_then(|var| var.trim().parse::<usize>().ok())
+        .filter(|&in_flight| in_flight > 0)
+        .unwrap_or(2)
+}
+
+/// Fewest columns one Rayon task encodes for a log row group. A log stream
+/// has few columns compared to a metric one, so a fixed share of eight would
+/// leave most of the conversion pool idle: with no more columns than threads
+/// every column is its own task.
+fn log_columns_per_rayon_task(columns: usize, threads: usize) -> usize {
+    (columns / threads.max(1)).clamp(1, 8)
+}
+
+/// Row groups with fewer rows are encoded by the thread that prepared them:
+/// their columns are encoded sooner than tasks for them are scheduled.
+const LOG_PARALLEL_ENCODE_MIN_ROWS: usize = 1024;
 
 const MAX_ARROW_FILES_PER_PARQUET_VAR: &str = "MAX_ARROW_FILES_PER_PARQUET";
 /// Caps how many arrow files feed a single parquet conversion group. A
@@ -426,10 +463,462 @@ struct SchemaSnapshot {
     fields: Arc<HashMap<String, Arc<Field>>>,
 }
 
+/// Consecutive rows of a log conversion that form one Parquet row group, as
+/// the batches, or parts of batches, the reader produced them in.
+struct LogRowGroup {
+    batches: Vec<RecordBatch>,
+    rows: usize,
+}
+
+/// Bytes of Arrow data in the rows of `batch`, which is what a row group's
+/// byte limit is counted in.
+///
+/// This is the size of the data itself, not of the allocations behind it.
+/// `RecordBatch::get_array_memory_size` reports the latter, and is many times
+/// too large for the batches a conversion reads: all the arrays of a batch
+/// decoded from a staged file share the buffer of one IPC message, which it
+/// counts in full once per array buffer, and every buffer of a small batch
+/// counts as its 64-byte allocation. Row groups cut by it would be a
+/// fraction of the configured size for streams ingested in small batches.
+fn log_batch_data_bytes(batch: &RecordBatch) -> usize {
+    batch
+        .columns()
+        .iter()
+        .map(|column| {
+            column
+                .to_data()
+                .get_slice_memory_size()
+                .unwrap_or_else(|_| column.get_array_memory_size())
+        })
+        .sum()
+}
+
+/// The decoded batches of a log conversion in the order their rows are
+/// written, each with the index of the reader it came from.
+type DecodedLogBatches = Box<dyn Iterator<Item = (usize, Result<RecordBatch, ArrowError>)> + Send>;
+
+/// Turns the decoded batches of a log conversion into the batches that are
+/// written: rows newest first, under the schema of the Parquet file.
+struct LogBatchFinisher {
+    /// One adapter per reader, so that files with different schemas do not
+    /// invalidate each other's cached column mapping. Empty when the batches
+    /// arrive in their final form.
+    adapters: Vec<crate::utils::arrow::batch_adapter::BatchAdapter>,
+    #[cfg(test)]
+    part_path: Option<PathBuf>,
+}
+
+impl LogBatchFinisher {
+    /// For batches from `readers` reverse readers.
+    fn reversing(schema: &Arc<Schema>, readers: usize) -> Self {
+        Self {
+            adapters: (0..readers)
+                .map(|_| crate::utils::arrow::batch_adapter::BatchAdapter::new(schema.clone()))
+                .collect(),
+            #[cfg(test)]
+            part_path: None,
+        }
+    }
+
+    /// For batches that are written as they are read.
+    fn finished() -> Self {
+        Self {
+            adapters: Vec::new(),
+            #[cfg(test)]
+            part_path: None,
+        }
+    }
+
+    /// Finishes `batches` and returns them in their order. Reversing copies
+    /// every row and is what reading a log conversion spends most time in,
+    /// so the batches are reversed in parallel, on the pool of the caller.
+    /// They are then adapted one by one in their order, as a sequential
+    /// reader would, which is cheap and keeps the first error the same.
+    fn finish(
+        &mut self,
+        batches: Vec<(usize, RecordBatch)>,
+    ) -> Result<Vec<RecordBatch>, ArrowError> {
+        if self.adapters.is_empty() {
+            return Ok(batches.into_iter().map(|(_, batch)| batch).collect());
+        }
+        #[cfg(test)]
+        let part_path = self.part_path.as_deref();
+        let reverse_batch = |(reader, batch): (usize, RecordBatch)| {
+            #[cfg(test)]
+            if let Some(part_path) = part_path {
+                record_log_pipeline_thread(part_path, LogPipelineStage::Reverse);
+            }
+            (reader, crate::utils::arrow::reverse(&batch))
+        };
+        let reversed: Vec<(usize, RecordBatch)> = if batches.len() < 2 {
+            batches.into_iter().map(reverse_batch).collect()
+        } else {
+            batches.into_par_iter().map(reverse_batch).collect()
+        };
+        reversed
+            .into_iter()
+            .map(|(reader, batch)| self.adapters[reader].adapt(&batch))
+            .collect()
+    }
+}
+
+/// Where the rows of a planned row group come from: `rows` rows from row
+/// `offset` of the batch in `slot`.
+struct LogRowGroupPiece {
+    slot: usize,
+    offset: usize,
+    rows: usize,
+}
+
+/// A batch that a row group is being cut from, and the rows of it that no
+/// row group has taken yet.
+struct LogBatchCursor {
+    slot: usize,
+    offset: usize,
+    rows: usize,
+    bytes_per_row: usize,
+}
+
+/// Cuts the batches of a log conversion into row groups without reordering
+/// or copying rows.
+///
+/// A row group is closed when it has `max_rows` rows or when the Arrow data
+/// of its rows reaches `max_bytes`, whichever comes first, so the rows held
+/// for one row group are bounded however large the source batches are. A
+/// batch that crosses a limit is split by row, each row counted at the
+/// average size of the batch it came from.
+///
+/// Row groups are read several at a time. The batches are first decoded and
+/// assigned to row groups one after the other, which needs only their row
+/// counts and sizes; the batches of all those row groups are then finished
+/// together, in parallel.
+struct LogRowGroupSource<I> {
+    /// Decoded batches in the order their rows are written, each with the
+    /// index of its reader.
+    batches: I,
+    finisher: LogBatchFinisher,
+    /// Finished rows of a batch left over by the previous row group, and
+    /// their estimated size per row.
+    carry: Option<(RecordBatch, usize)>,
+    max_rows: usize,
+    max_bytes: Option<usize>,
+    stats: Option<crate::storage::field_stats::FieldStatsAccumulator>,
+    exhausted: bool,
+}
+
+impl<I: Iterator<Item = (usize, Result<RecordBatch, ArrowError>)>> LogRowGroupSource<I> {
+    fn new(
+        batches: I,
+        finisher: LogBatchFinisher,
+        max_rows: usize,
+        max_bytes: Option<usize>,
+        stats: Option<crate::storage::field_stats::FieldStatsAccumulator>,
+    ) -> Self {
+        Self {
+            batches,
+            finisher,
+            carry: None,
+            max_rows,
+            max_bytes,
+            stats,
+            exhausted: false,
+        }
+    }
+
+    /// Reads up to `row_groups` consecutive row groups. Fewer, or none, are
+    /// returned only when the source has no more rows.
+    fn next_row_groups(&mut self, row_groups: usize) -> Result<Vec<LogRowGroup>, StagingError> {
+        // Batches the row groups are cut from: at most one finished batch
+        // left over by the previous call, then batches decoded by this one.
+        let mut finished = Vec::new();
+        let mut decoded = Vec::new();
+        let mut cursor = None;
+        if let Some((batch, bytes_per_row)) = self.carry.take() {
+            cursor = Some(LogBatchCursor {
+                slot: 0,
+                offset: 0,
+                rows: batch.num_rows(),
+                bytes_per_row,
+            });
+            finished.push(batch);
+        }
+        let carried = finished.len();
+
+        let mut plan: Vec<Vec<LogRowGroupPiece>> = Vec::new();
+        while plan.len() < row_groups {
+            let mut pieces = Vec::new();
+            let mut rows = 0usize;
+            let mut bytes = 0usize;
+            loop {
+                let batch = match cursor.take() {
+                    Some(batch) => batch,
+                    None if self.exhausted => break,
+                    None => {
+                        let Some((reader, batch)) = self.batches.next() else {
+                            self.exhausted = true;
+                            break;
+                        };
+                        let batch = batch?;
+                        // Reversing and adapting a batch leaves the size of
+                        // its rows as it is, or nearly so: it is measured
+                        // here, before the batch is finished.
+                        let cursor = LogBatchCursor {
+                            slot: carried + decoded.len(),
+                            offset: 0,
+                            rows: batch.num_rows(),
+                            bytes_per_row: log_batch_data_bytes(&batch)
+                                .div_ceil(batch.num_rows().max(1))
+                                .max(1),
+                        };
+                        // A batch with no rows is still finished, so that
+                        // one that does not fit the schema is still an error.
+                        decoded.push((reader, batch));
+                        if cursor.rows == 0 {
+                            continue;
+                        }
+                        cursor
+                    }
+                };
+                let rows_within_count = self.max_rows - rows;
+                let rows_within_bytes = match self.max_bytes {
+                    // An empty row group takes a row whatever its size, so a
+                    // row larger than the limit still gets written.
+                    Some(max_bytes) => (max_bytes.saturating_sub(bytes) / batch.bytes_per_row)
+                        .max(usize::from(rows == 0)),
+                    None => usize::MAX,
+                };
+                let taken = batch.rows.min(rows_within_count).min(rows_within_bytes);
+                if taken > 0 {
+                    pieces.push(LogRowGroupPiece {
+                        slot: batch.slot,
+                        offset: batch.offset,
+                        rows: taken,
+                    });
+                    rows += taken;
+                    bytes = bytes.saturating_add(taken.saturating_mul(batch.bytes_per_row));
+                }
+                let full = taken < batch.rows;
+                if full {
+                    cursor = Some(LogBatchCursor {
+                        offset: batch.offset + taken,
+                        rows: batch.rows - taken,
+                        ..batch
+                    });
+                }
+                if full
+                    || rows >= self.max_rows
+                    || self.max_bytes.is_some_and(|max_bytes| bytes >= max_bytes)
+                {
+                    break;
+                }
+            }
+            if pieces.is_empty() {
+                break;
+            }
+            plan.push(pieces);
+        }
+
+        let newly_finished = self.finisher.finish(decoded)?;
+        // Statistics see every batch whole and in source order, whatever row
+        // groups its rows end up in.
+        if let Some(stats) = self.stats.as_mut() {
+            for batch in &newly_finished {
+                stats.update(batch);
+            }
+        }
+        finished.extend(newly_finished);
+
+        let cut = |piece: &LogRowGroupPiece| {
+            let batch = &finished[piece.slot];
+            if piece.offset == 0 && piece.rows == batch.num_rows() {
+                batch.clone()
+            } else {
+                batch.slice(piece.offset, piece.rows)
+            }
+        };
+        self.carry = cursor.map(|batch| {
+            (
+                finished[batch.slot].slice(batch.offset, batch.rows),
+                batch.bytes_per_row,
+            )
+        });
+        Ok(plan
+            .iter()
+            .map(|pieces| LogRowGroup {
+                batches: pieces.iter().map(cut).collect(),
+                rows: pieces.iter().map(|piece| piece.rows).sum(),
+            })
+            .collect())
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.exhausted && self.carry.is_none()
+    }
+}
+
+/// The column chunks of one encoded log row group, in Parquet column order.
+struct EncodedLogRowGroup {
+    row_group_index: usize,
+    chunks: Vec<ArrowColumnChunk>,
+}
+
+/// Encodes the row groups of one log Parquet file. Shared by the tasks of a
+/// conversion; every one of them runs on the Rayon pool of its caller.
+struct LogRowGroupEncoder<'a> {
+    factory: &'a ArrowRowGroupWriterFactory,
+    schema: &'a Schema,
+    /// Parquet leaf columns under each Arrow field, in field order.
+    leaves_per_field: &'a [usize],
+    columns_per_task: usize,
+    #[cfg(test)]
+    part_path: &'a Path,
+}
+
+impl LogRowGroupEncoder<'_> {
+    /// Encodes consecutive row groups at the same time and returns them in
+    /// their order. `first_index` is the file position of the first one.
+    fn encode_row_groups(
+        &self,
+        row_groups: Vec<LogRowGroup>,
+        first_index: usize,
+    ) -> Result<Vec<EncodedLogRowGroup>, StagingError> {
+        if row_groups.len() < 2 {
+            return row_groups
+                .into_iter()
+                .map(|row_group| self.encode_row_group(row_group, first_index))
+                .collect();
+        }
+        row_groups
+            .into_par_iter()
+            .enumerate()
+            .map(|(offset, row_group)| self.encode_row_group(row_group, first_index + offset))
+            .collect()
+    }
+
+    /// Encodes one row group, its columns in parallel. The decoded rows are
+    /// released when this returns.
+    fn encode_row_group(
+        &self,
+        row_group: LogRowGroup,
+        row_group_index: usize,
+    ) -> Result<EncodedLogRowGroup, StagingError> {
+        #[cfg(test)]
+        record_log_pipeline_thread(self.part_path, LogPipelineStage::EncodeRowGroup);
+        let writers = self.factory.create_column_writers(row_group_index)?;
+        let leaves = self.leaves_per_field.iter().sum::<usize>();
+        if writers.len() != leaves {
+            return Err(ParquetError::General(format!(
+                "Parquet column writer count {} does not match schema leaf count {leaves}",
+                writers.len(),
+            ))
+            .into());
+        }
+        let mut writers = writers.into_iter();
+        let fields = self
+            .leaves_per_field
+            .iter()
+            .enumerate()
+            .map(|(field_index, leaves)| (field_index, writers.by_ref().take(*leaves).collect()))
+            .collect::<Vec<(usize, Vec<ArrowColumnWriter>)>>();
+
+        // Each batch is written to the column writers in turn, as
+        // `ArrowWriter` does, so the pages match those of a sequential write
+        // and the batches are never concatenated.
+        let batches = row_group.batches.as_slice();
+        let encode_field = |(field_index, mut writers): (usize, Vec<ArrowColumnWriter>)| {
+            #[cfg(test)]
+            record_log_pipeline_thread(self.part_path, LogPipelineStage::EncodeColumn);
+            let field = self.schema.field(field_index);
+            for batch in batches {
+                let leaves = compute_leaves(field, batch.column(field_index))?;
+                if leaves.len() != writers.len() {
+                    return Err(ParquetError::General(format!(
+                        "Arrow field {} has {} leaves for {} Parquet column writers",
+                        field.name(),
+                        leaves.len(),
+                        writers.len()
+                    )));
+                }
+                for (writer, leaf) in writers.iter_mut().zip(&leaves) {
+                    writer.write(leaf)?;
+                }
+            }
+            writers
+                .into_iter()
+                .map(ArrowColumnWriter::close)
+                .collect::<Result<Vec<_>, ParquetError>>()
+        };
+        let chunks: Vec<Vec<ArrowColumnChunk>> =
+            if row_group.rows < LOG_PARALLEL_ENCODE_MIN_ROWS || fields.len() < 2 {
+                fields
+                    .into_iter()
+                    .map(encode_field)
+                    .collect::<Result<_, _>>()?
+            } else {
+                fields
+                    .into_par_iter()
+                    .with_min_len(self.columns_per_task)
+                    .map(encode_field)
+                    .collect::<Result<_, _>>()?
+            };
+        Ok(EncodedLogRowGroup {
+            row_group_index,
+            chunks: chunks.into_iter().flatten().collect(),
+        })
+    }
+}
+
+/// Where the threads of a log conversion are recorded, for tests that check
+/// which pool its work ran on. Only registered part files are recorded.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum LogPipelineStage {
+    /// Reading and decoding the rows of row groups.
+    Prepare,
+    /// Reversing one decoded batch.
+    Reverse,
+    /// Encoding one row group.
+    EncodeRowGroup,
+    /// Encoding the leaves of one field of a row group.
+    EncodeColumn,
+    /// Appending encoded row groups to the file.
+    Append,
+}
+
+/// The stage and thread name of every recorded step, by part file.
+#[cfg(test)]
+type LogPipelineThreads = HashMap<PathBuf, Vec<(LogPipelineStage, String)>>;
+
+#[cfg(test)]
+static LOG_PIPELINE_THREADS: Lazy<Mutex<LogPipelineThreads>> = Lazy::new(Default::default);
+
+#[cfg(test)]
+fn record_log_pipeline_thread(part_path: &Path, stage: LogPipelineStage) {
+    if let Some(threads) = LOG_PIPELINE_THREADS.lock().unwrap().get_mut(part_path) {
+        threads.push((
+            stage,
+            std::thread::current().name().unwrap_or_default().to_owned(),
+        ));
+    }
+}
+
 #[derive(Default)]
 struct WrittenParquetArtifacts {
     parquet_metadata: Option<Arc<parquet::file::metadata::ParquetMetaData>>,
     field_stats: Option<(usize, Vec<crate::storage::field_stats::FieldStat>)>,
+}
+
+/// Time one log conversion spent in each step of its pipeline. The steps
+/// overlap, so they add up to more than the conversion took.
+#[derive(Default)]
+struct LogParquetPhaseTimings {
+    rows: usize,
+    row_groups: usize,
+    columns_per_task: usize,
+    prepare_duration: Duration,
+    encode_duration: Duration,
+    append_duration: Duration,
+    close_duration: Duration,
 }
 
 /// All state associated with a single logstream in Parseable.
@@ -974,6 +1463,29 @@ impl ConversionRecordReader {
         match self {
             Self::Forward(reader) => Box::new(MetricForwardRecordIterator::new(reader, schema)),
             Self::Reverse(reader) => Box::new(reader.merged_iter(schema, time_partition)),
+        }
+    }
+
+    /// The batches `merged_iter` yields, in its order, before they are
+    /// finished, and what finishes them. The log writer finishes the batches
+    /// of several row groups at once instead of one batch at a time.
+    fn into_log_batches(
+        self,
+        schema: Arc<Schema>,
+        time_partition: Option<String>,
+    ) -> (DecodedLogBatches, LogBatchFinisher) {
+        match self {
+            Self::Forward(reader) => (
+                Box::new(MetricForwardRecordIterator::new(reader, schema).map(|batch| (0, batch))),
+                LogBatchFinisher::finished(),
+            ),
+            Self::Reverse(reader) => {
+                let finisher = LogBatchFinisher::reversing(&schema, reader.readers.len());
+                (
+                    Box::new(reader.merged_decoded_iter(time_partition)),
+                    finisher,
+                )
+            }
         }
     }
 }
@@ -3287,34 +3799,38 @@ impl Stream {
             );
             WrittenParquetArtifacts::default()
         } else {
-            let mut stats_acc = collect_stats.then(|| {
-                crate::storage::field_stats::FieldStatsAccumulator::new(
-                    &self.stream_name,
-                    schema.as_ref(),
-                    max_field_statistics,
-                )
-            });
-            let mut writer =
-                ArrowWriter::try_new(&mut part_file, schema.clone(), Some(props.clone()))?;
-            for record in record_reader.merged_iter(schema.clone(), time_partition.cloned()) {
-                let batch = record?;
-                if let Some(acc) = stats_acc.as_mut() {
-                    acc.update(&batch);
-                }
-                writer.write(&batch)?;
-            }
-            let parquet_metadata = Arc::new(writer.close()?);
-            WrittenParquetArtifacts {
-                parquet_metadata: Some(parquet_metadata),
-                field_stats: stats_acc.map(|acc| (max_field_statistics, acc.finish())),
-            }
+            self.write_log_parquet_part_file(
+                part_path,
+                &mut part_file,
+                record_reader,
+                schema,
+                props,
+                time_partition,
+                collect_stats.then_some(max_field_statistics),
+                *LOG_ROW_GROUP_ENCODE_IN_FLIGHT,
+            )?
         };
 
+        // The output is buffered, and a failed write on drop would go
+        // unnoticed: the footer below is trusted without reading it back.
+        part_file.flush()?;
         drop(part_file);
         #[cfg(test)]
         self.lifecycle_phase(LifecyclePhase::ParquetPartClosed(part_path.to_path_buf()));
 
-        if !Self::is_valid_parquet_file(part_path, &self.stream_name) {
+        // A writer that closed without error and reports rows wrote a
+        // complete file, with the footer it returned. Reading that footer
+        // back would only repeat it. A file with no rows, or a writer that
+        // returns no footer, is still checked from disk.
+        let rows_written = artifacts
+            .parquet_metadata
+            .as_ref()
+            .is_some_and(|metadata| metadata.file_metadata().num_rows() > 0);
+        // A lifecycle hook stands for a fault between the write and the
+        // check, and may have replaced the file: then it is read back.
+        #[cfg(test)]
+        let rows_written = rows_written && self.lifecycle_hook.lock().unwrap().is_none();
+        if !rows_written && !Self::is_valid_parquet_file(part_path, &self.stream_name) {
             error!(
                 "Invalid parquet file {part_path:?} detected for stream {stream_name}, removing it",
                 stream_name = &self.stream_name
@@ -3324,6 +3840,197 @@ impl Stream {
         }
         trace!("Parquet file successfully constructed");
         Ok(Some(artifacts))
+    }
+
+    /// Writes a log conversion group with its row groups prepared, encoded
+    /// and appended as a pipeline, on the conversion pool.
+    ///
+    /// Rows keep the order of the merged reader. Each step works on a wave of
+    /// up to `in_flight` consecutive row groups: while
+    /// one wave is encoded, columns and row groups in parallel, the previous
+    /// wave is appended to the file and the next one is read. The steps are
+    /// joined on the pool rather than passed between threads over channels:
+    /// a pool thread that waits for a step runs other pool work meanwhile,
+    /// so a pool whose every thread is converting a stream cannot deadlock.
+    #[allow(clippy::too_many_arguments)]
+    fn write_log_parquet_part_file(
+        &self,
+        part_path: &Path,
+        part_file: &mut (impl Write + Send),
+        record_reader: ConversionRecordReader,
+        schema: &Arc<Schema>,
+        props: &WriterProperties,
+        time_partition: Option<&String>,
+        collect_stats_max: Option<usize>,
+        in_flight: usize,
+    ) -> Result<WrittenParquetArtifacts, StagingError> {
+        let in_flight = in_flight.max(1);
+        let max_rows = self.options.row_group_size;
+        if max_rows == 0 {
+            return Err(ParquetError::General(
+                "Parquet row-group target must be greater than zero".to_string(),
+            )
+            .into());
+        }
+        let max_bytes = (self.options.row_group_bytes > 0).then_some(self.options.row_group_bytes);
+        let stats = collect_stats_max.map(|max_stats| {
+            crate::storage::field_stats::FieldStatsAccumulator::new(
+                &self.stream_name,
+                schema.as_ref(),
+                max_stats,
+            )
+        });
+        let conversion_started = Instant::now();
+
+        // Startup conversion calls this from outside the pool. `install` runs
+        // the pipeline on a pool thread either way, so none of its parallel
+        // work can land on the global Rayon pool that HTTP ingest uses.
+        let (parquet_metadata, stats, timings) = LOG_CONVERSION_THREADPOOL.install(|| {
+            let arrow_writer =
+                ArrowWriter::try_new(&mut *part_file, schema.clone(), Some(props.clone()))?;
+            let (mut writer, factory) = arrow_writer.into_serialized_writer()?;
+            let mut leaves_per_field = vec![0usize; schema.fields().len()];
+            let parquet_schema = writer.schema_descr();
+            for leaf in 0..parquet_schema.num_columns() {
+                leaves_per_field[parquet_schema.get_column_root_idx(leaf)] += 1;
+            }
+            let encoder = LogRowGroupEncoder {
+                factory: &factory,
+                schema: schema.as_ref(),
+                leaves_per_field: &leaves_per_field,
+                columns_per_task: log_columns_per_rayon_task(
+                    schema.fields().len(),
+                    rayon::current_num_threads(),
+                ),
+                #[cfg(test)]
+                part_path,
+            };
+            #[cfg_attr(not(test), allow(unused_mut))]
+            let (batches, mut finisher) =
+                record_reader.into_log_batches(schema.clone(), time_partition.cloned());
+            #[cfg(test)]
+            {
+                finisher.part_path = Some(part_path.to_path_buf());
+            }
+            let mut source = LogRowGroupSource::new(batches, finisher, max_rows, max_bytes, stats);
+            let mut timings = LogParquetPhaseTimings::default();
+            let prepare = |source: &mut LogRowGroupSource<_>,
+                           timings: &mut LogParquetPhaseTimings| {
+                #[cfg(test)]
+                record_log_pipeline_thread(part_path, LogPipelineStage::Prepare);
+                let started = Instant::now();
+                let row_groups = source.next_row_groups(in_flight);
+                timings.prepare_duration += started.elapsed();
+                row_groups
+            };
+            let append = |writer: &mut SerializedFileWriter<_>,
+                          encoded: Vec<EncodedLogRowGroup>,
+                          timings: &mut LogParquetPhaseTimings| {
+                #[cfg(test)]
+                record_log_pipeline_thread(part_path, LogPipelineStage::Append);
+                let started = Instant::now();
+                let appended = Self::append_encoded_log_row_groups(writer, encoded);
+                timings.append_duration += started.elapsed();
+                appended
+            };
+
+            let mut next_row_group_index = writer.flushed_row_groups().len();
+            let mut row_groups = prepare(&mut source, &mut timings)?;
+            let mut encoded = Vec::new();
+            while !row_groups.is_empty() {
+                let first_index = next_row_group_index;
+                next_row_group_index += row_groups.len();
+                timings.row_groups += row_groups.len();
+                timings.rows += row_groups.iter().map(|group| group.rows).sum::<usize>();
+                // Most conversions are a single wave: with nothing to append
+                // or read meanwhile, it is encoded without a join.
+                let overlap = !encoded.is_empty() || !source.is_exhausted();
+                let file_side = || {
+                    let appended = append(&mut writer, std::mem::take(&mut encoded), &mut timings);
+                    // Nothing more is read for a file that cannot be written.
+                    let prepared = if appended.is_ok() && !source.is_exhausted() {
+                        prepare(&mut source, &mut timings)
+                    } else {
+                        Ok(Vec::new())
+                    };
+                    (appended, prepared)
+                };
+                let encode_side = || {
+                    let started = Instant::now();
+                    let encoded = encoder.encode_row_groups(row_groups, first_index);
+                    (encoded, started.elapsed())
+                };
+                // The side that owns the file and the readers runs here; the
+                // encoding side is taken by another pool thread when one is
+                // free, and otherwise runs here afterwards.
+                let ((appended, prepared), encoded_row_groups) = if overlap {
+                    rayon::join(file_side, encode_side)
+                } else {
+                    ((Ok(()), Ok(Vec::new())), encode_side())
+                };
+                appended?;
+                let (encoded_row_groups, encode_duration) = encoded_row_groups;
+                timings.encode_duration += encode_duration;
+                encoded = encoded_row_groups?;
+                row_groups = prepared?;
+            }
+            append(&mut writer, encoded, &mut timings)?;
+            // Release the Arrow readers before the file is finished, as the
+            // metric writer does.
+            let stats = source.stats.take();
+            drop(source);
+
+            let close_started = Instant::now();
+            let parquet_metadata = writer.close()?;
+            timings.close_duration = close_started.elapsed();
+            timings.columns_per_task = encoder.columns_per_task;
+            Ok::<_, StagingError>((parquet_metadata, stats, timings))
+        })?;
+
+        debug!(
+            stream_name = %self.stream_name,
+            parquet_path = %part_path.display(),
+            rows = timings.rows,
+            row_groups = timings.row_groups,
+            row_group_encode_in_flight = in_flight,
+            columns_per_rayon_task = timings.columns_per_task,
+            conversion_threads = LOG_CONVERSION_THREADPOOL.current_num_threads(),
+            total_ms = conversion_started.elapsed().as_secs_f64() * 1000.0,
+            prepare_ms = timings.prepare_duration.as_secs_f64() * 1000.0,
+            encode_ms = timings.encode_duration.as_secs_f64() * 1000.0,
+            append_ms = timings.append_duration.as_secs_f64() * 1000.0,
+            close_ms = timings.close_duration.as_secs_f64() * 1000.0,
+            "Log Arrow-to-Parquet phase timings"
+        );
+        Ok(WrittenParquetArtifacts {
+            parquet_metadata: Some(Arc::new(parquet_metadata)),
+            field_stats: stats
+                .zip(collect_stats_max)
+                .map(|(stats, max_stats)| (max_stats, stats.finish())),
+        })
+    }
+
+    /// Appends encoded log row groups to the file in their order.
+    fn append_encoded_log_row_groups<W: Write + Send>(
+        writer: &mut SerializedFileWriter<W>,
+        encoded: Vec<EncodedLogRowGroup>,
+    ) -> Result<(), StagingError> {
+        for row_group in encoded {
+            let expected_row_group_index = writer.flushed_row_groups().len();
+            if row_group.row_group_index != expected_row_group_index {
+                return Err(ParquetError::General(format!(
+                    "Encoded Parquet row group {} cannot be appended at position {}",
+                    row_group.row_group_index, expected_row_group_index
+                ))
+                .into());
+            }
+            let mut row_group_writer = writer.next_row_group()?;
+            for chunk in row_group.chunks {
+                chunk.append_to_row_group(&mut row_group_writer)?;
+            }
+            row_group_writer.close()?;
+        }
+        Ok(())
     }
 
     /// Writes a metric conversion group with pipelined row-group preparation
@@ -4682,6 +5389,1011 @@ fn lexsort_to_indices_rows(
     Ok(UInt32Array::from_iter_values(
         indices.into_iter().map(|index| index as u32),
     ))
+}
+
+#[cfg(test)]
+mod log_parquet_pipeline_tests {
+    use std::fs::File;
+
+    use arrow::compute::concat_batches;
+    use arrow_array::{
+        Array, Int32Array, Int64Array, StringArray, StructArray, TimestampMillisecondArray,
+        builder::{ListBuilder, StringBuilder},
+    };
+    use arrow_ipc::writer::StreamWriter as ArrowStreamWriter;
+    use arrow_schema::{DataType, TimeUnit};
+    use parquet::{
+        arrow::arrow_reader::ParquetRecordBatchReaderBuilder,
+        file::{
+            properties::ReaderProperties,
+            serialized_reader::{ReadOptionsBuilder, SerializedFileReader},
+        },
+    };
+    use temp_dir::TempDir;
+
+    use super::*;
+
+    const FIXTURE_FIELDS: usize = 7;
+
+    fn log_stream(dir: &TempDir, name: &str, options: Options) -> StreamRef {
+        Stream::new(
+            Arc::new(Options {
+                local_staging_path: dir.path().to_path_buf(),
+                ..options
+            }),
+            name,
+            LogStreamMetadata::default(),
+            None,
+            &None,
+        )
+    }
+
+    /// A log schema with scalar, struct and list columns, so that Arrow
+    /// fields and Parquet leaf columns do not line up one to one. `status`
+    /// can be left out to make the files of a group disagree.
+    fn log_schema(with_status: bool) -> Arc<Schema> {
+        let mut fields = vec![
+            Field::new(
+                DEFAULT_TIMESTAMP_KEY,
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                true,
+            ),
+            Field::new("host", DataType::Utf8, true),
+            Field::new("region", DataType::Utf8, true),
+            Field::new("message", DataType::Utf8, true),
+        ];
+        if with_status {
+            fields.push(Field::new("status", DataType::Int64, true));
+        }
+        fields.push(Field::new(
+            "attrs",
+            DataType::Struct(Fields::from(vec![
+                Field::new("code", DataType::Int32, true),
+                Field::new("label", DataType::Utf8, true),
+            ])),
+            true,
+        ));
+        fields.push(Field::new(
+            "tags",
+            DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true))),
+            true,
+        ));
+        Arc::new(Schema::new(fields))
+    }
+
+    fn log_batch(schema: &Arc<Schema>, first_timestamp: i64, rows: usize) -> RecordBatch {
+        let row_ids = || (0..rows).map(|row| first_timestamp as usize + row);
+        let mut tags = ListBuilder::new(StringBuilder::new());
+        for id in row_ids() {
+            if id % 9 == 0 {
+                tags.append_null();
+                continue;
+            }
+            for tag in 0..id % 3 {
+                tags.values().append_value(format!("tag-{id}-{tag}"));
+            }
+            tags.append(true);
+        }
+        let mut columns: Vec<ArrayRef> = vec![
+            Arc::new(TimestampMillisecondArray::from_iter_values(
+                row_ids().map(|id| id as i64),
+            )),
+            Arc::new(StringArray::from_iter(
+                row_ids().map(|id| (id % 11 != 0).then(|| format!("host-{}", id % 7))),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                row_ids().map(|id| ["ap", "eu", "us"][id % 3]),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                row_ids().map(|id| format!("request {id} {}", "x".repeat((id % 13) * 5))),
+            )),
+        ];
+        if schema.index_of("status").is_ok() {
+            columns.push(Arc::new(Int64Array::from_iter(
+                row_ids().map(|id| (id % 5 != 0).then_some(200 + (id % 4) as i64)),
+            )));
+        }
+        let DataType::Struct(attr_fields) = schema.field_with_name("attrs").unwrap().data_type()
+        else {
+            unreachable!()
+        };
+        columns.push(Arc::new(StructArray::new(
+            attr_fields.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter(
+                    row_ids().map(|id| (id % 4 != 0).then_some(id as i32)),
+                )),
+                Arc::new(StringArray::from_iter_values(
+                    row_ids().map(|id| format!("label-{}", id % 17)),
+                )),
+            ],
+            None,
+        )));
+        columns.push(Arc::new(tags.finish()));
+        RecordBatch::try_new(schema.clone(), columns).unwrap()
+    }
+
+    /// Stages `files` Arrow files of `batches` batches of `rows` rows. Time
+    /// increases within a file, as staged, and no two batches share a
+    /// timestamp, so the conversion output is strictly newest first. Odd
+    /// files have no `status` column.
+    fn stage_arrow_files(dir: &TempDir, files: usize, batches: usize, rows: usize) -> Vec<PathBuf> {
+        (0..files)
+            .map(|file| {
+                let schema = log_schema(file % 2 == 0);
+                let path = dir.path().join(format!("{file}.data.arrows"));
+                let mut writer =
+                    ArrowStreamWriter::try_new(File::create(&path).unwrap(), &schema).unwrap();
+                for batch in 0..batches {
+                    let first_timestamp = ((batch * files + file) * rows) as i64;
+                    writer
+                        .write(&log_batch(&schema, first_timestamp, rows))
+                        .unwrap();
+                }
+                writer.finish().unwrap();
+                path
+            })
+            .collect()
+    }
+
+    fn reader(files: &[PathBuf]) -> ConversionRecordReader {
+        ConversionRecordReader::for_stream(files, false)
+    }
+
+    /// The rows a conversion of `files` must write, in order: what the
+    /// merged reverse reader yields.
+    fn merged_batches(files: &[PathBuf], schema: &Arc<Schema>) -> Vec<RecordBatch> {
+        reader(files)
+            .merged_iter(schema.clone(), None)
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// The writer this pipeline replaced: one `ArrowWriter` fed batch by batch.
+    fn write_sequential(
+        path: &Path,
+        files: &[PathBuf],
+        schema: &Arc<Schema>,
+        props: &WriterProperties,
+    ) {
+        let mut writer = ArrowWriter::try_new(
+            File::create(path).unwrap(),
+            schema.clone(),
+            Some(props.clone()),
+        )
+        .unwrap();
+        for batch in merged_batches(files, schema) {
+            writer.write(&batch).unwrap();
+        }
+        writer.close().unwrap();
+    }
+
+    fn read_parquet(path: &Path) -> RecordBatch {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(path).unwrap())
+            .unwrap()
+            .with_batch_size(777)
+            .build()
+            .unwrap();
+        let batches = reader.collect::<Result<Vec<_>, _>>().unwrap();
+        concat_batches(&batches[0].schema(), &batches).unwrap()
+    }
+
+    fn row_group_rows(path: &Path) -> Vec<usize> {
+        let reader = SerializedFileReader::new(File::open(path).unwrap()).unwrap();
+        reader
+            .metadata()
+            .row_groups()
+            .iter()
+            .map(|row_group| row_group.num_rows() as usize)
+            .collect()
+    }
+
+    fn assert_same_rows(actual: &RecordBatch, expected: &RecordBatch) {
+        assert_eq!(actual.num_rows(), expected.num_rows());
+        assert_eq!(actual.num_columns(), expected.num_columns());
+        for (index, field) in expected.schema().fields().iter().enumerate() {
+            assert_eq!(actual.schema().field(index).name(), field.name());
+            assert_eq!(
+                actual.column(index).as_ref(),
+                expected.column(index).as_ref(),
+                "column {}",
+                field.name()
+            );
+        }
+    }
+
+    fn assert_newest_first(rows: &RecordBatch) {
+        let timestamps = rows
+            .column_by_name(DEFAULT_TIMESTAMP_KEY)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<TimestampMillisecondArray>()
+            .unwrap();
+        assert!(timestamps.values().windows(2).all(|pair| pair[0] > pair[1]));
+    }
+
+    #[test]
+    fn log_pipeline_knobs_have_bounded_defaults() {
+        assert_eq!(log_row_group_encode_in_flight(None), 2);
+        assert_eq!(log_row_group_encode_in_flight(Some("1")), 1);
+        assert_eq!(log_row_group_encode_in_flight(Some(" 5 ")), 5);
+        assert_eq!(log_row_group_encode_in_flight(Some("0")), 2);
+        assert_eq!(log_row_group_encode_in_flight(Some("many")), 2);
+
+        // Ten to sixteen columns on an eight-thread pool: one column per task.
+        for columns in 1..=16 {
+            assert_eq!(log_columns_per_rayon_task(columns, 8), (columns / 8).max(1));
+        }
+        assert_eq!(log_columns_per_rayon_task(12, 8), 1);
+        assert_eq!(log_columns_per_rayon_task(12, 2), 6);
+        assert_eq!(log_columns_per_rayon_task(40, 8), 5);
+        assert_eq!(log_columns_per_rayon_task(400, 8), 8);
+        assert_eq!(log_columns_per_rayon_task(3, 0), 3);
+    }
+
+    fn int_batch(values: std::ops::Range<i64>) -> RecordBatch {
+        RecordBatch::try_from_iter([(
+            "value",
+            Arc::new(Int64Array::from_iter_values(values)) as ArrayRef,
+        )])
+        .unwrap()
+    }
+
+    /// Reads every row group of `source`, `wave` at a time.
+    fn drain<I: Iterator<Item = (usize, Result<RecordBatch, ArrowError>)>>(
+        mut source: LogRowGroupSource<I>,
+        wave: usize,
+    ) -> Vec<LogRowGroup> {
+        let mut row_groups = Vec::new();
+        loop {
+            let next = source.next_row_groups(wave).unwrap();
+            assert!(next.len() <= wave);
+            if next.is_empty() {
+                break;
+            }
+            // Only the last read may come back short.
+            assert!(next.len() == wave || source.is_exhausted());
+            row_groups.extend(next);
+        }
+        // The end is reported again, not an empty row group.
+        assert!(source.next_row_groups(wave).unwrap().is_empty());
+        assert!(source.is_exhausted());
+        for row_group in &row_groups {
+            assert_eq!(
+                row_group.rows,
+                row_group
+                    .batches
+                    .iter()
+                    .map(RecordBatch::num_rows)
+                    .sum::<usize>()
+            );
+            assert!(row_group.batches.iter().all(|batch| batch.num_rows() > 0));
+        }
+        row_groups
+    }
+
+    /// Cuts batches that are written as they are into row groups. The cut
+    /// must not depend on how many row groups are read at a time.
+    fn cut(batches: &[RecordBatch], max_rows: usize, max_bytes: Option<usize>) -> Vec<LogRowGroup> {
+        let cut_in_waves = |wave| {
+            drain(
+                LogRowGroupSource::new(
+                    batches.iter().cloned().map(|batch| (0, Ok(batch))),
+                    LogBatchFinisher::finished(),
+                    max_rows,
+                    max_bytes,
+                    None,
+                ),
+                wave,
+            )
+        };
+        let pieces = |row_groups: &[LogRowGroup]| {
+            row_groups
+                .iter()
+                .map(|row_group| row_group.batches.clone())
+                .collect::<Vec<_>>()
+        };
+        let row_groups = cut_in_waves(1);
+        for wave in [2, 3, 7, 1000] {
+            assert_eq!(
+                pieces(&cut_in_waves(wave)),
+                pieces(&row_groups),
+                "wave {wave}"
+            );
+        }
+        row_groups
+    }
+
+    fn rows_of(row_groups: &[LogRowGroup]) -> Vec<usize> {
+        row_groups.iter().map(|row_group| row_group.rows).collect()
+    }
+
+    fn values(row_groups: &[LogRowGroup]) -> Vec<i64> {
+        row_groups
+            .iter()
+            .flat_map(|row_group| &row_group.batches)
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn row_group_source_splits_by_row_count_across_batches() {
+        let batches = (0..5)
+            .map(|batch| int_batch(batch * 7..batch * 7 + 7))
+            .collect::<Vec<_>>();
+        let row_groups = cut(&batches, 10, None);
+        assert_eq!(rows_of(&row_groups), vec![10, 10, 10, 5]);
+        // 7+3, 4+6, 1+7+2, 5: batches are split, never merged or reordered.
+        assert_eq!(
+            row_groups
+                .iter()
+                .map(|group| group.batches.len())
+                .collect::<Vec<_>>(),
+            vec![2, 2, 3, 1]
+        );
+        assert_eq!(values(&row_groups), (0..35).collect::<Vec<_>>());
+
+        // A batch that fills a row group exactly leaves nothing behind.
+        let batches = (0..3)
+            .map(|batch| int_batch(batch * 4..batch * 4 + 4))
+            .collect::<Vec<_>>();
+        let row_groups = cut(&batches, 4, None);
+        assert_eq!(rows_of(&row_groups), vec![4, 4, 4]);
+        assert!(row_groups.iter().all(|group| group.batches.len() == 1));
+    }
+
+    #[test]
+    fn row_group_source_splits_by_bytes_before_row_count() {
+        let batch = int_batch(0..100);
+        let bytes_per_row = log_batch_data_bytes(&batch).div_ceil(100);
+        assert_eq!(bytes_per_row, 8);
+
+        // Twenty-five rows of this batch reach the byte limit long before
+        // the row limit, also inside one batch and across batches.
+        let row_groups = cut(
+            &[batch.clone(), int_batch(100..200)],
+            1_000_000,
+            Some(bytes_per_row * 25),
+        );
+        assert_eq!(rows_of(&row_groups), vec![25; 8]);
+        assert_eq!(values(&row_groups), (0..200).collect::<Vec<_>>());
+
+        // Whichever limit is reached first closes the row group.
+        let row_groups = cut(std::slice::from_ref(&batch), 10, Some(bytes_per_row * 25));
+        assert_eq!(rows_of(&row_groups), vec![10; 10]);
+        let row_groups = cut(std::slice::from_ref(&batch), 40, Some(bytes_per_row * 25));
+        assert_eq!(rows_of(&row_groups), vec![25; 4]);
+
+        // A limit smaller than one row still makes progress, a row at a time.
+        let row_groups = cut(std::slice::from_ref(&batch), 1_000, Some(1));
+        assert_eq!(rows_of(&row_groups), vec![1; 100]);
+        assert_eq!(values(&row_groups), (0..100).collect::<Vec<_>>());
+
+        // No limit on bytes: only the row count splits.
+        assert_eq!(rows_of(&cut(&[batch], 1_000, None)), vec![100]);
+    }
+
+    #[test]
+    fn row_group_bytes_count_data_not_shared_allocations() {
+        // Rows staged one batch at a time, as single events are ingested.
+        let dir = TempDir::new().unwrap();
+        let schema = log_schema(true);
+        let path = dir.path().join("single-rows.data.arrows");
+        let mut writer = ArrowStreamWriter::try_new(File::create(&path).unwrap(), &schema).unwrap();
+        for row in 0..200 {
+            writer.write(&log_batch(&schema, row, 1)).unwrap();
+        }
+        writer.finish().unwrap();
+        let single_rows = merged_batches(&[path], &schema);
+        assert_eq!(single_rows.len(), 200);
+        let whole = log_batch(&schema, 0, 200);
+
+        // The same rows are the same number of bytes however they are
+        // batched, give or take the per-batch offsets and validity bytes.
+        let data = log_batch_data_bytes(&whole);
+        let batched = single_rows.iter().map(log_batch_data_bytes).sum::<usize>();
+        assert!(batched >= data && batched < 2 * data, "{batched} vs {data}");
+        // The allocations behind the decoded batches are many times that:
+        // a limit counted in them would cut row groups far too small.
+        let allocated = single_rows
+            .iter()
+            .map(RecordBatch::get_array_memory_size)
+            .sum::<usize>();
+        assert!(allocated > 5 * data, "{allocated} vs {data}");
+
+        // A slice counts only its own rows.
+        let half = log_batch_data_bytes(&whole.slice(50, 100));
+        assert!(half > data / 3 && half < 2 * data / 3, "{half} vs {data}");
+
+        // A limit of a quarter of the data cuts about four row groups.
+        let row_groups = cut(&single_rows, 1_000_000, Some(batched / 4));
+        assert!((4..=5).contains(&row_groups.len()), "{}", row_groups.len());
+    }
+
+    #[test]
+    fn row_group_source_skips_empty_batches_and_surfaces_errors() {
+        let row_groups = cut(
+            &[int_batch(0..0), int_batch(0..3), int_batch(3..3)],
+            10,
+            Some(1 << 20),
+        );
+        assert_eq!(rows_of(&row_groups), vec![3]);
+        assert_eq!(values(&row_groups), vec![0, 1, 2]);
+        assert!(cut(&[int_batch(0..0), int_batch(0..0)], 10, None).is_empty());
+        assert!(cut(&[], 10, None).is_empty());
+
+        // A row group is not returned short when its source fails.
+        let failing = [
+            Ok(int_batch(0..4)),
+            Err(ArrowError::IpcError("truncated".into())),
+            Ok(int_batch(4..8)),
+        ]
+        .into_iter()
+        .map(|batch| (0, batch));
+        let mut source =
+            LogRowGroupSource::new(failing, LogBatchFinisher::finished(), 10, None, None);
+        assert!(matches!(
+            source.next_row_groups(2),
+            Err(StagingError::Arrow(_))
+        ));
+    }
+
+    #[test]
+    fn log_batches_are_finished_like_the_sequential_reader() {
+        // Files with different schemas, read in waves of every size: the
+        // rows handed to the encoder are those of the merged reader, batch
+        // for batch, and so are the statistics collected on the way.
+        let dir = TempDir::new().unwrap();
+        let files = stage_arrow_files(&dir, 3, 5, 300);
+        let schema = Arc::new(reader(&files).merged_schema().unwrap());
+        let expected = merged_batches(&files, &schema);
+        assert_eq!(expected.len(), 15);
+        let expected_stats = crate::storage::field_stats::compute_field_stats_from_batches(
+            &expected,
+            "log-pipeline-finish",
+            &schema,
+            5,
+        );
+        for wave in [1, 2, 4, 100] {
+            let (batches, finisher) = reader(&files).into_log_batches(schema.clone(), None);
+            let mut source = LogRowGroupSource::new(
+                batches,
+                finisher,
+                300,
+                None,
+                Some(crate::storage::field_stats::FieldStatsAccumulator::new(
+                    "log-pipeline-finish",
+                    &schema,
+                    5,
+                )),
+            );
+            let mut finished = Vec::new();
+            // Inside the pool, where batches are reversed in parallel.
+            LOG_CONVERSION_THREADPOOL.install(|| {
+                loop {
+                    let row_groups = source.next_row_groups(wave).unwrap();
+                    if row_groups.is_empty() {
+                        break;
+                    }
+                    finished.extend(row_groups.into_iter().flat_map(|group| group.batches));
+                }
+            });
+            assert_eq!(finished, expected, "wave {wave}");
+            assert_eq!(source.stats.take().unwrap().finish(), expected_stats);
+        }
+
+        // A file whose column cannot stand for the stream's is an error of
+        // the read, as it is for the sequential reader.
+        let conflicting = Arc::new(Schema::new(vec![
+            Field::new(
+                DEFAULT_TIMESTAMP_KEY,
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                true,
+            ),
+            Field::new("host", DataType::Int64, true),
+        ]));
+        assert!(
+            reader(&files)
+                .merged_iter(conflicting.clone(), None)
+                .any(|batch| batch.is_err())
+        );
+        let (batches, finisher) = reader(&files).into_log_batches(conflicting, None);
+        let mut source = LogRowGroupSource::new(batches, finisher, 300, None, None);
+        assert!(matches!(
+            source.next_row_groups(2),
+            Err(StagingError::Arrow(_))
+        ));
+    }
+
+    #[test]
+    fn parallel_log_writer_is_byte_identical_to_sequential_writer() {
+        // Row groups cut by row count alone fall where `ArrowWriter` cuts
+        // them, so the whole file must come out the same: pages, statistics,
+        // encodings and footer included. Wave sizes around the number of row
+        // groups cover a last wave that is full, short and absent.
+        let dir = TempDir::new().unwrap();
+        let files = stage_arrow_files(&dir, 3, 4, 700);
+        let staging = log_stream(
+            &dir,
+            "log-pipeline-identical",
+            Options {
+                row_group_size: 1500,
+                row_group_bytes: 0,
+                collect_dataset_stats: false,
+                ..Default::default()
+            },
+        );
+        let schema = Arc::new(reader(&files).merged_schema().unwrap());
+        assert_eq!(schema.fields().len(), FIXTURE_FIELDS);
+        let props = staging.parquet_writer_props(&schema, None, None, false);
+        let reference_path = dir.path().join("reference.parquet");
+        write_sequential(&reference_path, &files, &schema, &props);
+        let reference = std::fs::read(&reference_path).unwrap();
+        let expected = concat_batches(&schema, &merged_batches(&files, &schema)).unwrap();
+        assert_eq!(expected.num_rows(), 3 * 4 * 700);
+        assert_newest_first(&expected);
+        assert_eq!(
+            row_group_rows(&reference_path),
+            vec![1500, 1500, 1500, 1500, 1500, 900]
+        );
+
+        for in_flight in [1, 2, 3, 6, 7, 64] {
+            let path = dir.path().join(format!("in-flight-{in_flight}.parquet"));
+            let mut file = File::create(&path).unwrap();
+            let artifacts = staging
+                .write_log_parquet_part_file(
+                    &path,
+                    &mut file,
+                    reader(&files),
+                    &schema,
+                    &props,
+                    None,
+                    None,
+                    in_flight,
+                )
+                .unwrap();
+            drop(file);
+            assert!(
+                std::fs::read(&path).unwrap() == reference,
+                "in_flight {in_flight} differs from the sequential writer"
+            );
+            let metadata = artifacts.parquet_metadata.unwrap();
+            assert_eq!(metadata.file_metadata().num_rows(), 8400);
+            assert_eq!(metadata.num_row_groups(), 6);
+            assert!(artifacts.field_stats.is_none());
+            let rows = read_parquet(&path);
+            assert_same_rows(&rows, &expected);
+            assert_newest_first(&rows);
+        }
+    }
+
+    #[test]
+    fn log_conversion_preserves_rows_sorting_and_cached_footer() {
+        let dir = TempDir::new().unwrap();
+        let files = stage_arrow_files(&dir, 4, 3, 500);
+        let staging = log_stream(
+            &dir,
+            "log-pipeline-rows",
+            Options {
+                row_group_size: 1024,
+                row_group_bytes: 0,
+                ..Default::default()
+            },
+        );
+        let schema = Arc::new(reader(&files).merged_schema().unwrap());
+        let props = staging.parquet_writer_props(&schema, None, None, false);
+        let path = dir.path().join("rows.parquet.part");
+        let artifacts = staging
+            .write_parquet_part_file(&path, reader(&files), &schema, &props, None, None)
+            .unwrap()
+            .unwrap();
+
+        let expected = concat_batches(&schema, &merged_batches(&files, &schema)).unwrap();
+        let rows = read_parquet(&path);
+        assert_same_rows(&rows, &expected);
+        assert_newest_first(&rows);
+        // The file with no `status` column reads back as nulls in its rows.
+        assert!(rows.column_by_name("status").unwrap().null_count() >= 3000);
+        assert_eq!(
+            row_group_rows(&path),
+            vec![1024, 1024, 1024, 1024, 1024, 880]
+        );
+
+        // The footer handed back for the metadata cache is the one on disk,
+        // and the file passes the validation that is no longer run on it.
+        assert!(Stream::validate_parquet_file(&path, &staging.stream_name).unwrap());
+        let on_disk = SerializedFileReader::new(File::open(&path).unwrap()).unwrap();
+        let cached = artifacts.parquet_metadata.unwrap();
+        assert_eq!(cached.file_metadata().num_rows(), 6000);
+        assert_eq!(cached.num_row_groups(), on_disk.metadata().num_row_groups());
+        let timestamp_index = schema.index_of(DEFAULT_TIMESTAMP_KEY).unwrap() as i32;
+        for (cached, on_disk) in cached
+            .row_groups()
+            .iter()
+            .zip(on_disk.metadata().row_groups())
+        {
+            assert_eq!(cached.num_rows(), on_disk.num_rows());
+            assert_eq!(cached.total_byte_size(), on_disk.total_byte_size());
+            assert_eq!(cached.sorting_columns(), on_disk.sorting_columns());
+            assert_eq!(
+                on_disk.sorting_columns().unwrap(),
+                &vec![SortingColumn {
+                    column_idx: timestamp_index,
+                    descending: true,
+                    nulls_first: false,
+                }]
+            );
+            for (cached, on_disk) in cached.columns().iter().zip(on_disk.columns()) {
+                assert_eq!(cached.file_offset(), on_disk.file_offset());
+                assert_eq!(cached.compressed_size(), on_disk.compressed_size());
+            }
+        }
+    }
+
+    #[test]
+    fn log_conversion_splits_row_groups_by_bytes() {
+        let dir = TempDir::new().unwrap();
+        let files = stage_arrow_files(&dir, 2, 3, 2000);
+        let row_group_bytes = 256 * 1024;
+        let staging = log_stream(
+            &dir,
+            "log-pipeline-bytes",
+            Options {
+                row_group_size: 1_000_000,
+                row_group_bytes,
+                ..Default::default()
+            },
+        );
+        let schema = Arc::new(reader(&files).merged_schema().unwrap());
+        let props = staging.parquet_writer_props(&schema, None, None, false);
+        let path = dir.path().join("bytes.parquet.part");
+        staging
+            .write_parquet_part_file(&path, reader(&files), &schema, &props, None, None)
+            .unwrap()
+            .unwrap();
+
+        // The row count alone would give one row group of 12000 rows. The
+        // row groups in the file are those the byte limit cuts.
+        let batches = merged_batches(&files, &schema);
+        let memory = batches.iter().map(log_batch_data_bytes).sum::<usize>();
+        let (decoded, finisher) = reader(&files).into_log_batches(schema.clone(), None);
+        let expected_row_groups = rows_of(&drain(
+            LogRowGroupSource::new(decoded, finisher, 1_000_000, Some(row_group_bytes), None),
+            1,
+        ));
+        let written = row_group_rows(&path);
+        assert_eq!(written, expected_row_groups);
+        assert_eq!(written.iter().sum::<usize>(), 12_000);
+        assert!(written.len() >= memory / row_group_bytes, "{written:?}");
+        assert!(written.len() > 4, "{written:?}");
+        // No row group holds much more than its share of the rows: none was
+        // left to grow without bound.
+        let average_row = memory.div_ceil(12_000);
+        assert!(
+            written
+                .iter()
+                .all(|rows| rows * average_row <= 2 * row_group_bytes),
+            "{written:?}"
+        );
+
+        let rows = read_parquet(&path);
+        assert_same_rows(&rows, &concat_batches(&schema, &batches).unwrap());
+        assert_newest_first(&rows);
+    }
+
+    #[test]
+    fn log_conversion_keeps_bloom_filters_and_custom_partition_encoding() {
+        let dir = TempDir::new().unwrap();
+        let files = stage_arrow_files(&dir, 2, 3, 1200);
+        let staging = log_stream(
+            &dir,
+            "log-pipeline-bloom",
+            Options {
+                row_group_size: 2048,
+                row_group_bytes: 0,
+                parquet_bloom_filter_columns: vec!["host".into(), "missing".into()],
+                ..Default::default()
+            },
+        );
+        let schema = Arc::new(reader(&files).merged_schema().unwrap());
+        let custom_partition = "region".to_string();
+        let props = staging.parquet_writer_props(&schema, None, Some(&custom_partition), false);
+        let path = dir.path().join("bloom.parquet.part");
+        staging
+            .write_parquet_part_file(&path, reader(&files), &schema, &props, None, None)
+            .unwrap()
+            .unwrap();
+
+        // Same bytes as the sequential writer: filters, encodings and
+        // sorting metadata are those it would have written.
+        let reference_path = dir.path().join("bloom-reference.parquet");
+        write_sequential(&reference_path, &files, &schema, &props);
+        assert!(std::fs::read(&path).unwrap() == std::fs::read(&reference_path).unwrap());
+
+        let read_options = ReadOptionsBuilder::new()
+            .with_reader_properties(
+                ReaderProperties::builder()
+                    .set_read_bloom_filter(true)
+                    .build(),
+            )
+            .build();
+        let reader =
+            SerializedFileReader::new_with_options(File::open(&path).unwrap(), read_options)
+                .unwrap();
+        let timestamp_index = schema.index_of(DEFAULT_TIMESTAMP_KEY).unwrap();
+        let host_index = schema.index_of("host").unwrap();
+        let region_index = schema.index_of("region").unwrap();
+        assert_eq!(reader.num_row_groups(), 4);
+        for index in 0..reader.num_row_groups() {
+            let row_group = reader.get_row_group(index).unwrap();
+            let metadata = row_group.metadata();
+            assert_eq!(
+                metadata.sorting_columns().unwrap(),
+                &vec![
+                    SortingColumn {
+                        column_idx: timestamp_index as i32,
+                        descending: true,
+                        nulls_first: false,
+                    },
+                    SortingColumn {
+                        column_idx: region_index as i32,
+                        descending: true,
+                        nulls_first: true,
+                    },
+                ]
+            );
+            for column in 0..metadata.num_columns() {
+                assert_eq!(
+                    metadata.column(column).bloom_filter_offset().is_some(),
+                    column == host_index,
+                    "column {column}"
+                );
+            }
+            let filter = row_group.get_column_bloom_filter(host_index).unwrap();
+            for host in 0..7 {
+                assert!(filter.check(&format!("host-{host}").as_str()));
+            }
+            assert!(!filter.check(&"host-absent"));
+        }
+        // The encodings asked for the partition and time columns are those
+        // of the properties the row groups were encoded with.
+        assert_eq!(
+            props.encoding(&ColumnPath::new(vec!["region".into()])),
+            Some(Encoding::DELTA_BYTE_ARRAY)
+        );
+        assert_eq!(
+            props.encoding(&ColumnPath::new(vec![DEFAULT_TIMESTAMP_KEY.into()])),
+            Some(Encoding::DELTA_BINARY_PACKED)
+        );
+        let rows = read_parquet(&path);
+        assert_same_rows(
+            &rows,
+            &concat_batches(&schema, &merged_batches(&files, &schema)).unwrap(),
+        );
+    }
+
+    #[test]
+    fn log_conversion_collects_field_stats_of_every_batch_in_order() {
+        let dir = TempDir::new().unwrap();
+        let files = stage_arrow_files(&dir, 3, 2, 1500);
+        let staging = log_stream(
+            &dir,
+            "log-pipeline-stats",
+            Options {
+                // Row groups cut batches apart; statistics must not notice.
+                row_group_size: 1100,
+                row_group_bytes: 96 * 1024,
+                collect_dataset_stats: true,
+                max_field_statistics: 5,
+                ..Default::default()
+            },
+        );
+        let schema = Arc::new(reader(&files).merged_schema().unwrap());
+        let props = staging.parquet_writer_props(&schema, None, None, false);
+        let path = dir.path().join("stats.parquet.part");
+        let artifacts = staging
+            .write_parquet_part_file(&path, reader(&files), &schema, &props, None, None)
+            .unwrap()
+            .unwrap();
+        assert!(row_group_rows(&path).len() > 9);
+
+        let (max_field_statistics, stats) = artifacts.field_stats.unwrap();
+        assert_eq!(max_field_statistics, 5);
+        let expected = crate::storage::field_stats::compute_field_stats_from_batches(
+            &merged_batches(&files, &schema),
+            &staging.stream_name,
+            &schema,
+            5,
+        );
+        assert_eq!(stats, expected);
+        let host = stats.iter().find(|stat| stat.field_name == "host").unwrap();
+        assert!(host.count > 0 && host.distinct_count >= 7, "{host:?}");
+
+        // Statistics are not collected when the stream does not ask for them.
+        let quiet = log_stream(
+            &dir,
+            "log-pipeline-no-stats",
+            Options {
+                row_group_size: 1100,
+                collect_dataset_stats: false,
+                ..Default::default()
+            },
+        );
+        let quiet_path = dir.path().join("no-stats.parquet.part");
+        let artifacts = quiet
+            .write_parquet_part_file(&quiet_path, reader(&files), &schema, &props, None, None)
+            .unwrap()
+            .unwrap();
+        assert!(artifacts.field_stats.is_none());
+    }
+
+    #[test]
+    fn log_conversion_of_no_rows_writes_no_file() {
+        let dir = TempDir::new().unwrap();
+        let schema = log_schema(true);
+        // A readable file whose batches have no rows: one batch, then several.
+        for batches in [1, 3] {
+            let arrow_path = dir.path().join(format!("empty-{batches}.data.arrows"));
+            let mut writer =
+                ArrowStreamWriter::try_new(File::create(&arrow_path).unwrap(), &schema).unwrap();
+            for _ in 0..batches {
+                writer.write(&log_batch(&schema, 0, 0)).unwrap();
+            }
+            writer.finish().unwrap();
+
+            let staging = log_stream(
+                &dir,
+                "log-pipeline-empty",
+                Options {
+                    row_group_size: 1024,
+                    ..Default::default()
+                },
+            );
+            let props = staging.parquet_writer_props(&schema, None, None, false);
+            let record_reader = reader(&[arrow_path]);
+            assert_eq!(record_reader.reader_count(), 1);
+            let path = dir.path().join(format!("empty-{batches}.parquet.part"));
+            let written = staging
+                .write_parquet_part_file(&path, record_reader, &schema, &props, None, None)
+                .unwrap();
+            assert!(written.is_none());
+            assert!(!path.exists());
+        }
+    }
+
+    fn pipeline_threads(path: &Path, convert: impl FnOnce()) -> Vec<(LogPipelineStage, String)> {
+        LOG_PIPELINE_THREADS
+            .lock()
+            .unwrap()
+            .insert(path.to_path_buf(), Vec::new());
+        convert();
+        LOG_PIPELINE_THREADS.lock().unwrap().remove(path).unwrap()
+    }
+
+    #[test]
+    fn log_conversion_work_stays_on_the_conversion_pool() {
+        let dir = TempDir::new().unwrap();
+        // Batches large enough for the reader to reverse their columns in
+        // parallel, row groups large enough to encode theirs in parallel.
+        let files = stage_arrow_files(&dir, 2, 3, 2000);
+        let staging = log_stream(
+            &dir,
+            "log-pipeline-threads",
+            Options {
+                row_group_size: 2048,
+                row_group_bytes: 0,
+                ..Default::default()
+            },
+        );
+        let schema = Arc::new(reader(&files).merged_schema().unwrap());
+        let props = staging.parquet_writer_props(&schema, None, None, false);
+        let expected = concat_batches(&schema, &merged_batches(&files, &schema)).unwrap();
+        let convert = |path: &Path| {
+            staging
+                .write_parquet_part_file(path, reader(&files), &schema, &props, None, None)
+                .unwrap()
+                .unwrap();
+        };
+        let foreign_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .thread_name(|index| format!("foreign-pool-{index}"))
+            .build()
+            .unwrap();
+
+        // The caller may be a plain thread (startup conversion, this test),
+        // a conversion worker (periodic conversion), or a worker of another
+        // Rayon pool. The work of the conversion never follows it there.
+        type Caller<'a> = &'a (dyn Fn(&Path) + Sync);
+        let callers: [(&str, Caller); 4] = [
+            ("plain", &|path| convert(path)),
+            ("conversion", &|path| {
+                LOG_CONVERSION_THREADPOOL.install(|| convert(path))
+            }),
+            ("foreign", &|path| foreign_pool.install(|| convert(path))),
+            ("global", &|path| {
+                rayon::scope(|scope| scope.spawn(|_| convert(path)))
+            }),
+        ];
+        for (caller, run) in callers {
+            let path = dir.path().join(format!("threads-{caller}.parquet.part"));
+            let threads = pipeline_threads(&path, || run(&path));
+            let stage_count = |stage| {
+                threads
+                    .iter()
+                    .filter(|(recorded, _)| *recorded == stage)
+                    .count()
+            };
+            let row_groups = row_group_rows(&path).len();
+            assert_eq!(row_groups, 6, "{caller}");
+            assert_eq!(stage_count(LogPipelineStage::EncodeRowGroup), row_groups);
+            assert_eq!(
+                stage_count(LogPipelineStage::EncodeColumn),
+                row_groups * FIXTURE_FIELDS
+            );
+            // Six staged batches, each reversed once.
+            assert_eq!(stage_count(LogPipelineStage::Reverse), 6, "{caller}");
+            assert!(stage_count(LogPipelineStage::Prepare) >= 1, "{caller}");
+            assert!(stage_count(LogPipelineStage::Append) >= 1, "{caller}");
+            assert!(
+                threads
+                    .iter()
+                    .all(|(_, thread)| thread.starts_with("log-conversion-")),
+                "{caller}: {threads:?}"
+            );
+            assert_same_rows(&read_parquet(&path), &expected);
+        }
+    }
+
+    #[test]
+    fn log_conversion_through_staging_keeps_newest_first_across_row_groups() {
+        let dir = TempDir::new().unwrap();
+        let staging = log_stream(
+            &dir,
+            "log-pipeline-staged",
+            Options {
+                row_group_size: 2500,
+                ..Default::default()
+            },
+        );
+        let schema = log_schema(true);
+        let event_time = (Utc::now() - chrono::TimeDelta::minutes(2)).naive_utc();
+        for batch in 0..3 {
+            staging
+                .push(
+                    "log-pipeline-schema",
+                    &log_batch(&schema, batch * 2000, 2000),
+                    event_time,
+                    &HashMap::new(),
+                    StreamType::UserDefined,
+                )
+                .unwrap();
+        }
+        staging.flush(true).unwrap();
+        staging
+            .convert_disk_files_to_parquet(None, None, false, true, &None)
+            .unwrap();
+
+        let parquet_files = staging.parquet_files();
+        assert_eq!(parquet_files.len(), 1);
+        assert_eq!(row_group_rows(&parquet_files[0]), vec![2500, 2500, 1000]);
+        let rows = read_parquet(&parquet_files[0]);
+        assert_eq!(rows.num_rows(), 6000);
+        assert_newest_first(&rows);
+        let expected = (0..3)
+            .rev()
+            .map(|batch| crate::utils::arrow::reverse(&log_batch(&schema, batch * 2000, 2000)))
+            .collect::<Vec<_>>();
+        assert_same_rows(&rows, &concat_batches(&schema, &expected).unwrap());
+        assert!(staging.arrow_files().is_empty());
+    }
 }
 
 #[cfg(test)]

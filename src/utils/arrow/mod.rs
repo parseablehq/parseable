@@ -19,12 +19,14 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use arrow::compute::{CastOptions, cast_with_options, take, take_record_batch};
+use arrow::compute::{CastOptions, cast_with_options, take};
 use arrow_array::{
-    Array, ArrayRef, RecordBatch, StringArray, TimestampMillisecondArray, UInt32Array, UInt64Array,
+    Array, ArrayRef, RecordBatch, RecordBatchOptions, StringArray, TimestampMillisecondArray,
+    UInt32Array, UInt64Array,
 };
 use arrow_schema::{ArrowError, DataType, Field, Schema, TimeUnit};
 use chrono::{DateTime, Utc};
+use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 
 pub mod batch_adapter;
 pub mod flight;
@@ -226,9 +228,58 @@ fn custom_field_value_as(value: &str, data_type: &DataType, rows: usize) -> Opti
     take(&one, &UInt32Array::from(vec![0_u32; rows]), None).ok()
 }
 
+/// Fewest columns for which `reverse` takes the columns in parallel.
+const PARALLEL_REVERSE_MIN_COLUMNS: usize = 4;
+/// Fewest rows for which `reverse` takes the columns in parallel. Below this
+/// a column is reversed faster than a task for it is scheduled.
+const PARALLEL_REVERSE_MIN_ROWS: usize = 256;
+
+/// Returns `rb` with its rows in the opposite order.
+///
+/// The columns of a batch with enough columns and rows are reversed in
+/// parallel, but only on a thread that already belongs to a Rayon pool, and
+/// then on that pool. A caller outside any pool gets a sequential reversal:
+/// this function never moves work onto the global Rayon pool.
 pub fn reverse(rb: &RecordBatch) -> RecordBatch {
-    let indices = UInt64Array::from_iter_values((0..rb.num_rows()).rev().map(|x| x as u64));
-    take_record_batch(rb, &indices).unwrap()
+    reverse_with(rb, |column, indices| take(column, indices, None))
+}
+
+/// `reverse`, with the kernel applied to each column given by the caller.
+fn reverse_with(
+    rb: &RecordBatch,
+    take_column: impl Fn(&ArrayRef, &dyn Array) -> Result<ArrayRef, ArrowError> + Sync,
+) -> RecordBatch {
+    let rows = rb.num_rows();
+    // Nothing to reorder; the columns are shared, not copied.
+    if rows <= 1 || rb.num_columns() == 0 {
+        return rb.clone();
+    }
+    // Arrow's take kernels are fastest with 32-bit indices; a batch too long
+    // for them is not expected, and uses 64-bit ones.
+    let indices: ArrayRef = match u32::try_from(rows) {
+        Ok(rows) => Arc::new(UInt32Array::from_iter_values((0..rows).rev())),
+        Err(_) => Arc::new(UInt64Array::from_iter_values((0..rows as u64).rev())),
+    };
+    let parallel = rb.num_columns() >= PARALLEL_REVERSE_MIN_COLUMNS
+        && rows >= PARALLEL_REVERSE_MIN_ROWS
+        && rayon::current_thread_index().is_some();
+    let columns: Result<Vec<ArrayRef>, ArrowError> = if parallel {
+        rb.columns()
+            .par_iter()
+            .map(|column| take_column(column, indices.as_ref()))
+            .collect()
+    } else {
+        rb.columns()
+            .iter()
+            .map(|column| take_column(column, indices.as_ref()))
+            .collect()
+    };
+    RecordBatch::try_new_with_options(
+        rb.schema(),
+        columns.unwrap(),
+        &RecordBatchOptions::new().with_row_count(Some(rows)),
+    )
+    .unwrap()
 }
 
 #[cfg(test)]
@@ -277,5 +328,144 @@ mod tests {
 
         assert_eq!(array.len(), 0);
         assert!(array.is_empty());
+    }
+
+    fn reverse_fixture(rows: usize, columns: usize) -> RecordBatch {
+        let fields = (0..columns)
+            .map(|column| match column % 3 {
+                0 => Field::new(format!("c{column}"), DataType::Int64, true),
+                1 => Field::new(format!("c{column}"), DataType::Utf8, true),
+                _ => Field::new(
+                    format!("c{column}"),
+                    DataType::Timestamp(TimeUnit::Millisecond, None),
+                    false,
+                ),
+            })
+            .collect::<Vec<_>>();
+        let arrays = (0..columns)
+            .map(|column| match column % 3 {
+                0 => {
+                    Arc::new(arrow_array::Int64Array::from_iter((0..rows).map(|row| {
+                        (row % 7 != 0).then_some((row * (column + 1)) as i64)
+                    }))) as ArrayRef
+                }
+                1 => {
+                    Arc::new(StringArray::from_iter((0..rows).map(|row| {
+                        (row % 5 != 0).then(|| format!("value-{column}-{row}"))
+                    }))) as ArrayRef
+                }
+                _ => Arc::new(TimestampMillisecondArray::from_iter_values(
+                    (0..rows).map(|row| (row + column) as i64),
+                )) as ArrayRef,
+            })
+            .collect::<Vec<_>>();
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap()
+    }
+
+    /// The former implementation, kept as the reference result.
+    fn reverse_reference(rb: &RecordBatch) -> RecordBatch {
+        let indices = UInt64Array::from_iter_values((0..rb.num_rows()).rev().map(|x| x as u64));
+        arrow::compute::take_record_batch(rb, &indices).unwrap()
+    }
+
+    #[test]
+    fn reverse_matches_reference_for_every_shape() {
+        for (rows, columns) in [
+            (0, 3),
+            (1, 3),
+            (2, 1),
+            (255, 8),
+            (256, 3),
+            (256, 4),
+            (1000, 12),
+        ] {
+            let batch = reverse_fixture(rows, columns);
+            let reversed = reverse(&batch);
+            assert_eq!(reversed, reverse_reference(&batch), "{rows}x{columns}");
+            assert_eq!(reversed.schema(), batch.schema());
+            // Reversing twice is the identity.
+            assert_eq!(reverse(&reversed), batch, "{rows}x{columns}");
+        }
+        // A slice is reversed within its own bounds.
+        let sliced = reverse_fixture(1000, 6).slice(100, 300);
+        assert_eq!(reverse(&sliced), reverse_reference(&sliced));
+    }
+
+    #[test]
+    fn reverse_keeps_row_count_without_columns() {
+        let batch = RecordBatch::try_new_with_options(
+            Arc::new(Schema::empty()),
+            vec![],
+            &RecordBatchOptions::new().with_row_count(Some(5)),
+        )
+        .unwrap();
+        assert_eq!(reverse(&batch).num_rows(), 5);
+    }
+
+    #[test]
+    fn reverse_stays_on_the_pool_of_its_caller() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .thread_name(|index| format!("reverse-test-{index}"))
+            .build()
+            .unwrap();
+        let threads = std::sync::Mutex::new(Vec::new());
+        let recording_take = |column: &ArrayRef, indices: &dyn Array| {
+            threads.lock().unwrap().push((
+                std::thread::current().id(),
+                std::thread::current().name().unwrap_or_default().to_owned(),
+            ));
+            // Long enough for the other workers to pick columns up.
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            take(column, indices, None)
+        };
+        let batch = reverse_fixture(4096, 16);
+        let expected = reverse_reference(&batch);
+
+        // Outside any pool every column is reversed on the caller's thread.
+        assert!(rayon::current_thread_index().is_none());
+        assert_eq!(reverse_with(&batch, recording_take), expected);
+        let sequential = std::mem::take(&mut *threads.lock().unwrap());
+        assert_eq!(sequential.len(), 16);
+        assert!(
+            sequential
+                .iter()
+                .all(|(id, _)| *id == std::thread::current().id())
+        );
+
+        // Inside a pool the columns are spread over that pool's threads only.
+        assert_eq!(
+            pool.install(|| reverse_with(&batch, recording_take)),
+            expected
+        );
+        let parallel = std::mem::take(&mut *threads.lock().unwrap());
+        assert_eq!(parallel.len(), 16);
+        assert!(
+            parallel
+                .iter()
+                .all(|(_, name)| name.starts_with("reverse-test-")),
+            "{parallel:?}"
+        );
+        let distinct = parallel
+            .iter()
+            .map(|(id, _)| *id)
+            .collect::<std::collections::HashSet<_>>();
+        assert!(distinct.len() > 1, "{parallel:?}");
+
+        // A batch below either threshold is reversed by the calling worker
+        // alone, even inside a pool.
+        for small in [reverse_fixture(4096, 3), reverse_fixture(255, 16)] {
+            let expected = reverse_reference(&small);
+            let (reversed, caller) = pool.install(|| {
+                (
+                    reverse_with(&small, recording_take),
+                    std::thread::current().id(),
+                )
+            });
+            assert_eq!(reversed, expected);
+            let threads = std::mem::take(&mut *threads.lock().unwrap());
+            assert_eq!(threads.len(), small.num_columns());
+            assert!(threads.iter().all(|(id, _)| *id == caller), "{threads:?}");
+        }
     }
 }

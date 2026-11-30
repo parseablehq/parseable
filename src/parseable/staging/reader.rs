@@ -40,6 +40,16 @@ use crate::{
     utils::arrow::{batch_adapter::BatchAdapter, reverse},
 };
 
+/// Buffer for scanning the IPC message headers of a staged file. Each message
+/// costs two length reads, a metadata read and a skip over its body; through
+/// this buffer the headers of neighbouring small messages share one `read(2)`.
+const MESSAGE_SCAN_BUFFER_BYTES: usize = 64 * 1024;
+
+/// Buffer between the Arrow stream decoder and a staged file. The decoder
+/// reads a message in several small pieces before its body; the default
+/// 8 KiB buffer turns those into extra system calls for every message.
+const MESSAGE_READ_BUFFER_BYTES: usize = 256 * 1024;
+
 #[derive(Debug)]
 /// Merges reverse readers while retaining the source-file validation result.
 pub struct MergedReverseRecordReader {
@@ -120,7 +130,10 @@ impl ForwardFilePlan {
             .map(|(ranges, record_batches)| {
                 let file = File::open(&self.path)?;
                 let reader = StreamReader::try_new(
-                    BufReader::new(MessageRangeReader::new(file, ranges)),
+                    BufReader::with_capacity(
+                        MESSAGE_READ_BUFFER_BYTES,
+                        MessageRangeReader::new(file, ranges),
+                    ),
                     None,
                 )
                 .map_err(|err| {
@@ -270,6 +283,26 @@ impl MergedReverseRecordReader {
         let mut adapters: Vec<BatchAdapter> = (0..self.readers.len())
             .map(|_| BatchAdapter::new(Arc::clone(&schema)))
             .collect();
+        // A batch that cannot be presented under `schema` is an error for the
+        // conversion to handle, like a batch that cannot be decoded.
+        self.merged_decoded_iter(time_partition)
+            .map(move |(reader_idx, batch)| {
+                batch.and_then(|batch| {
+                    let reversed = reverse(&batch);
+                    adapters[reader_idx].adapt(&reversed)
+                })
+            })
+    }
+
+    /// Merges all readers in reverse timestamp order, leaving each batch as
+    /// decoded: its rows oldest first, under the schema of its file. Each
+    /// batch comes with the index of its reader. A caller that reverses and
+    /// adapts the batches itself, as `merged_iter` does one at a time, can do
+    /// so for several batches at once.
+    pub(crate) fn merged_decoded_iter(
+        self,
+        time_partition: Option<String>,
+    ) -> impl Iterator<Item = (usize, Result<RecordBatch, ArrowError>)> {
         let indexed_readers = self
             .readers
             .into_iter()
@@ -292,14 +325,6 @@ impl MergedReverseRecordReader {
                 }
             },
         )
-        // A batch that cannot be presented under `schema` is an error for the
-        // conversion to handle, like a batch that cannot be decoded.
-        .map(move |(reader_idx, batch)| {
-            batch.and_then(|batch| {
-                let reversed = reverse(&batch);
-                adapters[reader_idx].adapt(&reversed)
-            })
-        })
     }
 
     /// Returns the union of schemas exposed by all readable Arrow streams, or
@@ -429,13 +454,18 @@ fn complete_messages<T: Read + Seek>(
 ) -> Result<Vec<(MessageHeader, usize, usize)>, io::Error> {
     let file_len = reader.seek(SeekFrom::End(0))?;
     reader.rewind()?;
+    // The scan leaves `reader` at an arbitrary position: every caller seeks
+    // before it reads again.
+    let mut reader = BufReader::with_capacity(MESSAGE_SCAN_BUFFER_BYTES, reader);
 
     let mut offset: usize = 0;
     let mut messages = Vec::new();
 
     loop {
         let remaining = file_len.saturating_sub(offset as u64);
-        match find_limit_and_type(reader, remaining) {
+        // A relative seek keeps the buffered bytes when the next header is
+        // already among them.
+        match scan_message(&mut reader, remaining, BufReader::seek_relative) {
             Ok(Some((header, size))) => {
                 let next_offset = offset.checked_add(size).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "Arrow message size overflow")
@@ -542,7 +572,10 @@ pub(crate) fn exact_prefix_reader<R: Read + Seek>(
         .collect();
     reader.rewind()?;
     StreamReader::try_new(
-        BufReader::new(MessageRangeReader::new(reader, ranges)),
+        BufReader::with_capacity(
+            MESSAGE_READ_BUFFER_BYTES,
+            MessageRangeReader::new(reader, ranges),
+        ),
         None,
     )
     .map_err(|e| {
@@ -598,7 +631,10 @@ pub fn get_reverse_reader<T: Read + Seek>(
     reader.rewind()?;
 
     StreamReader::try_new(
-        BufReader::new(MessageRangeReader::new(reader, messages)),
+        BufReader::with_capacity(
+            MESSAGE_READ_BUFFER_BYTES,
+            MessageRangeReader::new(reader, messages),
+        ),
         None,
     )
     .map_err(|e| {
@@ -614,9 +650,22 @@ pub fn get_reverse_reader<T: Read + Seek>(
 const MAX_IPC_METADATA_BYTES: usize = 64 * 1024 * 1024;
 
 /// Returns the IPC message type and its padded byte length.
+#[cfg(test)]
 fn find_limit_and_type(
     reader: &mut (impl Read + Seek),
     remaining_bytes: u64,
+) -> Result<Option<(MessageHeader, usize)>, io::Error> {
+    scan_message(reader, remaining_bytes, |reader, by| {
+        reader.seek(SeekFrom::Current(by)).map(drop)
+    })
+}
+
+/// Reads one IPC message header and skips its body with `skip`. Returns the
+/// message type and its padded byte length.
+fn scan_message<R: Read>(
+    reader: &mut R,
+    remaining_bytes: u64,
+    skip: impl FnOnce(&mut R, i64) -> io::Result<()>,
 ) -> Result<Option<(MessageHeader, usize)>, io::Error> {
     let mut size = 0;
     let marker = reader.read_u32::<LittleEndian>()?;
@@ -670,7 +719,7 @@ fn find_limit_and_type(
     let seek_by = message_size
         .checked_add(padding)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Arrow message size overflow"))?;
-    reader.seek(SeekFrom::Current(seek_by as i64))?;
+    skip(reader, seek_by as i64)?;
     size = size
         .checked_add(padding)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Arrow message size overflow"))?;
@@ -828,6 +877,106 @@ mod tests {
                 .unwrap(),
             batches
         );
+    }
+
+    /// Counts the calls that reach the underlying file.
+    struct CountingReader<R> {
+        inner: R,
+        reads: usize,
+        seeks: usize,
+    }
+
+    impl<R: Read> Read for CountingReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
+            self.inner.read(buf)
+        }
+    }
+
+    impl<R: io::Seek> io::Seek for CountingReader<R> {
+        fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+            self.seeks += 1;
+            self.inner.seek(pos)
+        }
+    }
+
+    /// The message boundaries found by reading every header unbuffered.
+    fn scan_unbuffered(bytes: &[u8]) -> Vec<(MessageHeader, usize, usize)> {
+        let mut cursor = Cursor::new(bytes);
+        let mut offset = 0usize;
+        let mut messages = Vec::new();
+        let total = bytes.len() as u64;
+        while let Ok(Some((header, size))) =
+            find_limit_and_type(&mut cursor, total.saturating_sub(offset as u64))
+        {
+            if (offset + size) as u64 > total {
+                break;
+            }
+            messages.push((header, offset, size));
+            offset += size;
+        }
+        messages
+    }
+
+    #[test]
+    fn message_scan_reads_neighbouring_headers_from_one_buffer() {
+        // Many small messages: their headers come out of a few buffer fills
+        // instead of three reads and a seek each.
+        let small = write_mem(&(0..500).map(|_| rb(2)).collect::<Vec<_>>());
+        let mut reader = CountingReader {
+            inner: Cursor::new(small.as_slice()),
+            reads: 0,
+            seeks: 0,
+        };
+        let messages = super::complete_messages(&mut reader).unwrap();
+        assert_eq!(messages.len(), 501);
+        assert_eq!(messages, scan_unbuffered(&small));
+        // A buffer is refilled, after one seek, only when a message body runs
+        // past its end: a few times for the file, not for each message.
+        let fills = small.len().div_ceil(super::MESSAGE_SCAN_BUFFER_BYTES);
+        assert!(fills < 20, "{fills} fills");
+        assert!(reader.reads <= 2 * fills + 1, "{} reads", reader.reads);
+        // Two more for the length probe and the rewind.
+        assert!(reader.seeks <= 2 * fills + 2, "{} seeks", reader.seeks);
+
+        // Messages larger than the buffer: one seek and one fill per message,
+        // and the same boundaries.
+        let large = write_mem(&(0..6).map(|_| rb(20_000)).collect::<Vec<_>>());
+        assert!(large.len() / 6 > 2 * super::MESSAGE_SCAN_BUFFER_BYTES);
+        let mut reader = CountingReader {
+            inner: Cursor::new(large.as_slice()),
+            reads: 0,
+            seeks: 0,
+        };
+        let messages = super::complete_messages(&mut reader).unwrap();
+        assert_eq!(messages.len(), 7);
+        assert_eq!(messages, scan_unbuffered(&large));
+        assert!(reader.reads <= 9, "{} reads", reader.reads);
+        assert!(reader.seeks <= 9, "{} seeks", reader.seeks);
+
+        // The scan leaves the reader wherever its buffer ended; the readers
+        // built on it still decode every batch, newest first.
+        let batches = get_reverse_reader(Cursor::new(large))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(batches.len(), 6);
+        assert!(batches.iter().all(|batch| *batch == rb(20_000)));
+    }
+
+    #[test]
+    fn buffered_message_scan_stops_at_truncated_tail_like_unbuffered() {
+        let complete = write_mem(&[rb(3), rb(700), rb(5)]);
+        let boundaries = scan_unbuffered(&complete);
+        assert_eq!(boundaries.len(), 4);
+        // Cut the stream at every length inside the last two messages.
+        let (_, second_offset, _) = boundaries[2];
+        for len in (second_offset..complete.len()).step_by(37) {
+            let truncated = &complete[..len];
+            let expected = scan_unbuffered(truncated);
+            let messages = super::complete_messages(&mut Cursor::new(truncated)).unwrap();
+            assert_eq!(messages, expected, "length {len}");
+        }
     }
 
     #[test]
