@@ -36,7 +36,7 @@ use actix_web::{
     HttpRequest, HttpResponse, Responder,
     http::{
         StatusCode,
-        header::{ContentType, ETAG, IF_MATCH},
+        header::{ContentType, ETAG, IF_MATCH, IF_NONE_MATCH},
     },
     web::{self, Json, Path},
 };
@@ -86,6 +86,48 @@ fn document_response(document: Value) -> HttpResponse {
         .insert_header((ETAG, format!("\"{revision}\"")))
         .insert_header(("Cache-Control", "private, no-cache"))
         .json(document)
+}
+
+/// RFC 9110 §13.1.2 `If-None-Match` evaluation for a GET: `*` matches any
+/// current representation, otherwise any listed entity tag matches by weak
+/// comparison (the `W/` prefix is ignored). Unquoted members are accepted
+/// leniently as bare opaque tags.
+fn if_none_match_matches(header: &str, revision: &str) -> bool {
+    if revision.is_empty() {
+        return false;
+    }
+    header.split(',').map(str::trim).any(|tag| {
+        if tag == "*" {
+            return true;
+        }
+        let tag = tag.strip_prefix("W/").unwrap_or(tag);
+        let opaque = tag
+            .strip_prefix('"')
+            .and_then(|tag| tag.strip_suffix('"'))
+            .unwrap_or(tag);
+        opaque == revision
+    })
+}
+
+/// Answer a conditional GET with `304 Not Modified` when the client's
+/// validator still matches the dashboard revision.
+fn conditional_document_response(req: &HttpRequest, document: Value) -> HttpResponse {
+    let revision = document
+        .get("revision")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let not_modified = req
+        .headers()
+        .get_all(IF_NONE_MATCH)
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| if_none_match_matches(value, revision));
+    if not_modified {
+        return HttpResponse::NotModified()
+            .insert_header((ETAG, format!("\"{revision}\"")))
+            .insert_header(("Cache-Control", "private, no-cache"))
+            .finish();
+    }
+    document_response(document)
 }
 
 pub async fn list_dashboards(req: HttpRequest) -> Result<impl Responder, DashboardError> {
@@ -239,7 +281,8 @@ pub async fn get_dashboard(
     req: HttpRequest,
     id: Path<String>,
 ) -> Result<HttpResponse, DashboardError> {
-    Ok(document_response(
+    Ok(conditional_document_response(
+        &req,
         dashboard_service::get_json(
             validate_dashboard_id(id.into_inner())?,
             &get_tenant_id_from_request(&req)?,
@@ -745,6 +788,61 @@ mod header_error_tests {
         assert_eq!(
             err.to_string(),
             "Invalid tenant id found in header [tenant]"
+        );
+    }
+}
+
+#[cfg(test)]
+mod conditional_get_tests {
+    use super::*;
+    use actix_web::{body::to_bytes, test::TestRequest};
+
+    #[test]
+    fn if_none_match_follows_rfc_9110_weak_comparison() {
+        let rev = "abc123";
+        for header in [
+            "\"abc123\"",
+            "W/\"abc123\"",
+            "*",
+            "\"other\", \"abc123\"",
+            "\"other\",W/\"abc123\"",
+            "  \"abc123\"  ",
+            "abc123",
+        ] {
+            assert!(if_none_match_matches(header, rev), "{header}");
+        }
+        for header in ["\"abc\"", "\"abc1234\"", "W/\"other\"", "", "\"\""] {
+            assert!(!if_none_match_matches(header, rev), "{header}");
+        }
+        assert!(!if_none_match_matches("\"\"", ""));
+        assert!(!if_none_match_matches("*", ""));
+    }
+
+    #[actix_web::test]
+    async fn matching_validator_returns_304_with_etag_and_no_body() {
+        let document = json!({"revision": "r1", "title": "big"});
+        let req = TestRequest::default()
+            .insert_header((IF_NONE_MATCH, "W/\"r0\", \"r1\""))
+            .to_http_request();
+        let response = conditional_document_response(&req, document.clone());
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(response.headers().get(ETAG).unwrap(), "\"r1\"");
+        assert!(to_bytes(response.into_body()).await.unwrap().is_empty());
+
+        let stale = TestRequest::default()
+            .insert_header((IF_NONE_MATCH, "\"r0\""))
+            .to_http_request();
+        let response = conditional_document_response(&stale, document.clone());
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers().get(ETAG).unwrap(), "\"r1\"");
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body()).await.unwrap()).unwrap();
+        assert_eq!(body, document);
+
+        let unconditional = TestRequest::default().to_http_request();
+        assert_eq!(
+            conditional_document_response(&unconditional, document).status(),
+            StatusCode::OK
         );
     }
 }

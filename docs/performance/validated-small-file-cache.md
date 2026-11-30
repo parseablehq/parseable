@@ -138,6 +138,15 @@ the original DataFusion reader and its request pattern.
 files until completion (including streaming completion); its references can outlive
 process-LRU residency. See the bounded admission policy below. No new required configuration or dependency was added.
 
+`--small-file-cache-trust-immutable` / `P_SMALL_FILE_CACHE_TRUST_IMMUTABLE`
+defaults to `false`. When `true`, a resident body whose length equals the size the
+manifest recorded for the file is served without the conditional `If-None-Match`
+GET, saving one object-store round trip per cached file per request. Manifest-listed
+Parquet data files are write-once, so this is safe unless something overwrites a
+Parquet object in place with a body of identical length; a size mismatch still
+revalidates. Tests pin the flag per request, so enabling it does not change test
+behaviour.
+
 A scan whose selected small-file manifest sizes exceed the configured byte limit,
 or whose small-file count exceeds 4,096, bypasses installation entirely. It cannot
 cycle through and evict the useful process working set. This conservative policy
