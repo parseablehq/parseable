@@ -19,11 +19,13 @@
 
 use std::{
     borrow::Cow,
+    cell::RefCell,
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{BufWriter, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    str::FromStr,
+    sync::{Arc, mpsc},
 };
 
 use arrow_array::RecordBatch;
@@ -34,7 +36,7 @@ use arrow_ipc::{
         write_message,
     },
 };
-use arrow_schema::{Schema, SchemaRef};
+use arrow_schema::{ArrowError, Schema, SchemaRef};
 use arrow_select::concat::concat_batches;
 use chrono::{DateTime, Utc};
 use once_cell::sync::Lazy;
@@ -70,6 +72,248 @@ const MIN_COMPRESSED_BATCH_ROWS: usize = 100;
 // rows are about 123 KiB.
 const MAX_UNCOMPRESSED_BATCH_BYTES: usize = 256 * 1024;
 
+// One `write` of a typical compressed batch fits the buffer, and a queue turn
+// of several batches reaches the file in a few large writes instead of one
+// per 8 KiB.
+const DISK_WRITER_BUFFER_BYTES: usize = 256 * 1024;
+
+// Cached batches below this size are freed by the thread that evicted them,
+// after it released its locks. Larger sets go to the drop thread: freeing
+// gigabytes of small buffers takes long enough to stall ingestion.
+const BACKGROUND_DROP_MIN_BYTES: usize = 8 << 20;
+
+pub const STAGING_IPC_COMPRESSION_VAR: &str = "P_STAGING_IPC_COMPRESSION";
+
+/// Codec of the compressed record batch messages in staging files.
+///
+/// Every message names its own codec, so files written with either setting,
+/// and files mixing them with the uncompressed small batches, are read by the
+/// same readers. Changing the setting needs no migration.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StagingIpcCompression {
+    #[default]
+    Lz4,
+    Zstd,
+}
+
+impl StagingIpcCompression {
+    pub const ALL: [Self; 2] = [Self::Lz4, Self::Zstd];
+
+    fn codec(self) -> CompressionType {
+        match self {
+            Self::Lz4 => CompressionType::LZ4_FRAME,
+            Self::Zstd => CompressionType::ZSTD,
+        }
+    }
+
+    fn write_options(self) -> IpcWriteOptions {
+        IpcWriteOptions::default()
+            .try_with_compression(Some(self.codec()))
+            .expect("default IPC options use a metadata version with compression")
+    }
+}
+
+impl FromStr for StagingIpcCompression {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "lz4" | "lz4_frame" => Ok(Self::Lz4),
+            "zstd" => Ok(Self::Zstd),
+            other => Err(format!(
+                "unknown staging IPC compression {other:?}: expected \"lz4\" or \"zstd\""
+            )),
+        }
+    }
+}
+
+/// `P_STAGING_IPC_COMPRESSION`: `lz4` (default) or `zstd`.
+pub static STAGING_IPC_COMPRESSION: Lazy<StagingIpcCompression> =
+    Lazy::new(|| match std::env::var(STAGING_IPC_COMPRESSION_VAR) {
+        Ok(value) => value.parse().unwrap_or_else(|err| {
+            tracing::warn!("{STAGING_IPC_COMPRESSION_VAR}: {err}; using lz4");
+            StagingIpcCompression::default()
+        }),
+        Err(_) => StagingIpcCompression::default(),
+    });
+
+/// Whether `rb` is written as a compressed message; see the two cutoffs above.
+pub(crate) fn is_compressed_batch(rb: &RecordBatch) -> bool {
+    rb.num_rows() >= MIN_COMPRESSED_BATCH_ROWS
+        || rb.get_array_memory_size() >= MAX_UNCOMPRESSED_BATCH_BYTES
+}
+
+fn has_dictionary(schema: &Schema) -> bool {
+    schema
+        .flattened_fields()
+        .iter()
+        .any(|field| matches!(field.data_type(), arrow_schema::DataType::Dictionary(_, _)))
+}
+
+thread_local! {
+    // Reuses the flatbuffer builder and the zstd context between the batches
+    // a thread encodes.
+    static PREENCODE_CONTEXT: RefCell<IpcWriteContext> = RefCell::default();
+}
+
+/// The IPC stream message of one record batch, encoded and compressed ahead
+/// of the staging writer: the bytes `DiskWriter::write` would append for it.
+///
+/// Encoding is most of the cost of an append, and a message without
+/// dictionaries depends only on its batch. Callers encode on their own
+/// threads and the writer, which serializes them, only copies the bytes.
+#[derive(Debug, Clone)]
+pub struct PreEncodedBatch {
+    // The exact schema of the encoded batch; a writer takes the bytes only
+    // into a stream opened with it.
+    schema: SchemaRef,
+    rows: usize,
+    bytes: Vec<u8>,
+}
+
+impl PreEncodedBatch {
+    /// Encodes a batch that takes the compressed path, with the configured
+    /// codec. `None` leaves the batch to its writer: small batches, which are
+    /// cheap to encode and are combined with their queue neighbours, schemas
+    /// with dictionaries, whose messages depend on what the stream already
+    /// holds, and batches that fail to encode, so that the writer reports
+    /// the error.
+    pub fn for_push(rb: &RecordBatch) -> Option<Self> {
+        if !is_compressed_batch(rb) {
+            return None;
+        }
+        Self::encode_with(rb, *STAGING_IPC_COMPRESSION)
+            .ok()
+            .flatten()
+    }
+
+    /// Encodes `rb` as its writer would: compressed with `compression`, or
+    /// uncompressed when it is a small batch. `None` for a schema with
+    /// dictionaries.
+    pub fn encode_with(
+        rb: &RecordBatch,
+        compression: StagingIpcCompression,
+    ) -> Result<Option<Self>, ArrowError> {
+        if has_dictionary(rb.schema_ref()) {
+            return Ok(None);
+        }
+        let options = if is_compressed_batch(rb) {
+            compression.write_options()
+        } else {
+            IpcWriteOptions::default()
+        };
+        let bytes = PREENCODE_CONTEXT.with(|context| {
+            let mut dictionaries = DictionaryTracker::new(false);
+            let (dictionary_messages, message) = IpcDataGenerator::default().encode(
+                rb,
+                &mut dictionaries,
+                &options,
+                &mut context.borrow_mut(),
+            )?;
+            if !dictionary_messages.is_empty() {
+                return Err(ArrowError::IpcError(
+                    "unexpected dictionary in a pre-encoded staging batch".to_owned(),
+                ));
+            }
+            let mut bytes =
+                Vec::with_capacity(message.ipc_message.len() + message.arrow_data.len() + 128);
+            write_message(&mut bytes, message, &options)?;
+            Ok(bytes)
+        })?;
+        Ok(Some(Self {
+            schema: rb.schema(),
+            rows: rb.num_rows(),
+            bytes,
+        }))
+    }
+
+    /// Encoded length: the bytes this batch adds to its staging file.
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    fn is_for(&self, rb: &RecordBatch) -> bool {
+        self.rows == rb.num_rows()
+            && (Arc::ptr_eq(&self.schema, rb.schema_ref()) || self.schema == *rb.schema_ref())
+    }
+}
+
+/// Batches leaving the memory cache, kept alive until their holder is dropped.
+///
+/// Freeing a large cache takes long, and the paths that empty one hold the
+/// stream's writer lock: rollover, budget eviction, a failed write. They move
+/// the batches here instead and the caller drops this after releasing its
+/// locks. The bytes are subtracted from the staging budget when the batches
+/// are moved, not when they are freed, so the budget never waits for the
+/// allocator; batches of `BACKGROUND_DROP_MIN_BYTES` or more are freed by a
+/// dedicated thread.
+#[derive(Debug, Default)]
+pub struct DeferredDrop {
+    batches: Vec<RecordBatch>,
+    // Budget bytes the batches were charged with.
+    bytes: usize,
+    // Free on the dropping thread whatever the size.
+    inline: bool,
+}
+
+impl DeferredDrop {
+    /// A holder that frees its batches where it is dropped: for callers that
+    /// free under their own lock, as before deferral existed.
+    fn inline() -> Self {
+        Self {
+            batches: Vec::new(),
+            bytes: 0,
+            inline: true,
+        }
+    }
+
+    /// Budget bytes of the batches held.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.batches.is_empty()
+    }
+
+    fn take(&mut self, batches: &mut Vec<RecordBatch>, bytes: usize) {
+        self.batches.append(batches);
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+}
+
+impl Drop for DeferredDrop {
+    fn drop(&mut self) {
+        if self.inline || self.bytes < BACKGROUND_DROP_MIN_BYTES || self.batches.is_empty() {
+            return;
+        }
+        if let Some(thread) = DROP_THREAD.as_ref() {
+            // A thread that is gone hands the batches back: freed here then.
+            let _ = thread.send(std::mem::take(&mut self.batches));
+        }
+    }
+}
+
+// `None` when the thread could not be started; batches are then freed by the
+// thread that drops their holder.
+static DROP_THREAD: Lazy<Option<mpsc::Sender<Vec<RecordBatch>>>> = Lazy::new(|| {
+    let (sender, receiver) = mpsc::channel::<Vec<RecordBatch>>();
+    std::thread::Builder::new()
+        .name("staging-drop".to_owned())
+        .spawn(move || {
+            for batches in receiver {
+                drop(batches);
+            }
+        })
+        .map_err(|err| error!("Couldn't start the staging drop thread: {err}"))
+        .ok()
+        .map(|_| sender)
+});
+
 const ENABLE_MEMORY_STAGING_VAR: &str = "ENABLE_MEMORY_STAGING";
 pub static ENABLE_MEMORY_STAGING: Lazy<bool> = Lazy::new(|| {
     if let Ok(var) = std::env::var(ENABLE_MEMORY_STAGING_VAR)
@@ -91,6 +335,23 @@ static ONE_PARQUET_PER_ARROW: Lazy<bool> = Lazy::new(|| {
         false
     }
 });
+
+/// One batch of a group written under a single hold of the writer lock.
+pub(crate) struct StagedPush<'a> {
+    /// The staging file of the batch. `None` only caches it in memory, for
+    /// streams that stage nothing on disk.
+    pub(crate) file: Option<StagedFile<'a>>,
+    pub(crate) schema_key: &'a str,
+    pub(crate) batch: &'a RecordBatch,
+    /// `batch` already encoded, when its caller did that ahead of the lock.
+    pub(crate) preencoded: Option<&'a PreEncodedBatch>,
+}
+
+pub(crate) struct StagedFile<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) path: PathBuf,
+    pub(crate) range: TimeRange,
+}
 
 // #[derive(Default)]
 pub struct Writer {
@@ -147,38 +408,6 @@ impl Writer {
     /// The returned key is the sibling's when one took the batch, and memory
     /// segments must be keyed by it as well: a segment follows the file of the
     /// writer with its key.
-    fn write_or_retire(&mut self, key: &str, rb: &RecordBatch) -> Result<(), StagingError> {
-        let res = self
-            .disk
-            .get_mut(key)
-            .expect("caller verified writer presence")
-            .write(rb);
-        if res.is_err() {
-            // Retire a writer on its first write/flush error so no later append
-            // can drain partial bytes from the failed call into an acknowledged
-            // prefix. Preserve any already-acknowledged prefix in `pending` so
-            // earlier rows stay queryable until recovery/conversion.
-            if let Some(writer) = self.disk.remove(key) {
-                let acknowledged = writer.acknowledged_len();
-                let path = writer.path().to_path_buf();
-                if let Some(mem) = self.mem.as_mut()
-                    && let Some(mut segment) = mem.segments.remove(key)
-                {
-                    let start = segment.disk.as_ref().map_or(0, |d| d.start);
-                    segment.drop_cached();
-                    if acknowledged > start {
-                        mem.pending.entry(path).or_default().push(PendingSource {
-                            start,
-                            len: acknowledged,
-                            previous: None,
-                        });
-                    }
-                }
-            }
-        }
-        res
-    }
-
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub(crate) fn push_disk_ref<'a>(
         &mut self,
@@ -186,6 +415,97 @@ impl Writer {
         rb: &RecordBatch,
         file_path: PathBuf,
         range: TimeRange,
+    ) -> Result<Cow<'a, str>, StagingError> {
+        self.append_disk(
+            filename,
+            rb,
+            None,
+            file_path,
+            range,
+            true,
+            &mut DeferredDrop::inline(),
+        )
+    }
+
+    /// Appends `rb` to the writer `key`. With `flush` the batch is flushed
+    /// and acknowledged before this returns; without, it stays staged in the
+    /// writer until `flush_or_retire`.
+    fn write_or_retire(
+        &mut self,
+        key: &str,
+        rb: &RecordBatch,
+        preencoded: Option<&PreEncodedBatch>,
+        flush: bool,
+        deferred: &mut DeferredDrop,
+    ) -> Result<(), StagingError> {
+        let writer = self
+            .disk
+            .get_mut(key)
+            .expect("caller verified writer presence");
+        let mut res = writer.append(rb, preencoded);
+        if res.is_ok() && flush {
+            res = writer.flush_staged();
+        }
+        if res.is_err() {
+            self.retire(key, deferred);
+        }
+        res
+    }
+
+    /// Flushes the batches staged in the writer `key`, acknowledging them.
+    fn flush_or_retire(
+        &mut self,
+        key: &str,
+        deferred: &mut DeferredDrop,
+    ) -> Result<(), StagingError> {
+        let Some(writer) = self.disk.get_mut(key) else {
+            return Ok(());
+        };
+        let res = writer.flush_staged();
+        if res.is_err() {
+            self.retire(key, deferred);
+        }
+        res
+    }
+
+    /// Retires a writer on its first write/flush error so no later append
+    /// can drain partial bytes from the failed call into an acknowledged
+    /// prefix. Preserves any already-acknowledged prefix in `pending` so
+    /// earlier rows stay queryable until recovery/conversion. Batches staged
+    /// in the writer but not flushed are lost with it: their callers must be
+    /// told the error.
+    fn retire(&mut self, key: &str, deferred: &mut DeferredDrop) {
+        if let Some(writer) = self.disk.remove(key) {
+            let acknowledged = writer.acknowledged_len();
+            let path = writer.path().to_path_buf();
+            if let Some(mem) = self.mem.as_mut()
+                && let Some(mut segment) = mem.segments.remove(key)
+            {
+                let start = segment.disk.as_ref().map_or(0, |d| d.start);
+                segment.take_cached(deferred);
+                if acknowledged > start {
+                    mem.pending.entry(path).or_default().push(PendingSource {
+                        start,
+                        len: acknowledged,
+                        previous: None,
+                    });
+                }
+            }
+        }
+    }
+
+    /// `push_disk_ref` with the batch optionally pre-encoded, and optionally
+    /// left staged instead of flushed.
+    #[allow(clippy::too_many_arguments)]
+    fn append_disk<'a>(
+        &mut self,
+        filename: &'a str,
+        rb: &RecordBatch,
+        preencoded: Option<&PreEncodedBatch>,
+        file_path: PathBuf,
+        range: TimeRange,
+        flush: bool,
+        deferred: &mut DeferredDrop,
     ) -> Result<Cow<'a, str>, StagingError> {
         enum Action {
             WriteExisting,
@@ -206,15 +526,24 @@ impl Writer {
         };
         let sibling = match action {
             Action::WriteExisting => {
-                self.write_or_retire(filename, rb)?;
+                self.write_or_retire(filename, rb, preencoded, flush, deferred)?;
                 return Ok(Cow::Borrowed(filename));
             }
             Action::WriteReordered(reordered) => {
-                self.write_or_retire(filename, &reordered)?;
+                // Bytes encoded in the batch's own column order do not fit
+                // this stream: encode the reordered batch here.
+                self.write_or_retire(filename, &reordered, None, flush, deferred)?;
                 return Ok(Cow::Borrowed(filename));
             }
             Action::OpenNew => {
-                self.open_disk_writer(filename.to_owned(), rb, file_path, range)?;
+                self.open_disk_writer(
+                    filename.to_owned(),
+                    rb,
+                    preencoded,
+                    file_path,
+                    range,
+                    flush,
+                )?;
                 return Ok(Cow::Borrowed(filename));
             }
             Action::TrySibling(sibling) => sibling,
@@ -227,7 +556,7 @@ impl Writer {
                 .get(&key)
                 .is_some_and(|writer| writer.has_schema(rb.schema_ref()))
         {
-            self.write_or_retire(&key, rb)?;
+            self.write_or_retire(&key, rb, preencoded, flush, deferred)?;
             return Ok(Cow::Owned(key));
         }
         // Open a new sibling under the first free key. This walks the keys in
@@ -240,7 +569,7 @@ impl Writer {
         }
         let mut path = file_path;
         path.set_file_name(&key);
-        self.open_disk_writer(key.clone(), rb, path, range)?;
+        self.open_disk_writer(key.clone(), rb, preencoded, path, range, flush)?;
         if let Some(writer) = self.disk.get_mut(filename) {
             writer.siblings.insert(rb.schema(), key.clone());
         }
@@ -251,6 +580,10 @@ impl Writer {
     /// tail of that file's rows, while the memory staging budget allows.
     /// The disk write comes first: a cached row is always already durable,
     /// so the cache can drop it at any time and serve the file instead.
+    ///
+    /// Ingestion writes through `push_group`; this is its one-batch form,
+    /// flushing the batch and freeing evicted batches in place.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn push_disk_and_memory(
         &mut self,
         filename: &str,
@@ -259,29 +592,147 @@ impl Writer {
         file_path: PathBuf,
         range: TimeRange,
     ) -> Result<(), StagingError> {
-        let key = self.push_disk_ref(filename, rb, file_path, range)?;
+        self.push_staged(
+            filename,
+            schema_key,
+            rb,
+            None,
+            file_path,
+            range,
+            true,
+            &mut DeferredDrop::inline(),
+        )
+        .map(|_| ())
+    }
+
+    /// Appends `rb` to its staging file and caches it, returning the key of
+    /// the writer that took it. Without `flush` the batch is only staged:
+    /// the cache then runs ahead of the file until the caller flushes the
+    /// writer, which it must do, or retire it, before releasing the writer
+    /// lock. Batches the cache gives up go to `deferred`.
+    #[allow(clippy::too_many_arguments)]
+    fn push_staged<'a>(
+        &mut self,
+        filename: &'a str,
+        schema_key: &str,
+        rb: &RecordBatch,
+        preencoded: Option<&PreEncodedBatch>,
+        file_path: PathBuf,
+        range: TimeRange,
+        flush: bool,
+        deferred: &mut DeferredDrop,
+    ) -> Result<Cow<'a, str>, StagingError> {
+        let key = self.append_disk(filename, rb, preencoded, file_path, range, flush, deferred)?;
         if let Some(mem) = self.mem.as_mut() {
             match self.disk.get(key.as_ref()) {
-                Some(writer) => mem.push_for_disk_file(
-                    &key,
+                Some(writer) => mem.segment(&key).push_disk_backed(
                     schema_key,
                     rb,
                     writer.path(),
                     writer.last_batch_start(),
-                    writer.acknowledged_len(),
+                    writer.staged_len(),
+                    deferred,
                 )?,
                 None => mem.push_for_file(&key, schema_key, rb)?,
             }
         }
-        Ok(())
+        Ok(key)
+    }
+
+    /// Writes a group of batches and flushes each staging file it touched
+    /// once, after the last batch, instead of once per batch. Returns one
+    /// result per push, in order. A batch is acknowledged (`Ok`) only when
+    /// the flush that covers it succeeded, so every acknowledged row has
+    /// reached the file, exactly as with one flush per batch.
+    ///
+    /// A failed append or flush retires its writer. Every batch still staged
+    /// in that writer then fails with the same error, while batches flushed
+    /// by earlier groups stay acknowledged and queryable. Later batches of
+    /// the group open a new file and are unaffected.
+    ///
+    /// Batches the memory cache gives up, by eviction or a retired writer,
+    /// are moved to `deferred`: drop it after releasing the writer lock.
+    pub(crate) fn push_group(
+        &mut self,
+        pushes: Vec<StagedPush<'_>>,
+        deferred: &mut DeferredDrop,
+    ) -> Vec<Result<(), StagingError>> {
+        let mut results: Vec<Result<(), StagingError>> = Vec::with_capacity(pushes.len());
+        // Pushes staged in a writer and not flushed yet, by writer key. A
+        // group rarely touches more than one file.
+        let mut staged: Vec<(String, Vec<usize>)> = Vec::new();
+        for (index, push) in pushes.into_iter().enumerate() {
+            let Some(file) = push.file else {
+                results.push(match self.mem.as_mut() {
+                    Some(mem) => mem.push(push.schema_key, push.batch),
+                    None => Ok(()),
+                });
+                continue;
+            };
+            match self.push_staged(
+                file.name,
+                push.schema_key,
+                push.batch,
+                push.preencoded,
+                file.path,
+                file.range,
+                false,
+                deferred,
+            ) {
+                Ok(key) => {
+                    match staged.iter_mut().find(|(staged_key, _)| *staged_key == key) {
+                        Some((_, indexes)) => indexes.push(index),
+                        None => staged.push((key.into_owned(), vec![index])),
+                    }
+                    results.push(Ok(()));
+                }
+                Err(err) => {
+                    // The failed append retired its writer, if it had one:
+                    // what was staged in it is gone too.
+                    let mut lost = Vec::new();
+                    staged.retain_mut(|(key, indexes)| {
+                        let open = self.disk.contains_key(key);
+                        if !open {
+                            lost.append(indexes);
+                        }
+                        open
+                    });
+                    if lost.is_empty() {
+                        results.push(Err(err));
+                    } else {
+                        let err = Arc::new(err);
+                        for index in lost {
+                            results[index] = Err(StagingError::CombinedPush(Arc::clone(&err)));
+                        }
+                        results.push(Err(StagingError::CombinedPush(err)));
+                    }
+                }
+            }
+        }
+        for (key, indexes) in staged {
+            if let Err(err) = self.flush_or_retire(&key, deferred) {
+                let err = Arc::new(err);
+                for index in indexes {
+                    results[index] = Err(StagingError::CombinedPush(Arc::clone(&err)));
+                }
+            }
+        }
+        results
     }
 
     /// Drops every cached batch whose rows are on disk, keeping them
     /// queryable from their staging files. Returns the bytes released.
     pub fn evict_pending_or_segments(&mut self) -> usize {
+        self.evict_pending_or_segments_deferred(&mut DeferredDrop::inline())
+    }
+
+    /// `evict_pending_or_segments`, moving the batches to `deferred` instead
+    /// of freeing them: the bytes are released from the budget here, and the
+    /// caller drops `deferred` after releasing the writer lock.
+    pub fn evict_pending_or_segments_deferred(&mut self, deferred: &mut DeferredDrop) -> usize {
         self.mem
             .as_mut()
-            .map_or(0, MemWriter::evict_pending_or_segments)
+            .map_or(0, |mem| mem.evict_pending_or_segments_deferred(deferred))
     }
 
     /// Captures the staged rows for a query: cached batches and the staging
@@ -298,14 +749,19 @@ impl Writer {
         &mut self,
         key: String,
         rb: &RecordBatch,
+        preencoded: Option<&PreEncodedBatch>,
         file_path: PathBuf,
         range: TimeRange,
+        flush: bool,
     ) -> Result<(), StagingError> {
         if let Some(parent) = file_path.parent() {
             fs::create_dir_all(parent)?;
         }
         let mut writer = DiskWriter::try_new_shared(file_path, rb.schema(), range)?;
-        writer.write(rb)?;
+        writer.append(rb, preencoded)?;
+        if flush {
+            writer.flush_staged()?;
+        }
         self.disk.insert(key, writer);
         Ok(())
     }
@@ -322,7 +778,7 @@ impl Writer {
         now: DateTime<Utc>,
     ) -> HashMap<String, DiskWriter> {
         let flushable_disk = self.split_flushable_disk(forced, now);
-        self.compact_memory();
+        self.compact_memory(&mut DeferredDrop::inline());
         flushable_disk
     }
 
@@ -332,15 +788,30 @@ impl Writer {
     /// batches of its segment are dropped. The caller must seal the writers
     /// and follow their files with `MemWriter::rekey_pending` until their rows
     /// are published in Parquet or discarded.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn detach_flushable_disk_at(
         &mut self,
         forced: bool,
         now: DateTime<Utc>,
     ) -> Vec<DiskWriter> {
+        self.detach_flushable_disk_deferred_at(forced, now, &mut DeferredDrop::inline())
+    }
+
+    /// `detach_flushable_disk_at`, moving the cached batches of the detached
+    /// segments to `deferred` instead of freeing them. A minute's cache can
+    /// hold gigabytes: its bytes are released from the budget here, and the
+    /// caller drops `deferred` after releasing the writer lock, so pushes do
+    /// not wait for the allocator at every rollover.
+    pub(crate) fn detach_flushable_disk_deferred_at(
+        &mut self,
+        forced: bool,
+        now: DateTime<Utc>,
+        deferred: &mut DeferredDrop,
+    ) -> Vec<DiskWriter> {
         let flushable_disk = self.split_flushable_disk(forced, now);
         if let Some(mem) = self.mem.as_mut() {
             for (filename, writer) in &flushable_disk {
-                if let Some(segment) = mem.segments.remove(filename) {
+                if let Some(mut segment) = mem.segments.remove(filename) {
                     // The file holds every row of the segment from its start,
                     // cached or not: serve the file from now on.
                     let start = segment
@@ -348,6 +819,7 @@ impl Writer {
                         .as_ref()
                         .filter(|disk| disk.path == writer.path)
                         .map_or(0, |disk| disk.start);
+                    segment.take_cached(deferred);
                     drop(segment);
                     let len = writer.acknowledged_len();
                     if len > start {
@@ -363,7 +835,7 @@ impl Writer {
                 }
             }
         }
-        self.compact_memory();
+        self.compact_memory(deferred);
         flushable_disk.into_values().collect()
     }
 
@@ -392,13 +864,19 @@ impl Writer {
         flushable_disk
     }
 
-    fn compact_memory(&mut self) {
+    fn compact_memory(&mut self, deferred: &mut DeferredDrop) {
         if let Some(mem) = self.mem.as_mut() {
             // Use the selected writer keys, not a second clock/range check.
             // Query-only segments have no disk owner and expire at each flush.
-            mem.clear_unsegmented();
-            mem.segments
-                .retain(|filename, _| self.disk.contains_key(filename));
+            mem.take_cached(deferred);
+            let disk = &self.disk;
+            mem.segments.retain(|filename, segment| {
+                let owned = disk.contains_key(filename);
+                if !owned {
+                    segment.take_cached(deferred);
+                }
+                owned
+            });
             if mem.segments.is_empty() {
                 // clear/retain alone keep the burst's bucket allocation alive.
                 mem.segments = HashMap::new();
@@ -466,9 +944,17 @@ pub struct DiskWriter {
     // a batch is written and flushed, so it always ends on an IPC message
     // boundary, and a failed write leaves it at the last complete batch.
     acknowledged: u64,
-    // `acknowledged` before the last successful write: where that batch's
+    // End of the last batch appended, counting bytes still in the buffer.
+    // Ahead of `acknowledged` only between an `append` and the flush that
+    // acknowledges it, within one hold of the stream's writer lock.
+    staged: u64,
+    // `staged` before the last successful append: where that batch's
     // messages begin.
     last_batch_start: u64,
+    // Codec of this stream's compressed messages.
+    compression: StagingIpcCompression,
+    #[cfg(test)]
+    flushes: usize,
     // Set once `seal` has taken over finishing and renaming from Drop.
     sealed: bool,
 }
@@ -504,11 +990,7 @@ impl SmallBatchEncoder {
     }
 
     fn for_schema(schema: &Schema) -> Option<Self> {
-        if schema
-            .flattened_fields()
-            .iter()
-            .any(|field| matches!(field.data_type(), arrow_schema::DataType::Dictionary(_, _)))
-        {
+        if has_dictionary(schema) {
             return None;
         }
         let options = IpcWriteOptions::default();
@@ -542,15 +1024,23 @@ impl DiskWriter {
         schema: SchemaRef,
         range: TimeRange,
     ) -> Result<Self, StagingError> {
+        Self::try_new_with_compression(path, schema, range, *STAGING_IPC_COMPRESSION)
+    }
+
+    /// `try_new_shared` with an explicit codec instead of the configured one.
+    pub(crate) fn try_new_with_compression(
+        path: impl Into<PathBuf>,
+        schema: SchemaRef,
+        range: TimeRange,
+        compression: StagingIpcCompression,
+    ) -> Result<Self, StagingError> {
         let base = path.into();
         // ONE_PARQUET_PER_ARROW is a rudimentary way to ensure one parquet per arrow file
         let (file, path) = Self::create_part_file(&base, *ONE_PARQUET_PER_ARROW)?;
         let inner = StreamWriter::try_new_with_options(
-            BufWriter::new(CountingFile { file, written: 0 }),
+            BufWriter::with_capacity(DISK_WRITER_BUFFER_BYTES, CountingFile { file, written: 0 }),
             &schema,
-            IpcWriteOptions::default()
-                .try_with_compression(Some(CompressionType::LZ4_FRAME))
-                .unwrap(),
+            compression.write_options(),
         )?;
 
         Ok(Self {
@@ -561,7 +1051,11 @@ impl DiskWriter {
             path,
             range,
             acknowledged: 0,
+            staged: 0,
             last_batch_start: 0,
+            compression,
+            #[cfg(test)]
+            flushes: 0,
             sealed: false,
         })
     }
@@ -665,10 +1159,43 @@ impl DiskWriter {
         self.acknowledged
     }
 
-    /// Where the messages of the last acknowledged batch begin; `0` for the
+    /// Where the messages of the last appended batch begin; `0` for the
     /// first batch, whose bytes follow the schema message.
     pub(crate) fn last_batch_start(&self) -> u64 {
         self.last_batch_start
+    }
+
+    /// Length of the IPC stream up to and including the last appended batch.
+    /// Equal to `acknowledged_len` except while a group of batches is staged
+    /// and not flushed yet.
+    pub(crate) fn staged_len(&self) -> u64 {
+        self.staged
+    }
+
+    /// The codec of this file's compressed messages.
+    pub fn compression(&self) -> StagingIpcCompression {
+        self.compression
+    }
+
+    /// Flushes of this file so far.
+    #[cfg(test)]
+    pub(crate) fn flush_count(&self) -> usize {
+        self.flushes
+    }
+
+    /// Bytes handed to the stream so far, in the file or still buffered.
+    fn position(&self) -> u64 {
+        let sink = self.inner.get_ref();
+        sink.get_ref()
+            .written
+            .saturating_add(sink.buffer().len() as u64)
+    }
+
+    /// Whether `preencoded` can be appended to this stream as the bytes of
+    /// `rb`: only when it was encoded from a batch of exactly this stream's
+    /// schema. Schemas with dictionaries are never pre-encoded.
+    fn accepts(&self, preencoded: &PreEncodedBatch, rb: &RecordBatch) -> bool {
+        self.small.is_some() && preencoded.is_for(rb) && self.has_schema(&preencoded.schema)
     }
 
     /// Returns whether this writer belongs to the current time range.
@@ -679,20 +1206,60 @@ impl DiskWriter {
     /// Write a single recordbatch into file
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub fn write(&mut self, rb: &RecordBatch) -> Result<(), StagingError> {
-        if let Some(small) = self.small.as_mut().filter(|_| {
-            rb.num_rows() < MIN_COMPRESSED_BATCH_ROWS
-                && rb.get_array_memory_size() < MAX_UNCOMPRESSED_BATCH_BYTES
-        }) {
+        self.write_preencoded(rb, None)
+    }
+
+    /// `write`, taking the batch's message from `preencoded` when that was
+    /// encoded from a batch of this file's exact schema: its bytes are then
+    /// copied into the stream without encoding `rb` again. Otherwise (no
+    /// bytes, another schema or column order, a schema with dictionaries)
+    /// `rb` is encoded here, as by `write`.
+    pub fn write_preencoded(
+        &mut self,
+        rb: &RecordBatch,
+        preencoded: Option<&PreEncodedBatch>,
+    ) -> Result<(), StagingError> {
+        self.append(rb, preencoded)?;
+        self.flush_staged()
+    }
+
+    /// Appends `rb` to the stream without flushing or acknowledging it. The
+    /// batch may sit in the userspace buffer: call `flush_staged` before
+    /// acknowledging it to anyone. A writer whose append failed may hold
+    /// partial bytes and must not be written to again.
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
+    fn append(
+        &mut self,
+        rb: &RecordBatch,
+        preencoded: Option<&PreEncodedBatch>,
+    ) -> Result<(), StagingError> {
+        if let Some(preencoded) = preencoded.filter(|preencoded| self.accepts(preencoded, rb)) {
+            self.inner
+                .get_mut()
+                .write_all(&preencoded.bytes)
+                .map_err(|err| StagingError::Arrow(err.into()))?;
+        } else if let Some(small) = self.small.as_mut().filter(|_| !is_compressed_batch(rb)) {
             small.write(rb, self.inner.get_mut())?;
         } else {
             self.inner.write(rb).map_err(StagingError::Arrow)?;
         }
+        self.last_batch_start = self.staged;
+        self.staged = self.position();
+        Ok(())
+    }
+
+    /// Flushes every appended batch to the file and acknowledges them.
+    fn flush_staged(&mut self) -> Result<(), StagingError> {
         // A process crash does not run Drop, so do not leave the tail of an
         // acknowledged record batch only in BufWriter's userspace buffer.
         // The EOS marker can be recovered, but missing batch bytes cannot.
         self.inner.flush().map_err(StagingError::Arrow)?;
-        self.last_batch_start = self.acknowledged;
         self.acknowledged = self.inner.get_ref().get_ref().written;
+        self.staged = self.acknowledged;
+        #[cfg(test)]
+        {
+            self.flushes += 1;
+        }
         Ok(())
     }
 }
@@ -875,24 +1442,6 @@ impl<const N: usize> MemWriter<N> {
         self.segment(filename).push(schema_key, rb)
     }
 
-    /// Caches `rb`, just written to `path` whose acknowledged length is now
-    /// `acknowledged`, as the tail of segment `filename` if the budget allows.
-    /// Otherwise the segment drops its cached batches and serves the file's
-    /// whole acknowledged prefix from disk; it caches again once the budget
-    /// has room, as the tail after that prefix.
-    pub(crate) fn push_for_disk_file(
-        &mut self,
-        filename: &str,
-        schema_key: &str,
-        rb: &RecordBatch,
-        path: &Path,
-        batch_start: u64,
-        acknowledged: u64,
-    ) -> Result<(), StagingError> {
-        self.segment(filename)
-            .push_disk_backed(schema_key, rb, path, batch_start, acknowledged)
-    }
-
     fn segment(&mut self, filename: &str) -> &mut Self {
         if !self.segments.contains_key(filename) {
             let segment = Self::with_budget(Arc::clone(&self.budget));
@@ -903,6 +1452,11 @@ impl<const N: usize> MemWriter<N> {
             .expect("segment was just inserted")
     }
 
+    /// Caches `rb`, just written to `path` whose staged length is now
+    /// `acknowledged`, as the tail of this segment if the budget allows.
+    /// Otherwise the segment gives its cached batches to `deferred` and
+    /// serves the file's whole prefix from disk; it caches again once the
+    /// budget has room, as the tail after that prefix.
     fn push_disk_backed(
         &mut self,
         schema_key: &str,
@@ -910,6 +1464,7 @@ impl<const N: usize> MemWriter<N> {
         path: &Path,
         batch_start: u64,
         acknowledged: u64,
+        deferred: &mut DeferredDrop,
     ) -> Result<(), StagingError> {
         match self.disk.as_mut() {
             Some(disk) if disk.path == path => disk.acknowledged = acknowledged,
@@ -919,7 +1474,7 @@ impl<const N: usize> MemWriter<N> {
                 // alongside this one.
                 // The segment covers its file from this batch on: a segment
                 // created after `clear` must not resurrect cleared rows.
-                self.drop_cached();
+                self.take_cached(deferred);
                 let start = batch_start;
                 self.disk = Some(SegmentDisk {
                     path: path.to_path_buf(),
@@ -941,27 +1496,34 @@ impl<const N: usize> MemWriter<N> {
                     %err,
                     "In-memory staging cache update failed after disk append; falling back to disk reads"
                 );
-                self.evict_to_disk();
+                self.evict_to_disk(deferred);
             }
             Ok(())
         } else {
-            self.evict_to_disk();
+            self.evict_to_disk(deferred);
             Ok(())
         }
     }
 
     /// Serves every acknowledged row of this segment's file from disk and
-    /// drops its cached batches. Returns the bytes released.
-    fn evict_to_disk(&mut self) -> usize {
+    /// moves its cached batches to `deferred`. Returns the bytes released.
+    fn evict_to_disk(&mut self, deferred: &mut DeferredDrop) -> usize {
         let Some(disk) = self.disk.as_mut() else {
             return 0;
         };
         disk.evicted = disk.acknowledged;
-        self.drop_cached()
+        self.take_cached(deferred)
     }
 
-    fn drop_cached(&mut self) -> usize {
+    /// Empties this writer's own buffers into `deferred` and releases their
+    /// bytes from the budget at once. The batches are freed whenever
+    /// `deferred` is dropped; nothing is left for this writer's own `Drop` to
+    /// subtract, so the bytes are never released twice. Returns the bytes
+    /// released.
+    fn take_cached(&mut self, deferred: &mut DeferredDrop) -> usize {
         let released = self.accounted;
+        deferred.take(&mut self.read_buffer, released);
+        deferred.take(&mut self.mutable_buffer.inner, 0);
         self.clear_unsegmented();
         released
     }
@@ -970,9 +1532,15 @@ impl<const N: usize> MemWriter<N> {
     /// rows hold no batches; memory-only rows (query mode) stay. Returns the
     /// bytes released.
     pub fn evict_pending_or_segments(&mut self) -> usize {
+        self.evict_pending_or_segments_deferred(&mut DeferredDrop::inline())
+    }
+
+    /// `evict_pending_or_segments`, moving the batches to `deferred` instead
+    /// of freeing them here.
+    pub fn evict_pending_or_segments_deferred(&mut self, deferred: &mut DeferredDrop) -> usize {
         self.segments
             .values_mut()
-            .map(MemWriter::evict_to_disk)
+            .map(|segment| segment.evict_to_disk(deferred))
             .sum()
     }
 
@@ -2915,5 +3483,1010 @@ mod track_e {
         }
         assert_eq!(std::fs::read(&base).unwrap(), b"original");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 33);
+    }
+}
+
+#[cfg(test)]
+mod staged_group_tests {
+    use std::{
+        fs::File,
+        io::Cursor,
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use arrow_array::{Array, ArrayRef, Int32Array, RecordBatch, StringArray};
+    use arrow_ipc::reader::StreamReader;
+    use arrow_schema::{DataType, Field, Schema};
+    use chrono::Utc;
+    use temp_dir::TempDir;
+
+    use super::*;
+    use crate::{
+        OBJECT_STORE_DATA_GRANULARITY,
+        parseable::staging::reader::{
+            MergedForwardRecordReader, get_forward_reader, get_reverse_reader,
+        },
+    };
+
+    const FILE: &str = "ids.date=2020-01-02.data.arrows";
+
+    fn current() -> TimeRange {
+        TimeRange::granularity_range(Utc::now(), OBJECT_STORE_DATA_GRANULARITY)
+    }
+
+    fn id_schema() -> Arc<Schema> {
+        Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]))
+    }
+
+    fn ids_batch(ids: std::ops::Range<i32>) -> RecordBatch {
+        RecordBatch::try_new(
+            id_schema(),
+            vec![Arc::new(Int32Array::from_iter_values(ids))],
+        )
+        .unwrap()
+    }
+
+    fn ids_of(batches: &[RecordBatch]) -> Vec<i32> {
+        batches
+            .iter()
+            .flat_map(|batch| {
+                let index = batch.schema().index_of("id").unwrap();
+                batch
+                    .column(index)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect()
+    }
+
+    fn writer(budget: &Arc<StagingMemoryBudget>) -> Writer {
+        Writer {
+            mem: Some(MemWriter::with_budget(Arc::clone(budget))),
+            disk: Default::default(),
+        }
+    }
+
+    fn staged<'a>(
+        dir: &TempDir,
+        batch: &'a RecordBatch,
+        preencoded: Option<&'a PreEncodedBatch>,
+    ) -> StagedPush<'a> {
+        StagedPush {
+            file: Some(StagedFile {
+                name: FILE,
+                path: dir.path().join(FILE),
+                range: current(),
+            }),
+            schema_key: "id",
+            batch,
+            preencoded,
+        }
+    }
+
+    fn captured(writer: &Writer) -> Vec<i32> {
+        let schema = id_schema();
+        let mut ids = ids_of(
+            &writer
+                .capture(&schema)
+                .unwrap()
+                .into_record_batches(&schema)
+                .unwrap(),
+        );
+        ids.sort_unstable();
+        ids
+    }
+
+    fn read_all(bytes: &[u8]) -> Vec<RecordBatch> {
+        StreamReader::try_new(Cursor::new(bytes), None)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    /// Offsets at which each record batch message of `bytes` ends.
+    fn batch_ends(bytes: &[u8], batches: usize) -> Vec<usize> {
+        let mut cursor = Cursor::new(bytes);
+        let mut ends = Vec::new();
+        let mut reader = StreamReader::try_new(&mut cursor, None).unwrap();
+        for _ in 0..batches {
+            reader.next().unwrap().unwrap();
+            ends.push(reader.get_ref().position() as usize);
+        }
+        ends
+    }
+
+    /// Batches on both sides of the compression cutoffs, with nulls and
+    /// slices: uncompressed small ones between compressed large ones.
+    fn mixed_batches() -> Vec<RecordBatch> {
+        let strings = (0..6000)
+            .map(|i| (i % 3 != 0).then(|| format!("value {i}")))
+            .collect::<Vec<_>>();
+        let wide = RecordBatch::try_from_iter([
+            (
+                "text",
+                Arc::new(StringArray::from(strings)) as Arc<dyn Array>,
+            ),
+            (
+                "id",
+                Arc::new(Int32Array::from_iter(
+                    (0..6000).map(|i| (i % 7 != 0).then_some(i)),
+                )) as Arc<dyn Array>,
+            ),
+        ])
+        .unwrap();
+        vec![
+            wide.slice(1, 1),
+            wide.slice(3, 1000),
+            wide.slice(7, 10),
+            wide.slice(9, 100),
+            wide.slice(0, 99),
+            wide.slice(500, 5000),
+            wide.slice(5999, 1),
+        ]
+    }
+
+    #[test]
+    fn staging_ipc_compression_parses_lz4_and_zstd() {
+        for (value, expected) in [
+            ("lz4", StagingIpcCompression::Lz4),
+            (" LZ4 ", StagingIpcCompression::Lz4),
+            ("lz4_frame", StagingIpcCompression::Lz4),
+            ("", StagingIpcCompression::Lz4),
+            ("zstd", StagingIpcCompression::Zstd),
+            ("ZSTD", StagingIpcCompression::Zstd),
+        ] {
+            assert_eq!(value.parse::<StagingIpcCompression>().unwrap(), expected);
+        }
+        assert!("snappy".parse::<StagingIpcCompression>().is_err());
+        assert_eq!(StagingIpcCompression::default(), StagingIpcCompression::Lz4);
+        // Nothing in the test environment selects another codec, and the
+        // byte-equality tests against LZ4 rely on that.
+        if std::env::var_os(STAGING_IPC_COMPRESSION_VAR).is_none() {
+            assert_eq!(*STAGING_IPC_COMPRESSION, StagingIpcCompression::Lz4);
+        }
+    }
+
+    #[test]
+    fn preencoded_messages_are_the_bytes_the_writer_encodes() {
+        let batches = mixed_batches();
+        let schema = batches[0].schema();
+        let mut sizes = Vec::new();
+        for compression in StagingIpcCompression::ALL {
+            let dir = TempDir::new().unwrap();
+            let mut encoded_here = DiskWriter::try_new_with_compression(
+                dir.path().join("inline.data.arrows"),
+                schema.clone(),
+                current(),
+                compression,
+            )
+            .unwrap();
+            let mut encoded_ahead = DiskWriter::try_new_with_compression(
+                dir.path().join("ahead.data.arrows"),
+                schema.clone(),
+                current(),
+                compression,
+            )
+            .unwrap();
+            assert_eq!(encoded_ahead.compression(), compression);
+            let mut offsets = vec![];
+            for batch in &batches {
+                encoded_here.write(batch).unwrap();
+                let preencoded = PreEncodedBatch::encode_with(batch, compression)
+                    .unwrap()
+                    .expect("no dictionaries");
+                assert!(!preencoded.is_empty());
+                let before = encoded_ahead.acknowledged_len();
+                encoded_ahead
+                    .write_preencoded(batch, Some(&preencoded))
+                    .unwrap();
+                // The message, and nothing else, was appended. (The first
+                // batch's range also covers the schema message.)
+                if before > 0 {
+                    assert_eq!(encoded_ahead.last_batch_start(), before);
+                    assert_eq!(
+                        encoded_ahead.acknowledged_len() - before,
+                        preencoded.len() as u64
+                    );
+                }
+                offsets.push((
+                    encoded_ahead.last_batch_start(),
+                    encoded_ahead.acknowledged_len(),
+                ));
+                assert_eq!(
+                    encoded_ahead.acknowledged_len(),
+                    encoded_here.acknowledged_len()
+                );
+            }
+            let part = encoded_ahead.path().to_path_buf();
+            // Sources over acknowledged prefixes of the open file: all rows,
+            // then the rows from every later batch on.
+            for (index, (start, _)) in offsets.iter().enumerate() {
+                let (_, len) = offsets[offsets.len() - 1];
+                let source = StagingDiskSource::open_first(&[part.as_path()], *start, len).unwrap();
+                for reverse in [false, true] {
+                    let mut expected = batches[index..].to_vec();
+                    if reverse {
+                        expected.reverse();
+                    }
+                    assert_eq!(
+                        source
+                            .reader(reverse)
+                            .unwrap()
+                            .collect::<Result<Vec<_>, _>>()
+                            .unwrap(),
+                        expected,
+                        "{compression:?} from batch {index}, reverse {reverse}"
+                    );
+                }
+            }
+            let inline_part = encoded_here.seal().unwrap_or_else(|(_, e)| panic!("{e}"));
+            let ahead_part = encoded_ahead.seal().unwrap_or_else(|(_, e)| panic!("{e}"));
+            let bytes = std::fs::read(&ahead_part.part).unwrap();
+            assert_eq!(
+                bytes,
+                std::fs::read(&inline_part.part).unwrap(),
+                "{compression:?}: pre-encoded bytes differ from the writer's"
+            );
+            assert_eq!(read_all(&bytes), batches);
+            assert_eq!(
+                get_forward_reader(Cursor::new(&bytes))
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap(),
+                batches
+            );
+            // The reader Parquet conversion uses on the sealed file.
+            std::fs::rename(&ahead_part.part, &ahead_part.arrow).unwrap();
+            let plan = MergedForwardRecordReader::try_new(std::slice::from_ref(&ahead_part.arrow))
+                .into_file_plans()
+                .next()
+                .unwrap();
+            assert_eq!(
+                plan.open_lanes(1)
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+                    .reader
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap(),
+                batches
+            );
+            let mut reversed = batches.clone();
+            reversed.reverse();
+            assert_eq!(
+                get_reverse_reader(Cursor::new(&bytes))
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap(),
+                reversed
+            );
+            // A crash anywhere inside the last messages recovers the batches
+            // before them, in both directions: at a message boundary, inside
+            // the metadata, inside a compressed body, and short of the end.
+            let ends = batch_ends(&bytes, batches.len());
+            for kept in [batches.len() - 1, batches.len() - 2] {
+                let boundary = ends[kept - 1];
+                let inside_body = (boundary + ends[kept]) / 2;
+                for cut in [boundary, boundary + 4, inside_body, ends[kept] - 9] {
+                    let truncated = &bytes[..cut];
+                    assert_eq!(
+                        get_forward_reader(Cursor::new(truncated))
+                            .unwrap()
+                            .collect::<Result<Vec<_>, _>>()
+                            .unwrap(),
+                        batches[..kept],
+                        "{compression:?} cut at {cut}"
+                    );
+                    let mut expected = batches[..kept].to_vec();
+                    expected.reverse();
+                    assert_eq!(
+                        get_reverse_reader(Cursor::new(truncated))
+                            .unwrap()
+                            .collect::<Result<Vec<_>, _>>()
+                            .unwrap(),
+                        expected,
+                        "{compression:?} cut at {cut}"
+                    );
+                }
+            }
+            sizes.push((compression, bytes));
+        }
+        // The codecs really differ on disk, and each file names its own.
+        let (_, lz4) = &sizes[0];
+        let (_, zstd) = &sizes[1];
+        assert_ne!(lz4, zstd);
+        const LZ4_FRAME_MAGIC: [u8; 4] = [0x04, 0x22, 0x4D, 0x18];
+        const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+        let has = |bytes: &[u8], magic: [u8; 4]| bytes.windows(4).any(|window| window == magic);
+        assert!(has(lz4, LZ4_FRAME_MAGIC) && !has(lz4, ZSTD_MAGIC));
+        assert!(has(zstd, ZSTD_MAGIC) && !has(zstd, LZ4_FRAME_MAGIC));
+    }
+
+    #[test]
+    fn one_file_may_mix_codecs_and_uncompressed_batches() {
+        // A restart with another `P_STAGING_IPC_COMPRESSION` appends to no
+        // old file, but one stream of messages may still carry every codec:
+        // each message names its own.
+        let batches = mixed_batches();
+        let dir = TempDir::new().unwrap();
+        let mut writer = DiskWriter::try_new_with_compression(
+            dir.path().join("mixed.data.arrows"),
+            batches[0].schema(),
+            current(),
+            StagingIpcCompression::Lz4,
+        )
+        .unwrap();
+        for (index, batch) in batches.iter().enumerate() {
+            let compression = StagingIpcCompression::ALL[index % 2];
+            let preencoded = PreEncodedBatch::encode_with(batch, compression)
+                .unwrap()
+                .unwrap();
+            if index % 3 == 0 {
+                writer.write(batch).unwrap();
+            } else {
+                writer.write_preencoded(batch, Some(&preencoded)).unwrap();
+            }
+        }
+        let len = writer.acknowledged_len();
+        let source = StagingDiskSource::open_first(&[writer.path()], 0, len).unwrap();
+        assert_eq!(
+            source
+                .reader(false)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            batches
+        );
+        let sealed = writer.seal().unwrap_or_else(|(_, e)| panic!("{e}"));
+        let bytes = std::fs::read(sealed.part).unwrap();
+        assert_eq!(read_all(&bytes), batches);
+        let mut reversed = batches.clone();
+        reversed.reverse();
+        assert_eq!(
+            get_reverse_reader(Cursor::new(&bytes))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            reversed
+        );
+    }
+
+    #[test]
+    fn preencoding_leaves_small_and_dictionary_batches_to_the_writer() {
+        use arrow_array::{DictionaryArray, types::Int32Type};
+        // Small batches are cheap to encode and are combined in the queue.
+        assert!(PreEncodedBatch::for_push(&ids_batch(0..99)).is_none());
+        assert!(PreEncodedBatch::for_push(&ids_batch(0..100)).is_some());
+        // The explicit helper encodes them too, uncompressed like the writer.
+        let small = PreEncodedBatch::encode_with(&ids_batch(0..3), StagingIpcCompression::Zstd)
+            .unwrap()
+            .unwrap();
+        let large = PreEncodedBatch::encode_with(&ids_batch(0..3000), StagingIpcCompression::Zstd)
+            .unwrap()
+            .unwrap();
+        assert!(small.len() < large.len());
+
+        let dictionary = RecordBatch::try_from_iter([(
+            "dict",
+            Arc::new(DictionaryArray::<Int32Type>::from_iter(
+                (0..1000).map(|_| "same"),
+            )) as ArrayRef,
+        )])
+        .unwrap();
+        for compression in StagingIpcCompression::ALL {
+            assert!(
+                PreEncodedBatch::encode_with(&dictionary, compression)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(PreEncodedBatch::for_push(&dictionary).is_none());
+
+        // A dictionary stream ignores bytes offered to it and encodes the
+        // batch itself, keeping its dictionary messages in order.
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("dictionary.data.arrows");
+        let mut writer = DiskWriter::try_new(&path, &dictionary.schema(), current()).unwrap();
+        let foreign = PreEncodedBatch {
+            schema: dictionary.schema(),
+            rows: dictionary.num_rows(),
+            bytes: b"not an IPC message".to_vec(),
+        };
+        writer
+            .write_preencoded(&dictionary, Some(&foreign))
+            .unwrap();
+        writer.write_preencoded(&dictionary, None).unwrap();
+        drop(writer);
+        assert_eq!(
+            read_all(&std::fs::read(path).unwrap()),
+            vec![dictionary.clone(), dictionary]
+        );
+    }
+
+    #[test]
+    fn preencoded_bytes_of_another_schema_or_column_order_are_not_written() {
+        let dir = TempDir::new().unwrap();
+        let fields = [
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Utf8, true),
+        ];
+        let columns: [ArrayRef; 2] = [
+            Arc::new(Int32Array::from_iter_values(0..500)),
+            Arc::new(StringArray::from_iter_values(
+                (0..500).map(|i| format!("row {i}")),
+            )),
+        ];
+        let ordered =
+            RecordBatch::try_new(Arc::new(Schema::new(fields.to_vec())), columns.to_vec()).unwrap();
+        let reordered = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![fields[1].clone(), fields[0].clone()])),
+            vec![columns[1].clone(), columns[0].clone()],
+        )
+        .unwrap();
+        let nullable = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("a", DataType::Int32, true),
+                fields[1].clone(),
+            ])),
+            columns.to_vec(),
+        )
+        .unwrap();
+        let encode = |batch: &RecordBatch| PreEncodedBatch::for_push(batch).unwrap();
+
+        // DiskWriter: bytes for another schema, or for other rows, are
+        // ignored and the batch given is the one encoded.
+        let mut direct = DiskWriter::try_new(
+            dir.path().join("direct.data.arrows"),
+            &ordered.schema(),
+            current(),
+        )
+        .unwrap();
+        direct
+            .write_preencoded(&ordered, Some(&encode(&reordered)))
+            .unwrap();
+        direct
+            .write_preencoded(&ordered, Some(&encode(&ordered.slice(0, 200))))
+            .unwrap();
+        direct
+            .write_preencoded(&ordered, Some(&encode(&ordered)))
+            .unwrap();
+        let sealed = direct.seal().unwrap_or_else(|(_, e)| panic!("{e}"));
+        assert_eq!(
+            read_all(&std::fs::read(sealed.part).unwrap()),
+            vec![ordered.clone(), ordered.clone(), ordered.clone()]
+        );
+
+        // Writer: a reordered batch joins the file in the file's column
+        // order, re-encoded; another nullability goes to a sibling file,
+        // where its own bytes fit as they are.
+        let budget = StagingMemoryBudget::new(0);
+        let mut writer = writer(&budget);
+        let (first, second, third) = (encode(&ordered), encode(&reordered), encode(&nullable));
+        let name = "k.date=2020-01-02.data.arrows";
+        let push = |batch, preencoded| StagedPush {
+            file: Some(StagedFile {
+                name,
+                path: dir.path().join(name),
+                range: current(),
+            }),
+            schema_key: "k",
+            batch,
+            preencoded: Some(preencoded),
+        };
+        let results = writer.push_group(
+            vec![
+                push(&ordered, &first),
+                push(&reordered, &second),
+                push(&nullable, &third),
+                push(&reordered, &second),
+            ],
+            &mut DeferredDrop::default(),
+        );
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
+        assert_eq!(writer.disk.len(), 2);
+        let paths = writer
+            .disk
+            .iter()
+            .map(|(key, disk)| (key.clone(), disk.path().to_path_buf()))
+            .collect::<std::collections::HashMap<_, _>>();
+        drop(writer);
+        // Dropping the writers finished their parts as `.arrows` files.
+        let read = |key: &str| read_all(&std::fs::read(paths[key].with_extension("")).unwrap());
+        assert_eq!(
+            read(name),
+            vec![ordered.clone(), ordered.clone(), ordered.clone()]
+        );
+        assert_eq!(read("k-1.date=2020-01-02.data.arrows"), vec![nullable]);
+    }
+
+    #[test]
+    fn group_is_flushed_once_and_acknowledged_exactly() {
+        let dir = TempDir::new().unwrap();
+        let budget = StagingMemoryBudget::new(1 << 30);
+        let mut writer = writer(&budget);
+        let batches = [0..2500, 2500..2501, 2501..9000, 9000..9099]
+            .map(ids_batch)
+            .to_vec();
+        let encoded = batches
+            .iter()
+            .map(PreEncodedBatch::for_push)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            encoded.iter().map(Option::is_some).collect::<Vec<_>>(),
+            [true, false, true, false]
+        );
+        let results = writer.push_group(
+            batches
+                .iter()
+                .zip(&encoded)
+                .map(|(batch, preencoded)| staged(&dir, batch, preencoded.as_ref()))
+                .collect(),
+            &mut DeferredDrop::default(),
+        );
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
+        let disk = &writer.disk[FILE];
+        assert_eq!(disk.flush_count(), 1);
+        // Everything acknowledged is in the file, with nothing left behind
+        // in the buffer.
+        let on_disk = std::fs::metadata(disk.path()).unwrap().len();
+        assert_eq!(disk.acknowledged_len(), on_disk);
+        assert_eq!(disk.staged_len(), on_disk);
+        let file = read_all(&std::fs::read(disk.path()).unwrap()[..on_disk as usize]);
+        // One message per batch: nothing was concatenated.
+        assert_eq!(file, batches);
+        assert_eq!(captured(&writer), (0..9099).collect::<Vec<_>>());
+
+        // A second group appends after the first, again with one flush, and
+        // the cache follows the file exactly: evicted, every row is read back
+        // from the acknowledged prefix.
+        let more = [9099..9100, 9100..12000].map(ids_batch);
+        let results = writer.push_group(
+            more.iter().map(|batch| staged(&dir, batch, None)).collect(),
+            &mut DeferredDrop::default(),
+        );
+        assert!(results.iter().all(Result::is_ok));
+        assert_eq!(writer.disk[FILE].flush_count(), 2);
+        let mut deferred = DeferredDrop::default();
+        assert!(writer.evict_pending_or_segments_deferred(&mut deferred) > 0);
+        assert_eq!(budget.used(), 0);
+        let capture = writer.capture(&id_schema()).unwrap();
+        assert!(capture.memory.is_empty());
+        assert_eq!(
+            (capture.disk[0].start(), capture.disk[0].len()),
+            (0, writer.disk[FILE].acknowledged_len())
+        );
+        assert_eq!(captured(&writer), (0..12000).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn cache_evicted_inside_a_group_is_served_from_the_flushed_file() {
+        let dir = TempDir::new().unwrap();
+        let first = ids_batch(0..1000);
+        // Room for the first batch only: the second evicts mid-group, while
+        // both are still in the write buffer.
+        let budget = StagingMemoryBudget::new(first.get_array_memory_size() + 16);
+        let mut writer = writer(&budget);
+        let batches = [first, ids_batch(1000..2000), ids_batch(2000..3000)];
+        let mut deferred = DeferredDrop::default();
+        let results = writer.push_group(
+            batches
+                .iter()
+                .map(|batch| staged(&dir, batch, None))
+                .collect(),
+            &mut deferred,
+        );
+        assert!(results.iter().all(Result::is_ok));
+        assert!(deferred.bytes() > 0 && !deferred.is_empty());
+        assert_eq!(budget.used(), writer.mem.as_ref().unwrap().memory_bytes());
+        let capture = writer.capture(&id_schema()).unwrap();
+        assert_eq!(capture.disk.len(), 1);
+        assert!(capture.disk[0].len() <= writer.disk[FILE].acknowledged_len());
+        assert_eq!(captured(&writer), (0..3000).collect::<Vec<_>>());
+    }
+
+    fn full_device() -> File {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap()
+    }
+
+    #[test]
+    fn failed_group_flush_fails_every_staged_batch_and_keeps_the_acknowledged_prefix() {
+        let dir = TempDir::new().unwrap();
+        let budget = StagingMemoryBudget::new(1 << 30);
+        let mut writer = writer(&budget);
+        let acknowledged = ids_batch(0..500);
+        writer
+            .push_group(
+                vec![staged(&dir, &acknowledged, None)],
+                &mut DeferredDrop::default(),
+            )
+            .pop()
+            .unwrap()
+            .unwrap();
+        let prefix = writer.disk[FILE].acknowledged_len();
+        let part = writer.disk[FILE].path().to_path_buf();
+        // Appends now stay in the buffer and the group's one flush fails.
+        writer
+            .disk
+            .get_mut(FILE)
+            .unwrap()
+            .inner
+            .get_mut()
+            .get_mut()
+            .file = full_device();
+        let group = [
+            ids_batch(500..501),
+            ids_batch(501..900),
+            ids_batch(900..901),
+        ];
+        let mut deferred = DeferredDrop::default();
+        let results = writer.push_group(
+            group
+                .iter()
+                .map(|batch| staged(&dir, batch, None))
+                .collect(),
+            &mut deferred,
+        );
+        assert_eq!(results.len(), 3);
+        for result in &results {
+            assert!(
+                matches!(result, Err(StagingError::CombinedPush(_))),
+                "{result:?}"
+            );
+        }
+        // The writer is retired; rows acknowledged before the group are
+        // still served, from exactly their prefix of the file, and nothing
+        // of the failed group is.
+        assert!(writer.disk.is_empty());
+        assert_eq!(budget.used(), 0);
+        assert!(deferred.bytes() > 0);
+        let capture = writer.capture(&id_schema()).unwrap();
+        assert!(capture.memory.is_empty());
+        assert_eq!(
+            (capture.disk[0].start(), capture.disk[0].len()),
+            (0, prefix)
+        );
+        assert_eq!(capture.disk[0].path(), part.as_path());
+        assert_eq!(captured(&writer), (0..500).collect::<Vec<_>>());
+
+        // The next push opens a fresh part and the stream carries on.
+        let next = ids_batch(2000..2100);
+        writer
+            .push_group(
+                vec![staged(&dir, &next, None)],
+                &mut DeferredDrop::default(),
+            )
+            .pop()
+            .unwrap()
+            .unwrap();
+        assert_ne!(writer.disk[FILE].path(), part.as_path());
+        assert_eq!(
+            captured(&writer),
+            (0..500).chain(2000..2100).collect::<Vec<_>>()
+        );
+        drop(deferred);
+        drop(writer);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn failed_append_fails_the_batches_staged_before_it_and_spares_the_ones_after() {
+        let dir = TempDir::new().unwrap();
+        let budget = StagingMemoryBudget::new(1 << 30);
+        let mut writer = writer(&budget);
+        let acknowledged = ids_batch(0..10);
+        writer
+            .push_group(
+                vec![staged(&dir, &acknowledged, None)],
+                &mut DeferredDrop::default(),
+            )
+            .pop()
+            .unwrap()
+            .unwrap();
+        writer
+            .disk
+            .get_mut(FILE)
+            .unwrap()
+            .inner
+            .get_mut()
+            .get_mut()
+            .file = full_device();
+        // Incompressible and larger than the write buffer: it reaches the
+        // file, and fails, in its own append rather than in the flush.
+        let noise = (0..200_000i32)
+            .map(|i| i.wrapping_mul(-1640531527) ^ (i << 13))
+            .collect::<Vec<_>>();
+        let big =
+            RecordBatch::try_new(id_schema(), vec![Arc::new(Int32Array::from(noise))]).unwrap();
+        let group = [ids_batch(10..20), big, ids_batch(30..40), ids_batch(40..45)];
+        let results = writer.push_group(
+            group
+                .iter()
+                .map(|batch| staged(&dir, batch, None))
+                .collect(),
+            &mut DeferredDrop::default(),
+        );
+        assert!(matches!(results[0], Err(StagingError::CombinedPush(_))));
+        assert!(matches!(results[1], Err(StagingError::CombinedPush(_))));
+        // Written to a new part after the failure, flushed, acknowledged.
+        assert!(results[2].is_ok() && results[3].is_ok(), "{results:?}");
+        assert_eq!(writer.disk[FILE].flush_count(), 1);
+        assert_eq!(captured(&writer), (0..10).chain(30..45).collect::<Vec<_>>());
+        drop(writer);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn lone_failure_keeps_its_own_error() {
+        // No directory can be created under a file: the open fails, nothing
+        // else is staged, and the caller sees the error itself.
+        let dir = TempDir::new().unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"").unwrap();
+        let mut writer = writer(&StagingMemoryBudget::new(0));
+        let batch = ids_batch(0..5);
+        let results = writer.push_group(
+            vec![StagedPush {
+                file: Some(StagedFile {
+                    name: FILE,
+                    path: blocker.join(FILE),
+                    range: current(),
+                }),
+                schema_key: "id",
+                batch: &batch,
+                preencoded: None,
+            }],
+            &mut DeferredDrop::default(),
+        );
+        assert!(matches!(results[0], Err(StagingError::ObjectStorage(_))));
+    }
+
+    #[test]
+    fn memory_only_pushes_join_a_group() {
+        let budget = StagingMemoryBudget::new(1 << 20);
+        let mut writer = writer(&budget);
+        let batch = ids_batch(0..7);
+        let results = writer.push_group(
+            vec![StagedPush {
+                file: None,
+                schema_key: "id",
+                batch: &batch,
+                preencoded: None,
+            }],
+            &mut DeferredDrop::default(),
+        );
+        assert!(results[0].is_ok());
+        assert!(writer.disk.is_empty());
+        assert_eq!(captured(&writer), (0..7).collect::<Vec<_>>());
+    }
+
+    /// Strong count of the batch's only column: `1` when nothing else holds
+    /// its data.
+    fn holders(batch: &RecordBatch) -> usize {
+        Arc::strong_count(batch.column(0))
+    }
+
+    #[test]
+    fn detach_moves_the_cache_out_and_settles_the_budget_at_once() {
+        let dir = TempDir::new().unwrap();
+        let budget = StagingMemoryBudget::new(1 << 30);
+        let mut writer = writer(&budget);
+        let batch = ids_batch(0..1000);
+        // Query-only rows without a file expire at the same flush.
+        let ownerless = ids_batch(5000..5010);
+        writer
+            .push_group(
+                vec![staged(&dir, &batch, None)],
+                &mut DeferredDrop::default(),
+            )
+            .pop()
+            .unwrap()
+            .unwrap();
+        writer.mem.as_mut().unwrap().push("id", &ownerless).unwrap();
+        let cached = budget.used();
+        assert!(cached > 0);
+        assert_eq!((holders(&batch), holders(&ownerless)), (2, 2));
+
+        let mut deferred = DeferredDrop::default();
+        let detached = writer.detach_flushable_disk_deferred_at(true, Utc::now(), &mut deferred);
+        assert_eq!(detached.len(), 1);
+        // Released from the budget while the batches are still alive...
+        assert_eq!(budget.used(), 0);
+        assert_eq!(writer.mem.as_ref().unwrap().memory_bytes(), 0);
+        assert_eq!(deferred.bytes(), cached);
+        assert_eq!((holders(&batch), holders(&ownerless)), (2, 2));
+        // ...and their rows are served from the detached file meanwhile.
+        assert_eq!(captured(&writer), (0..1000).collect::<Vec<_>>());
+        // Freed only when the holder goes, with nothing subtracted twice.
+        drop(deferred);
+        assert_eq!((holders(&batch), holders(&ownerless)), (1, 1));
+        assert_eq!(budget.used(), 0);
+        drop(detached);
+        drop(writer);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn eviction_moves_the_cache_out_and_settles_the_budget_at_once() {
+        let dir = TempDir::new().unwrap();
+        let first = ids_batch(0..1000);
+        let budget = StagingMemoryBudget::new(first.get_array_memory_size() + 16);
+        let mut writer = writer(&budget);
+        let mut deferred = DeferredDrop::default();
+        writer
+            .push_group(vec![staged(&dir, &first, None)], &mut deferred)
+            .pop()
+            .unwrap()
+            .unwrap();
+        assert!(deferred.is_empty());
+        assert_eq!(holders(&first), 2);
+        assert_eq!(budget.used(), first.get_array_memory_size());
+
+        // Over budget: the push evicts the segment into the holder.
+        let second = ids_batch(1000..2000);
+        writer
+            .push_group(vec![staged(&dir, &second, None)], &mut deferred)
+            .pop()
+            .unwrap()
+            .unwrap();
+        assert_eq!(budget.used(), 0);
+        assert_eq!(deferred.bytes(), first.get_array_memory_size());
+        assert_eq!((holders(&first), holders(&second)), (2, 1));
+        assert_eq!(captured(&writer), (0..2000).collect::<Vec<_>>());
+        drop(deferred);
+        assert_eq!(holders(&first), 1);
+
+        // Explicit eviction, as under memory pressure.
+        budget.set_limit(1 << 30);
+        let third = ids_batch(2000..3000);
+        writer
+            .push_group(
+                vec![staged(&dir, &third, None)],
+                &mut DeferredDrop::default(),
+            )
+            .pop()
+            .unwrap()
+            .unwrap();
+        assert_eq!(holders(&third), 2);
+        let mut deferred = DeferredDrop::default();
+        let released = writer.evict_pending_or_segments_deferred(&mut deferred);
+        assert_eq!(released, third.get_array_memory_size());
+        assert_eq!(deferred.bytes(), released);
+        assert_eq!(budget.used(), 0);
+        assert_eq!(holders(&third), 2);
+        drop(deferred);
+        assert_eq!(holders(&third), 1);
+        assert_eq!(captured(&writer), (0..3000).collect::<Vec<_>>());
+        drop(writer);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn large_evictions_are_freed_by_the_drop_thread() {
+        let batch = ids_batch(0..1000);
+        let mut holder = DeferredDrop::default();
+        holder.take(&mut vec![batch.clone()], BACKGROUND_DROP_MIN_BYTES);
+        assert_eq!(holders(&batch), 2);
+        drop(holder);
+        // Handed over, not freed here: wait for the thread.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while holders(&batch) != 1 {
+            assert!(Instant::now() < deadline, "the drop thread freed nothing");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Below the cutoff, and for callers that free in place, the batches
+        // are gone when the holder is.
+        let mut small = DeferredDrop::default();
+        small.take(&mut vec![batch.clone()], BACKGROUND_DROP_MIN_BYTES - 1);
+        drop(small);
+        assert_eq!(holders(&batch), 1);
+        let mut inline = DeferredDrop::inline();
+        inline.take(&mut vec![batch.clone()], usize::MAX);
+        drop(inline);
+        assert_eq!(holders(&batch), 1);
+    }
+
+    #[test]
+    fn budget_matches_the_cache_through_every_deferred_path_and_returns_to_zero() {
+        let dir = TempDir::new().unwrap();
+        // Tight enough that pushes evict, loose enough that some are cached.
+        let budget = StagingMemoryBudget::new(40_000);
+        let mut writer = writer(&budget);
+        let mut holders = Vec::new();
+        let mut next = 0;
+        let mut expected = Vec::new();
+        // A fixed pseudo-random walk over pushes, groups, evictions, detaches
+        // and clears, some dropping their holder at once and some keeping it.
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut roll = |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % bound
+        };
+        for step in 0..400 {
+            let mut deferred = DeferredDrop::default();
+            match roll(10) {
+                0..=4 => {
+                    let batches = (0..1 + roll(4))
+                        .map(|_| {
+                            let rows = [1, 50, 100, 700, 5000][roll(5) as usize];
+                            let batch = ids_batch(next..next + rows);
+                            expected.extend(next..next + rows);
+                            next += rows;
+                            batch
+                        })
+                        .collect::<Vec<_>>();
+                    let encoded = batches
+                        .iter()
+                        .map(PreEncodedBatch::for_push)
+                        .collect::<Vec<_>>();
+                    let results = writer.push_group(
+                        batches
+                            .iter()
+                            .zip(&encoded)
+                            .map(|(batch, preencoded)| staged(&dir, batch, preencoded.as_ref()))
+                            .collect(),
+                        &mut deferred,
+                    );
+                    assert!(
+                        results.iter().all(Result::is_ok),
+                        "step {step}: {results:?}"
+                    );
+                }
+                5 => {
+                    let batch = ids_batch(next..next + 30);
+                    expected.extend(next..next + 30);
+                    next += 30;
+                    writer
+                        .push_disk_and_memory(FILE, "id", &batch, dir.path().join(FILE), current())
+                        .unwrap();
+                }
+                6 | 7 => {
+                    writer.evict_pending_or_segments_deferred(&mut deferred);
+                }
+                8 => {
+                    // Detached rows stay queryable as pending sources; keep
+                    // the writers alive so their files stay in place.
+                    let detached =
+                        writer.detach_flushable_disk_deferred_at(true, Utc::now(), &mut deferred);
+                    std::mem::forget(detached);
+                }
+                _ => {
+                    writer.mem.as_mut().unwrap().clear();
+                    expected.clear();
+                }
+            }
+            // Exact at every step, whether or not the evicted batches have
+            // been freed yet.
+            assert_eq!(
+                budget.used(),
+                writer.mem.as_ref().unwrap().memory_bytes(),
+                "step {step}"
+            );
+            if step % 3 == 0 {
+                holders.push(deferred);
+            }
+            if step % 40 == 0 {
+                assert_eq!(captured(&writer), expected, "step {step}");
+            }
+        }
+        assert_eq!(captured(&writer), expected);
+        drop(holders);
+        assert_eq!(budget.used(), writer.mem.as_ref().unwrap().memory_bytes());
+        let mut deferred = DeferredDrop::default();
+        writer.evict_pending_or_segments_deferred(&mut deferred);
+        assert_eq!(budget.used(), 0);
+        drop(writer);
+        assert_eq!(budget.used(), 0);
+        drop(deferred);
+        assert_eq!(budget.used(), 0);
     }
 }
