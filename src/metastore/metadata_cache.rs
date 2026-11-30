@@ -351,6 +351,7 @@ impl MetadataCache {
                 .clone()
                 .try_acquire_owned()
                 .ok()
+                .filter(|_| slot.cell.get().is_none())
                 .map(|permit| ManifestBatchLease {
                     slot: slot.clone(),
                     _permit: permit,
