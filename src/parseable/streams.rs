@@ -4412,6 +4412,10 @@ mod log_clustering_tests;
 
 #[cfg(test)]
 mod tests {
+    mod track_e {
+        include!("streams/track_e.rs");
+    }
+
     use std::{io::Write, sync::Barrier, thread::spawn, time::Duration};
 
     use arrow_array::{Array, Int32Array, Int64Array, StringArray, TimestampMillisecondArray};
