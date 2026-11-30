@@ -1318,19 +1318,33 @@ impl PostgresDocuments {
                 .try_collect::<Vec<_>>()
                 .await?;
             super::migration::failure_point(opts, "spool")?;
+            let ignored_prefixes = super::migration::normalized_ignore_prefixes(opts)?;
             let current = store.metadata_inventory().await?;
             let current: Vec<_> = current
                 .into_iter()
-                .filter(|(k, _)| super::migration::document_scope(k).is_some())
+                .filter(|(k, _)| {
+                    !ignored_prefixes.iter().any(|p| k.starts_with(p))
+                        && super::migration::document_scope(k).is_some()
+                })
                 .collect();
-            ensure!(
-                current.len() == keys.len()
-                    && current
-                        .iter()
-                        .zip(keys)
-                        .all(|((k, m), (old, _, om))| k == old && m == om),
-                "bucket metadata changed during import"
-            );
+            if !(current.len() == keys.len()
+                && current
+                    .iter()
+                    .zip(keys)
+                    .all(|((k, m), (old, _, om))| k == old && m == om))
+            {
+                eprintln!(
+                    "import inventory mismatch: current={} keys={}",
+                    current.len(),
+                    keys.len()
+                );
+                for (a, b) in current.iter().zip(keys).take(5) {
+                    if a.0 != b.0 || a.1 != b.2 {
+                        eprintln!("  diff: current=({}, {:?}) vs old=({}, {:?})", a.0, a.1, b.0, b.2);
+                    }
+                }
+                anyhow::bail!("bucket metadata changed during import");
+            }
             #[cfg(test)]
             if opts.injected_failure == Some("lock-loss") {
                 let pid: i32 = transfer_lock

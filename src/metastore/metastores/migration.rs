@@ -216,36 +216,8 @@ pub(crate) async fn validate(
     Ok(())
 }
 
-pub async fn run(
-    store: Arc<dyn ObjectStorage>,
-    db: &PostgresDocuments,
-    opts: &MigrationOptions,
-) -> anyhow::Result<()> {
-    let action = opts.metadata_migration.context("missing operation")?;
-    ensure!(
-        !opts.migration_force,
-        "--migration-force is retired: normal rollback needs no flag; to overwrite metadata changed by bucket writers use --overwrite-bucket-changes-since-import after backup"
-    );
-    ensure!(
-        opts.acknowledge_server_stopped,
-        "requires --acknowledge-server-stopped; stop ALL servers and writers first"
-    );
-    eprintln!("OFFLINE migration: all servers must remain stopped. No writer fencing exists.");
-    #[cfg(test)]
-    eprintln!(
-        "TEST transfer: action={action:?} dry_run={} abort={} injection={:?}",
-        opts.migration_dry_run, opts.abort, opts.injected_failure
-    );
-
-    let mut transfer_lock = db.transfer_lock().await?;
-    db.migration_preflight(store.as_ref(), opts).await?;
-    if opts.abort {
-        return db
-            .abort_migration(store.as_ref(), action, &transfer_lock)
-            .await;
-    }
-    let ignored_prefixes: Vec<String> = opts
-        .ignore_prefix
+pub(crate) fn normalized_ignore_prefixes(opts: &MigrationOptions) -> anyhow::Result<Vec<String>> {
+    opts.ignore_prefix
         .iter()
         .map(|raw| {
             let trimmed = raw.trim().trim_start_matches('/');
@@ -274,7 +246,38 @@ pub async fn run(
             );
             Ok(normalized)
         })
-        .collect::<anyhow::Result<_>>()?;
+        .collect()
+}
+
+pub async fn run(
+    store: Arc<dyn ObjectStorage>,
+    db: &PostgresDocuments,
+    opts: &MigrationOptions,
+) -> anyhow::Result<()> {
+    let action = opts.metadata_migration.context("missing operation")?;
+    ensure!(
+        !opts.migration_force,
+        "--migration-force is retired: normal rollback needs no flag; to overwrite metadata changed by bucket writers use --overwrite-bucket-changes-since-import after backup"
+    );
+    ensure!(
+        opts.acknowledge_server_stopped,
+        "requires --acknowledge-server-stopped; stop ALL servers and writers first"
+    );
+    eprintln!("OFFLINE migration: all servers must remain stopped. No writer fencing exists.");
+    #[cfg(test)]
+    eprintln!(
+        "TEST transfer: action={action:?} dry_run={} abort={} injection={:?}",
+        opts.migration_dry_run, opts.abort, opts.injected_failure
+    );
+
+    let mut transfer_lock = db.transfer_lock().await?;
+    db.migration_preflight(store.as_ref(), opts).await?;
+    if opts.abort {
+        return db
+            .abort_migration(store.as_ref(), action, &transfer_lock)
+            .await;
+    }
+    let ignored_prefixes = normalized_ignore_prefixes(opts)?;
     let raw_inventory = store.metadata_inventory().await?;
     let mut ignored_count = 0usize;
     let inventory: Vec<_> = raw_inventory
