@@ -72,10 +72,11 @@ const MIN_COMPRESSED_BATCH_ROWS: usize = 100;
 // rows are about 123 KiB.
 const MAX_UNCOMPRESSED_BATCH_BYTES: usize = 256 * 1024;
 
-// One `write` of a typical compressed batch fits the buffer, and a queue turn
-// of several batches reaches the file in a few large writes instead of one
-// per 8 KiB.
-const DISK_WRITER_BUFFER_BYTES: usize = 256 * 1024;
+// 32 KiB coalesces small metadata/headers cleanly while keeping cold open
+// writers compact (1,000 idle writers = ~32 MiB instead of 250 MiB). Large
+// pre-encoded IPC batches (>32 KiB) bypass `BufWriter`'s internal copy and
+// issue a single direct `write(2)` syscall.
+const DISK_WRITER_BUFFER_BYTES: usize = 32 * 1024;
 
 // Cached batches below this size are freed by the thread that evicted them,
 // after it released its locks. Larger sets go to the drop thread: freeing
@@ -475,13 +476,21 @@ impl Writer {
     /// in the writer but not flushed are lost with it: their callers must be
     /// told the error.
     fn retire(&mut self, key: &str, deferred: &mut DeferredDrop) {
-        if let Some(writer) = self.disk.remove(key) {
+        if let Some(mut writer) = self.disk.remove(key) {
             let acknowledged = writer.acknowledged_len();
             let path = writer.path().to_path_buf();
+            // Prevent DiskWriter::drop from renaming the `.part` file behind
+            // `mem.pending`'s back and truncate any unflushed/partial tail back
+            // to the last acknowledged message boundary.
+            writer.retire_failed();
             if let Some(mem) = self.mem.as_mut()
                 && let Some(mut segment) = mem.segments.remove(key)
             {
-                let start = segment.disk.as_ref().map_or(0, |d| d.start);
+                let start = segment
+                    .disk
+                    .as_ref()
+                    .filter(|d| d.path == path)
+                    .map_or(0, |d| d.start);
                 segment.take_cached(deferred);
                 if acknowledged > start {
                     mem.pending.entry(path).or_default().push(PendingSource {
@@ -914,16 +923,26 @@ pub(crate) struct SealedPart {
 struct CountingFile {
     file: File,
     written: u64,
+    // Set when the writer is retired after an append/flush failure so
+    // `BufWriter::drop` cannot flush stale unacknowledged bytes back onto the
+    // truncated file.
+    retired: bool,
 }
 
 impl Write for CountingFile {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.retired {
+            return Ok(buf.len());
+        }
         let written = self.file.write(buf)?;
         self.written = self.written.saturating_add(written as u64);
         Ok(written)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
+        if self.retired {
+            return Ok(());
+        }
         self.file.flush()
     }
 }
@@ -1038,7 +1057,14 @@ impl DiskWriter {
         // ONE_PARQUET_PER_ARROW is a rudimentary way to ensure one parquet per arrow file
         let (file, path) = Self::create_part_file(&base, *ONE_PARQUET_PER_ARROW)?;
         let inner = StreamWriter::try_new_with_options(
-            BufWriter::with_capacity(DISK_WRITER_BUFFER_BYTES, CountingFile { file, written: 0 }),
+            BufWriter::with_capacity(
+                DISK_WRITER_BUFFER_BYTES,
+                CountingFile {
+                    file,
+                    written: 0,
+                    retired: false,
+                },
+            ),
             &schema,
             compression.write_options(),
         )?;
@@ -1133,6 +1159,19 @@ impl DiskWriter {
                 Err(err) => return Err(err.into()),
             }
         }
+    }
+
+    /// Retires a writer after an append/flush failure: suppresses `Drop`'s
+    /// automatic finish/rename (which would move the `.part` file away from
+    /// `mem.pending`'s recorded key), prevents `BufWriter::drop` from draining
+    /// unflushed bytes, and truncates any partial tail back to
+    /// `self.acknowledged` so neither queries nor recovery see unacknowledged
+    /// bytes.
+    pub(crate) fn retire_failed(&mut self) {
+        self.sealed = true;
+        let counting = self.inner.get_mut().get_mut();
+        counting.retired = true;
+        let _ = counting.file.set_len(self.acknowledged);
     }
 
     /// Finishes the IPC stream and chooses its `.arrows` name without renaming,
@@ -4487,6 +4526,61 @@ mod staged_group_tests {
         drop(writer);
         assert_eq!(budget.used(), 0);
         drop(deferred);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn retired_writer_keeps_part_path_truncates_unacked_tail_and_preserves_pending_rows() {
+        let dir = TempDir::new().unwrap();
+        let budget = StagingMemoryBudget::new(1024 * 1024);
+        let mut writer = writer(&budget);
+        let first = ids_batch(0..10);
+        writer
+            .push_disk_and_memory(FILE, "id", &first, dir.path().join(FILE), current())
+            .unwrap();
+
+        let (part_path, ack_len) = {
+            let disk = writer.disk.get_mut(FILE).unwrap();
+            let part_path = disk.path().to_path_buf();
+            let ack_len = disk.acknowledged_len();
+            assert!(ack_len > 0);
+            // Stage an unacknowledged batch in BufWriter and also append trailing
+            // garbage past `ack_len` on disk to simulate a partial/failed flush.
+            let unacked = ids_batch(10..20);
+            disk.append(&unacked, None).unwrap();
+            {
+                use std::io::Write;
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&part_path)
+                    .unwrap();
+                f.write_all(b"partial-unacked-tail").unwrap();
+            }
+            (part_path, ack_len)
+        };
+
+        let mut deferred = DeferredDrop::default();
+        writer.retire(FILE, &mut deferred);
+        drop(deferred);
+
+        // The retired `.part` file must stay at its exact path (not renamed to `.arrows`
+        // by Drop) and be truncated to the last acknowledged message boundary (with no
+        // stale bytes flushed by `BufWriter::drop`).
+        assert!(
+            part_path.exists(),
+            "retired .part file must remain in place"
+        );
+        assert!(
+            !sealed_arrow_path(&part_path).exists(),
+            "retired writer must not rename .part to .arrows on Drop"
+        );
+        assert_eq!(
+            std::fs::metadata(&part_path).unwrap().len(),
+            ack_len,
+            "retired .part file must be truncated to acknowledged length"
+        );
+        // Only the 10 acknowledged rows are queryable from `mem.pending`.
+        assert_eq!(captured(&writer), (0..10).collect::<Vec<_>>());
         assert_eq!(budget.used(), 0);
     }
 }

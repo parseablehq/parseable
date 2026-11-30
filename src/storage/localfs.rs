@@ -258,7 +258,7 @@ impl LocalFS {
     where
         L: FnOnce(&Path, &Path) -> std::io::Result<()> + Send + 'static,
     {
-        let mut file = if !is_dashboard_metadata(key) {
+        let mut file = if is_immutable_parquet_key(key) {
             let to_path = self.path_in_root(key);
             match hard_link_into_new_file_with(path, &to_path, link).await? {
                 HardLinkResult::Linked => {
@@ -276,6 +276,16 @@ impl LocalFS {
                 }
                 HardLinkResult::UseBufferedFallback(source) => source,
             }
+        } else if !is_dashboard_metadata(key) {
+            let source = OpenOptions::new().read(true).open(path).await?;
+            let to_path = self.path_in_root(key);
+            match copy_into_new_file(source, &to_path).await? {
+                None => {
+                    record_local_put_metrics(tenant_id);
+                    return Ok(());
+                }
+                Some(source) => source,
+            }
         } else {
             OpenOptions::new().read(true).open(path).await?
         };
@@ -283,6 +293,13 @@ impl LocalFS {
         file.read_to_end(&mut data).await?;
         self.put_object(key, data.into(), tenant_id).await
     }
+}
+
+fn is_immutable_parquet_key(key: &RelativePath) -> bool {
+    !is_dashboard_metadata(key)
+        && key
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("parquet"))
 }
 
 fn record_local_put_metrics(tenant_id: &Option<String>) {
@@ -702,6 +719,11 @@ impl ObjectStorage for LocalFS {
             })
             .await
             .map_err(local_metadata_error)
+        } else if is_immutable_parquet_key(path) {
+            let path = self.path_in_root(path);
+            tokio::task::spawn_blocking(move || atomic_parquet_write(&path, &resource))
+                .await
+                .map_err(ObjectStorageError::from)?
         } else {
             let path = self.path_in_root(path);
             if let Some(parent) = path.parent() {
@@ -1489,6 +1511,16 @@ where
         // the source (preserving source-read-error priority).
         match std::fs::symlink_metadata(&to_path) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            #[cfg(unix)]
+            Ok(dst_meta)
+                if dst_meta.file_type().is_file() && same_unix_inode(&src_fd_meta, &dst_meta) =>
+            {
+                if let Some(parent) = to_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    sync_upload_parent_directory(parent)?;
+                }
+                drop(source);
+                return Ok(HardLinkBlockingOutcome::Linked);
+            }
             _ => return Ok(HardLinkBlockingOutcome::UseBufferedFallback(source)),
         }
         // Only hard-link when src_path itself is a regular file (not a symlink)
@@ -1500,12 +1532,8 @@ where
             return Ok(HardLinkBlockingOutcome::UseCopyFallback(source));
         }
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if src_fd_meta.dev() != src_path_meta.dev() || src_fd_meta.ino() != src_path_meta.ino()
-            {
-                return Ok(HardLinkBlockingOutcome::UseCopyFallback(source));
-            }
+        if !same_unix_inode(&src_fd_meta, &src_path_meta) {
+            return Ok(HardLinkBlockingOutcome::UseCopyFallback(source));
         }
         let Some(parent) = to_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
             return Ok(HardLinkBlockingOutcome::UseBufferedFallback(source));
@@ -1521,6 +1549,14 @@ where
                 Ok(HardLinkBlockingOutcome::Linked)
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                #[cfg(unix)]
+                if let Ok(dst_meta) = std::fs::symlink_metadata(&to_path) {
+                    if dst_meta.file_type().is_file() && same_unix_inode(&src_fd_meta, &dst_meta) {
+                        drop(source);
+                        sync_upload_parent_directory(parent)?;
+                        return Ok(HardLinkBlockingOutcome::Linked);
+                    }
+                }
                 Ok(HardLinkBlockingOutcome::UseBufferedFallback(source))
             }
             Err(_) => Ok(HardLinkBlockingOutcome::UseCopyFallback(source)),
@@ -1537,6 +1573,38 @@ where
             HardLinkResult::UseBufferedFallback(fs::File::from_std(file))
         }
     })
+}
+
+#[cfg(unix)]
+fn same_unix_inode(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+/// Writes an immutable `.parquet` object via a fresh private temporary file
+/// and atomic rename, so overwriting a key never truncates or mutates an
+/// existing inode in place (which may be hard-linked to a staging file held
+/// open by a concurrent query lease).
+fn atomic_parquet_write(path: &Path, bytes: &[u8]) -> Result<(), ObjectStorageError> {
+    use std::io::Write;
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "parquet object path has no parent directory",
+        )
+        .into());
+    };
+    std::fs::create_dir_all(parent)?;
+    let mut temp = UploadTemp::create(parent, path)?;
+    {
+        let file = temp.file.as_mut().expect("open temp file");
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    drop(temp.file.take());
+    std::fs::rename(&temp.path, path)?;
+    sync_upload_parent_directory(parent)?;
+    Ok(())
 }
 
 fn sync_upload_parent_directory(directory: &Path) -> Result<(), ObjectStorageError> {
@@ -3422,7 +3490,7 @@ mod upload_multipart_tests {
     }
 
     #[tokio::test]
-    async fn existing_destination_is_not_clobbered_by_hard_link() {
+    async fn existing_parquet_destination_is_atomically_replaced_preserving_existing_inode() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source.parquet");
         let data = pattern(128 * 1024 + 7);
@@ -3433,11 +3501,12 @@ mod upload_multipart_tests {
             std::fs::metadata(&source).unwrap().ino()
         };
 
-        // Case 1: destination already exists before upload starts.
+        // Case 1: destination already exists before upload starts (e.g. held by a query lease).
         let store1 = dir.path().join("store1");
         std::fs::create_dir_all(store1.join("stream")).unwrap();
         let existing = store1.join("stream/existing.parquet");
         std::fs::write(&existing, b"previous object contents").unwrap();
+        let leased_fd = std::fs::File::open(&existing).unwrap();
         #[cfg(unix)]
         let existing_ino = {
             use std::os::unix::fs::MetadataExt;
@@ -3449,17 +3518,25 @@ mod upload_multipart_tests {
             .unwrap();
 
         assert_eq!(std::fs::read(&existing).unwrap(), data);
+        // Active reader holding an open fd to the prior inode must see unmodified bytes.
+        {
+            use std::io::Read;
+            let mut leased_bytes = Vec::new();
+            (&leased_fd).read_to_end(&mut leased_bytes).unwrap();
+            assert_eq!(leased_bytes, b"previous object contents");
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             let after_ino = std::fs::metadata(&existing).unwrap().ino();
-            assert_eq!(after_ino, existing_ino);
+            assert_ne!(after_ino, existing_ino);
             assert_ne!(after_ino, src_ino);
         }
 
         // Case 2: concurrent destination appears right before hard_link (AlreadyExists).
+        // Replacing the destination must not mutate the hard-linked alias inode.
         let store2 = dir.path().join("store2");
-        let alias = dir.path().join("alias");
+        let alias = dir.path().join("alias.parquet");
         std::fs::write(&alias, b"raced destination").unwrap();
         #[cfg(unix)]
         let alias_ino = {
@@ -3475,7 +3552,7 @@ mod upload_multipart_tests {
                 &None,
                 move |src, dst| {
                     std::fs::hard_link(&raced_alias, dst)?;
-                    // Now hard_link returns AlreadyExists, triggering buffered fallback.
+                    // Now hard_link returns AlreadyExists, triggering atomic replacement fallback.
                     std::fs::hard_link(src, dst)
                 },
             )
@@ -3484,15 +3561,80 @@ mod upload_multipart_tests {
 
         let raced_object = store2.join("stream/raced.parquet");
         assert_eq!(std::fs::read(&raced_object).unwrap(), data);
-        assert_eq!(std::fs::read(&alias).unwrap(), data);
+        assert_eq!(std::fs::read(&alias).unwrap(), b"raced destination");
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             let after_ino = std::fs::metadata(&raced_object).unwrap().ino();
-            assert_eq!(after_ino, alias_ino);
+            assert_ne!(after_ino, alias_ino);
             assert_ne!(after_ino, src_ino);
         }
         assert_no_upload_temps(raced_object.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn parquet_put_object_does_not_mutate_hard_linked_staging_lease() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let store = dir.path().join("data");
+        std::fs::create_dir_all(&staging).unwrap();
+        let staged = staging.join("part-0001.parquet");
+        std::fs::write(&staged, b"original parquet bytes").unwrap();
+        let staged_ino = std::fs::metadata(&staged).unwrap().ino();
+
+        // Publish via zero-copy hard_link.
+        upload(&store, "logs/part-0001.parquet", &staged)
+            .await
+            .unwrap();
+        let published = store.join("logs/part-0001.parquet");
+        assert_eq!(std::fs::metadata(&published).unwrap().ino(), staged_ino);
+
+        // Idempotent retry of the exact same source inode keeps the hard link intact.
+        upload(&store, "logs/part-0001.parquet", &staged)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::metadata(&published).unwrap().ino(), staged_ino);
+        assert_eq!(std::fs::read(&staged).unwrap(), b"original parquet bytes");
+
+        // A later put_object to the same .parquet key must replace atomically
+        // without truncating or mutating the staged/leased inode.
+        let storage = LocalFS::new(store.clone());
+        storage
+            .put_object(
+                RelativePath::new("logs/part-0001.parquet"),
+                Bytes::from_static(b"replacement parquet bytes"),
+                &None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(&published).unwrap(),
+            b"replacement parquet bytes"
+        );
+        assert_eq!(std::fs::read(&staged).unwrap(), b"original parquet bytes");
+        assert_ne!(std::fs::metadata(&published).unwrap().ino(), staged_ino);
+        assert_no_upload_temps(published.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_parquet_upload_bypasses_hard_link() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("manifest.json");
+        std::fs::write(&source, br#"{"version":1}"#).unwrap();
+        let src_ino = std::fs::metadata(&source).unwrap().ino();
+
+        let store = dir.path().join("store");
+        upload(&store, "logs/manifest.json", &source).await.unwrap();
+
+        let object = store.join("logs/manifest.json");
+        assert_eq!(std::fs::read(&object).unwrap(), br#"{"version":1}"#);
+        assert_ne!(std::fs::metadata(&object).unwrap().ino(), src_ino);
     }
 
     #[tokio::test]

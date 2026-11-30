@@ -391,6 +391,7 @@ impl Stream {
             .open(&tmp)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
+        drop(file);
         self.conversion_phase(ConversionPhase::JournalTmpSynced);
         // Output claims protect tmp writes/cleanup. Keep only conflict check,
         // install rename and reservations atomic under the registry lock.
@@ -413,6 +414,7 @@ impl Stream {
             }
         }
         drop(registry);
+        drop(_inventory);
         sync_directory(&self.data_path)?;
         Ok(())
     }

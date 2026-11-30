@@ -231,6 +231,8 @@ pub(crate) fn cold_load_attempted(stream_name: &str) -> bool {
 /// Serializes the creation of each stream on this node, see `create_stream`.
 static STREAM_CREATIONS: Lazy<crate::utils::keyed_lock::KeyedLocks<(String, String)>> =
     Lazy::new(Default::default);
+static STREAM_LOG_SOURCE_UPDATES: Lazy<crate::utils::keyed_lock::KeyedLocks<(String, String)>> =
+    Lazy::new(Default::default);
 
 fn stream_creation_key(stream_name: &str, tenant_id: &Option<String>) -> (String, String) {
     (
@@ -944,32 +946,40 @@ impl Parseable {
             }
         }
 
-        // Slow path: re-check and mutate under the write lock, cloning only
-        // when we actually changed metadata and need to persist.
-        let updated_log_sources = {
-            let mut metadata = stream.metadata.write().expect(crate::LOCK_EXPECT);
-            let mut changed = false;
+        // Slow path: serialize per-stream log_source updates so concurrent
+        // additions cannot clobber each other, persist BEFORE updating memory
+        // so failed storage writes remain retryable on the next request.
+        let _updating = STREAM_LOG_SOURCE_UPDATES
+            .lock(stream_creation_key(&stream.stream_name, tenant_id))
+            .await;
 
+        let updated_log_sources = {
+            let metadata = stream.metadata.read().expect(crate::LOCK_EXPECT);
             if let Some(existing) = metadata
                 .log_source
+                .iter()
+                .find(|source| source.log_source_format == log_source.log_source_format)
+                && (log_source.fields.is_empty()
+                    || log_source
+                        .fields
+                        .iter()
+                        .all(|field| existing.fields.contains(field)))
+            {
+                return Ok(());
+            }
+
+            let mut candidate = metadata.log_source.clone();
+            if let Some(existing) = candidate
                 .iter_mut()
                 .find(|source| source.log_source_format == log_source.log_source_format)
             {
                 for field in log_source.fields {
-                    if existing.fields.insert(field) {
-                        changed = true;
-                    }
+                    existing.fields.insert(field);
                 }
             } else {
-                metadata.log_source.push(log_source);
-                changed = true;
+                candidate.push(log_source);
             }
-
-            if !changed {
-                return Ok(());
-            }
-
-            metadata.log_source.clone()
+            candidate
         };
 
         let storage = self.storage.get_object_store();
@@ -978,6 +988,12 @@ impl Parseable {
             .await
         {
             return Err(StreamError::Storage(err));
+        }
+
+        // Only update in-memory metadata after storage persistence succeeded.
+        {
+            let mut metadata = stream.metadata.write().expect(crate::LOCK_EXPECT);
+            metadata.log_source = updated_log_sources;
         }
 
         Ok(())
