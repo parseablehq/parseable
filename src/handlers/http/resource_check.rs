@@ -555,11 +555,12 @@ fn unescape_mount_field(raw: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'\\'
             && i + 3 < bytes.len()
-            && bytes[i + 1..i + 4].iter().all(|b| (b'0'..=b'7').contains(b))
+            && bytes[i + 1..i + 4]
+                .iter()
+                .all(|b| (b'0'..=b'7').contains(b))
         {
-            let val = ((bytes[i + 1] - b'0') << 6)
-                | ((bytes[i + 2] - b'0') << 3)
-                | (bytes[i + 3] - b'0');
+            let val =
+                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
             out.push(val);
             i += 4;
         } else {
@@ -688,15 +689,15 @@ fn read_cgroup_memory(
                             std::fs::read_to_string(dir.join(CGROUP_V2_MEMORY_CURRENT_FILE))
                             && let Ok(current) = raw_cur.trim().parse::<u64>()
                         {
-                            let (anon, inactive_file) = match std::fs::read_to_string(
-                                dir.join(CGROUP_MEMORY_STAT_FILE),
-                            ) {
-                                Ok(stat) => (
-                                    parse_memory_stat_field(&stat, "anon").unwrap_or(0),
-                                    parse_memory_stat_field(&stat, "inactive_file").unwrap_or(0),
-                                ),
-                                Err(_) => (0, 0),
-                            };
+                            let (anon, inactive_file) =
+                                match std::fs::read_to_string(dir.join(CGROUP_MEMORY_STAT_FILE)) {
+                                    Ok(stat) => (
+                                        parse_memory_stat_field(&stat, "anon").unwrap_or(0),
+                                        parse_memory_stat_field(&stat, "inactive_file")
+                                            .unwrap_or(0),
+                                    ),
+                                    Err(_) => (0, 0),
+                                };
                             let used_bytes = current.saturating_sub(inactive_file).max(anon);
                             let candidate = MemorySnapshot {
                                 used_bytes,
@@ -756,14 +757,13 @@ fn read_cgroup_memory(
                             std::fs::read_to_string(dir.join(CGROUP_V1_MEMORY_USAGE_FILE))
                             && let Ok(usage) = raw_usage.trim().parse::<u64>()
                         {
-                            let cache = match std::fs::read_to_string(
-                                dir.join(CGROUP_MEMORY_STAT_FILE),
-                            ) {
-                                Ok(stat) => parse_memory_stat_field(&stat, "total_cache")
-                                    .or_else(|| parse_memory_stat_field(&stat, "cache"))
-                                    .unwrap_or(0),
-                                Err(_) => 0,
-                            };
+                            let cache =
+                                match std::fs::read_to_string(dir.join(CGROUP_MEMORY_STAT_FILE)) {
+                                    Ok(stat) => parse_memory_stat_field(&stat, "total_cache")
+                                        .or_else(|| parse_memory_stat_field(&stat, "cache"))
+                                        .unwrap_or(0),
+                                    Err(_) => 0,
+                                };
                             let used_bytes = usage.saturating_sub(cache);
                             let candidate = MemorySnapshot {
                                 used_bytes,

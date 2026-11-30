@@ -648,8 +648,7 @@ fn known_scalar_schema(
         return None;
     }
     let initial_cap = values[0].as_object().map_or(0, serde_json::Map::len);
-    let mut seen =
-        rustc_hash::FxHashMap::with_capacity_and_hasher(initial_cap, Default::default());
+    let mut seen = rustc_hash::FxHashMap::with_capacity_and_hasher(initial_cap, Default::default());
     for value in values {
         for (name, val) in value.as_object()? {
             if name.starts_with('@') {

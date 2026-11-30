@@ -180,12 +180,16 @@ impl StagingDiskSource {
     /// Record batches of the prefix, in file order or newest first. Fails
     /// unless the complete IPC messages end exactly at the recorded length.
     pub(crate) fn reader(&self, reverse: bool) -> Result<StagingDiskReader, StagingError> {
-        let actual_len = self.file.metadata().map_err(|err| {
-            StagingError::ObjectStorage(io::Error::new(
-                err.kind(),
-                format!("staging file {:?}: {err}", self.path),
-            ))
-        })?.len();
+        let actual_len = self
+            .file
+            .metadata()
+            .map_err(|err| {
+                StagingError::ObjectStorage(io::Error::new(
+                    err.kind(),
+                    format!("staging file {:?}: {err}", self.path),
+                ))
+            })?
+            .len();
         if actual_len < self.len {
             return Err(StagingError::ObjectStorage(io::Error::new(
                 io::ErrorKind::UnexpectedEof,

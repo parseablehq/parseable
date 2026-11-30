@@ -504,7 +504,8 @@ pub struct Options {
         env = "P_MEMORY_STAGING_MAX_BYTES",
         help = "Maximum bytes of Arrow batches cached in memory across all streams to serve queries of staged (not yet converted) rows. Rows over the budget are read from their staging files instead. 0 disables the cache, auto/empty uses 25% of effective memory"
     )]
-    pub memory_staging_max_bytes: Option<crate::parseable::staging::memory_budget::MemoryStagingBudget>,
+    pub memory_staging_max_bytes:
+        Option<crate::parseable::staging::memory_budget::MemoryStagingBudget>,
 
     #[arg(
         long,

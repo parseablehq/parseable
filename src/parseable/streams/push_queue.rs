@@ -151,12 +151,8 @@ impl Stream {
                 // Fall back to individual writes if concatenation fails (e.g.
                 // dictionary key or offset overflow) so innocent callers succeed.
                 for job in group {
-                    let res = self.write_push(
-                        job.disk.as_deref(),
-                        &job.key,
-                        &job.record,
-                        job.timestamp,
-                    );
+                    let res =
+                        self.write_push(job.disk.as_deref(), &job.key, &job.record, job.timestamp);
                     let _ = job.reply.send(Signal::Done(res));
                 }
                 return;
