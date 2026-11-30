@@ -143,6 +143,73 @@ struct FlatBody {
     bytes: web::Bytes,
 }
 
+/// Configuration for `JsonBytes`, matching `actix_web::web::JsonConfig`'s
+/// payload limit while letting `/api/v1/ingest` parse JSON off the worker thread.
+#[derive(Clone, Copy, Debug)]
+pub struct JsonBytesConfig {
+    pub limit: usize,
+}
+
+impl Default for JsonBytesConfig {
+    fn default() -> Self {
+        Self {
+            limit: crate::handlers::http::max_event_payload_size(),
+        }
+    }
+}
+
+/// Raw JSON request body extractor that preserves Actix's exact `Json<T>`
+/// extraction precedence (`ContentType` checked before reading payload bytes,
+/// then `OverflowKnownLength` / `Overflow` / `Payload`) without deserializing
+/// JSON on the Actix worker thread.
+pub struct JsonBytes(pub web::Bytes);
+
+impl From<web::Bytes> for JsonBytes {
+    fn from(bytes: web::Bytes) -> Self {
+        Self(bytes)
+    }
+}
+
+impl actix_web::FromRequest for JsonBytes {
+    type Error = actix_web::Error;
+    type Future = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self, Self::Error>>>>;
+
+    fn from_request(req: &HttpRequest, payload: &mut actix_web::dev::Payload) -> Self::Future {
+        if !has_json_content_type(req) {
+            return Box::pin(async { Err(JsonPayloadError::ContentType.into()) });
+        }
+        let limit = req
+            .app_data::<JsonBytesConfig>()
+            .map_or_else(crate::handlers::http::max_event_payload_size, |cfg| {
+                cfg.limit
+            });
+        if let Some(len) = req
+            .headers()
+            .get(actix_web::http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<usize>().ok())
+            && len > limit
+        {
+            return Box::pin(async move {
+                Err(JsonPayloadError::OverflowKnownLength { length: len, limit }.into())
+            });
+        }
+        let mut stream = payload.take();
+        Box::pin(async move {
+            use futures_util::StreamExt;
+            let mut buf = actix_web::web::BytesMut::new();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(JsonPayloadError::Payload)?;
+                if buf.len().saturating_add(chunk.len()) > limit {
+                    return Err(JsonPayloadError::Overflow { limit }.into());
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(JsonBytes(buf.freeze()))
+        })
+    }
+}
+
 /// Whether the request has the content type the `Json` extractor asks for by
 /// default: a JSON subtype or suffix.
 fn has_json_content_type(req: &HttpRequest) -> bool {
@@ -431,7 +498,8 @@ async fn stage_flat_body_async(
 // extracted as `Json<StrictValue>`, which parsed it on the worker before the
 // handler ran; a request that extractor refused is still refused first, with
 // the response the extractor gave.
-pub async fn ingest(req: HttpRequest, body: web::Bytes) -> Result<HttpResponse, PostError> {
+pub async fn ingest(req: HttpRequest, body: JsonBytes) -> Result<HttpResponse, PostError> {
+    let body = body.0;
     if !has_json_content_type(&req) {
         return Ok(HttpResponse::from_error(JsonPayloadError::ContentType));
     }
@@ -1669,7 +1737,7 @@ mod header_error_tests {
         let req = json_request()
             .insert_header((STREAM_NAME_HEADER_KEY, non_ascii()))
             .to_http_request();
-        let err = ingest(req, empty_bytes()).await.unwrap_err();
+        let err = ingest(req, empty_bytes().into()).await.unwrap_err();
         assert!(matches!(
             err,
             PostError::Header(ParseHeaderError::InvalidValue)
@@ -1680,7 +1748,7 @@ mod header_error_tests {
     #[actix_web::test]
     async fn ingest_missing_stream_header_is_still_missing() {
         let req = json_request().to_http_request();
-        let err = ingest(req, empty_bytes()).await.unwrap_err();
+        let err = ingest(req, empty_bytes().into()).await.unwrap_err();
         assert!(matches!(
             err,
             PostError::Header(ParseHeaderError::MissingStreamName)
@@ -1693,7 +1761,7 @@ mod header_error_tests {
             .insert_header((STREAM_NAME_HEADER_KEY, "app"))
             .insert_header((TENANT_ID, non_ascii()))
             .to_http_request();
-        let err = ingest(req, empty_bytes()).await.unwrap_err();
+        let err = ingest(req, empty_bytes().into()).await.unwrap_err();
         assert!(matches!(
             err,
             PostError::Header(ParseHeaderError::InvalidTenantId)
@@ -2251,7 +2319,7 @@ mod dataset_tag_tests {
     #[tokio::test]
     async fn header_named_ingest_creates_the_stream_with_the_tags_of_the_request() {
         crate::parseable::install_default_test_parseable();
-        let body = || web::Bytes::from_static(b"{}");
+        let body = || JsonBytes::from(web::Bytes::from_static(b"{}"));
         let request = |stream: &str, tags: &'static str| {
             TestRequest::default()
                 .insert_header((CONTENT_TYPE, "application/json"))
@@ -2386,7 +2454,7 @@ mod ingest_body_tests {
                 let extracted = Json::<StrictValue>::from_request(&req, &mut payload).await;
                 let handled = ingest(
                     request(content_type, body.as_bytes()).to_http_request(),
-                    web::Bytes::from(body.clone()),
+                    JsonBytes::from(web::Bytes::from(body.clone())),
                 )
                 .await;
                 match extracted {
@@ -2419,45 +2487,58 @@ mod ingest_body_tests {
         assert_eq!(refused, content_types.len() * bodies.len() - taken);
     }
 
-    /// The route caps the body with a `PayloadConfig` where it had a
-    /// `JsonConfig`: the same bodies are over the limit, with the same status.
+    /// `JsonBytes` enforces the exact same content-type precedence, status code,
+    /// and response body text as Actix's `Json<StrictValue>` extractor across both
+    /// valid and invalid content types and both declared and streaming limits.
     #[actix_web::test]
     async fn the_body_limit_refuses_what_the_json_limit_refused() {
         const LIMIT: usize = 64;
-        for len in [2, LIMIT - 1, LIMIT, LIMIT + 1, 4 * LIMIT] {
-            // A JSON document of that length
-            let body = format!("{:<len$}", "{}");
-            assert_eq!(body.len(), len);
-            for declared in [true, false] {
-                let request = || {
-                    let request = TestRequest::post()
-                        .insert_header((CONTENT_TYPE, "application/json"))
-                        .app_data(web::JsonConfig::default().limit(LIMIT))
-                        .app_data(web::PayloadConfig::default().limit(LIMIT))
-                        .set_payload(body.clone());
-                    if declared {
-                        request.insert_header(("content-length", len.to_string()))
+        for content_type in [Some("application/json"), Some("text/plain"), None] {
+            for len in [2, LIMIT - 1, LIMIT, LIMIT + 1, 4 * LIMIT] {
+                // A JSON document of that length
+                let body = format!("{:<len$}", "{}");
+                assert_eq!(body.len(), len);
+                for declared in [true, false] {
+                    let request = || {
+                        let mut request = TestRequest::post()
+                            .app_data(web::JsonConfig::default().limit(LIMIT))
+                            .app_data(JsonBytesConfig { limit: LIMIT })
+                            .set_payload(body.clone());
+                        if let Some(ct) = content_type {
+                            request = request.insert_header((CONTENT_TYPE, ct));
+                        }
+                        if declared {
+                            request.insert_header(("content-length", len.to_string()))
+                        } else {
+                            request
+                        }
+                    };
+                    let (req, mut payload) = request().to_http_parts();
+                    let json = match Json::<StrictValue>::from_request(&req, &mut payload).await {
+                        Ok(_) => Ok(()),
+                        Err(error) => Err(parts(error.error_response()).await),
+                    };
+                    let (req, mut payload) = request().to_http_parts();
+                    let bytes = match JsonBytes::from_request(&req, &mut payload).await {
+                        Ok(_) => Ok(()),
+                        Err(error) => Err(parts(error.error_response()).await),
+                    };
+                    assert_eq!(
+                        bytes, json,
+                        "content_type={content_type:?} len={len} declared={declared}"
+                    );
+                    if content_type != Some("application/json") {
+                        assert_eq!(
+                            bytes.as_ref().unwrap_err().0,
+                            StatusCode::BAD_REQUEST,
+                            "wrong content-type must return 400 even when oversized"
+                        );
+                    } else if len > LIMIT {
+                        assert_eq!(bytes.as_ref().unwrap_err().0, StatusCode::PAYLOAD_TOO_LARGE);
                     } else {
-                        request
+                        assert!(bytes.is_ok());
                     }
-                };
-                let (req, mut payload) = request().to_http_parts();
-                let json = Json::<StrictValue>::from_request(&req, &mut payload)
-                    .await
-                    .map(|_| ())
-                    .map_err(|error| error.error_response().status());
-                let (req, mut payload) = request().to_http_parts();
-                let bytes = web::Bytes::from_request(&req, &mut payload)
-                    .await
-                    .map(|_| ())
-                    .map_err(|error| error.error_response().status());
-                let expected = if len > LIMIT {
-                    Err(StatusCode::PAYLOAD_TOO_LARGE)
-                } else {
-                    Ok(())
-                };
-                assert_eq!(json, expected, "{len} {declared}");
-                assert_eq!(bytes, expected, "{len} {declared}");
+                }
             }
         }
     }
@@ -2491,7 +2572,7 @@ mod ingest_body_tests {
                     .insert_header((STREAM_NAME_HEADER_KEY, "pmeta"))
                     .insert_header((LOG_SOURCE_KEY, "otel-logs"))
                     .to_http_request(),
-                web::Bytes::from(body),
+                JsonBytes::from(web::Bytes::from(body)),
             )
             .await
             .unwrap();
@@ -2581,7 +2662,7 @@ mod ingest_body_tests {
     async fn post(stream: &str, body: &'static str) -> Result<HttpResponse, PostError> {
         ingest(
             ingest_request(stream),
-            web::Bytes::from_static(body.as_bytes()),
+            JsonBytes::from(web::Bytes::from_static(body.as_bytes())),
         )
         .await
     }

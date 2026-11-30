@@ -293,16 +293,20 @@ impl Drop for DeferredDrop {
             return;
         }
         if let Some(thread) = DROP_THREAD.as_ref() {
-            // A thread that is gone hands the batches back: freed here then.
-            let _ = thread.send(std::mem::take(&mut self.batches));
+            // Bounded channel: if the drop thread is already backed up (or gone),
+            // `try_send` returns the batches to be freed inline here on the caller
+            // thread, which has already released its writer lock and queue turn.
+            let _ = thread.try_send(std::mem::take(&mut self.batches));
         }
     }
 }
 
-// `None` when the thread could not be started; batches are then freed by the
-// thread that drops their holder.
-static DROP_THREAD: Lazy<Option<mpsc::Sender<Vec<RecordBatch>>>> = Lazy::new(|| {
-    let (sender, receiver) = mpsc::channel::<Vec<RecordBatch>>();
+// Bounded so concurrent multi-stream rollovers cannot accumulate unbounded
+// evicted batches outside the staging memory budget; overflow frees inline
+// off-lock on the caller. `None` when the thread could not be started.
+const DROP_THREAD_QUEUE_CAPACITY: usize = 16;
+static DROP_THREAD: Lazy<Option<mpsc::SyncSender<Vec<RecordBatch>>>> = Lazy::new(|| {
+    let (sender, receiver) = mpsc::sync_channel::<Vec<RecordBatch>>(DROP_THREAD_QUEUE_CAPACITY);
     std::thread::Builder::new()
         .name("staging-drop".to_owned())
         .spawn(move || {
@@ -856,6 +860,27 @@ impl Writer {
             .collect()
     }
 
+    /// Whether `mem.pending` currently tracks any detached/retired `.part`
+    /// files awaiting recovery (O(pending) in-memory check, zero disk I/O).
+    pub(crate) fn has_pending_part_files(&self) -> bool {
+        self.mem.as_ref().is_some_and(|mem| {
+            mem.pending.keys().any(|path| {
+                path.extension()
+                    .is_some_and(|ext| ext == PART_FILE_EXTENSION)
+            })
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disk_keys_for_test(&self) -> Vec<String> {
+        self.disk.keys().cloned().collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retire_for_test(&mut self, key: &str, deferred: &mut DeferredDrop) {
+        self.retire(key, deferred);
+    }
+
     fn split_flushable_disk(
         &mut self,
         forced: bool,
@@ -1171,7 +1196,12 @@ impl DiskWriter {
         self.sealed = true;
         let counting = self.inner.get_mut().get_mut();
         counting.retired = true;
-        let _ = counting.file.set_len(self.acknowledged);
+        if let Err(err) = counting.file.set_len(self.acknowledged) {
+            error!(
+                "Failed to truncate retired staging part {:?} back to {} acknowledged bytes: {err}",
+                self.path, self.acknowledged
+            );
+        }
     }
 
     /// Finishes the IPC stream and chooses its `.arrows` name without renaming,

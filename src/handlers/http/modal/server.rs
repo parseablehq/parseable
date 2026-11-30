@@ -706,8 +706,11 @@ impl Server {
                     .to(ingest::ingest)
                     .authorize_for_resource(Action::Ingest),
             )
-            // The handler takes the body as bytes and parses the JSON itself
-            .app_data(web::PayloadConfig::default().limit(max_event_payload_size()))
+            // Enforces Actix Json<T> content-type precedence and exact payload-limit
+            // error variants while deferring JSON parsing off the Actix worker.
+            .app_data(ingest::JsonBytesConfig {
+                limit: max_event_payload_size(),
+            })
     }
 
     // /v1/logs endpoint to be used for OTEL log ingestion only

@@ -555,11 +555,22 @@ pub(crate) fn try_parse_flat_json_bytes_to_recordbatch(
     if schema_version != SchemaVersion::V1 || static_schema_flag {
         return None;
     }
+    let first_non_ws = bytes
+        .iter()
+        .copied()
+        .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
+    let expected_rows = if first_non_ws == Some(b'{') {
+        1
+    } else {
+        // Bound aggregate initial builder capacity across wide schemas so
+        // wide arrays do not preallocate tens of megabytes up front.
+        let max_for_width = (65_536 / stream_schema.len().max(1)).clamp(1, 4096);
+        (bytes.len() / 128).clamp(1, max_for_width)
+    };
     let mut sink = FlatBatchSink {
         stream_schema,
         columns: DirectColumns::with_capacity(16),
-        // A row of a few fields is rarely shorter than this
-        expected_rows: (bytes.len() / 128).clamp(1, 4096),
+        expected_rows,
         row_len: 0,
         rows_len: 0,
         budget: budget.clone(),

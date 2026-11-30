@@ -260,7 +260,7 @@ impl LocalFS {
     {
         let mut file = if is_immutable_parquet_key(key) {
             let to_path = self.path_in_root(key);
-            match hard_link_into_new_file_with(path, &to_path, link).await? {
+            let fallback_source = match hard_link_into_new_file_with(path, &to_path, link).await? {
                 HardLinkResult::Linked => {
                     record_local_put_metrics(tenant_id);
                     return Ok(());
@@ -275,6 +275,16 @@ impl LocalFS {
                     }
                 }
                 HardLinkResult::UseBufferedFallback(source) => source,
+            };
+            // Stream-replace an existing `.parquet` destination via temp + atomic
+            // rename so large retries never buffer the whole file in memory and
+            // never mutate a hard-linked query lease inode in place.
+            match atomic_replace_parquet_from_file(fallback_source, &to_path).await? {
+                None => {
+                    record_local_put_metrics(tenant_id);
+                    return Ok(());
+                }
+                Some(source) => source,
             }
         } else if !is_dashboard_metadata(key) {
             let source = OpenOptions::new().read(true).open(path).await?;
@@ -1386,8 +1396,11 @@ where
             // Drop closes and removes only this invocation's private name.
             return Err(err);
         }
+        // Persist copied data before publishing so cross-device fallback has
+        // the same crash durability as the hard-link and atomic-put paths.
+        temp.file.as_mut().expect("open copy file").sync_all()?;
         // Close before linking/cleanup, including on platforms with restrictive
-        // file-sharing rules. std::io::copy writes directly to an unbuffered File.
+        // file-sharing rules.
         drop(temp.file.take());
         hook(UploadCopyStage::BeforePublish, &temp.path);
         if publish(&temp.path, &to_path).is_err() {
@@ -1397,6 +1410,7 @@ where
             source.seek(SeekFrom::Start(position))?;
             return Ok(Some(source));
         }
+        let _ = sync_upload_parent_directory(parent);
         Ok(None)
     })
     .await??;
@@ -1579,6 +1593,43 @@ where
 fn same_unix_inode(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+/// Stream-replaces an existing `.parquet` destination from an open regular file
+/// via a private temporary file, `sync_all`, and atomic `rename`. Returns
+/// `Ok(None)` on success, or `Ok(Some(source))` to defer non-regular/setup edge
+/// cases to the buffered fallback so source-read error priority is preserved.
+async fn atomic_replace_parquet_from_file(
+    source: fs::File,
+    to_path: &Path,
+) -> Result<Option<fs::File>, ObjectStorageError> {
+    let mut source = source.into_std().await;
+    let to_path = to_path.to_path_buf();
+    let fallback = tokio::task::spawn_blocking(move || -> Result<_, ObjectStorageError> {
+        if !source.metadata().is_ok_and(|meta| meta.is_file()) {
+            return Ok(Some(source));
+        }
+        let Some(parent) = to_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return Ok(Some(source));
+        };
+        if std::fs::create_dir_all(parent).is_err() {
+            return Ok(Some(source));
+        }
+        let Ok(mut temp) = UploadTemp::create(parent, &to_path) else {
+            return Ok(Some(source));
+        };
+        {
+            let dst = temp.file.as_mut().expect("open temp file");
+            copy_file_buffered(&mut source, dst)?;
+            dst.sync_all()?;
+        }
+        drop(temp.file.take());
+        std::fs::rename(&temp.path, &to_path)?;
+        sync_upload_parent_directory(parent)?;
+        Ok(None)
+    })
+    .await??;
+    Ok(fallback.map(fs::File::from_std))
 }
 
 /// Writes an immutable `.parquet` object via a fresh private temporary file
