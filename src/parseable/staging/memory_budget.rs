@@ -123,7 +123,7 @@ impl StagingMemoryBudget {
         let reserved = self
             .used
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                let after = used.saturating_add(incoming);
+                let after = used.checked_add(incoming)?;
                 if after > limit {
                     return None;
                 }
@@ -140,7 +140,7 @@ impl StagingMemoryBudget {
                 true
             }
             Err(used) => {
-                if used.saturating_add(incoming) > limit {
+                if used.checked_add(incoming).is_none_or(|after| after > limit) {
                     self.shedding.store(true, Ordering::Release);
                 }
                 false
@@ -301,5 +301,68 @@ mod tests {
         assert_eq!(parse_budget(" 1024 "), Ok(Some(1024)));
         assert!(parse_budget("-1").is_err());
         assert!(auto_budget_bytes() > 0);
+    }
+}
+
+#[cfg(test)]
+mod track_e {
+    use super::*;
+    use proptest::prelude::*;
+    use std::{sync::Barrier, thread};
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+        #[test]
+        fn concurrent_reservations_stay_within_limit(
+            limit in 12usize..4096,
+            workers in 3usize..9,
+        ) {
+            let budget = StagingMemoryBudget::new(limit);
+            let barrier = Barrier::new(workers + 1);
+            let charge = limit / 3 + 1;
+            let admitted = AtomicUsize::new(0);
+            thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        let reserved = budget.try_reserve(charge);
+                        if reserved {
+                            admitted.fetch_add(1, Ordering::Relaxed);
+                        }
+                        barrier.wait();
+                        barrier.wait();
+                        if reserved {
+                            budget.sub(charge);
+                        }
+                        barrier.wait();
+                        assert!(!budget.try_reserve(1));
+                    });
+                }
+                barrier.wait();
+                barrier.wait();
+                let held = budget.used();
+                budget.set_external_pressure(true);
+                barrier.wait();
+                barrier.wait();
+                assert_eq!(held, 2 * charge);
+                assert_eq!(held, admitted.load(Ordering::Relaxed) * charge);
+                assert!(held <= budget.limit());
+            });
+            prop_assert_eq!(budget.used(), 0);
+            budget.set_external_pressure(false);
+            prop_assert!(budget.try_reserve(1));
+            budget.sub(1);
+            prop_assert_eq!(budget.used(), 0);
+        }
+    }
+
+    #[test]
+    fn reservation_rejects_overflow_at_maximum_limit() {
+        let budget = StagingMemoryBudget::new(usize::MAX);
+        assert!(budget.try_reserve(usize::MAX));
+        assert!(!budget.try_reserve(1));
+        assert_eq!(budget.used(), usize::MAX);
+        budget.sub(usize::MAX);
+        assert_eq!(budget.used(), 0);
     }
 }

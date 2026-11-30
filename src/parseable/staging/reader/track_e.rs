@@ -1,3 +1,4 @@
+use super::super::{MAX_IPC_METADATA_BYTES, complete_messages, exact_prefix_reader};
 use super::*;
 use arrow_array::{ArrayRef, TimestampMillisecondArray};
 use proptest::{collection, prelude::*};
@@ -96,5 +97,75 @@ proptest! {
             }
         }
         prop_assert_eq!(observed, expected);
+    }
+}
+
+proptest! {
+    #[test]
+    fn oversized_metadata_is_rejected_before_payload_read(
+        len in prop_oneof![
+            1u32..=MAX_IPC_METADATA_BYTES as u32,
+            (MAX_IPC_METADATA_BYTES as u32 + 1)..=u32::MAX,
+        ],
+    ) {
+        let mut bytes = vec![255; 4];
+        bytes.extend(len.to_le_bytes());
+        let mut cursor = Cursor::new(&bytes);
+        let error = find_limit_and_type(&mut cursor, bytes.len() as u64).unwrap_err();
+        let kind = if len as usize > MAX_IPC_METADATA_BYTES {
+            io::ErrorKind::InvalidData
+        } else {
+            io::ErrorKind::UnexpectedEof
+        };
+        prop_assert_eq!(error.kind(), kind);
+        prop_assert_eq!(cursor.position(), 8);
+        prop_assert_eq!(complete_messages(&mut cursor).unwrap_err().kind(), kind);
+        prop_assert!(exact_prefix_reader(Cursor::new(&bytes), 0, bytes.len() as u64, false).is_err());
+
+        let batch = rb(1);
+        let mut writer = StreamWriter::try_new(Vec::new(), &batch.schema()).unwrap();
+        writer.write(&batch).unwrap();
+        let mut stream = writer.get_ref().clone();
+        stream.extend(&bytes);
+        // Recovery can discard a short tail. An acknowledged source must reject it.
+        prop_assert!(exact_prefix_reader(Cursor::new(&stream), 0, stream.len() as u64, false).is_err());
+    }
+}
+
+#[test]
+fn disk_reader_rejects_truncation_in_values_or_alignment_padding() {
+    use crate::parseable::staging::disk_source::StagingDiskSource;
+
+    // Eight bytes of i64 data, padded to the default 64-byte IPC alignment.
+    let batch =
+        RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from(vec![42])) as ArrayRef)])
+            .unwrap();
+    let mut writer = StreamWriter::try_new(Vec::new(), &batch.schema()).unwrap();
+    writer.write(&batch).unwrap();
+    writer.write(&batch).unwrap();
+    let bytes = writer.get_ref();
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("short.arrows");
+    std::fs::write(&path, bytes).unwrap();
+    let source = StagingDiskSource::open_first(&[&path], 0, bytes.len() as u64).unwrap();
+    for reverse in [false, true] {
+        assert_eq!(
+            source
+                .reader(reverse)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            vec![batch.clone(); 2]
+        );
+    }
+    let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    for cut in [1, 56, 57] {
+        file.set_len((bytes.len() - cut) as u64).unwrap();
+        for reverse in [false, true] {
+            assert!(
+                source.reader(reverse).is_err(),
+                "cut={cut}, reverse={reverse}"
+            );
+        }
     }
 }

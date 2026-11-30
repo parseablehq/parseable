@@ -71,9 +71,10 @@ fn push_rows(
 }
 
 fn query_ids(stream: &Stream, schema: &Arc<Schema>) -> Vec<i32> {
-    let (memory, parquet) = stream
-        .capture_staging(schema, |_| stream.parquet_files())
+    let (capture, parquet) = stream
+        .capture_staging_sources(schema, |_| stream.parquet_files())
         .unwrap();
+    let memory = capture.into_record_batches(schema).unwrap();
     let published = parquet.into_iter().flat_map(|path| {
         ParquetRecordBatchReaderBuilder::try_new(File::open(path).unwrap())
             .unwrap()
@@ -173,6 +174,29 @@ proptest! {
 
 #[test]
 fn concurrent_push_flush_and_capture_conserve_rows() {
+    use crate::parseable::staging::memory_budget::MEMORY_STAGING_MAX_BYTES_VAR;
+
+    const CHILD: &str = "PARSEABLE_TRACK_E_CONCURRENT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let name = format!(
+            "{}::concurrent_push_flush_and_capture_conserve_rows",
+            module_path!().split_once("::").unwrap().1,
+        );
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, "1")
+            .env(MEMORY_STAGING_MAX_BYTES_VAR, "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
+
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let scenario = spawn(move || {
         run_concurrent_scenario();
@@ -191,9 +215,22 @@ fn run_concurrent_scenario() {
     const ROUNDS: usize = 8;
     let dir = TempDir::new().unwrap();
     let (stream, schema) = conversion_stream(&dir, "track-e-concurrent");
+    let budget = crate::parseable::staging::memory_budget::global_budget();
+    assert_eq!(budget.limit(), 1);
     let start = Barrier::new(WRITERS + 1);
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
+        let (flush_tx, flush_rx) = std::sync::mpsc::channel();
+        let (flushed_tx, flushed_rx) = std::sync::mpsc::channel();
+        let stream_ref = &stream;
+        scope.spawn(move || {
+            while let Ok(()) = flush_rx.recv() {
+                stream_ref.flush(true).unwrap();
+                if flushed_tx.send(()).is_err() {
+                    break;
+                }
+            }
+        });
         for writer in 0..WRITERS {
             let (start, stream, schema) = (&start, &stream, &schema);
             let done_tx = done_tx.clone();
@@ -211,8 +248,10 @@ fn run_concurrent_scenario() {
         let mut acknowledged = Vec::new();
         for _ in 0..WRITERS * ROUNDS {
             acknowledged.push(done_rx.recv_timeout(CONVERSION_WAIT).unwrap());
-            stream.flush_with_clock(true, conversion_now).unwrap();
+            flush_tx.send(()).unwrap();
             let visible = query_ids(&stream, &schema);
+            flushed_rx.recv_timeout(CONVERSION_WAIT).unwrap();
+            assert_eq!(budget.used(), 0);
             assert!(visible.windows(2).all(|pair| pair[0] < pair[1]));
             assert!(
                 acknowledged
@@ -222,6 +261,7 @@ fn run_concurrent_scenario() {
         }
     });
     let expected = (0..(WRITERS * ROUNDS) as i32).collect::<Vec<_>>();
+    assert_eq!(query_ids(&stream, &schema), expected);
     convert(&stream, &schema, &expected, false);
     assert_eq!(captured_ids(&stream, &schema), (Vec::new(), expected));
 }

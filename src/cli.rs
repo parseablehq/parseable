@@ -1169,3 +1169,49 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod track_e {
+    use super::*;
+    use crate::parseable::staging::memory_budget::MEMORY_STAGING_MAX_BYTES_VAR;
+
+    #[test]
+    fn cli_accepts_budget_environment_values_and_bare_resource_flag() {
+        if let Ok(raw) = std::env::var("PARSEABLE_TRACK_E_CLI_BUDGET") {
+            let cli = Cli::try_parse_from(["parseable", "local-store", "--resource-check-enabled"])
+                .unwrap();
+            let StorageOptions::Local(args) = cli.storage else {
+                panic!("expected local storage");
+            };
+            assert_eq!(
+                args.options.memory_staging_max_bytes.unwrap().0,
+                raw.parse::<usize>().ok()
+            );
+            assert!(args.options.resource_check_enabled);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let name = format!(
+            "{}::cli_accepts_budget_environment_values_and_bare_resource_flag",
+            module_path!().split_once("::").unwrap().1,
+        );
+        for value in ["auto", "", "0", "16384"] {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .current_dir(dir.path())
+                .env("P_FS_DIR", dir.path())
+                .env(MEMORY_STAGING_MAX_BYTES_VAR, value)
+                .env("P_RESOURCE_CHECK_ENABLED", "false")
+                .env("PARSEABLE_TRACK_E_CLI_BUDGET", value)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "budget={value:?}\n{}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
+}

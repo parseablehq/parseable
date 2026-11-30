@@ -2827,3 +2827,93 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod track_e {
+    use super::*;
+    use crate::OBJECT_STORE_DATA_GRANULARITY;
+    use arrow_array::{DictionaryArray, Int8Array, StringArray, types::Int8Type};
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+        #[test]
+        fn cleared_dictionary_segment_reads_only_its_live_evicted_prefix(
+            keys in proptest::collection::vec(0i8..3, 1..32),
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("dict.arrows");
+            let budget = StagingMemoryBudget::new(1 << 20);
+            let mut writer = Writer {
+                mem: Some(MemWriter::with_budget(budget.clone())),
+                disk: Default::default(),
+            };
+            let values = Arc::new(StringArray::from(vec!["alpha", "beta", "雪"]));
+            let batch = |keys| {
+                let dict = DictionaryArray::<Int8Type>::try_new(Int8Array::from(keys), values.clone()).unwrap();
+                RecordBatch::try_from_iter([("dict", Arc::new(dict) as arrow_array::ArrayRef)]).unwrap()
+            };
+            let old = batch(vec![2]);
+            let current = batch(keys);
+            let tail = batch(vec![1, 0]);
+            let schema = current.schema();
+            let time = TimeRange::granularity_range(Utc::now(), OBJECT_STORE_DATA_GRANULARITY);
+
+            writer.push_disk_and_memory("dict.arrows", "dict", &old, path.clone(), time.clone()).unwrap();
+            prop_assert!(budget.used() > 0);
+            writer.mem.as_mut().unwrap().clear();
+            prop_assert_eq!(budget.used(), 0);
+            let start = writer.disk["dict.arrows"].acknowledged_len();
+
+            writer.push_disk_and_memory("dict.arrows", "dict", &current, path.clone(), time.clone()).unwrap();
+            prop_assert!(budget.used() > 0);
+            let end = writer.disk["dict.arrows"].acknowledged_len();
+            prop_assert!(writer.evict_pending_or_segments() > 0);
+            prop_assert_eq!(budget.used(), 0);
+            let capture = writer.capture(&schema).unwrap();
+            prop_assert!(capture.memory.is_empty());
+            prop_assert_eq!(capture.disk.len(), 1);
+            prop_assert!(start > 0);
+            prop_assert_eq!((capture.disk[0].start(), capture.disk[0].len()), (start, end));
+
+            writer.push_disk_and_memory("dict.arrows", "dict", &tail, path, time).unwrap();
+            for reverse in [false, true] {
+                let rows = capture.disk[0].reader(reverse).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+                prop_assert_eq!(rows, vec![current.clone()]);
+            }
+            let live = writer.capture(&schema).unwrap();
+            prop_assert_eq!(live.into_record_batches(&schema).unwrap(), vec![tail, current]);
+            prop_assert!(budget.used() > 0);
+            drop(writer);
+            prop_assert_eq!(budget.used(), 0);
+        }
+    }
+
+    #[test]
+    fn sealed_paths_preserve_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("schema.date=2026-11-30.arrows");
+        let part = base.with_extension("arrows.part");
+        std::fs::write(&base, b"original").unwrap();
+        for row in 0..32u8 {
+            let path = sealed_arrow_path(&part);
+            assert!(
+                path.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .ends_with(".date=2026-11-30.arrows")
+            );
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .unwrap()
+                .write_all(&[row])
+                .unwrap();
+        }
+        assert_eq!(std::fs::read(&base).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 33);
+    }
+}

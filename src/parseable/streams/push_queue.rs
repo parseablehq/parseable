@@ -251,3 +251,68 @@ mod tests {
         assert_eq!(queue.state.lock().unwrap().bytes, 0);
     }
 }
+
+#[cfg(test)]
+mod track_e {
+    use super::*;
+    use arrow_array::{builder::StringDictionaryBuilder, types::Int8Type};
+
+    #[test]
+    fn dictionary_concat_overflow_falls_back_to_individual_disk_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let stream = Stream::new(
+            Arc::new(Options {
+                local_staging_path: dir.path().to_owned(),
+                ..Default::default()
+            }),
+            "track-e-dictionary-queue",
+            LogStreamMetadata::default(),
+            None,
+            &None,
+        );
+        stream.writer.lock().unwrap().mem =
+            Some(crate::parseable::staging::writer::MemWriter::with_budget(
+                crate::parseable::staging::StagingMemoryBudget::new(0),
+            ));
+        let (jobs, replies): (Vec<_>, Vec<_>) = (0..2)
+            .map(|group| {
+                let mut builder = StringDictionaryBuilder::<Int8Type>::new();
+                for row in 0..80 {
+                    builder.append(format!("{group}/{row}")).unwrap();
+                }
+                let record = RecordBatch::try_from_iter([(
+                    "label",
+                    Arc::new(builder.finish()) as arrow_array::ArrayRef,
+                )])
+                .unwrap();
+                let (reply, result) = mpsc::channel();
+                (
+                    Job {
+                        disk: Some("dict.arrows".into()),
+                        key: "dict".into(),
+                        record,
+                        timestamp: Utc::now().naive_utc(),
+                        bytes: 0,
+                        reply,
+                    },
+                    result,
+                )
+            })
+            .unzip();
+        assert!(jobs[0].compatible(&jobs[1]));
+        let schema = jobs[0].record.schema();
+        assert!(
+            arrow::compute::concat_batches(&schema, jobs.iter().map(|job| &job.record)).is_err()
+        );
+
+        stream.write_group(&jobs);
+        for reply in replies {
+            assert!(matches!(reply.try_recv().unwrap(), Signal::Done(Ok(()))));
+        }
+        let (capture, ()) = stream.capture_staging_sources(&schema, |_| ()).unwrap();
+        assert_eq!(
+            capture.into_record_batches(&schema).unwrap(),
+            jobs.into_iter().map(|job| job.record).collect::<Vec<_>>()
+        );
+    }
+}

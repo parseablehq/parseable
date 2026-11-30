@@ -960,3 +960,6 @@ mod tests {
         assert_eq!(budget.used(), flatten::FlattenCost { rows: 4, bytes });
     }
 }
+
+#[cfg(test)]
+mod track_e;

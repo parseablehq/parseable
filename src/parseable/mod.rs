@@ -168,7 +168,12 @@ pub(crate) static CONTRACT_PARSEABLE_FACTORY: OnceCell<fn() -> Parseable> = Once
 /// need *a* server context, never a specific one.
 #[cfg(test)]
 pub(crate) fn install_default_test_parseable() {
-    fn factory() -> Parseable {
+    install_test_parseable_with_flatten_level::<0>();
+}
+
+#[cfg(test)]
+pub(crate) fn install_test_parseable_with_flatten_level<const LEVEL: usize>() {
+    fn factory<const LEVEL: usize>() -> Parseable {
         use crate::storage::object_storage::ObjectStorageProvider;
         // Kept for the life of the test process: the global outlives every test
         let root = tempfile::tempdir().expect("a temporary directory").keep();
@@ -179,8 +184,12 @@ pub(crate) fn install_default_test_parseable() {
                 storage: storage.clone(),
             },
         );
+        let mut options = crate::cli::Options::default();
+        if LEVEL != 0 {
+            options.event_flatten_level = LEVEL;
+        }
         Parseable::new(
-            crate::cli::Options::default(),
+            options,
             #[cfg(feature = "kafka")]
             <crate::connectors::kafka::config::KafkaConfig as clap::Parser>::parse_from([
                 "contract",
@@ -190,7 +199,7 @@ pub(crate) fn install_default_test_parseable() {
             storage,
         )
     }
-    let _ = CONTRACT_PARSEABLE_FACTORY.set(factory);
+    let _ = CONTRACT_PARSEABLE_FACTORY.set(factory::<LEVEL>);
     Lazy::force(&PARSEABLE);
 }
 

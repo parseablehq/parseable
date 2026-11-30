@@ -65,6 +65,7 @@ proptest! {
         let header_name = format!("header_{name}");
         let fields = HashMap::from([
             ("user".to_owned(), text.clone()),
+            ("p_timestamp".to_owned(), text.clone()),
             (header_name.clone(), text.clone()),
         ]);
         let timestamp = Utc.timestamp_millis_opt(123).unwrap();
@@ -73,6 +74,9 @@ proptest! {
         ).unwrap();
         prop_assert_eq!(result.num_columns(), 3);
         prop_assert_eq!(result.column_by_name("user"), Some(batch.column(0)));
+        let timestamps = result.column_by_name("p_timestamp").unwrap()
+            .as_any().downcast_ref::<arrow_array::TimestampMillisecondArray>().unwrap();
+        prop_assert!(timestamps.values().iter().all(|&value| value == 123));
         let header = result.column_by_name(&header_name).unwrap()
             .as_any().downcast_ref::<arrow_array::StringArray>().unwrap();
         for index in 0..rows {

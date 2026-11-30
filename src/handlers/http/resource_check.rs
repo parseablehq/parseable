@@ -1733,3 +1733,96 @@ mod backpressure_tests {
         assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
     }
 }
+
+#[cfg(test)]
+mod track_e {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn threshold() -> impl Strategy<Value = f64> {
+        prop_oneof![Just(0.0), Just(100.0), 0.0..=7.0, 0.0..=100.0]
+    }
+
+    proptest! {
+        #[test]
+        fn rejection_always_has_a_recovery_point(soft in threshold(), hard in threshold()) {
+            let mut controller = MemoryPressureController::new(soft, hard);
+            prop_assert_eq!(controller.evaluate(hard), PressureAction::HardReject);
+            let recovery = controller.recover_threshold_pct();
+            prop_assert!((0.0..=hard).contains(&recovery));
+            if recovery > 0.0 {
+                prop_assert_eq!(controller.evaluate(recovery), PressureAction::HardReject);
+            }
+            prop_assert_ne!(controller.evaluate(0.0), PressureAction::HardReject);
+            prop_assert!(!controller.is_rejecting());
+            prop_assert_eq!(controller.evaluate(hard), PressureAction::HardReject);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn parses_numeric_memory_fields(bytes in prop_oneof![any::<u64>(), Just(0), Just(u64::MAX), Just(CGROUP_V1_UNLIMITED_THRESHOLD - 1), Just(CGROUP_V1_UNLIMITED_THRESHOLD)], available in any::<u64>()) {
+            let raw = format!(" \t{bytes}\n");
+            let v2 = if bytes == 0 { Err(()) } else { Ok(Some(bytes)) };
+            let v1 = v2.map(|limit| limit.filter(|&limit| limit < CGROUP_V1_UNLIMITED_THRESHOLD));
+            prop_assert_eq!(parse_cgroup_v2_memory_limit(&raw), v2);
+            prop_assert_eq!(parse_cgroup_v1_memory_limit(&raw), v1);
+            let stat = format!("anon_extra 42\ninactive_file {available}\nanon\t{bytes}\n");
+            prop_assert_eq!(parse_memory_stat_field(&stat, "anon"), Some(bytes));
+            prop_assert_eq!(parse_memory_stat_field(&stat, "missing"), None);
+            let info = format!("MemAvailable: {available} kB\nMemTotal: {bytes} kB\n");
+            prop_assert_eq!(parse_proc_meminfo(&info), Some((bytes.saturating_mul(1024), Some(available.saturating_mul(1024)))));
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn mount_escape_round_trips_utf8(path in any::<String>()) {
+            let encoded: String = path.bytes().map(|byte| format!("\\{byte:03o}")).collect();
+            prop_assert_eq!(unescape_mount_field(&encoded), path);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn malformed_memory_fields_are_rejected(suffix in any::<String>()) {
+            let invalid = format!("!{suffix}");
+            prop_assert_eq!(parse_cgroup_v2_memory_limit(&invalid), Err(()));
+            prop_assert_eq!(parse_cgroup_v1_memory_limit(&invalid), Err(()));
+            let stat = format!("anon {invalid}");
+            prop_assert_eq!(parse_memory_stat_field(&stat, "anon"), None);
+            let info = format!("MemTotal: {invalid}");
+            prop_assert_eq!(parse_proc_meminfo(&info), None);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parent_pressure_wins_over_low_child_usage() {
+        let root = tempfile::tempdir().unwrap();
+        let child = root.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+        for (limit_file, usage_file, files) in [
+            (
+                CGROUP_V2_MEMORY_MAX_FILE,
+                CGROUP_V2_MEMORY_CURRENT_FILE,
+                CgroupMemoryFiles::V2 {
+                    directory: child.clone(),
+                    mount_point: root.path().to_owned(),
+                },
+            ),
+            (
+                CGROUP_V1_MEMORY_LIMIT_FILE,
+                CGROUP_V1_MEMORY_USAGE_FILE,
+                CgroupMemoryFiles::V1 {
+                    directory: child.clone(),
+                    mount_point: root.path().to_owned(),
+                },
+            ),
+        ] {
+            for (dir, usage, limit) in [(root.path(), "95", "100"), (child.as_path(), "1", "50")] {
+                std::fs::write(dir.join(limit_file), limit).unwrap();
+                std::fs::write(dir.join(usage_file), usage).unwrap();
+            }
+            let snapshot = read_cgroup_memory(&files, 1000).unwrap().unwrap();
+            assert_eq!((snapshot.used_bytes, snapshot.limit_bytes), (95, 100));
+        }
+    }
+}
