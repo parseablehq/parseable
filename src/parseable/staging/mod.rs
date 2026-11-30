@@ -21,8 +21,16 @@ use std::sync::PoisonError;
 
 use crate::{parseable::StreamNotFound, tenants::TenantNotFound};
 
+pub mod disk_source;
+pub mod memory_budget;
 pub mod reader;
 pub mod writer;
+
+pub use disk_source::{StagingCapture, StagingDiskSource};
+pub use memory_budget::{
+    StagingMemoryBudget, configure_memory_staging_budget, memory_staging_budget_bytes,
+    total_memory_staging_bytes,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StagingError {
