@@ -122,27 +122,35 @@ impl ListingTableBuilder {
             start_ts
         };
 
-        let effective_end = if !end_included {
-            let Some(prev) = end_ts.checked_sub_signed(TimeDelta::nanoseconds(1)) else {
-                return Ok(Self {
-                    stream: self.stream,
-                    listing: Vec::new(),
-                });
-            };
-            prev
+        // Check emptiness before converting to `TimeRange`'s half-open `[start, end_exclusive)`
+        // convention so an inclusive `NaiveDateTime::MAX` upper bound does not collide with
+        // `effective_start == NaiveDateTime::MAX` when saturated.
+        let is_empty = if end_included {
+            effective_start > end_ts
         } else {
-            end_ts
+            effective_start >= end_ts
         };
-
-        if effective_start > effective_end {
+        if is_empty {
             return Ok(Self {
                 stream: self.stream,
                 listing: Vec::new(),
             });
         }
 
-        // Generate prefixes for the given time range.
-        let prefixes = TimeRange::new(effective_start.and_utc(), effective_end.and_utc())
+        // `TimeRange::generate_prefixes` uses a half-open `[start, end)` convention: pass an
+        // excluded upper bound through directly and advance an included upper bound by 1ns.
+        // If `end_ts` is at `NaiveDateTime::MAX` (23:59:59.999999999), saturating preserves its
+        // non-zero sub-minute component so `generate_prefixes` still includes minute 59.
+        let end_exclusive = if end_included {
+            end_ts
+                .checked_add_signed(TimeDelta::nanoseconds(1))
+                .unwrap_or(chrono::NaiveDateTime::MAX)
+        } else {
+            end_ts
+        };
+
+        // Generate prefixes for the given half-open `[effective_start, end_exclusive)` range.
+        let prefixes = TimeRange::new(effective_start.and_utc(), end_exclusive.and_utc())
             .generate_prefixes(OBJECT_STORE_DATA_GRANULARITY);
 
         if prefixes.is_empty() {
@@ -347,7 +355,7 @@ mod tests {
     };
 
     use bytes::Bytes;
-    use chrono::NaiveDate;
+    use chrono::{NaiveDate, NaiveDateTime};
     use object_store::{ListResult, ObjectMeta, buffered::BufReader};
     use relative_path::{RelativePath, RelativePathBuf};
     use tempfile::TempDir;
@@ -827,5 +835,156 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(storage.list_dates_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn inclusive_upper_bound_on_exact_minute_includes_boundary_minute() {
+        let dir = TempDir::new().unwrap();
+        let stream_dir = dir.path().join("logs");
+        std::fs::create_dir_all(stream_dir.join("date=2026-11-28/hour=12/minute=00/data")).unwrap();
+        std::fs::create_dir_all(stream_dir.join("date=2026-11-28/hour=12/minute=01/data")).unwrap();
+        let inner: Arc<dyn ObjectStorage> = Arc::new(LocalFS::new(dir.path().to_path_buf()));
+
+        // `12:00:00 <= ts <= 12:01:00` must list both `minute=00` and `minute=01`.
+        let inclusive_storage = RecordingStorage::wrapping(inner.clone());
+        let inclusive_filters = [
+            PartialTimeFilter::Low(Bound::Included(dt(2026, 11, 28, 12, 0, 0))),
+            PartialTimeFilter::High(Bound::Included(dt(2026, 11, 28, 12, 1, 0))),
+        ];
+        let inclusive_builder = ListingTableBuilder::new("logs".to_owned())
+            .populate_via_listing(inclusive_storage.clone(), &inclusive_filters)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            inclusive_storage.list_dirs_relative_prefixes(),
+            vec![
+                "logs/date=2026-11-28/hour=12/minute=00/",
+                "logs/date=2026-11-28/hour=12/minute=01/",
+            ]
+        );
+        assert_eq!(
+            inclusive_builder.listing,
+            vec![
+                "logs/date=2026-11-28/hour=12/minute=01/data".to_owned(),
+                "logs/date=2026-11-28/hour=12/minute=00/data".to_owned(),
+            ]
+        );
+
+        // Contrast with `12:00:00 <= ts < 12:01:00`, which must list only `minute=00`.
+        let exclusive_storage = RecordingStorage::wrapping(inner);
+        let exclusive_filters = [
+            PartialTimeFilter::Low(Bound::Included(dt(2026, 11, 28, 12, 0, 0))),
+            PartialTimeFilter::High(Bound::Excluded(dt(2026, 11, 28, 12, 1, 0))),
+        ];
+        let exclusive_builder = ListingTableBuilder::new("logs".to_owned())
+            .populate_via_listing(exclusive_storage.clone(), &exclusive_filters)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            exclusive_storage.list_dirs_relative_prefixes(),
+            vec!["logs/date=2026-11-28/hour=12/minute=00/"]
+        );
+        assert_eq!(
+            exclusive_builder.listing,
+            vec!["logs/date=2026-11-28/hour=12/minute=00/data".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn closed_single_point_on_exact_minute_lists_that_minute() {
+        let dir = TempDir::new().unwrap();
+        let stream_dir = dir.path().join("logs");
+        std::fs::create_dir_all(stream_dir.join("date=2026-11-28/hour=12/minute=01/data")).unwrap();
+        let inner: Arc<dyn ObjectStorage> = Arc::new(LocalFS::new(dir.path().to_path_buf()));
+        let storage = RecordingStorage::wrapping(inner);
+
+        let ts = dt(2026, 11, 28, 12, 1, 0);
+        let filters = [
+            PartialTimeFilter::Low(Bound::Included(ts)),
+            PartialTimeFilter::High(Bound::Included(ts)),
+        ];
+
+        let builder = ListingTableBuilder::new("logs".to_owned())
+            .populate_via_listing(storage.clone(), &filters)
+            .await
+            .unwrap();
+
+        assert_eq!(storage.list_dates_count(), 1);
+        assert_eq!(
+            storage.list_dirs_relative_prefixes(),
+            vec!["logs/date=2026-11-28/hour=12/minute=01/"]
+        );
+        assert_eq!(
+            builder.listing,
+            vec!["logs/date=2026-11-28/hour=12/minute=01/data".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn inclusive_upper_bound_at_naive_datetime_max_handles_overflow() {
+        let dir = TempDir::new().unwrap();
+        let inner: Arc<dyn ObjectStorage> = Arc::new(LocalFS::new(dir.path().to_path_buf()));
+        let max_date = NaiveDate::MAX;
+        let max_date_dir = format!("date={max_date}");
+
+        // Closed single point at `NaiveDateTime::MAX` must not overflow or drop the final minute.
+        let single_point_storage = RecordingStorage::with_override_dates(
+            inner.clone(),
+            vec![max_date_dir.clone()],
+            Duration::ZERO,
+        );
+        let single_point_filters = [
+            PartialTimeFilter::Low(Bound::Included(NaiveDateTime::MAX)),
+            PartialTimeFilter::High(Bound::Included(NaiveDateTime::MAX)),
+        ];
+        ListingTableBuilder::new("logs".to_owned())
+            .populate_via_listing(single_point_storage.clone(), &single_point_filters)
+            .await
+            .unwrap();
+        assert_eq!(single_point_storage.list_dates_count(), 1);
+        assert_eq!(
+            single_point_storage.list_dirs_relative_prefixes(),
+            vec![format!("logs/{max_date_dir}/hour=23/minute=59/")]
+        );
+
+        // Multi-minute range ending at `NaiveDateTime::MAX` includes both `minute=58` and `minute=59`.
+        let range_storage = RecordingStorage::with_override_dates(
+            inner.clone(),
+            vec![max_date_dir.clone()],
+            Duration::ZERO,
+        );
+        let range_filters = [
+            PartialTimeFilter::Low(Bound::Included(max_date.and_hms_opt(23, 58, 0).unwrap())),
+            PartialTimeFilter::High(Bound::Included(NaiveDateTime::MAX)),
+        ];
+        ListingTableBuilder::new("logs".to_owned())
+            .populate_via_listing(range_storage.clone(), &range_filters)
+            .await
+            .unwrap();
+        assert_eq!(range_storage.list_dates_count(), 1);
+        assert_eq!(
+            range_storage.list_dirs_relative_prefixes(),
+            vec![
+                format!("logs/{max_date_dir}/hour=23/minute=58/"),
+                format!("logs/{max_date_dir}/hour=23/minute=59/"),
+            ]
+        );
+
+        // `ts > NaiveDateTime::MAX` is empty and makes zero storage calls.
+        let empty_storage =
+            RecordingStorage::with_override_dates(inner, vec![max_date_dir], Duration::ZERO);
+        let empty_filters = [
+            PartialTimeFilter::Low(Bound::Excluded(NaiveDateTime::MAX)),
+            PartialTimeFilter::High(Bound::Included(NaiveDateTime::MAX)),
+        ];
+        let builder = ListingTableBuilder::new("logs".to_owned())
+            .populate_via_listing(empty_storage.clone(), &empty_filters)
+            .await
+            .unwrap();
+        assert!(builder.listing.is_empty());
+        assert_eq!(empty_storage.list_dates_count(), 0);
+        assert!(empty_storage.list_dirs_relative_prefixes().is_empty());
     }
 }
