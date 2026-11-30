@@ -480,6 +480,76 @@ fn complete_messages<T: Read + Seek>(
     Ok(messages)
 }
 
+/// Builds an Arrow stream reader over exactly the IPC messages of
+/// `[0, expected_len)` of `reader`, which must present no more than that
+/// prefix (see `disk_source::BoundedFile`). With `start > 0`, only the
+/// schema message and the messages from `start` on are read; `start` must be
+/// a message boundary.
+///
+/// The complete messages must end exactly at `expected_len`: the prefix is an
+/// acknowledged length recorded on a message boundary, so anything shorter is
+/// lost data, and the reader fails instead of silently returning fewer rows.
+/// With `reverse`, record batches are returned newest first, unless the
+/// stream has dictionary messages, whose order a reverse read would break.
+pub(crate) fn exact_prefix_reader<R: Read + Seek>(
+    mut reader: R,
+    start: u64,
+    expected_len: u64,
+    reverse: bool,
+) -> Result<StreamReader<BufReader<MessageRangeReader<R>>>, io::Error> {
+    let mut messages = complete_messages(&mut reader)?;
+    let end = messages
+        .last()
+        .map_or(0, |(_, offset, size)| (offset + size) as u64);
+    if end != expected_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Arrow stream has {end} bytes of complete messages, expected exactly {expected_len}"
+            ),
+        ));
+    }
+    if start > 0 {
+        let starts_at_boundary = messages
+            .iter()
+            .skip(1)
+            .any(|(_, offset, _)| *offset as u64 == start);
+        if !starts_at_boundary || start >= expected_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Arrow stream has no message boundary at {start} below {expected_len}"),
+            ));
+        }
+        let mut index = 0;
+        messages.retain(|(_, offset, _)| {
+            index += 1;
+            index == 1 || *offset as u64 >= start
+        });
+    }
+    if reverse
+        && !messages
+            .iter()
+            .any(|(header, _, _)| *header == MessageHeader::DictionaryBatch)
+    {
+        messages[1..].reverse();
+    }
+    let ranges = messages
+        .into_iter()
+        .map(|(_, offset, size)| (offset as u64, size))
+        .collect();
+    reader.rewind()?;
+    StreamReader::try_new(
+        BufReader::new(MessageRangeReader::new(reader, ranges)),
+        None,
+    )
+    .map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid arrow stream: {e}"),
+        )
+    })
+}
+
 /// Builds a forward Arrow stream reader over only complete IPC messages.
 #[cfg(test)]
 pub fn get_forward_reader<T: Read + Seek>(

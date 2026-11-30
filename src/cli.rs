@@ -501,6 +501,13 @@ pub struct Options {
 
     #[arg(
         long,
+        env = "P_MEMORY_STAGING_MAX_BYTES",
+        help = "Maximum bytes of Arrow batches cached in memory across all streams to serve queries of staged (not yet converted) rows. Rows over the budget are read from their staging files instead. 0 disables the cache. Defaults to 25% of the cgroup memory limit, or of host memory"
+    )]
+    pub memory_staging_max_bytes: Option<usize>,
+
+    #[arg(
+        long,
         env = "P_PARQUET_METADATA_CACHE_SIZE",
         default_value_t = DEFAULT_PARQUET_METADATA_CACHE_SIZE,
         help = "Maximum size in bytes of the DataFusion Parquet metadata cache"

@@ -89,7 +89,7 @@ use super::{
     ARROW_FILE_EXTENSION, ARROW_PART_FILE_SUFFIX, LogStream, PARQUET_PART_FILE_SUFFIX,
     PART_FILE_EXTENSION,
     staging::{
-        StagingError,
+        StagingCapture, StagingError, memory_budget,
         reader::{
             ForwardFilePlan, ForwardStreamReader, MergedForwardRecordReader,
             MergedReverseRecordReader, get_reverse_reader,
@@ -1022,6 +1022,14 @@ impl Stream {
     ) -> StreamRef {
         let stream_name = stream_name.into();
         let data_path = options.local_stream_data_path(&stream_name, tenant_id);
+        // The first stream applies the configured memory staging budget; the
+        // budget is process-wide and read from the environment until then.
+        static BUDGET_CONFIGURED: std::sync::Once = std::sync::Once::new();
+        BUDGET_CONFIGURED.call_once(|| {
+            if let Some(bytes) = options.memory_staging_max_bytes {
+                memory_budget::configure_memory_staging_budget(Some(bytes));
+            }
+        });
 
         Arc::new(Self {
             stream_name: stream_name.clone(),
@@ -1102,11 +1110,10 @@ impl Stream {
             let file_path = self.data_path.join(&filename);
 
             // The writer may route the batch to a sibling file; its rows in
-            // memory then belong to that file, not to `filename`.
-            let writer_key = guard.push_disk_ref(&filename, record, file_path, range)?;
-            if let Some(mem) = guard.mem.as_mut() {
-                mem.push_for_file(&writer_key, schema_key, record)?;
-            }
+            // memory then belong to that file, not to `filename`. Rows are
+            // cached only while the memory staging budget allows; the rest
+            // are served from the staging file by queries.
+            guard.push_disk_and_memory(&filename, schema_key, record, file_path, range)?;
         } else if let Some(mem) = guard.mem.as_mut() {
             mem.push(schema_key, record)?;
         }
@@ -1837,29 +1844,51 @@ impl Stream {
         Ok(())
     }
 
+    /// Every staged row, with rows that are not cached in memory read from
+    /// their staging files after the writer lock is released.
     pub fn recordbatches_cloned(
         &self,
         schema: &Arc<Schema>,
     ) -> Result<Vec<RecordBatch>, StagingError> {
-        let mut writer = self.writer.lock().map_err(|poisoned| {
+        self.capture_sources(schema)?
+            .into_record_batches(schema)
+            .map_err(|err| self.schema_mismatch(err))
+    }
+
+    /// Captures cached batches and opens the staging files of uncached rows
+    /// under the writer lock. The descriptors stay valid across later renames
+    /// and unlinks, so the files can be read after the lock is released.
+    fn capture_sources(&self, schema: &Arc<Schema>) -> Result<StagingCapture, StagingError> {
+        let writer = self.writer.lock().map_err(|poisoned| {
             StagingError::PoisonError(PoisonError::new(format!(
                 "Writer lock poisoned while cloning record batches for stream {} - {}",
                 self.stream_name, poisoned
             )))
         })?;
+        writer
+            .capture(schema)
+            .map_err(|err| self.schema_mismatch(err))
+    }
 
-        if let Some(mem) = writer.mem.as_mut() {
-            mem.recordbatch_cloned(schema).map_err(|err| match err {
-                // Rows staged with a type the stream's schema does not have.
-                StagingError::Arrow(err) => StagingError::Arrow(ArrowError::SchemaError(format!(
-                    "staged rows of stream {} do not fit its schema: {err}",
-                    self.stream_name
-                ))),
-                err => err,
-            })
-        } else {
-            Ok(Vec::new())
+    fn schema_mismatch(&self, err: StagingError) -> StagingError {
+        match err {
+            // Rows staged with a type the stream's schema does not have.
+            StagingError::Arrow(err) => StagingError::Arrow(ArrowError::SchemaError(format!(
+                "staged rows of stream {} do not fit its schema: {err}",
+                self.stream_name
+            ))),
+            err => err,
         }
+    }
+
+    /// Drops this stream's cached staging batches whose rows are on disk;
+    /// queries then read those rows from the staging files. Returns the
+    /// bytes released from the memory staging budget.
+    pub fn evict_staging_memory(&self) -> usize {
+        self.writer
+            .lock()
+            .map(|mut writer| writer.evict_pending_or_segments())
+            .unwrap_or(0)
     }
 
     /// Captures staged rows for one query consistently with Parquet
@@ -1884,8 +1913,34 @@ impl Stream {
                 self.stream_name, poisoned
             )))
         })?;
-        let records = self.recordbatches_cloned(schema)?;
-        Ok((records, capture_parquet(&self.data_path)))
+        let capture = self.capture_sources(schema)?;
+        let parquet = capture_parquet(&self.data_path);
+        drop(_publication);
+        // The staging files were opened under the locks; read them outside.
+        let records = capture
+            .into_record_batches(schema)
+            .map_err(|err| self.schema_mismatch(err))?;
+        Ok((records, parquet))
+    }
+
+    /// `capture_staging` for queries: rows that are not cached in memory are
+    /// returned as open staging-file sources with their exact acknowledged
+    /// lengths, to be streamed by the query instead of read into memory here.
+    /// Same exactly-once guarantee: each staged row is in the capture or in
+    /// the Parquet files `capture_parquet` finds, never in both.
+    pub fn capture_staging_sources<T>(
+        &self,
+        schema: &Arc<Schema>,
+        capture_parquet: impl FnOnce(&Path) -> T,
+    ) -> Result<(StagingCapture, T), StagingError> {
+        let _publication = self.publication.read().map_err(|poisoned| {
+            StagingError::PoisonError(PoisonError::new(format!(
+                "Publication lock poisoned while capturing staging for stream {} - {}",
+                self.stream_name, poisoned
+            )))
+        })?;
+        let capture = self.capture_sources(schema)?;
+        Ok((capture, capture_parquet(&self.data_path)))
     }
 
     /// Moves pending memory to the new paths of its staging files. A poisoned
@@ -4190,6 +4245,28 @@ pub struct Streams(RwLock<HashMap<String, HashMap<String, StreamRef>>>);
 // 4. When first event is sent to stream (update the schema)
 // 5. When set alert API is called (update the alert)
 impl Streams {
+    /// Memory pressure hook: drops cached staging batches stream by stream,
+    /// keeping their rows queryable from the staging files, until the bytes
+    /// cached across all streams are at most `target_bytes`. Pending rows of
+    /// detached files never hold batches. Returns the bytes released.
+    pub fn evict_pending_or_segments(&self, target_bytes: usize) -> usize {
+        let streams = {
+            let guard = self.read().expect(LOCK_EXPECT);
+            guard
+                .values()
+                .flat_map(|streams| streams.values().cloned())
+                .collect::<Vec<_>>()
+        };
+        let mut released = 0usize;
+        for stream in streams {
+            if memory_budget::total_memory_staging_bytes() <= target_bytes {
+                break;
+            }
+            released = released.saturating_add(stream.evict_staging_memory());
+        }
+        released
+    }
+
     /// Checks after getting an exclusive lock whether the stream already exists, else creates it.
     /// NOTE: This is done to ensure we don't have contention among threads.
     pub fn get_or_create(
@@ -5392,6 +5469,176 @@ mod tests {
         staging.prepare_parquet(true, false, &None).unwrap();
         assert_eq!(captured_ids(&staging, &schema), (vec![], all));
         assert!(staging.inprocess_arrow_files().is_empty());
+    }
+
+    fn budget_stream(
+        dir: &TempDir,
+        name: &str,
+        limit: usize,
+    ) -> (
+        StreamRef,
+        Arc<Schema>,
+        Arc<crate::parseable::staging::StagingMemoryBudget>,
+    ) {
+        let (staging, schema) = conversion_stream(dir, name);
+        let budget = crate::parseable::staging::StagingMemoryBudget::new(limit);
+        staging.writer.lock().unwrap().mem = Some(
+            crate::parseable::staging::writer::MemWriter::with_budget(Arc::clone(&budget)),
+        );
+        (staging, schema, budget)
+    }
+
+    #[test]
+    fn memory_budget_rows_visible_exactly_once_through_conversion() {
+        for limit in [0, 1, 1024, usize::MAX] {
+            let dir = TempDir::new().unwrap();
+            let (staging, schema, budget) = budget_stream(&dir, "budget", limit);
+            let now = conversion_now();
+            let mut all = Vec::new();
+            for id in 0..200 {
+                let key = if id % 3 == 0 { "schema-a" } else { "schema-b" };
+                let minute = TimeDelta::minutes(i64::from(id % 2));
+                push_ids(&staging, &schema, key, vec![id], now + minute);
+                all.push(id);
+                assert!(budget.used() <= limit, "limit {limit}: {}", budget.used());
+            }
+            push_ids(&staging, &schema, "schema-a", (200..5000).collect(), now);
+            all.extend(200..5000);
+            assert!(budget.used() <= limit, "limit {limit}: {}", budget.used());
+            if limit <= 1 {
+                assert_eq!(budget.used(), 0, "disk-only staging pins no batches");
+            }
+            assert_eq!(captured_ids(&staging, &schema), (all.clone(), vec![]));
+
+            // Sealed pending files are served from disk, pinning no memory.
+            staging.flush_with_clock(true, || now).unwrap();
+            assert_eq!(budget.used(), 0);
+            assert_eq!(staging.arrow_files().len(), 4);
+            assert_eq!(captured_ids(&staging, &schema), (all.clone(), vec![]));
+
+            staging.prepare_parquet(false, true, &None).unwrap();
+            assert_eq!(captured_ids(&staging, &schema), (vec![], all.clone()));
+            drop(staging);
+            assert_eq!(budget.used(), 0, "limit {limit}: accounting leaked");
+        }
+    }
+
+    #[test]
+    fn memory_budget_failed_conversion_keeps_rows_on_disk_without_memory() {
+        let dir = TempDir::new().unwrap();
+        let (staging, schema, budget) = budget_stream(&dir, "budget-retry", usize::MAX);
+        let now = conversion_now();
+        for (ids, minute, key) in [
+            (vec![1, 2], 0, "schema-a"),
+            (vec![3], 0, "schema-b"),
+            (vec![4, 5, 6], 1, "schema-a"),
+        ] {
+            push_ids(
+                &staging,
+                &schema,
+                key,
+                ids,
+                now + TimeDelta::minutes(minute),
+            );
+        }
+        assert!(budget.used() > 0);
+        staging.flush_with_clock(true, || now).unwrap();
+        assert_eq!(budget.used(), 0);
+        let all = vec![1, 2, 3, 4, 5, 6];
+        set_conversion_hook(&staging, move |phase| {
+            if let ConversionPhase::BeforePublish(parquet) = phase {
+                fs::create_dir(parquet).unwrap();
+                fs::write(parquet.join("blocker"), b"x").unwrap();
+            }
+        });
+        for _ in 0..3 {
+            let _ = staging.prepare_parquet(false, true, &None);
+            for entry in fs::read_dir(&staging.data_path).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|ext| ext == "parquet") && path.is_dir() {
+                    fs::remove_dir_all(path).unwrap();
+                }
+            }
+            // Retained sources stay queryable from disk, holding no memory.
+            assert!(!staging.inprocess_arrow_files().is_empty());
+            assert_eq!(captured_ids(&staging, &schema), (all.clone(), vec![]));
+            assert_eq!(budget.used(), 0);
+        }
+        *staging.conversion_hook.lock().unwrap() = None;
+        staging.prepare_parquet(true, false, &None).unwrap();
+        assert_eq!(captured_ids(&staging, &schema), (vec![], all));
+        assert!(staging.inprocess_arrow_files().is_empty());
+        drop(staging);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn memory_budget_concurrent_ingest_conversion_and_capture_see_rows_once() {
+        use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+        const ROWS: i32 = 400;
+        let dir = TempDir::new().unwrap();
+        let (staging, schema, budget) = budget_stream(&dir, "budget-race", 2048);
+        fs::create_dir_all(&staging.data_path).unwrap();
+        let acked = Arc::new(AtomicI32::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let ingest = {
+            let (staging, schema, acked, done) = (
+                Arc::clone(&staging),
+                Arc::clone(&schema),
+                Arc::clone(&acked),
+                Arc::clone(&done),
+            );
+            spawn(move || {
+                for id in 0..ROWS {
+                    let key = if id % 2 == 0 { "schema-a" } else { "schema-b" };
+                    push_ids(&staging, &schema, key, vec![id], Utc::now());
+                    acked.store(id + 1, Ordering::SeqCst);
+                }
+                done.store(true, Ordering::SeqCst);
+            })
+        };
+        let convert = {
+            let (staging, done) = (Arc::clone(&staging), Arc::clone(&done));
+            spawn(move || {
+                let mut cycles = 0;
+                while !done.load(Ordering::SeqCst) {
+                    staging.flush_with_clock(true, Utc::now).unwrap();
+                    staging.prepare_parquet(false, true, &None).unwrap();
+                    cycles += 1;
+                }
+                cycles
+            })
+        };
+        let mut captures = 0;
+        while !done.load(Ordering::SeqCst) || captures == 0 {
+            let low = acked.load(Ordering::SeqCst);
+            let (memory, parquet) = captured_ids(&staging, &schema);
+            let high = acked.load(Ordering::SeqCst);
+            let mut ids = memory;
+            ids.extend(parquet);
+            ids.sort_unstable();
+            let len = ids.len();
+            ids.dedup();
+            assert_eq!(ids.len(), len, "a row was captured twice");
+            // At most the one push in flight is visible before it is recorded.
+            assert!(ids.iter().all(|id| *id <= high), "row from the future");
+            for id in 0..low {
+                assert!(ids.binary_search(&id).is_ok(), "row {id} missing");
+            }
+            captures += 1;
+        }
+        ingest.join().unwrap();
+        assert!(convert.join().unwrap() > 0);
+        assert!(captures > 0);
+        staging.flush_with_clock(true, Utc::now).unwrap();
+        staging.prepare_parquet(false, true, &None).unwrap();
+        assert_eq!(
+            captured_ids(&staging, &schema),
+            (vec![], (0..ROWS).collect::<Vec<_>>())
+        );
+        assert!(budget.used() <= 2048);
+        drop(staging);
+        assert_eq!(budget.used(), 0);
     }
 
     #[test]

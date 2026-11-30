@@ -31,7 +31,10 @@ use chrono::Utc;
 use clap::{Parser, error::ErrorKind};
 use once_cell::sync::{Lazy, OnceCell};
 use regex::Regex;
-pub use staging::StagingError;
+pub use staging::{
+    StagingCapture, StagingDiskSource, StagingError, StagingMemoryBudget,
+    configure_memory_staging_budget, memory_staging_budget_bytes, total_memory_staging_bytes,
+};
 use streams::StreamRef;
 pub use streams::{Stream, StreamNotFound, Streams};
 use tokio::try_join;
@@ -78,7 +81,7 @@ use crate::{
 };
 
 mod schema_refresh;
-mod staging;
+pub(crate) mod staging;
 mod streams;
 
 /// File extension for arrow files in staging
