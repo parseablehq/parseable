@@ -120,6 +120,65 @@ pub fn ingest_helper(
     Ok(())
 }
 
+/// Like `ingest_helper_with_stream`, preparing non-partitioned events (including
+/// schema commit and parallel IPC pre-encoding) on the caller's CPU thread so
+/// the async HTTP handler can await `Stream::push_async` without holding a Rayon
+/// worker in `PushQueue`. Returns `Ok(None)` when the path already staged
+/// synchronously (e.g. Kinesis, OTEL, or grouped custom-partitioned batches).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_json_push_with_stream(
+    stream: StreamRef,
+    tenant_id: &Option<String>,
+    log_source: &LogSource,
+    telemetry_type: TelemetryType,
+    p_custom_fields: &HashMap<String, String>,
+    json: Value,
+    time_partition: Option<String>,
+) -> Result<Option<Vec<crate::event::PreparedEventPush>>, PostError> {
+    let res = match log_source {
+        LogSource::Kinesis
+        | LogSource::OtelLogs
+        | LogSource::OtelTraces
+        | LogSource::OtelMetrics => {
+            flatten_and_push_logs_with_stream(
+                json,
+                stream.clone(),
+                log_source,
+                p_custom_fields,
+                time_partition,
+                telemetry_type,
+                tenant_id,
+            )?;
+            Ok(None)
+        }
+        _ => {
+            let snapshot = stream.ingest_snapshot();
+            verify_dataset_fields_count_value(&stream.stream_name, snapshot.schema.len())?;
+            let mut budget = FlattenBudget::new(FlattenLimits::from_config());
+            let staging = Staging::from_stream(stream.clone(), tenant_id);
+            let mut prepared = Vec::new();
+            stage_json_with_snapshot(
+                StageInto {
+                    tenant_id: staging.tenant_id,
+                    stream: &staging.stream,
+                    grouped: staging.grouped,
+                    p_timestamp: staging.p_timestamp,
+                },
+                snapshot,
+                json,
+                log_source,
+                p_custom_fields,
+                time_partition,
+                telemetry_type,
+                &mut budget,
+                StageOutput::PrepareAsync(&mut prepared),
+            )?;
+            Ok((!prepared.is_empty()).then_some(prepared))
+        }
+    };
+    res.inspect_err(|e| error!("Ingestion failed for stream {}: {e}", stream.stream_name))
+}
+
 /// Like `ingest_helper`, using an already-resolved stream handle instead of
 /// re-looking up `PARSEABLE.streams`.
 #[allow(clippy::too_many_arguments)]
@@ -1291,6 +1350,7 @@ impl<'a> Staging<'a> {
             time_partition,
             telemetry_type,
             budget,
+            StageOutput::Sync,
         )
     }
 }
@@ -1301,6 +1361,11 @@ struct StageInto<'a> {
     stream: &'a StreamRef,
     grouped: bool,
     p_timestamp: chrono::DateTime<Utc>,
+}
+
+enum StageOutput<'a> {
+    Sync,
+    PrepareAsync(&'a mut Vec<crate::event::PreparedEventPush>),
 }
 
 /// Stages one part of a request
@@ -1325,6 +1390,7 @@ fn stage_json(
         time_partition,
         telemetry_type,
         budget,
+        StageOutput::Sync,
     )
 }
 
@@ -1338,6 +1404,7 @@ fn stage_json_with_snapshot(
     time_partition: Option<String>,
     telemetry_type: TelemetryType,
     budget: &mut FlattenBudget,
+    output: StageOutput<'_>,
 ) -> Result<(), PostError> {
     let StageInto {
         tenant_id,
@@ -1412,7 +1479,15 @@ fn stage_json_with_snapshot(
             telemetry_type,
             tenant_id: tenant_id.to_owned(),
         };
-        event.process_on_stream(stream)?;
+        match output {
+            StageOutput::Sync => event.process_on_stream(stream)?,
+            StageOutput::PrepareAsync(prepared) => {
+                prepared.push(event.prepare_for_async_push_on_stream(
+                    stream,
+                    PARSEABLE.options.dataset_fields_allowed_limit,
+                )?);
+            }
+        }
     } else if !grouped {
         // Per-record path for custom-partitioned streams
         let events: Result<Vec<_>, _> = data
@@ -1456,8 +1531,17 @@ fn stage_json_with_snapshot(
                 .stage_schema_file(stream.get_schema().as_ref().clone())
                 .map_err(EventError::from)?;
         }
-        for event in events {
-            event.process_without_field_limit_on_stream(stream)?;
+        match output {
+            StageOutput::Sync => {
+                for event in events {
+                    event.process_without_field_limit_on_stream(stream)?;
+                }
+            }
+            StageOutput::PrepareAsync(prepared) => {
+                for event in events {
+                    prepared.push(event.prepare_for_async_push_on_stream(stream, usize::MAX)?);
+                }
+            }
         }
     } else {
         let records = data

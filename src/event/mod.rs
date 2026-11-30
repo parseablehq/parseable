@@ -106,6 +106,89 @@ impl Event {
         self.process_with_field_limit_on_stream(&stream, usize::MAX, false)
     }
 
+    fn compute_push_key(&self) -> String {
+        let mut key = get_schema_key(&self.rb.schema().fields);
+        if self.time_partition.is_some() {
+            let parsed_timestamp_to_min = self.parsed_timestamp.format("%Y%m%dT%H%M").to_string();
+            key.push_str(&parsed_timestamp_to_min);
+        }
+
+        if !self.custom_partition_values.is_empty() {
+            for (k, v) in self.custom_partition_values.iter().sorted_by_key(|v| v.0) {
+                key.push_str(&format!("&{k}={v}"));
+            }
+        }
+        key
+    }
+
+    fn commit_schema_on_stream(
+        &self,
+        stream: &StreamRef,
+        field_limit: usize,
+    ) -> Result<bool, EventError> {
+        // User ingestion is held to the given field limit; internal
+        // streams have fixed schemas and are exempt.
+        if self.stream_type == StreamType::UserDefined {
+            // `commit_ingested_schema` already returns `false` for static
+            // schemas, so a `true` return implies `!static_schema_flag`
+            // without an extra `metadata.read()` lock.
+            commit_ingested_schema(
+                &self.stream_name,
+                &stream.metadata,
+                &self.rb.schema(),
+                field_limit,
+                self.is_first_event,
+            )
+        } else if self.is_first_event {
+            commit_schema_to_metadata(&stream.metadata, &self.rb.schema())?;
+            Ok(!stream.get_static_schema_flag())
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Prepares `self` on a CPU thread for `PreparedEventPush::push_async`:
+    /// computes the push key, checks and commits schema updates, and
+    /// pre-encodes the IPC batch so the caller can release its Rayon worker
+    /// before entering the stream's `PushQueue`.
+    pub(crate) fn prepare_for_async_push_on_stream(
+        self,
+        stream: &StreamRef,
+        field_limit: usize,
+    ) -> Result<PreparedEventPush, EventError> {
+        let key = self.compute_push_key();
+        let stage_schema = self.commit_schema_on_stream(stream, field_limit)?;
+        if stage_schema {
+            stream.stage_schema_file(stream.get_schema().as_ref().clone())?;
+        }
+        let preencoded = stream.preencode_for_push(&self.rb, self.stream_type);
+        Ok(PreparedEventPush {
+            event: self,
+            key,
+            preencoded,
+            needs_stage_schema_file: false,
+        })
+    }
+
+    /// Prepares an event whose schema key and IPC bytes were already computed
+    /// on a CPU thread, performing only in-memory schema checks on the caller
+    /// and deferring any rare `stage_schema_file` disk write to `push_async`.
+    pub(crate) fn prepare_preencoded_for_async_push_on_stream(
+        self,
+        stream: &StreamRef,
+        field_limit: usize,
+        key: String,
+        preencoded: Option<crate::parseable::staging::writer::PreEncodedBatch>,
+    ) -> Result<PreparedEventPush, EventError> {
+        let needs_stage_schema_file = self.commit_schema_on_stream(stream, field_limit)?;
+        Ok(PreparedEventPush {
+            event: self,
+            key,
+            preencoded,
+            needs_stage_schema_file,
+        })
+    }
+
     #[instrument(
         name = "event_process",
         level = "info",
@@ -123,37 +206,8 @@ impl Event {
         field_limit: usize,
         observers: bool,
     ) -> Result<(), EventError> {
-        let mut key = get_schema_key(&self.rb.schema().fields);
-        if self.time_partition.is_some() {
-            let parsed_timestamp_to_min = self.parsed_timestamp.format("%Y%m%dT%H%M").to_string();
-            key.push_str(&parsed_timestamp_to_min);
-        }
-
-        if !self.custom_partition_values.is_empty() {
-            for (k, v) in self.custom_partition_values.iter().sorted_by_key(|v| v.0) {
-                key.push_str(&format!("&{k}={v}"));
-            }
-        }
-
-        // User ingestion is held to the given field limit; internal
-        // streams have fixed schemas and are exempt.
-        let stage_schema = if self.stream_type == StreamType::UserDefined {
-            // `commit_ingested_schema` already returns `false` for static
-            // schemas, so a `true` return implies `!static_schema_flag`
-            // without an extra `metadata.read()` lock.
-            commit_ingested_schema(
-                &self.stream_name,
-                &stream.metadata,
-                &self.rb.schema(),
-                field_limit,
-                self.is_first_event,
-            )?
-        } else if self.is_first_event {
-            commit_schema_to_metadata(&stream.metadata, &self.rb.schema())?;
-            !stream.get_static_schema_flag()
-        } else {
-            false
-        };
+        let key = self.compute_push_key();
+        let stage_schema = self.commit_schema_on_stream(stream, field_limit)?;
         if stage_schema {
             stream.stage_schema_file(stream.get_schema().as_ref().clone())?;
         }
@@ -206,6 +260,54 @@ impl Event {
             self.stream_type,
         )?;
 
+        Ok(())
+    }
+}
+
+/// An ingested `Event` whose schema check and optional IPC pre-encoding have
+/// completed on a CPU thread and is ready to be awaited on `Stream::push_async`
+/// without holding a Rayon worker thread.
+pub(crate) struct PreparedEventPush {
+    event: Event,
+    key: String,
+    preencoded: Option<crate::parseable::staging::writer::PreEncodedBatch>,
+    needs_stage_schema_file: bool,
+}
+
+impl PreparedEventPush {
+    pub(crate) async fn push_async(
+        self,
+        stream: &StreamRef,
+        observers: bool,
+    ) -> Result<(), EventError> {
+        if self.needs_stage_schema_file {
+            let stream = stream.clone();
+            tokio::task::spawn_blocking(move || {
+                stream.stage_schema_file(stream.get_schema().as_ref().clone())
+            })
+            .await
+            .map_err(|e| StagingError::ObjectStorage(std::io::Error::other(e.to_string())))??;
+        }
+
+        stream
+            .push_async(
+                &self.key,
+                &self.event.rb,
+                self.preencoded,
+                self.event.parsed_timestamp,
+                &self.event.custom_partition_values,
+                self.event.stream_type,
+            )
+            .await?;
+
+        if observers {
+            self.event.observe(
+                self.event.origin_size,
+                self.event.rb.num_rows(),
+                self.event.parsed_timestamp,
+            );
+            crate::livetail::LIVETAIL.process(&self.event.stream_name, &self.event.rb);
+        }
         Ok(())
     }
 }
