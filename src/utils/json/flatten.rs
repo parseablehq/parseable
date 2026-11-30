@@ -1644,6 +1644,10 @@ pub(crate) mod shapes {
 
 #[cfg(test)]
 mod tests {
+    mod track_e {
+        include!("flatten/track_e.rs");
+    }
+
     use crate::utils::json::flatten::{flatten_array_objects, generic_flattening_with_limits};
 
     use super::{

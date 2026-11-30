@@ -1216,6 +1216,10 @@ mod tests {
     /// the same data, event schema, is_first, record batch and errors as the
     /// full path alone.
     mod known_scalar_schema {
+        mod track_e {
+            include!("json/track_e.rs");
+        }
+
         use arrow_schema::TimeUnit;
         use chrono::TimeZone;
 

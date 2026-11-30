@@ -651,6 +651,10 @@ fn find_limit_and_type(
 
 #[cfg(test)]
 mod tests {
+    mod track_e {
+        include!("reader/track_e.rs");
+    }
+
     use std::{
         collections::VecDeque,
         io::{self, Cursor, Read},
