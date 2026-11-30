@@ -156,6 +156,9 @@ export function DashboardSections({
                       (name) =>
                         resolutions[name]?.ready && resolutions[name].value === url.values[name],
                     );
+                    const variablesPending = names.some(
+                      (name) => !resolutions[name] || resolutions[name].pending,
+                    );
                     const failed = names.find((name) => resolutions[name]?.error);
                     return (
                       <DashboardTile
@@ -170,6 +173,7 @@ export function DashboardSections({
                         anchor={url.anchor}
                         revision={url.revision}
                         ready={ready}
+                        variablesPending={variablesPending}
                         variableError={
                           failed ? `${failed}: ${resolutions[failed].error}` : undefined
                         }

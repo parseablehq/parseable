@@ -235,3 +235,104 @@ test('PNG export waits for pending dashboard variables and unlocked tile queries
   expect(dl.suggestedFilename()).toBe('Variable Export Check.png');
   await expect(page.getByText('777')).toBeVisible();
 });
+
+test('PNG export finishes when a held SQL variable resolves to zero options', async ({ page }) => {
+  let releaseVariable!: () => void;
+  const variableHeld = new Promise<void>((resolve) => {
+    releaseVariable = resolve;
+  });
+  let variableRequested!: () => void;
+  const variableSeen = new Promise<void>((resolve) => {
+    variableRequested = resolve;
+  });
+
+  await page.context().addCookies([
+    { name: 'user_id', value: 'admin', url: String(test.info().project.use.baseURL) },
+    { name: 'username', value: 'admin', url: String(test.info().project.use.baseURL) },
+  ]);
+  await page.route('**/api/v1/about', (route) =>
+    route.fulfill({
+      json: {
+        capabilities: {
+          promql: false,
+          promqlDashboard: false,
+          promqlMetadata: false,
+          promqlAlerts: false,
+        },
+      },
+    }),
+  );
+  await page.route('**/api/v1/users/admin', (route) =>
+    route.fulfill({ json: { id: 'admin', username: 'admin' } }),
+  );
+  await page.route('**/api/v1/user/admin/role', (route) =>
+    route.fulfill({
+      json: {
+        roles: { root: { actions: [{ privilege: 'admin' }], roleType: 'internal' } },
+        groupRoles: {},
+      },
+    }),
+  );
+  await page.route('**/api/v1/logstream', (route) => route.fulfill({ json: [{ name: 'logs' }] }));
+  const dashId = '01JZ8Y3KQ4V9M2X7T5R1B6N0EY';
+  const tileId = '01JZ8Y5R7B2K9WQ0X4F6M1T3HF';
+  await page.route(`**/api/v1/dashboards/${dashId}`, (route) =>
+    route.fulfill({
+      json: {
+        dashboardId: dashId,
+        title: 'Empty Variable Export',
+        author: 'admin',
+        created: '2026-10-10T08:00:00Z',
+        modified: '2026-10-10T08:00:01Z',
+        version: 'v1',
+        tenantId: null,
+        dashboardType: 'Dashboard',
+        variables: [
+          {
+            name: 'env',
+            label: 'Env',
+            type: 'sql',
+            dataset: 'logs',
+            sqlQuery: 'SELECT DISTINCT env FROM logs',
+          },
+        ],
+        tiles: [
+          {
+            tile_id: tileId,
+            title: 'Events by env',
+            tileType: 'code',
+            chartType: 'query-value',
+            dbName: ['logs'],
+            chartQuery: "SELECT COUNT(*) AS total FROM logs WHERE env = '${env}'",
+            layout: { x: 0, y: 0, w: 6, h: 4 },
+          },
+        ],
+      },
+    }),
+  );
+  await page.route('**/api/v1/query', async (route) => {
+    variableRequested();
+    await variableHeld;
+    await route.fulfill({ json: [] });
+  });
+
+  await page.goto(`/dashboards/${dashId}`);
+  await variableSeen;
+  await expect(page.locator(`[data-tile-id="${tileId}"]`)).toHaveAttribute(
+    'data-tile-pending',
+    'true',
+  );
+
+  const downloadPromise = page.waitForEvent('download');
+  await page.getByRole('button', { name: 'Dashboard actions', exact: true }).click();
+  await page.getByRole('menuitem', { name: /^Export PNG/ }).click();
+
+  releaseVariable();
+  const dl = await downloadPromise;
+  expect(dl.suggestedFilename()).toBe('Empty Variable Export.png');
+  await expect(page.locator(`[data-tile-id="${tileId}"]`)).not.toHaveAttribute(
+    'data-tile-pending',
+    'true',
+  );
+  await expect(page.getByText('Dashboard PNG downloaded.', { exact: true })).toBeVisible();
+});

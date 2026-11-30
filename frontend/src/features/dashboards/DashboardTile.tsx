@@ -49,6 +49,7 @@ export function DashboardTile({
   anchor,
   revision,
   ready,
+  variablesPending = false,
   variableError,
   writable,
   promqlEnabled,
@@ -71,6 +72,7 @@ export function DashboardTile({
   anchor: number;
   revision: number;
   ready: boolean;
+  variablesPending?: boolean;
   variableError?: string;
   writable: boolean;
   promqlEnabled?: boolean;
@@ -122,7 +124,8 @@ export function DashboardTile({
       : {}),
   };
   const queryable = supported && !unavailable && !locked && ready;
-  const waitingOnVariables = supported && !unavailable && !locked && !ready && !variableError;
+  const waitingOnVariables =
+    supported && !unavailable && !locked && !ready && variablesPending && !variableError;
   const deferred = (queryable || waitingOnVariables) && !visible;
   // Refreshing a rolling range may reuse a successful snapshot, but changing
   // the query, selection, or range definition must never show unrelated data.
