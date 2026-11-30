@@ -30,7 +30,7 @@
 //! Clustered files declare no `sorting_columns`: per-row-group order is not
 //! a file-level timestamp order, and Parseable never trusts footer ordering.
 
-use std::{fs::File, sync::Arc, time::Duration, time::Instant};
+use std::{io::Write, sync::Arc, time::Duration, time::Instant};
 
 use arrow::{
     compute::{concat, interleave},
@@ -313,8 +313,8 @@ pub(super) struct LogClusterWriteStats {
 /// Writes log batches to `file`, clustering each row group of exactly
 /// `target_rows` rows (the final group may be partial). Row-group membership
 /// matches what `ArrowWriter` would produce for the same input sequence.
-pub(super) fn write_clustered_log_parquet(
-    file: &mut File,
+pub(super) fn write_clustered_log_parquet<W: Write + Send>(
+    file: &mut W,
     records: impl Iterator<Item = Result<RecordBatch, ArrowError>>,
     schema: &Arc<Schema>,
     props: &WriterProperties,
@@ -333,7 +333,7 @@ pub(super) fn write_clustered_log_parquet(
     let mut buffered_rows = 0;
 
     let emit = |buffer: Vec<RecordBatch>,
-                writer: &mut ArrowWriter<&mut File>,
+                writer: &mut ArrowWriter<&mut W>,
                 stats: &mut LogClusterWriteStats|
      -> Result<(), StagingError> {
         let mut rows = 0;

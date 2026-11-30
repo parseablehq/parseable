@@ -4842,6 +4842,7 @@ dependencies = [
  "ipnet",
  "itertools 0.15.0",
  "lazy_static",
+ "libc",
  "num_cpus",
  "object_store",
  "once_cell",
