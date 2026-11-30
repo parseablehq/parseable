@@ -1435,13 +1435,44 @@ impl ObjectStorage for S3 {
     ) -> Result<Vec<(String, chrono::DateTime<chrono::Utc>)>, ObjectStorageError> {
         use futures::TryStreamExt;
         let objects: Vec<_> = self.client.list(Some(&prefix)).try_collect().await?;
-        objects
+        let mut dir_prefixes = std::collections::HashSet::new();
+        let mut decoded = Vec::with_capacity(objects.len());
+        for o in objects {
+            let key = crate::storage::object_storage::decode_metadata_key(o.location.as_ref())?;
+            let mut pos = 0;
+            while let Some(rel) = key[pos..].find('/') {
+                let slash = pos + rel;
+                dir_prefixes.insert(key[..slash].to_owned());
+                pos = slash + 1;
+            }
+            decoded.push((key, o.size, o.last_modified));
+        }
+        let prefix_str = crate::storage::object_storage::decode_metadata_key(prefix.as_ref())?;
+        Ok(decoded
             .into_iter()
-            .map(|o| {
-                crate::storage::object_storage::decode_metadata_key(o.location.as_ref())
-                    .map(|key| (key, o.last_modified))
+            .filter(|(key, size, _)| {
+                let is_known_dir = matches!(
+                    key.rsplit('/').next(),
+                    Some(
+                        ".dashboard-titles"
+                            | ".dashboard-locations"
+                            | ".dashboard-locators"
+                            | ".targets"
+                            | ".alerts"
+                            | ".settings"
+                            | ".users"
+                            | ".stream"
+                            | ".schema"
+                            | ".keystone"
+                            | ".correlations"
+                            | "dashboards"
+                            | "filters"
+                    )
+                );
+                !(*size == 0 && (key == &prefix_str || dir_prefixes.contains(key) || is_known_dir))
             })
-            .collect()
+            .map(|(key, _, last_modified)| (key, last_modified))
+            .collect())
     }
 
     async fn list_with_delimiter(
