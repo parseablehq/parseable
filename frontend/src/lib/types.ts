@@ -337,6 +337,8 @@ export type AlertTargetRequest =
       endpoint: string;
       headers?: Record<string, string>;
       skipTlsCheck: boolean;
+      signingSecret?: string;
+      signingHeader?: string;
     }
   | {
       name: string;
@@ -354,6 +356,8 @@ export type AlertTarget = {
   endpoint: string;
   headers?: Record<string, string>;
   skipTlsCheck?: boolean;
+  signingSecret?: string;
+  signingHeader?: string;
   username?: string | null;
   password?: string | null;
 };

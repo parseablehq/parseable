@@ -122,6 +122,8 @@ export function alertTarget(value: unknown): value is AlertTarget {
     oneOf(value.type, ['slack', 'webhook', 'alertManager']) &&
     (value.headers === undefined || labels(value.headers)) &&
     (value.skipTlsCheck === undefined || typeof value.skipTlsCheck === 'boolean') &&
+    (value.signingSecret === undefined || typeof value.signingSecret === 'string') &&
+    (value.signingHeader === undefined || typeof value.signingHeader === 'string') &&
     (value.username === undefined || nullableString(value.username)) &&
     (value.password === undefined || nullableString(value.password))
   );

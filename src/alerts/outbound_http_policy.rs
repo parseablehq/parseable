@@ -309,11 +309,16 @@ fn validate_loaded_policies(
 ) -> Result<HashMap<String, AlertTargetPolicyConfig>, OutboundPolicyError> {
     let mut loaded = HashMap::new();
     for (tenant_id, policy) in policies {
+        let key = if tenant_id.is_empty() {
+            crate::parseable::DEFAULT_TENANT.to_string()
+        } else {
+            tenant_id
+        };
         if let Err(err) = validate_policy(&policy) {
-            error!("Failed to load outbound HTTP policy for tenant {tenant_id}: {err}");
+            error!("Failed to load outbound HTTP policy for tenant {key}: {err}");
             continue;
         }
-        loaded.insert(tenant_id, policy);
+        loaded.insert(key, policy);
     }
     Ok(loaded)
 }
@@ -481,6 +486,18 @@ fn denied_ipv6(ip: Ipv6Addr) -> bool {
     false
 }
 
+pub fn validate_signing_header(
+    name: &str,
+    authorization_allowed: bool,
+) -> Result<HeaderName, OutboundPolicyError> {
+    let normalized = name.to_ascii_lowercase();
+    if denied_header(&normalized, authorization_allowed) {
+        return Err(OutboundPolicyError::DeniedHeader(name.to_owned()));
+    }
+    HeaderName::from_bytes(name.as_bytes())
+        .map_err(|_| OutboundPolicyError::InvalidHeaderName(name.to_owned()))
+}
+
 fn validate_header(
     headers: Option<&HashMap<String, String>>,
     authorization_allowed: bool,
@@ -490,14 +507,7 @@ fn validate_header(
         return Ok(map);
     };
     for (name, value) in headers {
-        let normalized = name.to_ascii_lowercase();
-        // Block headers that can bypass connection policy or smuggle credentials.
-        if denied_header(&normalized, authorization_allowed) {
-            return Err(OutboundPolicyError::DeniedHeader(name.clone()));
-        }
-        // Validate header name/value are syntactically correct before insertion
-        let header_name = HeaderName::from_bytes(name.as_bytes())
-            .map_err(|_| OutboundPolicyError::InvalidHeaderName(name.clone()))?;
+        let header_name = validate_signing_header(name, authorization_allowed)?;
         let header_value = HeaderValue::from_str(value)
             .map_err(|_| OutboundPolicyError::InvalidHeaderValue(name.clone()))?;
         map.insert(header_name, header_value);
@@ -830,6 +840,14 @@ mod tests {
         let mut policies = HashMap::new();
         policies.insert("valid".to_string(), AlertTargetPolicyConfig::default());
         policies.insert(
+            String::new(),
+            AlertTargetPolicyConfig {
+                allow_private: true,
+                allowed_domains: vec!["botyard.tail835e0d.ts.net".to_string()],
+                ..Default::default()
+            },
+        );
+        policies.insert(
             "invalid".to_string(),
             AlertTargetPolicyConfig {
                 allowed_cidrs: vec!["bad-cidr".to_string()],
@@ -838,8 +856,10 @@ mod tests {
         );
 
         let loaded = validate_loaded_policies(policies).unwrap();
-
         assert!(loaded.contains_key("valid"));
+        assert!(loaded.contains_key(crate::parseable::DEFAULT_TENANT));
+        assert!(loaded[crate::parseable::DEFAULT_TENANT].allow_private);
+        assert!(!loaded.contains_key(""));
         assert!(!loaded.contains_key("invalid"));
     }
 }

@@ -128,93 +128,124 @@ export function TargetSheet({
           onChange={(event) => update('endpoint', event.target.value)}
         />
         {draft.type === 'webhook' && (
-          <fieldset
-            className="alerts-fieldset"
-            aria-describedby={errors.headers ? headersError : undefined}
-          >
-            <legend>Custom headers</legend>
-            <p className="muted">
-              {target
-                ? 'Re-enter header values; stored values are masked.'
-                : 'Optional headers are kept only in this open form.'}
-            </p>
-            {draft.headers.map((header, index) => (
-              <div className="alerts-header-row" key={header.id}>
-                <Input
-                  ref={(input) => {
-                    if (input) headerInputs.current.set(header.id, input);
-                    else headerInputs.current.delete(header.id);
-                  }}
-                  label={`Header ${index + 1} name`}
-                  autoComplete="off"
-                  value={header.key}
-                  disabled={mutation.pending}
-                  aria-invalid={headerInvalid(index, 'key')}
-                  aria-describedby={headerInvalid(index, 'key') ? headersError : undefined}
-                  onBlur={() => shown.touch('headers')}
-                  onChange={(event) =>
-                    update(
-                      'headers',
-                      draft.headers.map((row) =>
-                        row.id === header.id ? { ...row, key: event.target.value } : row,
-                      ),
-                    )
-                  }
-                />
-                <Input
-                  label={`Header ${index + 1} value`}
-                  type="password"
-                  autoComplete="new-password"
-                  value={header.value}
-                  disabled={mutation.pending}
-                  aria-invalid={headerInvalid(index, 'value')}
-                  aria-describedby={headerInvalid(index, 'value') ? headersError : undefined}
-                  onBlur={() => shown.touch('headers')}
-                  onChange={(event) =>
-                    update(
-                      'headers',
-                      draft.headers.map((row) =>
-                        row.id === header.id ? { ...row, value: event.target.value } : row,
-                      ),
-                    )
-                  }
-                />
-                <Button
-                  size="icon"
-                  variant="ghost"
-                  aria-label={`Remove header ${index + 1}`}
-                  disabled={mutation.pending}
-                  onClick={() => {
-                    pendingFocus.current =
-                      (draft.headers[index + 1] ?? draft.headers[index - 1])?.id ?? 'add';
-                    update(
-                      'headers',
-                      draft.headers.filter((row) => row.id !== header.id),
-                    );
-                  }}
-                >
-                  <X size={15} aria-hidden="true" />
-                </Button>
-              </div>
-            ))}
-            {errors.headers && (
-              <p className="error-text" role="alert" id={headersError}>
-                {errors.headers}
+          <>
+            <fieldset className="alerts-fieldset">
+              <legend>HMAC-SHA256 signing</legend>
+              <p className="muted">
+                {target?.signingSecret
+                  ? 'Stored signing secret is masked. Re-enter it to keep signing; leaving it empty disables signing.'
+                  : 'Optional. Signs each request body with HMAC-SHA256 as sha256=<hex>.'}
               </p>
-            )}
-            <Button
-              ref={addHeader}
-              size="sm"
-              disabled={mutation.pending}
-              onClick={() => {
-                const id = createId();
-                pendingFocus.current = id;
-                update('headers', [...draft.headers, { id, key: '', value: '' }]);
-              }}
+              <Input
+                label="Signing secret"
+                type="password"
+                autoComplete="new-password"
+                value={draft.signingSecret}
+                disabled={mutation.pending}
+                error={errors.signingSecret}
+                onBlur={() => shown.touch('signingSecret')}
+                onChange={(event) => update('signingSecret', event.target.value)}
+              />
+              <Input
+                label="Signing header"
+                autoComplete="off"
+                placeholder="X-Signature"
+                value={draft.signingHeader}
+                disabled={mutation.pending}
+                hint="Header carrying sha256=<hex>. Defaults to X-Signature."
+                error={errors.signingHeader}
+                onBlur={() => shown.touch('signingHeader')}
+                onChange={(event) => update('signingHeader', event.target.value)}
+              />
+            </fieldset>
+            <fieldset
+              className="alerts-fieldset"
+              aria-describedby={errors.headers ? headersError : undefined}
             >
-              <Plus size={14} aria-hidden="true" /> Add header
-            </Button>
-          </fieldset>
+              <legend>Custom headers</legend>
+              <p className="muted">
+                {target
+                  ? 'Re-enter header values; stored values are masked.'
+                  : 'Optional headers are kept only in this open form.'}
+              </p>
+              {draft.headers.map((header, index) => (
+                <div className="alerts-header-row" key={header.id}>
+                  <Input
+                    ref={(input) => {
+                      if (input) headerInputs.current.set(header.id, input);
+                      else headerInputs.current.delete(header.id);
+                    }}
+                    label={`Header ${index + 1} name`}
+                    autoComplete="off"
+                    value={header.key}
+                    disabled={mutation.pending}
+                    aria-invalid={headerInvalid(index, 'key')}
+                    aria-describedby={headerInvalid(index, 'key') ? headersError : undefined}
+                    onBlur={() => shown.touch('headers')}
+                    onChange={(event) =>
+                      update(
+                        'headers',
+                        draft.headers.map((row) =>
+                          row.id === header.id ? { ...row, key: event.target.value } : row,
+                        ),
+                      )
+                    }
+                  />
+                  <Input
+                    label={`Header ${index + 1} value`}
+                    type="password"
+                    autoComplete="new-password"
+                    value={header.value}
+                    disabled={mutation.pending}
+                    aria-invalid={headerInvalid(index, 'value')}
+                    aria-describedby={headerInvalid(index, 'value') ? headersError : undefined}
+                    onBlur={() => shown.touch('headers')}
+                    onChange={(event) =>
+                      update(
+                        'headers',
+                        draft.headers.map((row) =>
+                          row.id === header.id ? { ...row, value: event.target.value } : row,
+                        ),
+                      )
+                    }
+                  />
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    aria-label={`Remove header ${index + 1}`}
+                    disabled={mutation.pending}
+                    onClick={() => {
+                      pendingFocus.current =
+                        (draft.headers[index + 1] ?? draft.headers[index - 1])?.id ?? 'add';
+                      update(
+                        'headers',
+                        draft.headers.filter((row) => row.id !== header.id),
+                      );
+                    }}
+                  >
+                    <X size={15} aria-hidden="true" />
+                  </Button>
+                </div>
+              ))}
+              {errors.headers && (
+                <p className="error-text" role="alert" id={headersError}>
+                  {errors.headers}
+                </p>
+              )}
+              <Button
+                ref={addHeader}
+                size="sm"
+                disabled={mutation.pending}
+                onClick={() => {
+                  const id = createId();
+                  pendingFocus.current = id;
+                  update('headers', [...draft.headers, { id, key: '', value: '' }]);
+                }}
+              >
+                <Plus size={14} aria-hidden="true" /> Add header
+              </Button>
+            </fieldset>
+          </>
         )}
         {draft.type === 'alertManager' && (
           <>
