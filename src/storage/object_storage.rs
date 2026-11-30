@@ -947,7 +947,9 @@ pub trait ObjectStorage: Debug + Send + Sync + 'static {
             let round = std::mem::take(&mut pending);
             let listings: Vec<_> = futures::stream::iter(round)
                 .map(|prefix| async move {
-                    let listing = self.list_with_delimiter(prefix).await?;
+                    let listing = self.list_with_delimiter(prefix.clone()).await?;
+                    let common_set: std::collections::HashSet<_> =
+                        listing.common_prefixes.iter().cloned().collect();
                     let mut children = Vec::new();
                     let mut found = Vec::new();
                     for prefix in listing.common_prefixes {
@@ -962,11 +964,12 @@ pub trait ObjectStorage: Debug + Send + Sync + 'static {
                             children.push(Some(prefix));
                         }
                     }
-                    for object in listing
-                        .objects
-                        .into_iter()
-                        .filter(|o| !o.location.as_ref().ends_with(".parquet"))
-                    {
+                    for object in listing.objects.into_iter().filter(|o| {
+                        !o.location.as_ref().ends_with(".parquet")
+                            && !(o.size == 0
+                                && (prefix.as_ref().is_some_and(|p| p == &o.location)
+                                    || common_set.contains(&o.location)))
+                    }) {
                         found.push((
                             decode_metadata_key(object.location.as_ref())?,
                             object.last_modified,
@@ -983,6 +986,7 @@ pub trait ObjectStorage: Debug + Send + Sync + 'static {
             }
         }
         keys.sort_by(|a, b| a.0.cmp(&b.0));
+        keys.dedup_by(|a, b| a.0 == b.0);
         Ok(keys)
     }
 
@@ -993,12 +997,18 @@ pub trait ObjectStorage: Debug + Send + Sync + 'static {
         let mut pending = vec![prefix];
         let mut keys = Vec::new();
         while let Some(prefix) = pending.pop() {
-            let listing = self.list_with_delimiter(Some(prefix)).await?;
+            let listing = self.list_with_delimiter(Some(prefix.clone())).await?;
+            let common_set: std::collections::HashSet<_> =
+                listing.common_prefixes.iter().cloned().collect();
             pending.extend(listing.common_prefixes);
             keys.extend(
                 listing
                     .objects
                     .into_iter()
+                    .filter(|o| {
+                        !(o.size == 0
+                            && (o.location == prefix || common_set.contains(&o.location)))
+                    })
                     .map(|o| {
                         decode_metadata_key(o.location.as_ref()).map(|key| (key, o.last_modified))
                     })
