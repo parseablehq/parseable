@@ -36,7 +36,156 @@ async function settled<T extends readonly unknown[]>(
     [K in keyof T]: Awaited<T[K]>;
   };
 }
+export const DASHBOARD_QUERY_CONCURRENCY = 8;
+export const DEFAULT_MAX_SETTLED_DEDUP_ENTRIES = 64;
+
+type DeduplicatorEntry<T> = {
+  controller: AbortController;
+  promise: Promise<T>;
+  subscribers: number;
+  settled: boolean;
+};
+
+export type QueryDeduplicator = {
+  run: <T>(
+    client: object,
+    key: string,
+    operation: (signal: AbortSignal) => Promise<T>,
+    signal: AbortSignal,
+  ) => Promise<T>;
+};
+
+/**
+ * Per-view request deduplicator keyed by client identity and normalized query key.
+ * Multiple tiles sharing an identical in-flight or same-cycle query reuse one
+ * underlying request, which is only aborted if every active subscriber aborts.
+ * Rejections are evicted on settlement so retries always execute fresh requests,
+ * and settled results are LRU-bounded so editing SQL or changing variables cannot
+ * retain unbounded response payloads.
+ */
+export function createQueryDeduplicator({
+  maxSettled = DEFAULT_MAX_SETTLED_DEDUP_ENTRIES,
+}: { maxSettled?: number } = {}): QueryDeduplicator {
+  const limit = Math.max(0, maxSettled);
+  const caches = new WeakMap<object, Map<string, DeduplicatorEntry<unknown>>>();
+  const cacheFor = (client: object) => {
+    let cache = caches.get(client);
+    if (!cache) {
+      cache = new Map();
+      caches.set(client, cache);
+    }
+    return cache;
+  };
+  const pruneSettled = (cache: Map<string, DeduplicatorEntry<unknown>>) => {
+    let settledCount = 0;
+    for (const entry of cache.values()) {
+      if (entry.settled) settledCount++;
+    }
+    if (settledCount <= limit) return;
+    for (const [entryKey, entry] of cache.entries()) {
+      if (!entry.settled) continue;
+      cache.delete(entryKey);
+      settledCount--;
+      if (settledCount <= limit) break;
+    }
+  };
+  return {
+    run<T>(
+      client: object,
+      key: string,
+      operation: (signal: AbortSignal) => Promise<T>,
+      signal: AbortSignal,
+    ): Promise<T> {
+      if (signal.aborted) return Promise.reject(signal.reason);
+      const cache = cacheFor(client);
+      let entry = cache.get(key) as DeduplicatorEntry<T> | undefined;
+      if (!entry) {
+        const controller = new AbortController();
+        const created: DeduplicatorEntry<T> = {
+          controller,
+          promise: undefined as unknown as Promise<T>,
+          subscribers: 0,
+          settled: false,
+        };
+        const raw = (async () => operation(controller.signal))();
+        created.promise = raw.then(
+          (value) => {
+            created.settled = true;
+            if (cache.get(key) === created) {
+              if (limit === 0) {
+                cache.delete(key);
+              } else {
+                // Move newly settled entry to most-recently-used position before pruning.
+                cache.delete(key);
+                cache.set(key, created as DeduplicatorEntry<unknown>);
+                pruneSettled(cache);
+              }
+            }
+            return value;
+          },
+          (error) => {
+            created.settled = true;
+            if (cache.get(key) === created) cache.delete(key);
+            throw error;
+          },
+        );
+        // Avoid unhandled rejections when all subscribers abort and drop references.
+        created.promise.catch(() => {});
+        cache.set(key, created as DeduplicatorEntry<unknown>);
+        entry = created;
+      }
+      const active = entry;
+      if (active.settled) {
+        // Refresh LRU recency on settled hit.
+        cache.delete(key);
+        cache.set(key, active as DeduplicatorEntry<unknown>);
+        return active.promise.then((value) => {
+          signal.throwIfAborted();
+          return value;
+        });
+      }
+      active.subscribers++;
+      return new Promise<T>((resolve, reject) => {
+        let done = false;
+        const onAbort = () => {
+          if (done) return;
+          done = true;
+          active.subscribers--;
+          if (active.subscribers === 0 && !active.settled) {
+            if (cache.get(key) === active) cache.delete(key);
+            active.controller.abort(signal.reason);
+          }
+          reject(signal.reason);
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        active.promise.then(
+          (value) => {
+            if (done) return;
+            done = true;
+            signal.removeEventListener('abort', onAbort);
+            if (signal.aborted) {
+              reject(signal.reason);
+              return;
+            }
+            resolve(value);
+          },
+          (error) => {
+            if (done) return;
+            done = true;
+            signal.removeEventListener('abort', onAbort);
+            reject(signal.aborted ? signal.reason : error);
+          },
+        );
+      });
+    },
+  };
+}
+
 export type TileResults = { rows?: LogRecord[]; promql?: QueryResult[] };
+export type LoadTileOptions = {
+  dedup?: QueryDeduplicator;
+  revision?: number;
+};
 export async function loadTile(
   client: ParseableClient,
   tile: DashboardTile,
@@ -45,6 +194,7 @@ export async function loadTile(
   bounds: Omit<QueryRequest, 'sql'>,
   limit: QueryLimiter,
   signal: AbortSignal,
+  options?: LoadTileOptions,
 ): Promise<TileResults> {
   if (
     [...tileVariableNames(tile, variables)].some(
@@ -53,13 +203,28 @@ export async function loadTile(
     )
   )
     throw new Error('Select values for all query variables.');
-  const request = <T>(operation: (requestSignal: AbortSignal) => Promise<T>) =>
-    limit(() => withQueryTimeout(operation, signal), signal);
+  const revision = options?.revision ?? 0;
+  const dedup = options?.dedup;
+  const request = <T>(
+    endpoint: 'sql' | 'promqlQuery' | 'promqlQueryRange',
+    payload: Record<string, unknown>,
+    operation: (requestSignal: AbortSignal) => Promise<T>,
+  ) => {
+    const run = (requestSignal: AbortSignal) =>
+      limit(() => withQueryTimeout(operation, requestSignal), requestSignal);
+    if (!dedup) return run(signal);
+    const key = JSON.stringify({ endpoint, revision, ...payload });
+    return dedup.run(client, key, run, signal);
+  };
   if (tile.tileType !== 'promql') {
     const sql = interpolateSql(sqlQuery(tile), values, variables);
     if (!sql.trim()) throw new Error('This tile has no SQL query.');
     return {
-      rows: await request((requestSignal) => client.query({ sql, ...bounds }, requestSignal)),
+      rows: await request(
+        'sql',
+        { sql: sql.trim(), startTime: bounds.startTime, endTime: bounds.endTime },
+        (requestSignal) => client.query({ sql, ...bounds }, requestSignal),
+      ),
     };
   }
   const stream = resolveDataset(tileDatasets(tile)[0] ?? '', values),
@@ -73,17 +238,18 @@ export async function loadTile(
       const query = interpolatePromql(template, values);
       const stat = instantCharts.includes(text(tile.chartType));
       const sparkline = index === 0 && sparklineEnabled(tile);
+      const step = tileStep(tile, start, end, query);
       const [range, instant] = await settled([
         sparkline || (!stat && type !== 'instant')
-          ? request((requestSignal) =>
-              client.promqlQueryRange(
-                { stream, query, start, end, step: tileStep(tile, start, end, query) },
-                requestSignal,
-              ),
+          ? request(
+              'promqlQueryRange',
+              { stream, query: query.trim(), start, end, step },
+              (requestSignal) =>
+                client.promqlQueryRange({ stream, query, start, end, step }, requestSignal),
             )
           : undefined,
         stat || type !== 'range'
-          ? request((requestSignal) =>
+          ? request('promqlQuery', { stream, query: query.trim(), time: end }, (requestSignal) =>
               client.promqlQuery({ stream, query, time: end }, requestSignal),
             )
           : undefined,

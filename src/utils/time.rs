@@ -66,7 +66,11 @@ struct TimeBounds {
 
 impl TimeBounds {
     fn spans_full_day(&self) -> bool {
-        self.end_hour - self.start_hour >= 24
+        self.end_hour.saturating_sub(self.start_hour) >= 24
+            || (self.start_hour == 0
+                && self.start_minute == 0
+                && self.end_hour == 23
+                && self.end_minute == 60)
     }
 }
 
@@ -304,7 +308,10 @@ impl TimeRange {
 
         while current_date <= time_bounds.end_date {
             self.process_date(data_granularity, current_date, time_bounds, &mut prefixes);
-            current_date += TimeDelta::days(1);
+            let Some(next_date) = current_date.succ_opt() else {
+                break;
+            };
+            current_date = next_date;
         }
 
         prefixes
@@ -317,7 +324,8 @@ impl TimeRange {
             start_minute: self.start.minute(),
             end_date: self.end.date_naive(),
             end_hour: self.end.hour(),
-            end_minute: self.end.minute() + u32::from(self.end.second() > 0),
+            end_minute: self.end.minute()
+                + u32::from(self.end.second() > 0 || self.end.nanosecond() > 0),
         }
     }
 
@@ -1179,11 +1187,69 @@ mod tests {
             "date=2022-06-12/hour=00/minute=00/"
         ]
     )]
+    #[case::full_day_subsecond_end_collapses_to_date_prefix(
+        "2022-06-11T00:00:00+00:00", "2022-06-12T23:59:59.999999999+00:00",
+        &[
+            "date=2022-06-11/",
+            "date=2022-06-12/"
+        ]
+    )]
+    #[case::subsecond_end_within_first_second_includes_minute(
+        "2022-06-11T16:30:00+00:00", "2022-06-11T16:30:00.999999999+00:00",
+        &["date=2022-06-11/hour=16/minute=30/"]
+    )]
+    #[case::exact_minute_plus_one_nanosecond_includes_boundary_minute(
+        "2026-11-28T12:00:00+00:00", "2026-11-28T12:01:00.000000001+00:00",
+        &[
+            "date=2026-11-28/hour=12/minute=00/",
+            "date=2026-11-28/hour=12/minute=01/"
+        ]
+    )]
+    #[case::single_nanosecond_at_exact_minute_includes_minute(
+        "2026-11-28T12:01:00+00:00", "2026-11-28T12:01:00.000000001+00:00",
+        &["date=2026-11-28/hour=12/minute=01/"]
+    )]
+    #[case::midnight_exclusive_end_omits_boundary_date(
+        "2026-11-28T23:59:00+00:00", "2026-11-29T00:00:00+00:00",
+        &["date=2026-11-28/hour=23/minute=59/"]
+    )]
     fn prefix_generation(#[case] start: &str, #[case] end: &str, #[case] right: &[&str]) {
         let time_period = time_period_from_str(start, end);
         let prefixes = time_period.generate_prefixes(1);
         let left = prefixes.iter().map(String::as_str).collect::<Vec<&str>>();
         assert_eq!(left.as_slice(), right);
+    }
+
+    #[test]
+    fn prefix_generation_multiday_ending_at_midnight_omits_boundary_date() {
+        let time_period =
+            time_period_from_str("2026-11-27T04:28:00+00:00", "2026-11-29T00:00:00+00:00");
+        let prefixes = time_period.generate_prefixes(1);
+
+        assert!(
+            prefixes.iter().all(|p| !p.starts_with("date=2026-11-29/")),
+            "unexpected boundary date prefix in {prefixes:?}"
+        );
+        assert_eq!(
+            prefixes.first().map(String::as_str),
+            Some("date=2026-11-27/hour=04/minute=28/")
+        );
+        assert_eq!(
+            prefixes.last().map(String::as_str),
+            Some("date=2026-11-28/")
+        );
+        // 32 minutes in 2026-11-27 hour=04 (28..=59) + 19 hours (05..=23) + 1 full day (2026-11-28).
+        assert_eq!(prefixes.len(), 52);
+    }
+
+    #[test]
+    fn prefix_generation_at_max_naive_date_does_not_overflow() {
+        let max_dt = NaiveDateTime::MAX.and_utc();
+        let prefixes = TimeRange::new(max_dt, max_dt).generate_prefixes(1);
+        assert_eq!(
+            prefixes,
+            vec![format!("date={}/hour=23/minute=59/", NaiveDate::MAX)]
+        );
     }
 
     #[test]

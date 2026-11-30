@@ -9,6 +9,7 @@ import { useAsync } from '../../hooks/useAsync';
 import { useRowDeletionFocus } from '../../hooks/useRowDeletionFocus';
 import { createLimiter } from '../../lib/concurrency';
 import type { Dashboard, DashboardTile as Tile } from '../../lib/types';
+import { DASHBOARD_QUERY_CONCURRENCY, createQueryDeduplicator } from './queries';
 import { canEditDashboard, useDashboardAccess } from './owner';
 import { dashboardError, dashboardPresets, duplicateDashboard } from './helpers';
 import { moveTile, text } from './tiles';
@@ -67,7 +68,13 @@ function DashboardFields({ original }: { original: Dashboard }) {
   const promqlEnabled = about.data ? about.data.capabilities.promqlDashboard === true : undefined;
   const writable = canEditDashboard(access, draft.author);
   const editing = writable && !mutation.pending && !presentation.presenting;
-  const limit = useMemo(() => createLimiter(4), [client]);
+  const limit = useMemo(() => createLimiter(DASHBOARD_QUERY_CONCURRENCY), [client]);
+  const rangeKey = JSON.stringify(url.range);
+  const valuesKey = JSON.stringify(url.values);
+  const dedup = useMemo(
+    () => createQueryDeduplicator(),
+    [client, url.revision, rangeKey, valuesKey],
+  );
   const tileFocus = useRowDeletionFocus(
     (draft.tiles ?? []).map((tile) => tile.tile_id),
     false,
@@ -315,6 +322,8 @@ function DashboardFields({ original }: { original: Dashboard }) {
             promqlAlerts={about.data?.capabilities.promqlAlerts === true}
             resolutions={resolutions}
             limit={limit}
+            dedup={dedup}
+            eager={png.exporting || presentation.presenting}
             onAction={tileAction}
             onLayoutChange={(tiles, message) =>
               workspace.changeDraft(

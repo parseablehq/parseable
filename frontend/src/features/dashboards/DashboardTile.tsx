@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ActionsMenu, Button, Card, Dialog } from '../../components/ui';
 import { useApp } from '../../app/AppProvider';
@@ -13,7 +13,8 @@ import type {
 } from '../../lib/types';
 import { TileChart } from './TileChart';
 import type { TimeSeriesChartProps } from '../../components/charts/TimeSeriesChart';
-import { loadTile, type TileResults } from './queries';
+import { loadTile, type QueryDeduplicator, type TileResults } from './queries';
+import { useTileVisibility } from './tileVisibility';
 import {
   instantCharts,
   knownTile,
@@ -48,11 +49,14 @@ export function DashboardTile({
   anchor,
   revision,
   ready,
+  variablesPending = false,
   variableError,
   writable,
   promqlEnabled,
   promqlAlerts,
   limit,
+  dedup,
+  eager = false,
   first,
   last,
   onAction,
@@ -68,11 +72,14 @@ export function DashboardTile({
   anchor: number;
   revision: number;
   ready: boolean;
+  variablesPending?: boolean;
   variableError?: string;
   writable: boolean;
   promqlEnabled?: boolean;
   promqlAlerts: boolean;
   limit: QueryLimiter;
+  dedup?: QueryDeduplicator;
+  eager?: boolean;
   first: boolean;
   last: boolean;
   onAction: (action: 'edit' | 'duplicate' | 'earlier' | 'later' | 'delete', tile: Tile) => void;
@@ -80,6 +87,10 @@ export function DashboardTile({
 }) {
   const { client } = useApp(),
     navigate = useNavigate();
+  const tileRef = useRef<HTMLDivElement>(null);
+  const visible = useTileVisibility(tileRef, eager);
+  const dedupRef = useRef(dedup);
+  dedupRef.current = dedup;
   const [viewQuery, setViewQuery] = useState(false);
   const supported = knownTile(tile) && supportedCharts.includes(text(tile.chartType, 'timeseries'));
   const unavailable = tile.tileType === 'promql' && tile.chartType === 'bubble';
@@ -112,6 +123,10 @@ export function DashboardTile({
         }
       : {}),
   };
+  const queryable = supported && !unavailable && !locked && ready;
+  const waitingOnVariables =
+    supported && !unavailable && !locked && !ready && variablesPending && !variableError;
+  const deferred = (queryable || waitingOnVariables) && !visible;
   // Refreshing a rolling range may reuse a successful snapshot, but changing
   // the query, selection, or range definition must never show unrelated data.
   const resultKey = JSON.stringify({ ...queryInputs, range: tile.timeRange ?? range });
@@ -125,20 +140,22 @@ export function DashboardTile({
     unavailable,
     locked,
     ready,
+    visible,
   });
   const results = useDashboardQuery(
     useCallback(
       (signal) =>
-        supported && !unavailable && !locked && ready
-          ? loadTile(client, tile, variables, values, effectiveBounds, limit, signal).then(
-              (result) => ({
-                result,
-                client,
-                key: resultKey,
-                bounds: effectiveBounds,
-                updated: Date.now(),
-              }),
-            )
+        queryable && visible
+          ? loadTile(client, tile, variables, values, effectiveBounds, limit, signal, {
+              dedup: dedupRef.current,
+              revision,
+            }).then((result) => ({
+              result,
+              client,
+              key: resultKey,
+              bounds: effectiveBounds,
+              updated: Date.now(),
+            }))
           : Promise.resolve(undefined),
       [client, limit, inputKey],
     ),
@@ -160,11 +177,14 @@ export function DashboardTile({
   const handoff = tileHandoffs(tile, variables, values, effectiveBounds, promqlAlerts);
   return (
     <Card
+      ref={tileRef}
       className="dashboard-server-tile"
       role="region"
       aria-label={`Tile ${tileTitle(tile)}`}
-      aria-busy={supported && !unavailable && !locked && ready && results.loading}
+      aria-busy={queryable && visible && results.loading}
       data-tile-id={tile.tile_id}
+      data-tile-deferred={deferred ? 'true' : undefined}
+      data-tile-pending={waitingOnVariables ? 'true' : undefined}
       style={{
         gridColumn: `${layout.x + 1} / span ${layout.w}`,
         gridRow: `${layout.y + 1} / span ${layout.h}`,
@@ -291,7 +311,7 @@ export function DashboardTile({
                   : 'Waiting for dashboard variables. Showing last successful data.'}
               </p>
             )}
-            {results.loading && (
+            {(deferred || results.loading) && (
               <p className="muted">{result ? 'Refreshing tile…' : 'Loading tile…'}</p>
             )}
             {results.error && (

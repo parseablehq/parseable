@@ -192,10 +192,18 @@ fn get_schema_provider(tenant_id: &Option<String>) -> Box<dyn SchemaProvider> {
     }
 }
 
-fn request_context(mut state: SessionState) -> SessionContext {
+fn request_context(state: SessionState) -> SessionContext {
+    request_context_with(state, PARSEABLE.options.small_file_cache_trust_immutable)
+}
+
+/// `trust_immutable` serves resident small Parquet bodies without remote
+/// revalidation (see `P_SMALL_FILE_CACHE_TRUST_IMMUTABLE`).
+fn request_context_with(mut state: SessionState, trust_immutable: bool) -> SessionContext {
     state
         .config_mut()
-        .set_extension(Arc::new(small_file_cache::RequestView::default()));
+        .set_extension(Arc::new(small_file_cache::RequestView::new(
+            trust_immutable,
+        )));
     SessionContext::new_with_state(state)
 }
 

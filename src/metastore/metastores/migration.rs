@@ -48,6 +48,10 @@ pub struct MigrationOptions {
     /// Permit missing snapshot manifests during import, retaining the dangling reference.
     #[arg(long, hide = !migration_help_requested(), requires = "metadata_migration")]
     pub allow_dangling_snapshot_references: bool,
+    /// Explicitly exclude non-Parseable bucket prefixes (e.g. shared-bucket sibling apps)
+    /// from the migration inventory. Repeatable.
+    #[arg(long, hide = !migration_help_requested(), requires = "metadata_migration")]
+    pub ignore_prefix: Vec<String>,
     #[cfg(test)]
     #[arg(skip)]
     pub injected_failure: Option<&'static str>,
@@ -212,6 +216,111 @@ pub(crate) async fn validate(
     Ok(())
 }
 
+pub(crate) fn normalized_ignore_prefixes(opts: &MigrationOptions) -> anyhow::Result<Vec<String>> {
+    opts.ignore_prefix
+        .iter()
+        .map(|raw| {
+            let trimmed = raw.trim().trim_start_matches('/');
+            ensure!(!trimmed.is_empty(), "--ignore-prefix cannot be empty");
+            let normalized = if trimmed.ends_with('/') {
+                trimmed.to_owned()
+            } else {
+                format!("{trimmed}/")
+            };
+            let first = normalized.split('/').next().unwrap_or("");
+            ensure!(
+                !matches!(
+                    first,
+                    ".parseable"
+                        | ".keystone"
+                        | ".users"
+                        | ".alerts"
+                        | ".targets"
+                        | ".settings"
+                        | ".correlations"
+                        | ".dashboard-titles"
+                        | ".dashboard-locators"
+                        | ".dashboard-locations"
+                ),
+                "--ignore-prefix cannot exclude Parseable system metadata prefix: {normalized}"
+            );
+            Ok(normalized)
+        })
+        .collect()
+}
+
+/// True when `key` lies beneath any normalized `--ignore-prefix`.
+pub(crate) fn ignored_by(key: &str, prefixes: &[String]) -> bool {
+    prefixes.iter().any(|p| key.starts_with(p.as_str()))
+}
+
+fn known_hidden_component(component: &str) -> bool {
+    matches!(
+        component,
+        ".parseable"
+            | ".keystone"
+            | ".users"
+            | ".alerts"
+            | ".targets"
+            | ".settings"
+            | ".correlations"
+            | ".stream"
+            | ".dashboard-titles"
+            | ".dashboard-locators"
+            | ".dashboard-locations"
+            | ".parseable.json"
+            | ".schema"
+            | ".stream.json"
+    ) || component.starts_with(".ingestor.")
+        || component.starts_with(".querier.")
+}
+
+/// A key the migration would transfer as Parseable metadata (stream, schema,
+/// manifest, tenant or user document). Sibling-app keys whose hidden components
+/// Parseable does not own are not recognized.
+pub(crate) fn is_parseable_metadata(key: &str) -> bool {
+    document_scope(key).is_some()
+        && key
+            .split('/')
+            .filter(|p| p.starts_with('.'))
+            .all(known_hidden_component)
+}
+
+/// Removes keys under `--ignore-prefix`, refusing any exclusion that would
+/// silently drop recognized Parseable metadata (a stream, tenant or user
+/// document). Returns the kept inventory and the number of ignored keys.
+pub(crate) fn apply_ignore_prefixes<T>(
+    inventory: Vec<(String, T)>,
+    prefixes: &[String],
+) -> anyhow::Result<(Vec<(String, T)>, usize)> {
+    if prefixes.is_empty() {
+        return Ok((inventory, 0));
+    }
+    let mut kept = Vec::with_capacity(inventory.len());
+    let mut ignored = 0usize;
+    let mut covered = Vec::new();
+    for (key, value) in inventory {
+        if ignored_by(&key, prefixes) {
+            ignored += 1;
+            if is_parseable_metadata(&key) {
+                covered.push(key);
+            }
+        } else {
+            kept.push((key, value));
+        }
+    }
+    for key in covered.iter().take(100) {
+        eprintln!("IGNORE-PREFIX covers Parseable metadata key={key}");
+    }
+    ensure!(
+        covered.is_empty(),
+        "--ignore-prefix covers {} recognized Parseable metadata keys (first 100 shown, e.g. {}); exclude only non-Parseable prefixes",
+        covered.len(),
+        covered.first().map(String::as_str).unwrap_or_default()
+    );
+    Ok((kept, ignored))
+}
+
 pub async fn run(
     store: Arc<dyn ObjectStorage>,
     db: &PostgresDocuments,
@@ -240,7 +349,12 @@ pub async fn run(
             .abort_migration(store.as_ref(), action, &transfer_lock)
             .await;
     }
-    let inventory = store.metadata_inventory().await?;
+    let ignored_prefixes = normalized_ignore_prefixes(opts)?;
+    let (inventory, ignored_count) =
+        apply_ignore_prefixes(store.metadata_inventory().await?, &ignored_prefixes)?;
+    if ignored_count > 0 {
+        eprintln!("ignored keys under --ignore-prefix: {ignored_count}");
+    }
     let mut skipped = 0;
     for (key, _) in &inventory {
         if document_scope(key).is_none() {
@@ -252,24 +366,7 @@ pub async fn run(
         }
         for component in key.split('/').filter(|p| p.starts_with('.')) {
             ensure!(
-                matches!(
-                    component,
-                    ".parseable"
-                        | ".keystone"
-                        | ".users"
-                        | ".alerts"
-                        | ".targets"
-                        | ".settings"
-                        | ".correlations"
-                        | ".stream"
-                        | ".dashboard-titles"
-                        | ".dashboard-locators"
-                        | ".dashboard-locations"
-                        | ".parseable.json"
-                        | ".schema"
-                        | ".stream.json"
-                ) || component.starts_with(".ingestor.")
-                    || component.starts_with(".querier."),
+                known_hidden_component(component),
                 "unknown hidden metadata key: {key}"
             );
         }
@@ -370,6 +467,170 @@ mod tests {
         }
         assert!(recovery_override(Some("backend"), b"backend"));
     }
+    fn ignore(prefixes: &[&str]) -> Vec<String> {
+        normalized_ignore_prefixes(&MigrationOptions {
+            ignore_prefix: prefixes.iter().map(|p| p.to_string()).collect(),
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    fn inventory(keys: &[&str]) -> Vec<(String, ())> {
+        keys.iter().map(|k| (k.to_string(), ())).collect()
+    }
+
+    #[test]
+    fn ignore_prefix_refuses_to_drop_a_stream() {
+        let prefixes = ignore(&["logs"]);
+        let err = apply_ignore_prefixes(
+            inventory(&["logs/.stream.json", ".parseable.json"]),
+            &prefixes,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("logs/.stream.json"), "{err:#}");
+        for key in [
+            "logs/.stream/.stream.json",
+            "logs/.stream/.schema",
+            "logs/date=2026-01-01/ingestor.node.manifest.json",
+        ] {
+            assert!(
+                apply_ignore_prefixes(inventory(&[key]), &prefixes).is_err(),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn ignore_prefix_refuses_to_drop_tenant_documents() {
+        let prefixes = ignore(&["tenant/.users"]);
+        let err = apply_ignore_prefixes(
+            inventory(&[
+                "tenant/.users/owner/.dashboard-titles/key.json",
+                "tenant/.users/owner/filters/one.json",
+                "logs/.stream.json",
+            ]),
+            &prefixes,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("2 recognized"), "{err:#}");
+        assert!(
+            apply_ignore_prefixes(inventory(&["tenant/.parseable.json"]), &ignore(&["tenant"]))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn ignore_prefix_drops_unrelated_sibling_prefix() {
+        let (kept, ignored) = apply_ignore_prefixes(
+            inventory(&[
+                ".parseable.json",
+                "logs/.stream.json",
+                "sibling/.config",
+                "sibling/nested/.state",
+                "sibling/data.json",
+                "siblings/.stream.json",
+            ]),
+            &ignore(&["sibling"]),
+        )
+        .unwrap();
+        assert_eq!(ignored, 3);
+        assert_eq!(
+            kept.into_iter().map(|(k, _)| k).collect::<Vec<_>>(),
+            [
+                ".parseable.json",
+                "logs/.stream.json",
+                "siblings/.stream.json"
+            ]
+        );
+        assert!(ignored_by("sibling/a", &ignore(&["/sibling/"])));
+        assert!(!ignored_by("siblings/a", &ignore(&["sibling"])));
+    }
+
+    #[tokio::test]
+    async fn export_refuses_destinations_under_ignore_prefix() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("P_TEST_POSTGRES_URL") else {
+            eprintln!("SKIP export ignore-prefix: P_TEST_POSTGRES_URL unset");
+            return Ok(());
+        };
+        let root = tempfile::tempdir()?;
+        let storage: Arc<dyn ObjectStorage> = Arc::new(LocalFS::new(root.path().to_owned()));
+        let admin = PostgresDocuments::new(
+            &PostgresOptions {
+                metastore_postgres_url: Some(url.clone()),
+                ..Default::default()
+            },
+            "ignore".into(),
+            storage.clone(),
+        )?;
+        let database = format!("ignore_{}", uuid::Uuid::new_v4().simple());
+        admin
+            .client()
+            .await?
+            .batch_execute(&format!("CREATE DATABASE {database}"))
+            .await?;
+        let result = async {
+            let mut url = url::Url::parse(&url)?;
+            url.set_path(&database);
+            let db = PostgresDocuments::new(
+                &PostgresOptions {
+                    metastore_postgres_url: Some(url.to_string()),
+                    ..Default::default()
+                },
+                "ignore".into(),
+                storage.clone(),
+            )?;
+            let key = "logs/.stream/.stream.json";
+            let body = Bytes::from(serde_json::to_vec(
+                &crate::storage::ObjectStoreFormat::default(),
+            )?);
+            storage
+                .put_object(RelativePath::new(key), body.clone(), &None)
+                .await?;
+            let mut command = MigrationOptions {
+                metadata_migration: Some(Action::Import),
+                acknowledge_server_stopped: true,
+                ..Default::default()
+            };
+            run(storage.clone(), &db, &command).await?;
+            // Hide the bucket copy so only SQL knows the stream; the bucket inventory
+            // check cannot catch the overlap and export would recreate the object.
+            storage.delete_object(RelativePath::new(key), &None).await?;
+            command.metadata_migration = Some(Action::Export);
+            command.overwrite_bucket_changes_since_import = true;
+            command.ignore_prefix = vec!["logs".into()];
+            for dry_run in [true, false] {
+                command.migration_dry_run = dry_run;
+                let err = run(storage.clone(), &db, &command).await.unwrap_err();
+                assert!(
+                    format!("{err:#}").contains("SQL export destinations"),
+                    "dry_run={dry_run}: {err:#}"
+                );
+                assert!(
+                    optional(storage.as_ref(), key).await?.is_none(),
+                    "dry_run={dry_run}"
+                );
+                assert!(
+                    optional(storage.as_ref(), BUSY).await?.is_none(),
+                    "dry_run={dry_run}"
+                );
+            }
+            command.ignore_prefix = vec!["sibling".into()];
+            run(storage.clone(), &db, &command).await?;
+            assert_eq!(
+                storage.get_object(RelativePath::new(key), &None).await?,
+                body
+            );
+            anyhow::Ok(())
+        }
+        .await;
+        admin
+            .client()
+            .await?
+            .batch_execute(&format!("DROP DATABASE {database} WITH (FORCE)"))
+            .await?;
+        result
+    }
+
     #[test]
     fn inventory_scope_preserves_all_document_namespaces() {
         assert_eq!(

@@ -130,6 +130,7 @@ pub(crate) fn clear_cache() -> usize {
         .clear()
 }
 
+#[cfg(test)]
 async fn load(
     cache: &Mutex<Cache>,
     scope: usize,
@@ -137,6 +138,22 @@ async fn load(
     path: &Path,
     namespace: &str,
     budget: usize,
+) -> object_store::Result<(u64, Option<Bytes>)> {
+    load_trusting(cache, scope, store, path, namespace, budget, None).await
+}
+
+/// With `trusted_size`, a resident body of exactly that size is served without
+/// a conditional GET: manifest-listed Parquet data files are write-once, so
+/// the size recorded at publication identifies the cached body. Any other
+/// size falls back to revalidation.
+async fn load_trusting(
+    cache: &Mutex<Cache>,
+    scope: usize,
+    store: &Arc<dyn ObjectStore>,
+    path: &Path,
+    namespace: &str,
+    budget: usize,
+    trusted_size: Option<u64>,
 ) -> object_store::Result<(u64, Option<Bytes>)> {
     tracing::trace!(scope, path = %path, "CACHE_LOAD");
     let key = Path::from(format!("{namespace}{}", path.as_ref()));
@@ -150,6 +167,11 @@ async fn load(
         }
         old
     };
+    if let (Some(size), Some(entry)) = (trusted_size, &old)
+        && entry.bytes.len() as u64 == size
+    {
+        return Ok((size, Some(entry.bytes.clone())));
+    }
     let response = store
         .get_opts(
             path,
@@ -239,6 +261,7 @@ type Loaded = std::result::Result<(u64, Option<Bytes>), Arc<object_store::Error>
 pub(super) struct RequestView {
     files: Mutex<HashMap<Key, Arc<tokio::sync::OnceCell<Loaded>>>>,
     admission: Mutex<Admission>,
+    trust_immutable: bool,
 }
 
 // Reserve the maximum possible small body, rather than trusting manifest sizes.
@@ -253,6 +276,14 @@ struct Admission {
     files: HashMap<Key, u64>,
 }
 impl RequestView {
+    pub(super) fn new(trust_immutable: bool) -> Self {
+        Self {
+            files: Mutex::default(),
+            admission: Mutex::default(),
+            trust_immutable,
+        }
+    }
+
     fn admit(&self, files: HashMap<Key, u64>, budget: usize) -> bool {
         let mut admission = self.admission.lock().unwrap();
         let new: Vec<_> = files
@@ -342,6 +373,7 @@ fn shared_error(error: Arc<object_store::Error>) -> object_store::Error {
     }
 }
 
+#[cfg(test)]
 async fn load_for_scan(
     view: &RequestView,
     scope: usize,
@@ -350,10 +382,23 @@ async fn load_for_scan(
     namespace: &str,
     budget: usize,
 ) -> object_store::Result<(u64, Option<Bytes>)> {
+    load_planned(view, scope, store, path, namespace, budget, 0).await
+}
+
+async fn load_planned(
+    view: &RequestView,
+    scope: usize,
+    store: &Arc<dyn ObjectStore>,
+    path: &Path,
+    namespace: &str,
+    budget: usize,
+    planned_size: u64,
+) -> object_store::Result<(u64, Option<Bytes>)> {
     let key = (scope, Path::from(format!("{namespace}{}", path.as_ref())));
     let cell = view.files.lock().unwrap().entry(key).or_default().clone();
+    let trusted_size = view.trust_immutable.then_some(planned_size);
     cell.get_or_init(|| async {
-        load(&CACHE, scope, store, path, namespace, budget)
+        load_trusting(&CACHE, scope, store, path, namespace, budget, trusted_size)
             .await
             .map_err(Arc::new)
     })
@@ -502,13 +547,14 @@ impl Reader {
                 self.initialized = true;
                 return Ok(());
             }
-            let (size, bytes) = load_for_scan(
+            let (size, bytes) = load_planned(
                 &self.view,
                 self.scope,
                 &self.store,
                 &self.file.object_meta.location,
                 &self.namespace,
                 self.budget,
+                self.planned_size,
             )
             .await
             .map_err(|e| ParquetError::External(Box::new(e)))?;
@@ -841,8 +887,8 @@ mod tests {
                 ))),
             )
             .unwrap();
-        let first = super::super::request_context(shared.state());
-        let second = super::super::request_context(shared.state());
+        let first = super::super::request_context_with(shared.state(), false);
+        let second = super::super::request_context_with(shared.state(), false);
         assert!(!Arc::ptr_eq(
             &first
                 .state()
@@ -1301,7 +1347,7 @@ mod measurement {
         }
         let shared = split_context(store, files);
         for _ in 0..2 {
-            let ctx = super::super::request_context(shared.state());
+            let ctx = super::super::request_context_with(shared.state(), false);
             let window = StorageMetricWindow::start("production-request");
             let plan = ctx
                 .sql("SELECT SUM(value) FROM metrics WHERE value >= 0 UNION ALL SELECT SUM(value) FROM metrics WHERE value > -1")
@@ -1338,6 +1384,97 @@ mod measurement {
             assert_eq!(window.delta().get_requests, 4);
             assert_eq!(window.delta().get_ranges_requests, 0);
         }
+    }
+
+    #[tokio::test]
+    async fn trusted_request_skips_revalidation_of_resident_bodies() {
+        let store: Arc<dyn ObjectStore> = Arc::new(MetricLayer::new(
+            object_store::memory::InMemory::new(),
+            "trusted-request",
+        ));
+        let body = parquet((0..1000).collect());
+        let mut files = Vec::new();
+        for i in 0..4 {
+            let path = format!("trusted/{i}.parquet");
+            store
+                .put(&Path::from(path.clone()), body.clone().into())
+                .await
+                .unwrap();
+            files.push(PartitionedFile::new(path, body.len() as u64));
+        }
+        let shared = split_context(store, files);
+        for expected_gets in [4, 0, 0] {
+            let ctx = super::super::request_context_with(shared.state(), true);
+            let window = StorageMetricWindow::start("trusted-request");
+            let batches = ctx
+                .sql("SELECT SUM(value) FROM metrics")
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            let sum = batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+                .unwrap()
+                .value(0);
+            assert_eq!(sum, 4 * 999 * 1000 / 2);
+            assert_eq!(window.delta().get_requests, expected_gets);
+            assert_eq!(window.delta().not_modified_requests, 0);
+        }
+        // An untrusting request still validates every resident body.
+        let ctx = super::super::request_context_with(shared.state(), false);
+        let window = StorageMetricWindow::start("trusted-request");
+        ctx.sql("SELECT SUM(value) FROM metrics")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(window.delta().get_requests, 4);
+        assert_eq!(window.delta().not_modified_requests, 4);
+    }
+
+    #[tokio::test]
+    async fn trusted_load_requires_the_planned_size() {
+        let store: Arc<dyn ObjectStore> = Arc::new(MetricLayer::new(
+            object_store::memory::InMemory::new(),
+            "trusted-load",
+        ));
+        let cache = Mutex::new(Cache::default());
+        let path = Path::from("trusted/size.parquet");
+        store
+            .put(&path, Bytes::from_static(b"old").into())
+            .await
+            .unwrap();
+        let window = StorageMetricWindow::start("trusted-load");
+        // Nothing resident yet: trust cannot skip the first fetch.
+        let first = load_trusting(&cache, 1, &store, &path, "", MAX_BYTES, Some(3))
+            .await
+            .unwrap();
+        assert_eq!(first.1.unwrap(), "old");
+        let hit = load_trusting(&cache, 1, &store, &path, "", MAX_BYTES, Some(3))
+            .await
+            .unwrap();
+        assert_eq!(hit, (3, Some(Bytes::from_static(b"old"))));
+        assert_eq!(window.delta().get_requests, 1, "trusted hit is local");
+        // A manifest that records a different size revalidates and refreshes.
+        store
+            .put(&path, Bytes::from_static(b"longer").into())
+            .await
+            .unwrap();
+        let changed = load_trusting(&cache, 1, &store, &path, "", MAX_BYTES, Some(6))
+            .await
+            .unwrap();
+        assert_eq!(changed.1.unwrap(), "longer");
+        assert_eq!(window.delta().get_requests, 2);
+        // Untrusted loads keep revalidating.
+        load_trusting(&cache, 1, &store, &path, "", MAX_BYTES, None)
+            .await
+            .unwrap();
+        assert_eq!(window.delta().get_requests, 3);
+        assert_eq!(window.delta().not_modified_requests, 1);
     }
 
     #[tokio::test]
@@ -1381,7 +1518,7 @@ mod measurement {
                 store.clone(),
                 vec![PartitionedFile::new("growth.parquet", planned)],
             );
-            let ctx = super::super::request_context(shared.state());
+            let ctx = super::super::request_context_with(shared.state(), false);
             let df = ctx.sql("SELECT SUM(value) FROM metrics").await.unwrap();
             assert!(
                 df.collect().await.is_err(),
@@ -1394,8 +1531,9 @@ mod measurement {
             .put(&Path::from("growth.parquet"), body.into())
             .await
             .unwrap();
-        let ctx = super::super::request_context(
+        let ctx = super::super::request_context_with(
             split_context(store, vec![PartitionedFile::new("growth.parquet", 32)]).state(),
+            false,
         );
         assert!(
             ctx.sql("SELECT SUM(value) FROM metrics")
@@ -1527,8 +1665,9 @@ mod measurement {
                         Some(2 * 1024 * 1024);
                     config.options_mut().execution.parquet.enable_page_index = true;
                     config.options_mut().execution.parquet.pushdown_filters = true;
-                    let ctx = super::super::request_context(
+                    let ctx = super::super::request_context_with(
                         SessionContext::new_with_config_rt(config, runtime.clone()).state(),
+                        false,
                     );
                     ctx.runtime_env().register_object_store(
                         &url::Url::parse("s3://cache-measurement").unwrap(),

@@ -520,6 +520,15 @@ pub struct Options {
 
     #[arg(
         long,
+        help = "Serve cached small Parquet bodies without If-None-Match revalidation. Data files are write-once, so this saves one object-store round trip per cached file; leave false if Parquet objects can be overwritten in place",
+        env = "P_SMALL_FILE_CACHE_TRUST_IMMUTABLE",
+        default_value = "false",
+        action = clap::ArgAction::Set
+    )]
+    pub small_file_cache_trust_immutable: bool,
+
+    #[arg(
+        long,
         help = "Maximum resident small-file body bytes (zero disables caching)",
         env = "P_SMALL_FILE_CACHE_SIZE",
         default_value = "67108864"

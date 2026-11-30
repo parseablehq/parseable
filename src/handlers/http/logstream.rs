@@ -111,12 +111,13 @@ pub async fn list(req: HttpRequest) -> Result<impl Responder, StreamError> {
         .map_err(|err| StreamError::Anyhow(anyhow::Error::msg(err.to_string())))?;
 
     let tenant_id = get_tenant_id_from_request(&req)?;
-    // list all streams from storage
-    let res = PARSEABLE
-        .metastore
-        .list_streams(&tenant_id)
-        .await?
-        .into_iter()
+    // list all streams from storage; concurrent and repeated listings share
+    // one short-lived result that local stream creation/deletion invalidates
+    let streams = crate::metastore::metadata_cache::METADATA_CACHE
+        .stream_listing(&tenant_id, || PARSEABLE.metastore.list_streams(&tenant_id))
+        .await?;
+    let res = streams
+        .iter()
         .filter(|logstream| {
             Users.authorize(key.clone(), Action::ListStream, Some(logstream), None)
                 == crate::rbac::Response::Authorized
