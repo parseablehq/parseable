@@ -839,10 +839,8 @@ impl OtherWebHook {
             .signing_header
             .as_deref()
             .unwrap_or(DEFAULT_SIGNING_HEADER);
-        let header_name = outbound_http_policy::validate_signing_header(
-            header,
-            prepared.authorization_allowed,
-        )?;
+        let header_name =
+            outbound_http_policy::validate_signing_header(header, prepared.authorization_allowed)?;
         let signature = format!(
             "sha256={}",
             hex::encode(hmac_sha256(secret.as_bytes(), body))
