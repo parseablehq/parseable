@@ -185,6 +185,9 @@ async function openDashboard(page: Page, theme: 'light' | 'dark' = 'light') {
   await page.goto(`/dashboards/${dashboard.dashboardId}`);
   await expect(page.getByRole('heading', { name: dashboard.title, exact: true })).toBeVisible();
   await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+  for (const card of await page.locator('[data-tile-id]').all())
+    await card.scrollIntoViewIfNeeded();
+  await page.evaluate(() => window.scrollTo(0, 0));
   await expect(page.locator('[data-tile-id] canvas')).toHaveCount(8);
   await expect(tile(page, 'table').getByRole('table')).toBeVisible();
   await chartsReady(page);

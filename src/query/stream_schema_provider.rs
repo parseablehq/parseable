@@ -70,6 +70,7 @@ use crate::{
     },
     event::DEFAULT_TIMESTAMP_KEY,
     hottier::{GLOBAL_HOTTIER, HotTierManager},
+    metastore::metadata_cache::METADATA_CACHE,
     metrics::{
         QUERY_CACHE_HIT, increment_files_scanned_in_hottier_by_date,
         increment_files_scanned_in_query_by_date,
@@ -135,7 +136,7 @@ struct StandardTableProvider {
 #[derive(Debug, Default)]
 struct PlanningCache {
     format: tokio::sync::OnceCell<ObjectStoreFormat>,
-    manifests: tokio::sync::Mutex<HashMap<String, Option<crate::catalog::manifest::Manifest>>>,
+    manifests: tokio::sync::Mutex<HashMap<String, Arc<Option<crate::catalog::manifest::Manifest>>>>,
 }
 
 pub(super) fn with_planning_cache(
@@ -489,6 +490,14 @@ impl StandardTableProvider {
         })
     }
 
+    /// Historical scans may read process-wide cached metadata (bounded by a
+    /// short TTL and invalidated by local writes). Scans that reach into the
+    /// staging window keep reading fresh metadata.
+    fn shares_metadata(&self, filters: &[Expr]) -> bool {
+        METADATA_CACHE.enabled()
+            && !is_within_staging_window(&extract_primary_filter(filters, &self.time_partition))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn create_parquet_physical_plan(
         &self,
@@ -654,7 +663,11 @@ impl StandardTableProvider {
         limit: Option<usize>,
     ) -> Result<(), DataFusionError> {
         ListingTableBuilder::new(self.stream.to_owned())
-            .populate_via_listing(glob_storage.clone(), time_filters)
+            .populate_via_listing_with_cache(
+                glob_storage.clone(),
+                time_filters,
+                Some(&METADATA_CACHE),
+            )
             .and_then(|builder| async {
                 let table =
                     builder.build(self.schema.clone(), |x| glob_storage.query_prefixes(x))?;
@@ -845,10 +858,22 @@ pub async fn collect_from_snapshot(
         stream_name,
         tenant_id,
         None,
+        false,
     )
     .await
 }
 
+/// Whether manifests may be read from the process-wide metadata cache.
+///
+/// Historical scans share decoded manifests across concurrent queries. Scans
+/// that reach into the staging window bypass the shared manifest cache so a
+/// fresh stream snapshot cannot pair with a stale manifest after a late upload
+/// into an older partition.
+fn shares_manifest(historical_scan: bool) -> bool {
+    METADATA_CACHE.enabled() && historical_scan
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn collect_from_snapshot_cached(
     snapshot: &Snapshot,
     time_filters: &[PartialTimeFilter],
@@ -857,12 +882,16 @@ async fn collect_from_snapshot_cached(
     stream_name: &str,
     tenant_id: &Option<String>,
     cache: Option<&PlanningCache>,
+    shared: bool,
 ) -> Result<Vec<File>, DataFusionError> {
     // Manifest fetches are one object store GET each and are pure round trip
     // latency, so run them concurrently instead of serially. `buffered` keeps
     // the snapshot ordering, which the `rev()` below depends on.
     let items = snapshot.manifests(time_filters);
+    let share_manifests = shares_manifest(shared);
     let mut uncached = Vec::new();
+    let mut reserved_slots = HashMap::new();
+    let mut batch_leases = HashMap::new();
     for item in &items {
         if let Some(cache) = cache
             && cache
@@ -873,13 +902,42 @@ async fn collect_from_snapshot_cached(
         {
             continue;
         }
+        if share_manifests
+            && let Some((slot, lease)) =
+                METADATA_CACHE.reserve_manifest_slot(stream_name, tenant_id, &item.manifest_path)
+        {
+            reserved_slots.insert(item.manifest_path.clone(), slot);
+            if let Some(lease) = lease {
+                uncached.push(item.manifest_path.clone());
+                batch_leases.insert(item.manifest_path.clone(), lease);
+            }
+            continue;
+        }
         uncached.push(item.manifest_path.clone());
     }
-    let batch = PARSEABLE
-        .metastore
-        .manifest_batch(&uncached, tenant_id)
-        .await
-        .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+    let batch = if uncached.is_empty() {
+        None
+    } else {
+        PARSEABLE
+            .metastore
+            .manifest_batch(&uncached, tenant_id)
+            .await
+            .map_err(|e| DataFusionError::Plan(e.to_string()))?
+    };
+    // Fulfill reserved batch slots immediately into their originally reserved
+    // slots (so mid-batch invalidations cannot be repopulated with stale data)
+    // and release leases so concurrent waiters unblock right away.
+    if let Some(batch_map) = batch.as_ref() {
+        for (path, lease) in batch_leases {
+            if let Some(manifest) = batch_map.get(&path) {
+                lease.fulfill(manifest.clone());
+            }
+        }
+    } else {
+        // Object-store metastore does not implement manifest_batch: drop leases
+        // so individual concurrent gets populate the slots via `get_or_load`.
+        drop(batch_leases);
+    }
     let manifest_files = futures_util::stream::iter(items)
         .map(|manifest_item| {
             let ManifestItem {
@@ -889,6 +947,7 @@ async fn collect_from_snapshot_cached(
                 ..
             } = manifest_item;
             let batch = batch.as_ref();
+            let reserved_slot = reserved_slots.get(&manifest_path).cloned();
             async move {
                 if let Some(cache) = cache
                     && let Some(manifest) =
@@ -896,29 +955,38 @@ async fn collect_from_snapshot_cached(
                 {
                     return Ok(manifest);
                 }
-                let manifest_opt = if let Some(batch) = batch {
-                    batch.get(&manifest_path).cloned().flatten()
-                } else {
-                    PARSEABLE
-                        .metastore
-                        .get_manifest(
+                let fetch = || async {
+                    let manifest_opt =
+                        if let Some(manifest) = batch.and_then(|batch| batch.get(&manifest_path)) {
+                            manifest.clone()
+                        } else {
+                            PARSEABLE
+                                .metastore
+                                .get_manifest(
+                                    stream_name,
+                                    time_lower_bound,
+                                    time_upper_bound,
+                                    Some(manifest_path.clone()),
+                                    tenant_id,
+                                )
+                                .await
+                                .map_err(|e| DataFusionError::Plan(e.to_string()))?
+                        };
+                    if manifest_opt.is_none() {
+                        tracing::warn!(
+                            "Manifest missing for stream={} [{:?} - {:?}]",
                             stream_name,
                             time_lower_bound,
-                            time_upper_bound,
-                            Some(manifest_path.clone()),
-                            tenant_id,
-                        )
-                        .await
-                        .map_err(|e| DataFusionError::Plan(e.to_string()))?
+                            time_upper_bound
+                        );
+                    }
+                    Ok::<_, DataFusionError>(manifest_opt)
                 };
-                if manifest_opt.is_none() {
-                    tracing::warn!(
-                        "Manifest missing for stream={} [{:?} - {:?}]",
-                        stream_name,
-                        time_lower_bound,
-                        time_upper_bound
-                    );
-                }
+                let manifest_opt = if let Some(slot) = reserved_slot {
+                    slot.get_or_load(fetch).await?
+                } else {
+                    Arc::new(fetch().await?)
+                };
                 if let Some(cache) = cache {
                     cache
                         .manifests
@@ -933,10 +1001,17 @@ async fn collect_from_snapshot_cached(
         .try_collect::<Vec<_>>()
         .await?;
 
+    // Cached manifests are shared with other queries: clone their file lists.
     let manifest_files: Vec<_> = manifest_files
         .into_iter()
-        .flatten()
-        .flat_map(|file| file.files)
+        .flat_map(|manifest| match Arc::try_unwrap(manifest) {
+            Ok(manifest) => manifest.map(|m| m.files).unwrap_or_default(),
+            Err(shared) => shared
+                .as_ref()
+                .as_ref()
+                .map(|m| m.files.clone())
+                .unwrap_or_default(),
+        })
         .rev()
         .collect();
 
@@ -1005,6 +1080,7 @@ impl TableProvider for StandardTableProvider {
         let glob_storage = PARSEABLE.storage.get_object_store();
 
         let cache = self.cache_for_filters(filters);
+        let shared = self.shares_metadata(filters);
         let load_format = || async {
             serde_json::from_slice::<ObjectStoreFormat>(
                 &PARSEABLE
@@ -1039,11 +1115,23 @@ impl TableProvider for StandardTableProvider {
         };
         let captured_before_read =
             is_within_staging_window(&extract_primary_filter(filters, &self.time_partition));
-        let read_format = |refresh: bool| async move {
-            if let Some(cache) = cache.filter(|_| !refresh) {
-                cache.format.get_or_try_init(load_format).await.cloned()
+        let load_shared = || async {
+            if shared {
+                METADATA_CACHE
+                    .stream_format(&self.stream, &self.tenant_id, load_format)
+                    .await
+                    .map(Arc::unwrap_or_clone)
             } else {
                 load_format().await
+            }
+        };
+        let read_format = |refresh: bool| async move {
+            if refresh {
+                load_format().await
+            } else if let Some(cache) = cache {
+                cache.format.get_or_try_init(load_shared).await.cloned()
+            } else {
+                load_shared().await
             }
         };
         let (object_store_format, captured) =
@@ -1057,13 +1145,22 @@ impl TableProvider for StandardTableProvider {
         let include_staging = is_within_staging_window(&time_filters);
         let mut merged_snapshot = Snapshot::default();
         if PARSEABLE.options.mode == Mode::Query || PARSEABLE.options.mode == Mode::Prism {
-            let objects = PARSEABLE
-                .metastore
-                .get_all_stream_jsons(&self.stream, None, &self.tenant_id, false)
-                .await
-                .map_err(|e| DataFusionError::Plan(e.to_string()))?;
-            for object in objects {
-                let format: ObjectStoreFormat = serde_json::from_slice(&object)
+            let load_all = || async {
+                PARSEABLE
+                    .metastore
+                    .get_all_stream_jsons(&self.stream, None, &self.tenant_id, false)
+                    .await
+                    .map_err(|e| DataFusionError::Plan(e.to_string()))
+            };
+            let objects = if shared && !include_staging {
+                METADATA_CACHE
+                    .all_stream_jsons(&self.stream, &self.tenant_id, load_all)
+                    .await?
+            } else {
+                Arc::new(load_all().await?)
+            };
+            for object in objects.iter() {
+                let format: ObjectStoreFormat = serde_json::from_slice(object)
                     .map_err(|e| DataFusionError::Plan(e.to_string()))?;
                 merged_snapshot
                     .manifest_list
@@ -1101,6 +1198,7 @@ impl TableProvider for StandardTableProvider {
             &self.stream,
             &self.tenant_id,
             cache,
+            shared && !include_staging,
         )
         .await?;
 
@@ -1877,6 +1975,18 @@ mod tests {
             a.cache_for_filters(&bounds(Utc::now().timestamp_millis()))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn staging_scans_bypass_shared_manifest_cache() {
+        use crate::metastore::metadata_cache::METADATA_CACHE;
+        if !METADATA_CACHE.enabled() {
+            assert!(!super::shares_manifest(true));
+            assert!(!super::shares_manifest(false));
+            return;
+        }
+        assert!(!super::shares_manifest(false));
+        assert!(super::shares_manifest(true));
     }
 
     #[test]

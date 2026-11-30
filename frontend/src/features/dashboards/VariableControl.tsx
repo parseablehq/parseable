@@ -13,7 +13,12 @@ import {
   type VariableValues,
 } from './variables';
 
-export type VariableResolution = { value: string; ready: boolean; error?: string };
+export type VariableResolution = {
+  value: string;
+  ready: boolean;
+  pending: boolean;
+  error?: string;
+};
 export type VariableResolutions = Record<string, VariableResolution>;
 
 function TextValue({
@@ -139,12 +144,22 @@ export function VariableControl({
   const choices = options.data ?? (previous?.key === definitionKey ? previous.options : undefined);
   const value = defaultSelection(variable, choices ?? [], selected);
   const available = variable.type === 'text' || !!choices?.length;
+  const upstreamPending = dependencies.some(
+    (name) => !resolutions[name] || resolutions[name].pending,
+  );
+  const pending =
+    !locked &&
+    (upstreamPending ||
+      (!pendingDependencies &&
+        !options.error &&
+        (options.loading || (available && value !== selected))));
   const ready =
     !locked && !pendingDependencies && !options.error && available && value === selected;
   useEffect(() => {
     onResolve(variable.name, {
       value,
       ready,
+      pending,
       error: options.error?.message ?? upstreamError,
     });
     if (available && !locked && !pendingDependencies && !options.error && selected !== value)
@@ -153,6 +168,7 @@ export function VariableControl({
     variable.name,
     value,
     ready,
+    pending,
     options.error,
     upstreamError,
     available,

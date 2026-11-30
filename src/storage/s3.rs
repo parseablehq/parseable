@@ -1435,13 +1435,19 @@ impl ObjectStorage for S3 {
     ) -> Result<Vec<(String, chrono::DateTime<chrono::Utc>)>, ObjectStorageError> {
         use futures::TryStreamExt;
         let objects: Vec<_> = self.client.list(Some(&prefix)).try_collect().await?;
-        objects
-            .into_iter()
-            .map(|o| {
-                crate::storage::object_storage::decode_metadata_key(o.location.as_ref())
-                    .map(|key| (key, o.last_modified))
-            })
-            .collect()
+        let client = &self.client;
+        crate::storage::object_storage::drop_recursive_listing_markers(
+            &prefix,
+            objects,
+            |path| async move {
+                match client.head(&path).await {
+                    Ok(_) => Ok(true),
+                    Err(object_store::Error::NotFound { .. }) => Ok(false),
+                    Err(e) => Err(e.into()),
+                }
+            },
+        )
+        .await
     }
 
     async fn list_with_delimiter(

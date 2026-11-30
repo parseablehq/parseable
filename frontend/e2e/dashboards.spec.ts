@@ -478,6 +478,7 @@ test('a full-document PUT changes one tile title and keeps every classic field',
   source.tiles[0].layout.h = 30;
   const server = await mockServer(page, { document: source });
   await page.goto(detail);
+  await tile(page, 'Host load').scrollIntoViewIfNeeded();
   await expect(tile(page, 'Host load').getByRole('img')).toHaveAccessibleName(/1 series from/);
   await tileAction(page, 'Host load', 'Edit');
   await expect(page.getByLabel('Height (rows)')).toHaveValue('24');
@@ -812,6 +813,7 @@ test('create-alert URLs are concrete; All is disabled with a tooltip; classic SQ
 }) => {
   await mockServer(page);
   await page.goto(detail);
+  await tile(page, 'Host load').scrollIntoViewIfNeeded();
   await expect(tile(page, 'Host load').getByRole('img')).toHaveAccessibleName(/1 series from/);
   await page.getByLabel('Host', { exact: true }).selectOption({ label: 'All' });
   await page.getByRole('button', { name: 'Actions for tile Host load', exact: true }).click();
@@ -1234,8 +1236,10 @@ test('sections have independent grids at identical coordinates; moves preserve o
     document: { ...classic, variables: [], sections, tiles },
   });
   await page.goto(detail);
-  for (const name of tiles.map((tile) => tile.title))
+  for (const name of tiles.map((tile) => tile.title)) {
+    await tile(page, name).scrollIntoViewIfNeeded();
     await expect(tile(page, name).getByLabel(`${name} value`)).toHaveText('12');
+  }
   await expect(page.locator('.dashboard-section-heading h2')).toHaveText([/API/, /DB/]);
   const a = await tile(page, 'API first').boundingBox(),
     b = await tile(page, 'DB first').boundingBox();
@@ -1694,8 +1698,10 @@ for (const privilege of ['reader'])
     });
     await page.goto(detail);
     await expect(page.getByText(/This dashboard is read-only/)).toBeVisible();
-    for (const title of ['First', 'Second', 'Nil'])
+    for (const title of ['First', 'Second', 'Nil']) {
+      await tile(page, title).scrollIntoViewIfNeeded();
       await expect(tile(page, title).getByLabel(`${title} value`)).toHaveText('12');
+    }
     await expect(page.getByText(/Saving will assign|next save will assign/)).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Save', exact: true })).toHaveCount(0);
     const repairedIds = await page

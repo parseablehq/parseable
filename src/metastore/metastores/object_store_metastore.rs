@@ -37,7 +37,10 @@ super::document_metastore::document_metastore!(
             stream_name: &str,
             tenant_id: &Option<String>,
         ) -> Result<(), MetastoreError> {
-            Ok(self.storage.delete_stream(stream_name, tenant_id).await?)
+            let result = self.storage.delete_stream(stream_name, tenant_id).await;
+            crate::metastore::metadata_cache::METADATA_CACHE
+                .invalidate_stream_removed(stream_name, tenant_id);
+            Ok(result?)
         }
 
         async fn delete_stream_partition(
@@ -48,7 +51,10 @@ super::document_metastore::document_metastore!(
         ) -> Result<(), MetastoreError> {
             let path =
                 crate::storage::object_storage::stream_data_path(stream_name, &[date], tenant_id);
-            Ok(self.storage.delete_prefix(&path, tenant_id).await?)
+            let result = self.storage.delete_prefix(&path, tenant_id).await;
+            crate::metastore::metadata_cache::METADATA_CACHE
+                .invalidate_stream(stream_name, tenant_id);
+            Ok(result?)
         }
 
         async fn list_tenant_candidates(&self) -> Result<Vec<String>, MetastoreError> {
@@ -789,5 +795,97 @@ mod tests {
             storage.get_object(&path, &tenant_id).await,
             Err(ObjectStorageError::NoSuchKey(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn metadata_writes_invalidate_the_process_metadata_cache() {
+        use crate::metastore::metadata_cache::METADATA_CACHE;
+        crate::parseable::install_default_test_parseable();
+        if !METADATA_CACHE.enabled() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let metastore = ObjectStoreMetastore {
+            storage: Arc::new(LocalFS::new(dir.path().to_owned())),
+        };
+        let stream = "metadata-cache-invalidation";
+        let tenant = None;
+        let prime = || async {
+            METADATA_CACHE
+                .manifest(stream, &tenant, "m", || async {
+                    Ok::<_, MetastoreError>(Some(Manifest::default()))
+                })
+                .await
+                .unwrap();
+            assert!(
+                METADATA_CACHE
+                    .cached_manifest(stream, &tenant, "m")
+                    .is_some()
+            );
+        };
+        let now = Utc::now();
+
+        prime().await;
+        metastore
+            .put_manifest(&Manifest::default(), stream, now, now, &tenant)
+            .await
+            .unwrap();
+        assert!(
+            METADATA_CACHE
+                .cached_manifest(stream, &tenant, "m")
+                .is_none()
+        );
+
+        prime().await;
+        metastore
+            .put_stream_json(
+                &crate::storage::ObjectStoreFormat::default(),
+                stream,
+                &tenant,
+            )
+            .await
+            .unwrap();
+        assert!(
+            METADATA_CACHE
+                .cached_manifest(stream, &tenant, "m")
+                .is_none()
+        );
+
+        prime().await;
+        metastore
+            .put_schema(Schema::empty(), stream, &tenant)
+            .await
+            .unwrap();
+        assert!(
+            METADATA_CACHE
+                .cached_manifest(stream, &tenant, "m")
+                .is_none()
+        );
+
+        prime().await;
+        let _ = metastore.delete_manifest(stream, now, now, &tenant).await;
+        assert!(
+            METADATA_CACHE
+                .cached_manifest(stream, &tenant, "m")
+                .is_none()
+        );
+
+        prime().await;
+        let _ = metastore
+            .delete_stream_partition(stream, "date=2026-01-01", &tenant)
+            .await;
+        assert!(
+            METADATA_CACHE
+                .cached_manifest(stream, &tenant, "m")
+                .is_none()
+        );
+
+        prime().await;
+        let _ = metastore.delete_stream(stream, &tenant).await;
+        assert!(
+            METADATA_CACHE
+                .cached_manifest(stream, &tenant, "m")
+                .is_none()
+        );
     }
 }

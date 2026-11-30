@@ -1031,10 +1031,13 @@ impl Metastore for $name {
     ) -> Result<(), MetastoreError> {
         let path = stream_json_path(stream_name, tenant_id);
 
-        Ok(self
+        let result = self
             .storage
             .put_object(&path, to_bytes(obj), tenant_id)
-            .await?)
+            .await;
+        // Invalidate even on error: a failed PUT may still have landed.
+        crate::metastore::metadata_cache::METADATA_CACHE.invalidate_stream(stream_name, tenant_id);
+        Ok(result?)
     }
 
     /// Fetch manifest files for the given date keys in parallel.
@@ -1203,7 +1206,9 @@ impl Metastore for $name {
 
         let encoded = encode_manifest_blocking(manifest.clone()).await?;
 
-        Ok(self.storage.put_object(&path, encoded, tenant_id).await?)
+        let result = self.storage.put_object(&path, encoded, tenant_id).await;
+        crate::metastore::metadata_cache::METADATA_CACHE.invalidate_stream(stream_name, tenant_id);
+        Ok(result?)
     }
 
     async fn delete_manifest(
@@ -1216,7 +1221,9 @@ impl Metastore for $name {
         let manifest_file_name = manifest_path("").to_string();
         let path = partition_path(stream_name, lower_bound, upper_bound, tenant_id)
             .join(&manifest_file_name);
-        Ok(self.storage.delete_object(&path, tenant_id).await?)
+        let result = self.storage.delete_object(&path, tenant_id).await;
+        crate::metastore::metadata_cache::METADATA_CACHE.invalidate_stream(stream_name, tenant_id);
+        Ok(result?)
     }
 
     /// targets
@@ -1421,10 +1428,12 @@ impl Metastore for $name {
         tenant_id: &Option<String>,
     ) -> Result<(), MetastoreError> {
         let path = schema_path(stream_name, tenant_id);
-        Ok(self
+        let result = self
             .storage
             .put_object(&path, to_bytes(&obj), tenant_id)
-            .await?)
+            .await;
+        crate::metastore::metadata_cache::METADATA_CACHE.invalidate_stream(stream_name, tenant_id);
+        Ok(result?)
     }
 
     async fn get_parseable_metadata(
