@@ -42,7 +42,10 @@ use arrow_schema::{ArrowError, Schema};
 
 use super::{
     StagingError,
-    reader::{MessageRangeReader, exact_prefix_reader},
+    reader::{
+        MessageRangeReader, ValidatedPrefixPlan, exact_prefix_reader, plan_exact_prefix,
+        stream_reader_for_ranges,
+    },
 };
 use crate::utils::arrow::batch_adapter::BatchAdapter;
 
@@ -177,9 +180,7 @@ impl StagingDiskSource {
         self.len <= self.start
     }
 
-    /// Record batches of the prefix, in file order or newest first. Fails
-    /// unless the complete IPC messages end exactly at the recorded length.
-    pub(crate) fn reader(&self, reverse: bool) -> Result<StagingDiskReader, StagingError> {
+    fn validate_file_len(&self) -> Result<(), StagingError> {
         let actual_len = self
             .file
             .metadata()
@@ -199,6 +200,54 @@ impl StagingDiskSource {
                 ),
             )));
         }
+        Ok(())
+    }
+
+    /// Validates the file prefix `[start, len)` and returns its parsed schema
+    /// and complete IPC message index for parallel range reads, column
+    /// projection pushdown, and zero-body-read row counting.
+    pub(crate) fn plan_prefix(&self) -> Result<ValidatedPrefixPlan, StagingError> {
+        self.validate_file_len()?;
+        plan_exact_prefix(
+            BoundedFile::new(Arc::clone(&self.file), self.len),
+            self.start,
+            self.len,
+        )
+        .map_err(|err| {
+            StagingError::ObjectStorage(io::Error::new(
+                err.kind(),
+                format!("staging file {:?}: {err}", self.path),
+            ))
+        })
+    }
+
+    /// Builds a `StreamReader` over pre-validated IPC message ranges of this
+    /// file (starting with the schema message), reading only `projection`
+    /// columns when specified.
+    pub(crate) fn reader_for_ranges(
+        &self,
+        ranges: Vec<(u64, usize)>,
+        projection: Option<Vec<usize>>,
+        buffer_bytes: usize,
+    ) -> Result<StagingDiskReader, StagingError> {
+        stream_reader_for_ranges(
+            BoundedFile::new(Arc::clone(&self.file), self.len),
+            ranges,
+            projection,
+            buffer_bytes,
+        )
+        .map_err(|err| {
+            StagingError::ObjectStorage(io::Error::new(
+                err.kind(),
+                format!("staging file {:?}: {err}", self.path),
+            ))
+        })
+    }
+
+    /// Record batches of the prefix, in file order or newest first. Fails
+    /// unless the complete IPC messages end exactly at the recorded length.
+    pub(crate) fn reader(&self, reverse: bool) -> Result<StagingDiskReader, StagingError> {
+        self.validate_file_len()?;
         exact_prefix_reader(
             BoundedFile::new(Arc::clone(&self.file), self.len),
             self.start,
