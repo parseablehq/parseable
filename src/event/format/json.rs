@@ -647,12 +647,18 @@ fn known_scalar_schema(
     if values.is_empty() {
         return None;
     }
+    let mut seen = rustc_hash::FxHashMap::default();
     for value in values {
         for (name, val) in value.as_object()? {
             if name.starts_with('@') {
                 return None;
             }
-            let field = stream_schema.get(name)?;
+            let field = match seen.entry(name.as_str()) {
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    *entry.insert(stream_schema.get(name)?)
+                }
+            };
             if field.name() != name || !is_known_scalar_type(field.data_type()) {
                 return None;
             }
@@ -676,9 +682,9 @@ fn known_scalar_schema(
             }
         }
     }
-    let _span = info_span!("derive_arrow_schema").entered();
-    let fields = collect_keys(values.iter()).ok()?;
-    derive_arrow_schema(stream_schema, fields).ok()
+    let mut fields: Vec<_> = seen.into_values().cloned().collect();
+    fields.sort_unstable_by(|a, b| a.name().cmp(b.name()));
+    Some(fields)
 }
 
 fn is_known_scalar_type(data_type: &DataType) -> bool {
@@ -1482,7 +1488,10 @@ mod tests {
         #[test]
         fn fast_path_derives_present_fields_sorted() {
             let schema = stream_schema();
-            let values = vec![json!({"n": 1, "b": true}), json!({"a": null})];
+            let values = vec![
+                json!({"n": 1, "b": true}),
+                serde_json::from_str(r#"{"a":"first","a":null,"n":2}"#).unwrap(),
+            ];
             let fields = known_scalar_schema(&values, &schema, SchemaVersion::V1, false).unwrap();
             let names = fields.iter().map(|f| f.name().as_str()).collect_vec();
             assert_eq!(names, ["a", "b", "n"]);

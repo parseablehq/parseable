@@ -418,34 +418,10 @@ pub(crate) struct IngestSnapshot {
     pub infer_timestamp: bool,
 }
 
-/// Whether `cached` holds exactly the entries of `current`, each key mapped to
-/// the very same `Arc<Field>`. Allocation-free, and linear only in pointer and
-/// short key comparisons.
-///
-/// A clone of a map iterates in the same order as the map it was cloned from,
-/// so an unchanged schema matches pairwise in one pass. Any mutation since then
-/// (insert, replace, remove, reassignment) changes the length, an entry, or the
-/// order, and reports a mismatch: equal sequences of entries mean equal maps, so
-/// a match is never wrong, and a mismatch only costs a fresh clone.
-fn same_schema_entries(
-    cached: &HashMap<String, Arc<Field>>,
-    current: &HashMap<String, Arc<Field>>,
-) -> bool {
-    if cached.len() != current.len() {
-        return false;
-    }
-    if cached
-        .iter()
-        .zip(current)
-        .all(|((cached_key, cached_field), (key, field))| {
-            Arc::ptr_eq(cached_field, field) && cached_key == key
-        })
-    {
-        return true;
-    }
-    current
-        .iter()
-        .all(|(key, field)| cached.get(key).is_some_and(|cv| Arc::ptr_eq(cv, field)))
+#[derive(Default)]
+struct SchemaSnapshot {
+    revision: Option<u64>,
+    fields: Arc<HashMap<String, Arc<Field>>>,
 }
 
 #[derive(Default)]
@@ -483,9 +459,7 @@ pub struct Stream {
     schema_writer: Mutex<Option<Schema>>,
     /// Shared copy of `metadata.schema` last handed out by `ingest_snapshot`,
     /// so ingest requests share one map instead of each deep-cloning it.
-    /// Revalidated against the live schema on every use, so it can never be
-    /// stale whichever code mutates `metadata`.
-    schema_snapshot: RwLock<Arc<HashMap<String, Arc<Field>>>>,
+    schema_snapshot: RwLock<SchemaSnapshot>,
     // Serializes inventory with journal install/removal, without holding claims
     // across a full scan or any durability barrier. Lock order: inventory, claims.
     journal_inventory: Mutex<()>,
@@ -3570,6 +3544,7 @@ impl Stream {
         // mark_deleting() is documented as monotonic -- a reload racing a
         // delete must not silently clear it back to false.
         updated_metadata.deleting |= metadata.deleting;
+        updated_metadata.schema_revision = metadata.schema_revision + 1;
         *metadata = updated_metadata;
     }
 
@@ -3644,7 +3619,7 @@ impl Stream {
     /// schema is shared rather than cloned while it is unchanged.
     pub(crate) fn ingest_snapshot(&self) -> IngestSnapshot {
         let metadata = self.metadata.read().expect(LOCK_EXPECT);
-        let schema = self.shared_schema(&metadata.schema);
+        let schema = self.shared_schema(&metadata);
         IngestSnapshot {
             time_partition_limit: metadata.time_partition_limit,
             static_schema_flag: metadata.static_schema_flag,
@@ -3655,31 +3630,27 @@ impl Stream {
         }
     }
 
-    /// A shared map equal to `current` (the live schema, read-locked by the
-    /// caller): the cached one while it still holds exactly the same entries,
-    /// otherwise a fresh clone that becomes the cached one.
-    fn shared_schema(
-        &self,
-        current: &HashMap<String, Arc<Field>>,
-    ) -> Arc<HashMap<String, Arc<Field>>> {
+    /// The caller holds the metadata read lock throughout snapshot publication.
+    fn shared_schema(&self, metadata: &LogStreamMetadata) -> Arc<HashMap<String, Arc<Field>>> {
         {
             let cached = self
                 .schema_snapshot
                 .read()
                 .unwrap_or_else(PoisonError::into_inner);
-            if same_schema_entries(&cached, current) {
-                return Arc::clone(&*cached);
+            if cached.revision == Some(metadata.schema_revision) {
+                return Arc::clone(&cached.fields);
             }
         }
         let mut cached = self
             .schema_snapshot
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        if same_schema_entries(&cached, current) {
-            return Arc::clone(&*cached);
+        if cached.revision == Some(metadata.schema_revision) {
+            return Arc::clone(&cached.fields);
         }
-        let fresh = Arc::new(current.clone());
-        *cached = Arc::clone(&fresh);
+        let fresh = Arc::new(metadata.schema.clone());
+        cached.revision = Some(metadata.schema_revision);
+        cached.fields = Arc::clone(&fresh);
         fresh
     }
 
@@ -4462,8 +4433,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ingest_snapshot_shares_schema_until_it_changes() {
+    #[tokio::test]
+    async fn ingest_snapshot_shares_schema_until_it_changes() {
         let dir = TempDir::new().unwrap();
         let stream = Stream::new(
             Arc::new(Options {
@@ -4479,8 +4450,8 @@ mod tests {
         let b = Arc::new(Field::new("b", DataType::Int64, true));
         {
             let mut metadata = stream.metadata.write().unwrap();
-            metadata.schema.insert("a".into(), a.clone());
-            metadata.schema.insert("b".into(), b.clone());
+            metadata.schema_mut().insert("a".into(), a.clone());
+            metadata.schema_mut().insert("b".into(), b.clone());
             metadata.custom_partition = Some("a".into());
             metadata.static_schema_flag = true;
             metadata.infer_timestamp = false;
@@ -4507,7 +4478,7 @@ mod tests {
             .metadata
             .write()
             .unwrap()
-            .schema
+            .schema_mut()
             .insert("c".into(), c.clone());
         let third = stream.ingest_snapshot();
         assert!(!Arc::ptr_eq(&second.schema, &third.schema));
@@ -4523,7 +4494,7 @@ mod tests {
             .metadata
             .write()
             .unwrap()
-            .schema
+            .schema_mut()
             .insert("b".into(), b_float.clone());
         let fourth = stream.ingest_snapshot();
         assert_eq!(fourth.schema.len(), third.schema.len());
@@ -4532,15 +4503,23 @@ mod tests {
 
         // The schema replaced wholesale with equal entries: still correct
         let replacement = stream.get_schema_raw();
-        stream.metadata.write().unwrap().schema = replacement;
+        *stream.metadata.write().unwrap().schema_mut() = replacement;
         let fifth = stream.ingest_snapshot();
         assert_eq!(*fifth.schema, stream.get_schema_raw());
         let sixth = stream.ingest_snapshot();
         assert!(Arc::ptr_eq(&fifth.schema, &sixth.schema));
 
         // Cleared
-        stream.metadata.write().unwrap().schema.clear();
+        stream.metadata.write().unwrap().schema_mut().clear();
         assert!(stream.ingest_snapshot().schema.is_empty());
+
+        let mut loaded = LogStreamMetadata::default();
+        loaded.schema.insert(
+            "restored".into(),
+            Arc::new(Field::new("restored", DataType::Int64, true)),
+        );
+        stream.set_metadata(loaded).await;
+        assert!(stream.ingest_snapshot().schema.contains_key("restored"));
     }
 
     #[test]
@@ -6517,7 +6496,7 @@ mod tests {
             ),
             Field::new("v", value, true),
         ];
-        staging.metadata.write().unwrap().schema = fields
+        *staging.metadata.write().unwrap().schema_mut() = fields
             .into_iter()
             .map(|field| (field.name().clone(), Arc::new(field)))
             .collect();
@@ -7311,7 +7290,7 @@ mod tests {
             loaded.field_with_name("v").unwrap().data_type(),
             &DataType::Int64
         );
-        staging.metadata.write().unwrap().schema = loaded
+        *staging.metadata.write().unwrap().schema_mut() = loaded
             .fields()
             .iter()
             .map(|field| (field.name().clone(), Arc::clone(field)))
@@ -7446,7 +7425,7 @@ mod tests {
             loaded.field_with_name("v").unwrap().data_type(),
             &DataType::Int64
         );
-        staging.metadata.write().unwrap().schema = loaded
+        *staging.metadata.write().unwrap().schema_mut() = loaded
             .fields()
             .iter()
             .map(|field| (field.name().clone(), Arc::clone(field)))

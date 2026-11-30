@@ -240,7 +240,18 @@ fn process_non_partitioned(
     schema_version: SchemaVersion,
     log_source: &LogSource,
     budget: &mut FlattenBudget,
-) -> Result<Vec<Value>, anyhow::Error> {
+) -> Result<(Vec<Value>, Option<u64>), anyhow::Error> {
+    if schema_version == SchemaVersion::V1
+        && matches!(log_source, LogSource::Json | LogSource::Custom(_))
+        && crate::parseable::PARSEABLE.options.event_flatten_level >= 2
+        && let Some(len) = flatten::flat_batch_len(&body, budget)
+    {
+        let batch = match body {
+            Value::Array(_) => body,
+            row => Value::Array(vec![row]),
+        };
+        return Ok((vec![batch], Some(len)));
+    }
     let data = flatten_json_body(
         body,
         time_partition,
@@ -254,7 +265,7 @@ fn process_non_partitioned(
 
     // For non-partitioned processing, return the flattened data as a single item
     // If it's an array, it should be processed as one batch, not individual items
-    Ok(vec![data])
+    Ok((vec![data], None))
 }
 
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
@@ -267,9 +278,30 @@ pub fn convert_array_to_object(
     log_source: &LogSource,
     budget: &mut FlattenBudget,
 ) -> Result<Vec<Value>, anyhow::Error> {
+    convert_array_to_object_with_len(
+        body,
+        time_partition,
+        time_partition_limit,
+        custom_partition,
+        schema_version,
+        log_source,
+        budget,
+    )
+    .map(|(rows, _)| rows)
+}
+
+pub(crate) fn convert_array_to_object_with_len(
+    body: Value,
+    time_partition: Option<&String>,
+    time_partition_limit: Option<NonZeroU32>,
+    custom_partition: Option<&String>,
+    schema_version: SchemaVersion,
+    log_source: &LogSource,
+    budget: &mut FlattenBudget,
+) -> Result<(Vec<Value>, Option<u64>), anyhow::Error> {
     let _span = info_span!("convert_array_to_object").entered();
     if time_partition.is_some() || custom_partition.is_some() {
-        match body {
+        let rows = match body {
             Value::Array(arr) => process_partitioned_array(
                 arr,
                 time_partition,
@@ -288,7 +320,8 @@ pub fn convert_array_to_object(
                 log_source,
                 budget,
             ),
-        }
+        }?;
+        Ok((rows, None))
     } else {
         process_non_partitioned(
             body,

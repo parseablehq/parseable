@@ -221,7 +221,7 @@ fn commit_compatible_events<'a>(
         }
     }
     if committed {
-        metadata.schema = accumulated;
+        *metadata.schema_mut() = accumulated;
     }
     Ok((accepted, committed))
 }
