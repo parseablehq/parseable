@@ -948,8 +948,6 @@ pub trait ObjectStorage: Debug + Send + Sync + 'static {
             let listings: Vec<_> = futures::stream::iter(round)
                 .map(|prefix| async move {
                     let listing = self.list_with_delimiter(prefix.clone()).await?;
-                    let common_set: std::collections::HashSet<_> =
-                        listing.common_prefixes.iter().cloned().collect();
                     let mut children = Vec::new();
                     let mut found = Vec::new();
                     for prefix in listing.common_prefixes {
@@ -966,9 +964,7 @@ pub trait ObjectStorage: Debug + Send + Sync + 'static {
                     }
                     for object in listing.objects.into_iter().filter(|o| {
                         !o.location.as_ref().ends_with(".parquet")
-                            && !(o.size == 0
-                                && (prefix.as_ref().is_some_and(|p| p == &o.location)
-                                    || common_set.contains(&o.location)))
+                            && !is_delimiter_listing_marker(prefix.as_ref(), o)
                     }) {
                         found.push((
                             decode_metadata_key(object.location.as_ref())?,
@@ -998,17 +994,12 @@ pub trait ObjectStorage: Debug + Send + Sync + 'static {
         let mut keys = Vec::new();
         while let Some(prefix) = pending.pop() {
             let listing = self.list_with_delimiter(Some(prefix.clone())).await?;
-            let common_set: std::collections::HashSet<_> =
-                listing.common_prefixes.iter().cloned().collect();
             pending.extend(listing.common_prefixes);
             keys.extend(
                 listing
                     .objects
                     .into_iter()
-                    .filter(|o| {
-                        !(o.size == 0
-                            && (o.location == prefix || common_set.contains(&o.location)))
-                    })
+                    .filter(|o| !is_delimiter_listing_marker(Some(&prefix), o))
                     .map(|o| {
                         decode_metadata_key(o.location.as_ref()).map(|key| (key, o.last_modified))
                     })
@@ -3711,6 +3702,51 @@ mod query_reload_tests {
     }
 }
 
+/// A zero-byte "directory marker" (`dir/`) in a delimiter listing.
+///
+/// `object_store` strips the trailing `/` from listed keys. A delimiter listing of
+/// `dir/` returns the raw key `dir/` as an object whose stripped location equals
+/// the listing prefix; no other key can produce that location (a sibling object
+/// `dir` is listed under the parent, next to the `dir/` common prefix). Only that
+/// exact shape is a marker: zero-byte objects such as `logs/.stream/.schema`, or
+/// `foo` alongside `foo/bar`, are real metadata.
+pub(crate) fn is_delimiter_listing_marker(
+    prefix: Option<&object_store::path::Path>,
+    object: &object_store::ObjectMeta,
+) -> bool {
+    object.size == 0 && prefix.is_some_and(|p| p == &object.location)
+}
+
+/// Drops zero-byte directory markers from a recursive (delimiter-less) listing.
+///
+/// A recursive listing cannot distinguish the marker `dir/` from a zero-byte
+/// object `dir`, because `object_store` strips the trailing `/`. `exists` probes
+/// the exact stripped key (a HEAD): a marker has no object at that key, a real
+/// zero-byte object does. Non-empty objects are never probed. Output is sorted
+/// and deduplicated (both `dir` and `dir/` list as `dir`).
+pub(crate) async fn drop_recursive_listing_markers<F, Fut>(
+    objects: Vec<object_store::ObjectMeta>,
+    exists: F,
+) -> Result<Vec<(String, chrono::DateTime<chrono::Utc>)>, ObjectStorageError>
+where
+    F: Fn(object_store::path::Path) -> Fut,
+    Fut: std::future::Future<Output = Result<bool, ObjectStorageError>>,
+{
+    let mut keys = Vec::with_capacity(objects.len());
+    for object in objects {
+        if object.size == 0 && !exists(object.location.clone()).await? {
+            continue;
+        }
+        keys.push((
+            decode_metadata_key(object.location.as_ref())?,
+            object.last_modified,
+        ));
+    }
+    keys.sort_by(|a, b| a.0.cmp(&b.0));
+    keys.dedup_by(|a, b| a.0 == b.0);
+    Ok(keys)
+}
+
 /// Decode exactly one object_store path encoding layer.
 pub(crate) fn decode_metadata_key(key: &str) -> Result<String, ObjectStorageError> {
     let bytes = key.as_bytes();
@@ -3828,5 +3864,135 @@ mod metadata_key_decode_tests {
 
         std::fs::write(dir.path().join("part.parquet"), b"not-even-opened").unwrap();
         assert!(has_staged_upload_files(dir.path()));
+    }
+}
+
+#[cfg(test)]
+mod directory_marker_tests {
+    use super::{drop_recursive_listing_markers, is_delimiter_listing_marker};
+    use object_store::{ObjectMeta, path::Path};
+    use std::collections::BTreeMap;
+
+    /// Raw S3 keys (trailing `/` preserved) and their sizes.
+    fn bucket() -> BTreeMap<&'static str, u64> {
+        BTreeMap::from([
+            ("logs/.stream/.schema", 0),
+            ("logs/.stream/.stream.json", 2),
+            ("foo", 0),
+            ("foo/bar", 2),
+            (".users/alice/empty/", 0),
+            (".users/alice/filters/one.json", 2),
+            (".users/", 0),
+        ])
+    }
+
+    fn meta(raw: &str, size: u64) -> ObjectMeta {
+        ObjectMeta {
+            // object_store strips the trailing `/` exactly as Path::parse does here.
+            location: Path::parse(raw).unwrap(),
+            last_modified: chrono::DateTime::UNIX_EPOCH,
+            size,
+            e_tag: None,
+            version: None,
+        }
+    }
+
+    /// ListObjectsV2 without a delimiter, as object_store reports it.
+    fn recursive(prefix: &str) -> Vec<ObjectMeta> {
+        let prefix = format!("{prefix}/");
+        bucket()
+            .into_iter()
+            .filter(|(raw, _)| raw.starts_with(&prefix))
+            .map(|(raw, size)| meta(raw, size))
+            .collect()
+    }
+
+    /// ListObjectsV2 with delimiter `/`: (objects, common prefixes).
+    fn delimited(prefix: Option<&str>) -> (Vec<ObjectMeta>, Vec<Path>) {
+        let prefix = prefix.map(|p| format!("{p}/")).unwrap_or_default();
+        let mut objects = Vec::new();
+        let mut common = std::collections::BTreeSet::new();
+        for (raw, size) in bucket() {
+            let Some(rest) = raw.strip_prefix(prefix.as_str()) else {
+                continue;
+            };
+            match rest.find('/') {
+                Some(i) => {
+                    common.insert(Path::parse(&raw[..prefix.len() + i]).unwrap());
+                }
+                None => objects.push(meta(raw, size)),
+            }
+        }
+        (objects, common.into_iter().collect())
+    }
+
+    /// HEAD on the stripped key: true only when that exact raw key exists.
+    async fn head(path: Path) -> Result<bool, super::ObjectStorageError> {
+        Ok(bucket().contains_key(path.as_ref()))
+    }
+
+    #[tokio::test]
+    async fn recursive_listing_preserves_zero_byte_metadata_and_drops_lone_marker() {
+        let stream: Vec<_> = drop_recursive_listing_markers(recursive("logs"), head)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(
+            stream,
+            ["logs/.stream/.schema", "logs/.stream/.stream.json"],
+            "zero-byte schema must reach validation"
+        );
+        let users: Vec<_> = drop_recursive_listing_markers(recursive(".users"), head)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(users, [".users/alice/filters/one.json"]);
+        let foo: Vec<_> =
+            drop_recursive_listing_markers(vec![meta("foo", 0), meta("foo/bar", 2)], head)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect();
+        assert_eq!(foo, ["foo", "foo/bar"]);
+    }
+
+    #[tokio::test]
+    async fn probe_errors_propagate() {
+        let result = drop_recursive_listing_markers(vec![meta("foo", 0)], |_| async {
+            Err(super::ObjectStorageError::Custom("boom".into()))
+        })
+        .await;
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn delimiter_listing_marker_is_only_the_listed_prefix_itself() {
+        // Zero-byte `foo` next to the `foo/` common prefix is a real object.
+        let (objects, common) = delimited(None);
+        assert!(common.contains(&Path::from("foo")));
+        let foo = objects
+            .iter()
+            .find(|o| o.location.as_ref() == "foo")
+            .unwrap();
+        assert!(!is_delimiter_listing_marker(None, foo));
+        // Zero-byte `.schema` under `logs/.stream/` is a real object.
+        let prefix = Path::from("logs/.stream");
+        let (objects, _) = delimited(Some(prefix.as_ref()));
+        let schema = objects
+            .iter()
+            .find(|o| o.location.as_ref() == "logs/.stream/.schema")
+            .unwrap();
+        assert!(!is_delimiter_listing_marker(Some(&prefix), schema));
+        // The lone marker `.users/alice/empty/` lists as the prefix itself.
+        let prefix = Path::from(".users/alice/empty");
+        let (objects, common) = delimited(Some(prefix.as_ref()));
+        assert!(common.is_empty());
+        assert_eq!(objects.len(), 1);
+        assert!(is_delimiter_listing_marker(Some(&prefix), &objects[0]));
     }
 }

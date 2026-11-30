@@ -1319,13 +1319,14 @@ impl PostgresDocuments {
                 .await?;
             super::migration::failure_point(opts, "spool")?;
             let ignored_prefixes = super::migration::normalized_ignore_prefixes(opts)?;
-            let current = store.metadata_inventory().await?;
+            let (current, _) = super::migration::apply_ignore_prefixes(
+                store.metadata_inventory().await?,
+                &ignored_prefixes,
+            )
+            .map_err(|e| e.context("bucket metadata changed during import"))?;
             let current: Vec<_> = current
                 .into_iter()
-                .filter(|(k, _)| {
-                    !ignored_prefixes.iter().any(|p| k.starts_with(p))
-                        && super::migration::document_scope(k).is_some()
-                })
+                .filter(|(k, _)| super::migration::document_scope(k).is_some())
                 .collect();
             if !(current.len() == keys.len()
                 && current
@@ -1340,7 +1341,10 @@ impl PostgresDocuments {
                 );
                 for (a, b) in current.iter().zip(keys).take(5) {
                     if a.0 != b.0 || a.1 != b.2 {
-                        eprintln!("  diff: current=({}, {:?}) vs old=({}, {:?})", a.0, a.1, b.0, b.2);
+                        eprintln!(
+                            "  diff: current=({}, {:?}) vs old=({}, {:?})",
+                            a.0, a.1, b.0, b.2
+                        );
                     }
                 }
                 anyhow::bail!("bucket metadata changed during import");
@@ -1435,6 +1439,7 @@ impl PostgresDocuments {
             let client = &*transfer_lock;
             client.execute("INSERT INTO parseable_transfer(state) VALUES('exported') ON CONFLICT(singleton) DO UPDATE SET state='exported'", &[]).await?;
             super::migration::failure_point(opts, "export-state")?;
+            let ignored_prefixes = super::migration::normalized_ignore_prefixes(opts)?;
             let mut last = (String::new(), String::new());
             loop {
                 let rows = client.query("SELECT tenant,key,body FROM parseable_documents WHERE (tenant COLLATE \"C\",key COLLATE \"C\") > ($1,$2) ORDER BY tenant COLLATE \"C\",key COLLATE \"C\" LIMIT 32", &[&last.0,&last.1]).await?;
@@ -1444,6 +1449,12 @@ impl PostgresDocuments {
                 for row in rows {
                     last = (row.get(0), row.get(1));
                     let body = Bytes::from(row.get::<_, Vec<u8>>(2));
+                    // Preflight already refuses overlaps; never write beneath an exclusion.
+                    ensure!(
+                        !super::migration::ignored_by(&last.1, &ignored_prefixes),
+                        "export destination {} is under --ignore-prefix",
+                        last.1
+                    );
                     client.batch_execute("SELECT 1").await?;
                     store
                         .put_object(RelativePath::new(&last.1), body.clone(), &None)
@@ -1559,6 +1570,35 @@ impl PostgresDocuments {
                     }
                 }
             }
+        }
+        // SQL documents are written regardless of the filtered bucket inventory, so an
+        // exclusion must not cover any export destination.
+        let ignored_prefixes = super::migration::normalized_ignore_prefixes(opts)?;
+        if !ignored_prefixes.is_empty() {
+            let mut overlaps = 0usize;
+            let mut first = None;
+            let mut last_key = String::new();
+            loop {
+                let rows = client.query("SELECT key FROM parseable_documents WHERE key COLLATE \"C\" > $1 ORDER BY key COLLATE \"C\" LIMIT 128", &[&last_key]).await?;
+                if rows.is_empty() {
+                    break;
+                }
+                for row in rows {
+                    last_key = row.get(0);
+                    if super::migration::ignored_by(&last_key, &ignored_prefixes) {
+                        overlaps += 1;
+                        if overlaps <= 100 {
+                            eprintln!("IGNORE-PREFIX covers export destination key={last_key}");
+                        }
+                        first.get_or_insert_with(|| last_key.clone());
+                    }
+                }
+            }
+            anyhow::ensure!(
+                overlaps == 0,
+                "--ignore-prefix covers {overlaps} SQL export destinations (first 100 shown, e.g. {}); export would write beneath an excluded prefix",
+                first.unwrap_or_default()
+            );
         }
         // Preflight every destination before any overwrite.
         let mut last = (String::new(), String::new());
