@@ -68,6 +68,83 @@ fn is_arrow_timestamp(value: &str) -> bool {
     string_to_datetime(&Utc, value).is_ok()
 }
 
+/// The time a string stands for in an existing timestamp field, `None` when
+/// the string is not accepted for one.
+///
+/// A string is accepted when one of the chrono formats below parses it and
+/// Arrow's JSON decoder, which produces the stored value, parses it too. The
+/// two sets differ both ways: chrono takes RFC 2822, Arrow takes a bare date,
+/// a compact time and named time zones.
+///
+/// Arrow is asked first, as its result is the value. The usual shapes of a
+/// timestamp are then known to be accepted by chrono whenever Arrow accepted
+/// them (see `is_canonical_timestamp`), so only an unusual string is parsed
+/// again, by up to six chrono parsers.
+pub(crate) fn parse_compatible_timestamp(value: &str) -> Option<DateTime<Utc>> {
+    let parsed = string_to_datetime(&Utc, value).ok()?;
+    (is_canonical_timestamp(value) || chrono_accepts_timestamp(value)).then_some(parsed)
+}
+
+fn chrono_accepts_timestamp(s: &str) -> bool {
+    chrono::DateTime::parse_from_rfc3339(s).is_ok()
+        || chrono::DateTime::parse_from_rfc2822(s).is_ok()
+        || chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f").is_ok()
+        || chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").is_ok()
+        || chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f").is_ok()
+        || chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").is_ok()
+}
+
+/// Whether `s` has one of the shapes
+///
+/// - `YYYY-MM-DD(T| )hh:mm:ss[.f]`
+/// - `YYYY-MM-DD(T| )hh:mm:ss[.f](Z|z)`
+/// - `YYYY-MM-DD(T| )hh:mm:ss[.f](+|-)hh:mm`, with offset minutes below 60
+///
+/// with seconds below 60 and `f` one or more digits. Only the shape is
+/// checked, not that the date or the time exists.
+///
+/// For a string of such a shape that Arrow parses, `chrono_accepts_timestamp`
+/// holds: Arrow has then checked that the date and the time exist and that the
+/// offset is less than a day, which is all chrono asks beyond the shape. The
+/// first shape is one of the naive formats (whose `%.f` takes any number of
+/// digits), the other two are RFC 3339. Offset minutes of 60 or more, which
+/// Arrow takes and chrono refuses, are left out, as are leap seconds and the
+/// separator `t`, which no naive format takes.
+fn is_canonical_timestamp(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let digits = |range: std::ops::Range<usize>| bytes[range].iter().all(u8::is_ascii_digit);
+    if bytes.len() < 19
+        || !(digits(0..4) && digits(5..7) && digits(8..10))
+        || !(digits(11..13) && digits(14..16) && digits(17..19))
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[17] > b'5'
+    {
+        return false;
+    }
+    let mut rest = &bytes[19..];
+    if let [b'.', fraction @ ..] = rest {
+        let len = fraction.iter().take_while(|b| b.is_ascii_digit()).count();
+        if len == 0 {
+            return false;
+        }
+        rest = &fraction[len..];
+    }
+    match rest {
+        [] | [b'Z' | b'z'] => true,
+        [b'+' | b'-', h1, h2, b':', m1, m2] => {
+            h1.is_ascii_digit()
+                && h2.is_ascii_digit()
+                && matches!(m1, b'0'..=b'5')
+                && m2.is_ascii_digit()
+        }
+        _ => false,
+    }
+}
+
 type EventSchema = Vec<Arc<Field>>;
 
 /// Normalizes a field name by replacing leading '@' with '_'.
@@ -550,15 +627,7 @@ fn value_compatible_with_type(
         DataType::Timestamp(_, _) => {
             // Timestamps can accept strings that parse as datetime or numbers
             match value {
-                Value::String(s) => {
-                    (chrono::DateTime::parse_from_rfc3339(s).is_ok()
-                        || chrono::DateTime::parse_from_rfc2822(s).is_ok()
-                        || chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f").is_ok()
-                        || chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").is_ok()
-                        || chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f").is_ok()
-                        || chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").is_ok())
-                        && is_arrow_timestamp(s)
-                }
+                Value::String(s) => parse_compatible_timestamp(s).is_some(),
                 // Arrow JSON decoder with coerce_primitive(false) cannot decode
                 // a JSON number into a Timestamp field — it expects a string.
                 Value::Number(_) => false,
@@ -810,6 +879,229 @@ fn datatype_for_value(value: &Value) -> DataType {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The check `value_compatible_with_type` made of a timestamp string
+    /// before it asked Arrow first: six chrono parsers, then Arrow's.
+    fn legacy_timestamp_compatible(s: &str) -> bool {
+        (chrono::DateTime::parse_from_rfc3339(s).is_ok()
+            || chrono::DateTime::parse_from_rfc2822(s).is_ok()
+            || chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f").is_ok()
+            || chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").is_ok()
+            || chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f").is_ok()
+            || chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").is_ok())
+            && is_arrow_timestamp(s)
+    }
+
+    /// Checks a string against the former check, and returns whether it has a
+    /// canonical shape that Arrow parses, for which chrono is no longer asked.
+    fn check_timestamp(s: &str) -> bool {
+        let parsed = parse_compatible_timestamp(s);
+        assert_eq!(parsed.is_some(), legacy_timestamp_compatible(s), "{s:?}");
+        if let Some(parsed) = parsed {
+            assert_eq!(parsed, string_to_datetime(&Utc, s).unwrap(), "{s:?}");
+        }
+        assert_eq!(
+            value_compatible_with_type(
+                &Value::String(s.to_owned()),
+                &DataType::Timestamp(TimeUnit::Millisecond, None),
+                SchemaVersion::V1,
+            ),
+            legacy_timestamp_compatible(s),
+            "{s:?}"
+        );
+        let skipped = is_canonical_timestamp(s) && is_arrow_timestamp(s);
+        if skipped {
+            // What makes it safe not to ask chrono
+            assert!(chrono_accepts_timestamp(s), "{s:?}");
+        }
+        skipped
+    }
+
+    #[test]
+    fn timestamp_compatibility_matches_the_chrono_and_arrow_check() {
+        // The usual values first
+        const YEARS: [&str; 7] = ["0000", "0001", "1969", "2024", "2025", "9999", "20a5"];
+        const MONTHS: [&str; 6] = ["01", "02", "12", "00", "13", "1"];
+        const DAYS: [&str; 7] = ["01", "28", "29", "30", "31", "00", "32"];
+        const SEPARATORS: [&str; 6] = ["T", " ", "t", "_", "", "  "];
+        const HOURS: [&str; 4] = ["00", "12", "23", "24"];
+        const MINUTES: [&str; 3] = ["00", "59", "60"];
+        const SECONDS: [&str; 5] = ["00", "30", "59", "60", "61"];
+        const FRACTIONS: [&str; 9] = [
+            "",
+            "",
+            ".5",
+            ".123",
+            ".123456789",
+            ".1234567890123",
+            ".12345678901234567890123",
+            ".",
+            ".12a",
+        ];
+        const ZONES: [&str; 26] = [
+            "",
+            "",
+            "Z",
+            "Z",
+            "z",
+            "+00:00",
+            "-00:00",
+            "+05:30",
+            "-08:00",
+            "+23:59",
+            "-23:59",
+            "+24:00",
+            "+99:00",
+            "+10:60",
+            "+10:99",
+            "+0530",
+            "+05",
+            " +05:30",
+            " Z",
+            "UTC",
+            " UTC",
+            " America/New_York",
+            "+5:30",
+            "+05:30 ",
+            "ZZ",
+            "\u{2212}05:30",
+        ];
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut pick = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let (mut skipped, mut accepted, mut total) = (0, 0, 0);
+        for _ in 0..60_000 {
+            // Mostly a time that exists, so that many strings are accepted
+            let usual = pick(3) != 0;
+            let mut part = |items: &[&'static str], usual_items: usize| {
+                items[pick(if usual { usual_items } else { items.len() })]
+            };
+            let s = format!(
+                "{}-{}-{}{}{}:{}:{}{}{}",
+                part(&YEARS, 6),
+                part(&MONTHS, 3),
+                part(&DAYS, 3),
+                part(&SEPARATORS, 2),
+                part(&HOURS, 3),
+                part(&MINUTES, 2),
+                part(&SECONDS, 3),
+                part(&FRACTIONS, 7),
+                part(&ZONES, 11),
+            );
+            total += 1;
+            accepted += legacy_timestamp_compatible(&s) as usize;
+            skipped += check_timestamp(&s) as usize;
+            // The same with a byte dropped or doubled
+            if !s.is_empty() && pick(4) == 0 {
+                let mut at = pick(s.len());
+                while !s.is_char_boundary(at) {
+                    at -= 1;
+                }
+                let mut dropped = s.clone();
+                let removed = dropped.remove(at);
+                check_timestamp(&dropped);
+                let mut doubled = s.clone();
+                doubled.insert(at, removed);
+                check_timestamp(&doubled);
+            }
+        }
+        // Most accepted strings are of a canonical shape
+        assert!(accepted * 3 > total, "{accepted} of {total} accepted");
+        assert!(skipped * 10 > accepted * 9, "{skipped} of {accepted}");
+
+        for s in [
+            "",
+            "2025",
+            "2025-01-02",
+            "2025-01-02T03:04",
+            "2025-01-02T030405",
+            "2025-01-02T030405Z",
+            "20250102T030405Z",
+            "2025-01-02T03:04:05",
+            "2025-01-02 03:04:05",
+            "2025-01-02  03:04:05",
+            "2025-01-02T03:04:05Z",
+            "2025-01-02T03:04:05.000000000000Z",
+            "2025-01-02T03:04:05,5Z",
+            " 2025-01-02T03:04:05Z",
+            "2025-01-02T03:04:05Z ",
+            "+2025-01-02T03:04:05",
+            "-2025-01-02T03:04:05Z",
+            "12025-01-02T03:04:05Z",
+            "2025-01-02T3:04:05Z",
+            "2025-01-02T03:04:05+05:30:00",
+            "Thu, 02 Jan 2025 03:04:05 +0000",
+            "Thu, 02 Jan 2025 03:04:05 GMT",
+            "2 Jan 2025 03:04:05 +0000",
+            "1735787045678",
+            "yesterday",
+            "２０２５-01-02T03:04:05Z",
+        ] {
+            check_timestamp(s);
+        }
+    }
+
+    /// The check of a timestamp string for an existing timestamp field, over
+    /// the strings of a batch of 2,000 rows
+    #[ignore = "release-profile microbenchmark; select the section with HUNT_BENCH_SECTION"]
+    #[test]
+    fn bench_timestamp_compatibility() {
+        let iters: usize = std::env::var("HUNT_BENCH_ITERS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(200);
+        let old = !matches!(std::env::var("HUNT_BENCH_SECTION").as_deref(), Ok("new"));
+        let strings: Vec<String> = (0..2000u32)
+            .map(|row| {
+                format!(
+                    "2025-01-02T03:{:02}:{:02}.{:03}Z",
+                    row / 60 % 60,
+                    row % 60,
+                    row % 1000
+                )
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        let mut accepted = 0;
+        for _ in 0..iters {
+            for s in &strings {
+                let s = std::hint::black_box(s.as_str());
+                accepted += if old {
+                    legacy_timestamp_compatible(s)
+                } else {
+                    parse_compatible_timestamp(s).is_some()
+                } as usize;
+            }
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(accepted, iters * strings.len());
+        println!(
+            "bench_timestamp_compatibility section={} iters={iters} total_ms={:.1} per_string_ns={:.1}",
+            if old { "old" } else { "new" },
+            elapsed.as_secs_f64() * 1e3,
+            elapsed.as_secs_f64() * 1e9 / (iters * strings.len()) as f64,
+        );
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(4000))]
+
+        #[test]
+        fn timestamp_compatibility_matches_for_any_string(
+            s in proptest::prop_oneof![
+                "[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{0,12})?(Z|z|[+-][0-9]{2}:?[0-9]{2}|[+-][0-9]{2})?",
+                "20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])[T ]([01][0-9]|2[0-3]):[0-5][0-9]:([0-5][0-9]|60)(\\.[0-9]{1,10})?(Z|[+-][0-2][0-9]:[0-9]{2})?",
+                "[0-9TtZz:.+ -]{0,32}",
+                proptest::prelude::any::<String>(),
+            ],
+        ) {
+            check_timestamp(&s);
+        }
+    }
 
     #[test]
     fn test_get_datatype_suffix() {

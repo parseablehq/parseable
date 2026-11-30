@@ -431,6 +431,238 @@ impl<'de> Deserialize<'de> for StrictValue {
     }
 }
 
+/// Receives the rows of a flat JSON batch while `parse_flat_rows` reads it, so
+/// that no `serde_json::Value` is built for it. Every method returns `None` to
+/// give the batch up; the caller then parses the body as a `StrictValue`, which
+/// either reports the error or yields the value for the general path.
+///
+/// The parser guarantees valid JSON; the sink owns everything about a row's
+/// content. In particular it must refuse a key it has already been given for
+/// the row being read, as `StrictValue` refuses duplicate keys.
+pub(crate) trait FlatRowSink {
+    /// Names the column a key of the current row stands for
+    type Column: Copy;
+
+    /// A key of the current row, unescaped
+    fn key(&mut self, key: &str) -> Option<Self::Column>;
+    fn null(&mut self, column: Self::Column) -> Option<()>;
+    fn bool(&mut self, column: Self::Column, value: bool) -> Option<()>;
+    /// A non-negative integer that fits `u64`, `Number`'s `PosInt`
+    fn u64(&mut self, column: Self::Column, value: u64) -> Option<()>;
+    /// A negative integer that fits `i64`, `Number`'s `NegInt`
+    fn i64(&mut self, column: Self::Column, value: i64) -> Option<()>;
+    /// Any other number, always finite, `Number`'s `Float`
+    fn f64(&mut self, column: Self::Column, value: f64) -> Option<()>;
+    /// A string, unescaped
+    fn str(&mut self, column: Self::Column, value: &str) -> Option<()>;
+    /// The current row is complete
+    fn end_row(&mut self) -> Option<()>;
+}
+
+/// Reads `bytes` as one object, or an array of objects, whose values are all
+/// scalars, feeding every row to `sink` in a single pass.
+///
+/// `Some` only when `bytes` is a complete JSON document of that shape and the
+/// sink took every part of it. A `StrictValue` then parses from the same bytes,
+/// provided the sink refused duplicate keys, and holds what the sink was given:
+/// both read the document through the same `serde_json` deserializer, so
+/// strings are unescaped and numbers classified identically. Anything else is
+/// `None`: malformed JSON, trailing data, a nested value, a row that is not an
+/// object, or a refusal by the sink. A sink that was given rows before a `None`
+/// has to be discarded.
+pub(crate) fn parse_flat_rows<S: FlatRowSink>(bytes: &[u8], sink: &mut S) -> Option<()> {
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    FlatRows(sink).deserialize(&mut deserializer).ok()?;
+    // Nothing but whitespace may follow the document
+    deserializer.end().ok()
+}
+
+fn refused<E: serde::de::Error>() -> E {
+    E::custom("not a flat batch the sink takes")
+}
+
+/// The document: a row, or an array of rows
+struct FlatRows<'a, S>(&'a mut S);
+
+impl<'de, S: FlatRowSink> DeserializeSeed<'de> for FlatRows<'_, S> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de, S: FlatRowSink> Visitor<'de> for FlatRows<'_, S> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("an object or an array of objects")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<(), A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        while seq.next_element_seed(FlatRow(&mut *self.0))?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A>(self, map: A) -> Result<(), A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        FlatRow(self.0).visit_map(map)
+    }
+}
+
+/// One row: an object of scalars
+struct FlatRow<'a, S>(&'a mut S);
+
+impl<'de, S: FlatRowSink> DeserializeSeed<'de> for FlatRow<'_, S> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de, S: FlatRowSink> Visitor<'de> for FlatRow<'_, S> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("an object")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<(), A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        while let Some(column) = map.next_key_seed(FlatKey(&mut *self.0))? {
+            map.next_value_seed(FlatScalar(&mut *self.0, column))?;
+        }
+        self.0.end_row().ok_or_else(refused)
+    }
+}
+
+struct FlatKey<'a, S>(&'a mut S);
+
+impl<'de, S: FlatRowSink> DeserializeSeed<'de> for FlatKey<'_, S> {
+    type Value = S::Column;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<S::Column, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<S: FlatRowSink> Visitor<'_> for FlatKey<'_, S> {
+    type Value = S::Column;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("a key")
+    }
+
+    fn visit_str<E>(self, key: &str) -> Result<S::Column, E>
+    where
+        E: serde::de::Error,
+    {
+        self.0.key(key).ok_or_else(refused)
+    }
+}
+
+/// A value of a row. The methods mirror `ValueSeed`'s, so a number reaches the
+/// sink as the `Number` variant a `StrictValue` would hold; an object or an
+/// array is refused by the methods left to their defaults.
+struct FlatScalar<'a, S: FlatRowSink>(&'a mut S, S::Column);
+
+impl<'de, S: FlatRowSink> DeserializeSeed<'de> for FlatScalar<'_, S> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<S: FlatRowSink> Visitor<'_> for FlatScalar<'_, S> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("a scalar")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<(), E>
+    where
+        E: serde::de::Error,
+    {
+        self.0.bool(self.1, v).ok_or_else(refused)
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<(), E>
+    where
+        E: serde::de::Error,
+    {
+        // As `Number::from(i64)`: only a negative integer is a `NegInt`
+        match u64::try_from(v) {
+            Ok(v) => self.0.u64(self.1, v),
+            Err(_) => self.0.i64(self.1, v),
+        }
+        .ok_or_else(refused)
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<(), E>
+    where
+        E: serde::de::Error,
+    {
+        self.0.u64(self.1, v).ok_or_else(refused)
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<(), E>
+    where
+        E: serde::de::Error,
+    {
+        // `StrictValue` refuses a number JSON cannot hold
+        if !v.is_finite() {
+            return Err(refused());
+        }
+        self.0.f64(self.1, v).ok_or_else(refused)
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<(), E>
+    where
+        E: serde::de::Error,
+    {
+        self.0.str(self.1, v).ok_or_else(refused)
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E>
+    where
+        E: serde::de::Error,
+    {
+        self.0.null(self.1).ok_or_else(refused)
+    }
+}
+
+/// `flatten::flat_batch_len`, which only this module tree sees, for the tests
+/// that hold batches built from bytes to it.
+#[cfg(test)]
+pub(crate) fn flat_batch_len(
+    body: &serde_json::Value,
+    budget: &mut super::flatten::FlattenBudget,
+) -> Option<u64> {
+    super::flatten::flat_batch_len(body, budget)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -780,6 +1012,246 @@ mod tests {
             assert_eq!(new, old, "extractor");
         }
     }
+    /// A sink that takes every flat row, and holds what a `StrictValue` of
+    /// the rows holds
+    #[derive(Default)]
+    struct Recorder {
+        keys: Vec<String>,
+        row: serde_json::Map<String, serde_json::Value>,
+        rows: Vec<serde_json::Value>,
+    }
+
+    impl Recorder {
+        fn set(&mut self, column: usize, value: serde_json::Value) -> Option<()> {
+            self.row.insert(self.keys[column].clone(), value);
+            Some(())
+        }
+    }
+
+    impl FlatRowSink for Recorder {
+        type Column = usize;
+
+        fn key(&mut self, key: &str) -> Option<usize> {
+            if self.row.contains_key(key) {
+                return None;
+            }
+            // Holds the key's place, as a row keeps its keys in order
+            self.row.insert(key.to_owned(), serde_json::Value::Null);
+            self.keys.push(key.to_owned());
+            Some(self.keys.len() - 1)
+        }
+
+        fn null(&mut self, column: usize) -> Option<()> {
+            self.set(column, serde_json::Value::Null)
+        }
+
+        fn bool(&mut self, column: usize, value: bool) -> Option<()> {
+            self.set(column, value.into())
+        }
+
+        fn u64(&mut self, column: usize, value: u64) -> Option<()> {
+            self.set(column, value.into())
+        }
+
+        fn i64(&mut self, column: usize, value: i64) -> Option<()> {
+            assert!(value < 0, "a non-negative integer is a u64");
+            self.set(column, value.into())
+        }
+
+        fn f64(&mut self, column: usize, value: f64) -> Option<()> {
+            let number = serde_json::Number::from_f64(value).expect("a finite float");
+            self.set(column, number.into())
+        }
+
+        fn str(&mut self, column: usize, value: &str) -> Option<()> {
+            self.set(column, value.into())
+        }
+
+        fn end_row(&mut self) -> Option<()> {
+            self.rows
+                .push(serde_json::Value::Object(std::mem::take(&mut self.row)));
+            Some(())
+        }
+    }
+
+    /// The rows of a flat batch: an object, or an array of objects, of scalars
+    fn flat_rows(value: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
+        let rows = match value {
+            serde_json::Value::Array(rows) => rows.clone(),
+            row @ serde_json::Value::Object(_) => vec![row.clone()],
+            _ => return None,
+        };
+        rows.iter()
+            .all(|row| {
+                row.as_object()
+                    .is_some_and(|row| row.values().all(|v| !v.is_array() && !v.is_object()))
+            })
+            .then_some(rows)
+    }
+
+    /// `parse_flat_rows` takes exactly the documents that are flat batches as
+    /// a `StrictValue`, and gives the sink the rows that value holds.
+    fn check_flat_rows(raw: &[u8]) -> bool {
+        let mut recorder = Recorder::default();
+        let parsed = parse_flat_rows(raw, &mut recorder).map(|()| recorder.rows);
+        let expected = serde_json::from_slice::<StrictValue>(raw)
+            .ok()
+            .and_then(|value| flat_rows(&value.inner));
+        assert_eq!(
+            parsed
+                .as_ref()
+                .map(|rows| fingerprint(serde_json::Value::Array(rows.clone()))),
+            expected
+                .as_ref()
+                .map(|rows| fingerprint(serde_json::Value::Array(rows.clone()))),
+            "{:?}",
+            String::from_utf8_lossy(raw)
+        );
+        parsed.is_some()
+    }
+
+    #[test]
+    fn flat_rows_match_strict_value() {
+        let mut taken = 0;
+        for raw in corpus() {
+            taken += check_flat_rows(&raw) as usize;
+        }
+        assert!(
+            taken >= 4,
+            "{taken} documents of the corpus are flat batches"
+        );
+
+        for (raw, flat) in [
+            (r#"{}"#, true),
+            (r#"[]"#, true),
+            (r#"[{}]"#, true),
+            (r#" [ { "a" : 1 , "b" : null } , { "b" : "x" } ] "#, true),
+            (
+                r#"{"a":-0,"b":-1,"c":0,"d":1.5e3,"e":18446744073709551615}"#,
+                true,
+            ),
+            (
+                r#"{"a":18446744073709551616,"b":-9223372036854775809}"#,
+                true,
+            ),
+            (
+                r#"{"a":"\u00e9\n\ud83d\ude00","\u0062":true,"":false}"#,
+                true,
+            ),
+            (r#"[{"a":1},{"a":1}]"#, true),
+            // Not strict
+            (r#"{"a":1,"a":2}"#, false),
+            (r#"{"a":1,"\u0061":2}"#, false),
+            (r#"[{"a":1},{"b":1,"b":1}]"#, false),
+            (r#"{"a":1e400}"#, false),
+            (r#"{"a":NaN}"#, false),
+            (r#"{"a":1}x"#, false),
+            (r#"{"a":1}{}"#, false),
+            (r#"[{"a":1},]"#, false),
+            (r#"[{"a":1}"#, false),
+            (r#"{"a":"\ud800"}"#, false),
+            (r#"{"a":01}"#, false),
+            (r#"{a:1}"#, false),
+            (r#"{1:1}"#, false),
+            (r#""#, false),
+            // Not flat rows
+            (r#"1"#, false),
+            (r#"null"#, false),
+            (r#""a""#, false),
+            (r#"[1]"#, false),
+            (r#"[null]"#, false),
+            (r#"[[{"a":1}]]"#, false),
+            (r#"[{"a":1},[]]"#, false),
+            (r#"{"a":{}}"#, false),
+            (r#"{"a":[]}"#, false),
+            (r#"[{"a":1},{"a":{"b":1}}]"#, false),
+        ] {
+            assert_eq!(check_flat_rows(raw.as_bytes()), flat, "{raw}");
+        }
+        assert!(!check_flat_rows(b"{\"a\":\"\xff\"}"));
+
+        // Every truncation, and every byte replaced, of a flat batch
+        let raw = r#"[{"a":1,"b":"x\n","c":null},{"c":-2.5e3,"a":true}]"#.as_bytes();
+        for end in 0..raw.len() {
+            assert!(!check_flat_rows(&raw[..end]));
+        }
+        for at in 0..raw.len() {
+            for byte in [
+                b'"', b',', b':', b'{', b'}', b'[', b']', b'a', b'1', b' ', b'\\',
+            ] {
+                let mut changed = raw.to_vec();
+                changed[at] = byte;
+                check_flat_rows(&changed);
+            }
+        }
+    }
+
+    /// A sink that refuses is a parse that fails, wherever it refuses
+    #[test]
+    fn flat_rows_stop_when_the_sink_refuses() {
+        struct RefuseAt {
+            calls: usize,
+            refuse_at: usize,
+        }
+
+        impl RefuseAt {
+            fn call(&mut self) -> Option<()> {
+                self.calls += 1;
+                (self.calls != self.refuse_at).then_some(())
+            }
+        }
+
+        impl FlatRowSink for RefuseAt {
+            type Column = ();
+
+            fn key(&mut self, _: &str) -> Option<()> {
+                self.call()
+            }
+
+            fn null(&mut self, (): ()) -> Option<()> {
+                self.call()
+            }
+
+            fn bool(&mut self, (): (), _: bool) -> Option<()> {
+                self.call()
+            }
+
+            fn u64(&mut self, (): (), _: u64) -> Option<()> {
+                self.call()
+            }
+
+            fn i64(&mut self, (): (), _: i64) -> Option<()> {
+                self.call()
+            }
+
+            fn f64(&mut self, (): (), _: f64) -> Option<()> {
+                self.call()
+            }
+
+            fn str(&mut self, (): (), _: &str) -> Option<()> {
+                self.call()
+            }
+
+            fn end_row(&mut self) -> Option<()> {
+                self.call()
+            }
+        }
+
+        let raw = br#"[{"a":1,"b":-1,"c":1.5},{"d":"x","e":null,"f":true}]"#;
+        // Six keys, six values and two rows
+        let calls = 14;
+        for refuse_at in 1..=calls + 1 {
+            let mut sink = RefuseAt {
+                calls: 0,
+                refuse_at,
+            };
+            let parsed = parse_flat_rows(raw, &mut sink);
+            assert_eq!(parsed.is_some(), refuse_at > calls, "{refuse_at}");
+            // Nothing is read past the refusal
+            assert_eq!(sink.calls, refuse_at.min(calls), "{refuse_at}");
+        }
+    }
+
     #[test]
     fn non_json_numeric_visitors_match_oracle() {
         use serde::de::value::{Error, F64Deserializer, I128Deserializer, U128Deserializer};

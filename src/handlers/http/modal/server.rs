@@ -706,7 +706,8 @@ impl Server {
                     .to(ingest::ingest)
                     .authorize_for_resource(Action::Ingest),
             )
-            .app_data(web::JsonConfig::default().limit(max_event_payload_size()))
+            // The handler takes the body as bytes and parses the JSON itself
+            .app_data(web::PayloadConfig::default().limit(max_event_payload_size()))
     }
 
     // /v1/logs endpoint to be used for OTEL log ingestion only

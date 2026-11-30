@@ -20,15 +20,23 @@
 #![allow(deprecated)]
 
 use anyhow::anyhow;
-use arrow_array::RecordBatch;
+use arrow::compute::kernels::cast_utils::{Parser, string_to_datetime};
+use arrow_array::builder::{
+    BooleanBuilder, Date32Builder, Float32Builder, Float64Builder, Int8Builder, Int16Builder,
+    Int32Builder, Int64Builder, StringBuilder, TimestampMillisecondBuilder, UInt8Builder,
+    UInt16Builder, UInt32Builder, UInt64Builder,
+};
+use arrow_array::types::Date32Type;
+use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
 use arrow_json::reader::{ReaderBuilder, infer_json_schema_from_iterator};
-use arrow_schema::{DataType, Field, Fields, Schema};
+use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use datafusion::arrow::util::bit_util::round_upto_multiple_of_64;
 use itertools::Itertools;
 use rayon::prelude::*;
 use serde_json::Value;
 use std::{
+    borrow::Borrow,
     collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     sync::Arc,
@@ -37,6 +45,10 @@ use tracing::{error, info_span};
 
 use super::EventFormat;
 use super::{detect_schema_conflicts, rename_conflicting_fields_in_json};
+use crate::utils::json::{
+    flatten::{FlattenBudget, FlattenCost, string_json_len},
+    strict::{FlatRowSink, parse_flat_rows},
+};
 use crate::{handlers::TelemetryType, metadata::SchemaVersion, storage::StreamType};
 
 pub struct Event {
@@ -155,11 +167,28 @@ impl<'a> DateTotals<'a> {
     }
 }
 
-fn decode_rows(data: &[impl serde::Serialize], schema: Arc<Schema>) -> anyhow::Result<RecordBatch> {
+fn decode_rows(
+    data: &[impl Borrow<Value> + serde::Serialize],
+    schema: Arc<Schema>,
+) -> anyhow::Result<RecordBatch> {
     let _span = info_span!("json_to_recordbatch", record_count = data.len()).entered();
     if data.is_empty() {
         return Err(anyhow!("JSON batch must contain at least one event"));
     }
+    // Scalar columns are built straight from the values. Anything else, and
+    // every batch that does not decode, is left to Arrow's JSON decoder.
+    if let Some(rb) = decode_rows_direct(data, &schema) {
+        return Ok(rb);
+    }
+    decode_rows_arrow_json(data, schema)
+}
+
+/// Decodes rows with Arrow's JSON decoder, which first copies every row onto
+/// its tape. Handles every type and reports the decoding errors.
+fn decode_rows_arrow_json(
+    data: &[impl serde::Serialize],
+    schema: Arc<Schema>,
+) -> anyhow::Result<RecordBatch> {
     let mut reader = ReaderBuilder::new(schema)
         .with_batch_size(round_upto_multiple_of_64(data.len()))
         .with_coerce_primitive(false)
@@ -169,6 +198,517 @@ fn decode_rows(data: &[impl serde::Serialize], schema: Arc<Schema>) -> anyhow::R
         Ok(Some(rb)) => Ok(rb),
         Err(err) => Err(anyhow!("Failed to create recordbatch due to {:?}", err)),
         Ok(None) => Err(anyhow!("JSON decoder produced no record batch")),
+    }
+}
+
+/// The Arrow builder of a scalar column that is built without Arrow's JSON
+/// decoder.
+///
+/// Every `append_*` takes a JSON scalar the way the decoder takes it for the
+/// column's type (with `coerce_primitive` off), and returns `None` for
+/// everything it does not take in exactly that way: a value the decoder
+/// rejects, and one it converts by a rule not repeated here, such as a string
+/// in a number column or a float in an integer one. The caller then gives the
+/// whole batch to the decoder.
+enum ColumnBuilder {
+    Boolean(BooleanBuilder),
+    Int8(Int8Builder),
+    Int16(Int16Builder),
+    Int32(Int32Builder),
+    Int64(Int64Builder),
+    UInt8(UInt8Builder),
+    UInt16(UInt16Builder),
+    UInt32(UInt32Builder),
+    UInt64(UInt64Builder),
+    Float32(Float32Builder),
+    Float64(Float64Builder),
+    Utf8(StringBuilder),
+    TimestampMillis(TimestampMillisecondBuilder),
+    Date32(Date32Builder),
+}
+
+/// Runs `$body` with `$builder` bound to the builder of any variant
+macro_rules! each_builder {
+    ($column:expr, $builder:ident => $body:expr) => {
+        match $column {
+            ColumnBuilder::Boolean($builder) => $body,
+            ColumnBuilder::Int8($builder) => $body,
+            ColumnBuilder::Int16($builder) => $body,
+            ColumnBuilder::Int32($builder) => $body,
+            ColumnBuilder::Int64($builder) => $body,
+            ColumnBuilder::UInt8($builder) => $body,
+            ColumnBuilder::UInt16($builder) => $body,
+            ColumnBuilder::UInt32($builder) => $body,
+            ColumnBuilder::UInt64($builder) => $body,
+            ColumnBuilder::Float32($builder) => $body,
+            ColumnBuilder::Float64($builder) => $body,
+            ColumnBuilder::Utf8($builder) => $body,
+            ColumnBuilder::TimestampMillis($builder) => $body,
+            ColumnBuilder::Date32($builder) => $body,
+        }
+    };
+}
+
+impl ColumnBuilder {
+    /// `None` for a type that is left to Arrow's JSON decoder: nested types,
+    /// `Float16`, and timestamps of another unit or with a time zone.
+    fn new(data_type: &DataType, rows: usize) -> Option<Self> {
+        Some(match data_type {
+            DataType::Boolean => Self::Boolean(BooleanBuilder::with_capacity(rows)),
+            DataType::Int8 => Self::Int8(Int8Builder::with_capacity(rows)),
+            DataType::Int16 => Self::Int16(Int16Builder::with_capacity(rows)),
+            DataType::Int32 => Self::Int32(Int32Builder::with_capacity(rows)),
+            DataType::Int64 => Self::Int64(Int64Builder::with_capacity(rows)),
+            DataType::UInt8 => Self::UInt8(UInt8Builder::with_capacity(rows)),
+            DataType::UInt16 => Self::UInt16(UInt16Builder::with_capacity(rows)),
+            DataType::UInt32 => Self::UInt32(UInt32Builder::with_capacity(rows)),
+            DataType::UInt64 => Self::UInt64(UInt64Builder::with_capacity(rows)),
+            DataType::Float32 => Self::Float32(Float32Builder::with_capacity(rows)),
+            DataType::Float64 => Self::Float64(Float64Builder::with_capacity(rows)),
+            DataType::Utf8 => Self::Utf8(StringBuilder::with_capacity(rows, rows * 16)),
+            DataType::Timestamp(TimeUnit::Millisecond, None) => {
+                Self::TimestampMillis(TimestampMillisecondBuilder::with_capacity(rows))
+            }
+            DataType::Date32 => Self::Date32(Date32Builder::with_capacity(rows)),
+            _ => return None,
+        })
+    }
+
+    fn append_nulls(&mut self, rows: usize) {
+        each_builder!(self, builder => builder.append_nulls(rows))
+    }
+
+    fn append_bool(&mut self, value: bool) -> Option<()> {
+        match self {
+            Self::Boolean(builder) => builder.append_value(value),
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// A non-negative integer. An integer column takes it when it is in the
+    /// range of the column's type.
+    fn append_u64(&mut self, value: u64) -> Option<()> {
+        match self {
+            Self::Int8(builder) => builder.append_value(value.try_into().ok()?),
+            Self::Int16(builder) => builder.append_value(value.try_into().ok()?),
+            Self::Int32(builder) => builder.append_value(value.try_into().ok()?),
+            Self::Int64(builder) => builder.append_value(value.try_into().ok()?),
+            Self::UInt8(builder) => builder.append_value(value.try_into().ok()?),
+            Self::UInt16(builder) => builder.append_value(value.try_into().ok()?),
+            Self::UInt32(builder) => builder.append_value(value.try_into().ok()?),
+            Self::UInt64(builder) => builder.append_value(value),
+            Self::Float64(builder) => builder.append_value(value as f64),
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// A negative integer
+    fn append_i64(&mut self, value: i64) -> Option<()> {
+        match self {
+            Self::Int8(builder) => builder.append_value(value.try_into().ok()?),
+            Self::Int16(builder) => builder.append_value(value.try_into().ok()?),
+            Self::Int32(builder) => builder.append_value(value.try_into().ok()?),
+            Self::Int64(builder) => builder.append_value(value),
+            Self::Float64(builder) => builder.append_value(value as f64),
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// A number that is not an integer of 64 bits. The decoder truncates it
+    /// for an integer column, which is not repeated here.
+    fn append_f64(&mut self, value: f64) -> Option<()> {
+        match self {
+            Self::Float32(builder) => builder.append_value(value as f32),
+            Self::Float64(builder) => builder.append_value(value),
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// A string of rows that have been through `to_data`
+    fn append_str(&mut self, value: &str) -> Option<()> {
+        match self {
+            Self::Utf8(builder) => builder.append_value(value),
+            Self::TimestampMillis(builder) => {
+                builder.append_value(string_to_datetime(&Utc, value).ok()?.timestamp_millis())
+            }
+            Self::Date32(builder) => builder.append_value(Date32Type::parse(value)?),
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// `append_str` for a string that has not been through `to_data`: taken
+    /// only when `known_scalar_schema` accepts it for an existing field of a
+    /// dynamic schema. That is narrower for a timestamp, and never holds for
+    /// a date.
+    fn append_known_str(&mut self, value: &str) -> Option<()> {
+        match self {
+            Self::Utf8(builder) => builder.append_value(value),
+            Self::TimestampMillis(builder) => {
+                builder.append_value(super::parse_compatible_timestamp(value)?.timestamp_millis())
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn finish(&mut self) -> ArrayRef {
+        each_builder!(self, builder => Arc::new(builder.finish()))
+    }
+}
+
+struct DirectColumn<'a> {
+    field: &'a Arc<Field>,
+    builder: ColumnBuilder,
+    /// Rows the builder holds. A column is only brought up to the current row
+    /// when it gets a value, so a row costs nothing for the columns it lacks.
+    rows: usize,
+    /// Length of the field's name as a JSON string
+    key_len: usize,
+}
+
+/// The columns of a batch that is built row by row
+struct DirectColumns<'a> {
+    columns: Vec<DirectColumn<'a>>,
+    by_name: rustc_hash::FxHashMap<&'a str, usize>,
+    /// The columns of the previous row's keys, in the order of the keys. Rows
+    /// of a batch mostly repeat their keys in order, which then resolves a key
+    /// by one comparison instead of a hash lookup.
+    order: Vec<usize>,
+    /// Keys of the current row resolved so far
+    position: usize,
+    /// Rows completed
+    row: usize,
+}
+
+impl<'a> DirectColumns<'a> {
+    fn with_capacity(columns: usize) -> Self {
+        Self {
+            columns: Vec::with_capacity(columns),
+            by_name: rustc_hash::FxHashMap::with_capacity_and_hasher(columns, Default::default()),
+            order: Vec::with_capacity(columns),
+            position: 0,
+            row: 0,
+        }
+    }
+
+    /// Adds a column for `field`, expected to hold `rows` rows. `None` when
+    /// its type is not built here or a column of its name exists.
+    fn add(&mut self, field: &'a Arc<Field>, rows: usize) -> Option<usize> {
+        let builder = ColumnBuilder::new(field.data_type(), rows)?;
+        let column = self.columns.len();
+        if self.by_name.insert(field.name().as_str(), column).is_some() {
+            return None;
+        }
+        self.columns.push(DirectColumn {
+            field,
+            builder,
+            rows: 0,
+            key_len: string_json_len(field.name())?,
+        });
+        Some(column)
+    }
+
+    /// The column of the next key of the current row, if there is one
+    fn find(&self, key: &str) -> Option<usize> {
+        match self.order.get(self.position) {
+            Some(&column) if self.columns[column].field.name() == key => Some(column),
+            _ => self.by_name.get(key).copied(),
+        }
+    }
+
+    /// Records that the next key of the current row stands for `column`.
+    /// `None` when the row already has that key.
+    fn take_key(&mut self, column: usize) -> Option<()> {
+        if self.columns[column].rows > self.row {
+            return None;
+        }
+        match self.order.get_mut(self.position) {
+            Some(predicted) => *predicted = column,
+            None => self.order.push(column),
+        }
+        self.position += 1;
+        Some(())
+    }
+
+    /// The builder of `column`, for the value of the current row
+    fn value(&mut self, column: usize) -> &mut ColumnBuilder {
+        let row = self.row;
+        let column = &mut self.columns[column];
+        if column.rows < row {
+            column.builder.append_nulls(row - column.rows);
+        }
+        column.rows = row + 1;
+        &mut column.builder
+    }
+
+    fn end_row(&mut self) {
+        self.row += 1;
+        self.position = 0;
+    }
+
+    /// The batch of the completed rows, with the columns in the order of
+    /// `schema`. `None` when Arrow refuses it, as for a null in a field that
+    /// is not nullable.
+    fn finish(mut self, schema: Arc<Schema>) -> Option<RecordBatch> {
+        let rows = self.row;
+        let mut arrays = Vec::with_capacity(schema.fields().len());
+        for field in schema.fields() {
+            let column = &mut self.columns[*self.by_name.get(field.name().as_str())?];
+            if column.rows < rows {
+                column.builder.append_nulls(rows - column.rows);
+            }
+            arrays.push(column.builder.finish());
+        }
+        // The row count is given for a batch without columns, as of `{}`
+        let options = RecordBatchOptions::new().with_row_count(Some(rows));
+        RecordBatch::try_new_with_options(schema, arrays, &options).ok()
+    }
+}
+
+/// Builds the batch `decode_rows_arrow_json` decodes from `data`, straight
+/// from the values: the decoder first writes every key and value of every row
+/// to its tape, and reads the columns from there.
+///
+/// `None` unless every field of `schema` is of a type `ColumnBuilder` builds
+/// and every row is an object of the schema's fields with a scalar the
+/// builder takes for each. This covers the batches `known_scalar_schema`
+/// accepts, other than those of rare types or with a string that a static
+/// schema casts. The decoder also takes over every batch it would reject, to
+/// report the error.
+fn decode_rows_direct(data: &[impl Borrow<Value>], schema: &Arc<Schema>) -> Option<RecordBatch> {
+    if data.is_empty() {
+        return None;
+    }
+    let mut columns = DirectColumns::with_capacity(schema.fields().len());
+    for field in schema.fields() {
+        columns.add(field, data.len())?;
+    }
+    for row in data {
+        for (key, value) in row.borrow().as_object()? {
+            // The decoder skips a key that is not in the schema; it is rare
+            // enough to leave to it
+            let column = columns.find(key)?;
+            columns.take_key(column)?;
+            let builder = columns.value(column);
+            match value {
+                Value::Null => builder.append_nulls(1),
+                Value::Bool(value) => builder.append_bool(*value)?,
+                Value::Number(number) => {
+                    if let Some(value) = number.as_u64() {
+                        builder.append_u64(value)?
+                    } else if let Some(value) = number.as_i64() {
+                        builder.append_i64(value)?
+                    } else {
+                        builder.append_f64(number.as_f64()?)?
+                    }
+                }
+                Value::String(value) => builder.append_str(value)?,
+                Value::Array(_) | Value::Object(_) => return None,
+            }
+        }
+        columns.end_row();
+    }
+    columns.finish(schema.clone())
+}
+
+/// A batch built from the bytes of a request body, and the length of its
+/// rows as a compact JSON array, which is what the request is accounted as.
+#[derive(Debug)]
+pub(crate) struct FlatJsonBatch {
+    pub rb: RecordBatch,
+    pub origin_size: u64,
+}
+
+/// Builds the record batch of a JSON body straight from its bytes, in one
+/// pass and without a `serde_json::Value`, for the usual body: an object, or
+/// an array of objects, whose keys are all existing scalar fields of the
+/// stream with values of their types.
+///
+/// `Some` is exactly what the general path produces for the body of a stream
+/// without partitions, with `LogSource::Json` and a flatten level that leaves
+/// flat rows alone, all of which the caller checks:
+///
+/// - the body parses as a `StrictValue` (valid JSON, no duplicate keys),
+/// - `flat_batch_len` takes it and charges `budget` the same, the batch's
+///   `origin_size` being the length it returns,
+/// - `known_scalar_schema` takes its rows, so no field is added, renamed or
+///   retyped, and the batch has the fields the rows name, sorted by name,
+/// - Arrow's JSON decoder decodes the rows to the same columns.
+///
+/// The batch is the one before `add_parseable_fields`. `None`, with `budget`
+/// as it was, for every other body, including every body the general path
+/// rejects, such as one naming the reserved `p_timestamp`: it then decides.
+/// Only streams of schema version 1 with a dynamic schema are taken, as the
+/// other ones accept and convert values by rules of their own.
+pub(crate) fn try_parse_flat_json_bytes_to_recordbatch(
+    bytes: &[u8],
+    stream_schema: &HashMap<String, Arc<Field>>,
+    schema_version: SchemaVersion,
+    static_schema_flag: bool,
+    budget: &mut FlattenBudget,
+) -> Option<FlatJsonBatch> {
+    if schema_version != SchemaVersion::V1 || static_schema_flag {
+        return None;
+    }
+    let mut sink = FlatBatchSink {
+        stream_schema,
+        columns: DirectColumns::with_capacity(16),
+        // A row of a few fields is rarely shorter than this
+        expected_rows: (bytes.len() / 128).clamp(1, 4096),
+        row_len: 0,
+        rows_len: 0,
+        budget: budget.clone(),
+    };
+    parse_flat_rows(bytes, &mut sink)?;
+    let rows = sink.columns.row;
+    if rows == 0 {
+        return None;
+    }
+    // `[`, `]` and the commas between the rows
+    let origin_size = (2 + (rows - 1)).checked_add(sink.rows_len)?;
+    let mut fields: Vec<Arc<Field>> = sink
+        .columns
+        .columns
+        .iter()
+        .map(|column| column.field.clone())
+        .collect();
+    fields.sort_unstable_by(|a, b| a.name().cmp(b.name()));
+    let rb = sink.columns.finish(Arc::new(Schema::new(fields)))?;
+    *budget = sink.budget;
+    Some(FlatJsonBatch {
+        rb,
+        origin_size: origin_size as u64,
+    })
+}
+
+/// Builds the columns of `try_parse_flat_json_bytes_to_recordbatch`, adding
+/// one for each field of the stream when a row first names it, and measures
+/// the rows as `flat_batch_len` does.
+struct FlatBatchSink<'a> {
+    stream_schema: &'a HashMap<String, Arc<Field>>,
+    columns: DirectColumns<'a>,
+    /// Rows to size a new column for
+    expected_rows: usize,
+    /// Length of the keys and values of the current row so far, as compact
+    /// JSON with the `:` of each key
+    row_len: usize,
+    /// Compact JSON length of all completed rows
+    rows_len: usize,
+    budget: FlattenBudget,
+}
+
+impl FlatBatchSink<'_> {
+    /// The builder for the value of `column` in the current row, whose
+    /// compact JSON length is `len`
+    fn value(&mut self, column: usize, len: usize) -> Option<&mut ColumnBuilder> {
+        self.row_len = self.row_len.checked_add(len)?;
+        Some(self.columns.value(column))
+    }
+}
+
+/// Length of an integer written in decimal
+fn decimal_len(value: u64) -> usize {
+    value.checked_ilog10().map_or(1, |log| log as usize + 1)
+}
+
+/// Length of a finite float as serde_json writes it
+fn float_json_len(value: f64) -> usize {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    // Writing a float to a counter cannot fail
+    let _ = serde_json::to_writer(&mut counter, &value);
+    counter.0
+}
+
+impl FlatRowSink for FlatBatchSink<'_> {
+    type Column = usize;
+
+    fn key(&mut self, key: &str) -> Option<usize> {
+        let column = match self.columns.find(key) {
+            Some(column) => column,
+            None => {
+                // The checks `known_scalar_schema` makes of a key. A reserved
+                // key is left to the general path, which rejects it.
+                if key.starts_with('@') || key == crate::event::DEFAULT_TIMESTAMP_KEY {
+                    return None;
+                }
+                let (name, field) = self.stream_schema.get_key_value(key)?;
+                if field.name() != name {
+                    return None;
+                }
+                self.columns.add(field, self.expected_rows)?
+            }
+        };
+        self.columns.take_key(column)?;
+        // `"key":`
+        self.row_len = self
+            .row_len
+            .checked_add(self.columns.columns[column].key_len)?
+            .checked_add(1)?;
+        Some(column)
+    }
+
+    fn null(&mut self, column: usize) -> Option<()> {
+        self.value(column, "null".len())?.append_nulls(1);
+        Some(())
+    }
+
+    fn bool(&mut self, column: usize, value: bool) -> Option<()> {
+        let len = if value { "true".len() } else { "false".len() };
+        self.value(column, len)?.append_bool(value)
+    }
+
+    fn u64(&mut self, column: usize, value: u64) -> Option<()> {
+        self.value(column, decimal_len(value))?.append_u64(value)
+    }
+
+    fn i64(&mut self, column: usize, value: i64) -> Option<()> {
+        let len = 1 + decimal_len(value.unsigned_abs());
+        self.value(column, len)?.append_i64(value)
+    }
+
+    fn f64(&mut self, column: usize, value: f64) -> Option<()> {
+        self.value(column, float_json_len(value))?.append_f64(value)
+    }
+
+    fn str(&mut self, column: usize, value: &str) -> Option<()> {
+        self.value(column, string_json_len(value)?)?
+            .append_known_str(value)
+    }
+
+    fn end_row(&mut self) -> Option<()> {
+        // `{`, `}` and the commas between the keys
+        let keys = self.columns.position;
+        let len = (2 + keys.saturating_sub(1)).checked_add(self.row_len)?;
+        // As `flat_batch_len` charges a row
+        if len > self.budget.limits().max_bytes_per_request {
+            return None;
+        }
+        self.budget
+            .charge_event(FlattenCost {
+                rows: 1,
+                bytes: len,
+            })
+            .ok()?;
+        self.rows_len = self.rows_len.checked_add(len)?;
+        self.row_len = 0;
+        self.columns.end_row();
+        Some(())
     }
 }
 
@@ -2432,5 +2972,1092 @@ mod partition_batching_tests {
             "bench_fields_mismatch section={section} iters={iters} checksum={checksum} elapsed={:?}",
             start.elapsed()
         );
+    }
+}
+
+/// Differential tests of the batches built without Arrow's JSON decoder:
+/// `decode_rows_direct` against the decoder on the same rows, and
+/// `try_parse_flat_json_bytes_to_recordbatch` against what the general path
+/// makes of the same body.
+#[cfg(test)]
+mod direct_batch_tests {
+    use arrow_array::{
+        Array, BooleanArray, Float64Array, Int64Array, StringArray, TimestampMillisecondArray,
+    };
+    use proptest::prelude::*;
+    use serde_json::json;
+
+    use super::*;
+    use crate::utils::json::flatten::{FlattenLimits, pipeline_flattening_owned};
+    use crate::utils::json::strict::{StrictValue, flat_batch_len};
+
+    const MILLIS: DataType = DataType::Timestamp(TimeUnit::Millisecond, None);
+
+    /// A stream with a field of every type that is built directly, some that
+    /// are left to Arrow, the reserved field and a field that is not nullable
+    fn stream_schema() -> HashMap<String, Arc<Field>> {
+        let nullable = [
+            ("s", DataType::Utf8),
+            ("s2", DataType::Utf8),
+            ("we\"ird\n", DataType::Utf8),
+            ("f", DataType::Float64),
+            ("f32", DataType::Float32),
+            ("i", DataType::Int64),
+            ("i32", DataType::Int32),
+            ("i16", DataType::Int16),
+            ("i8", DataType::Int8),
+            ("u", DataType::UInt64),
+            ("u32", DataType::UInt32),
+            ("u16", DataType::UInt16),
+            ("u8", DataType::UInt8),
+            ("b", DataType::Boolean),
+            ("ts", MILLIS),
+            ("d", DataType::Date32),
+            // Left to Arrow
+            ("f16", DataType::Float16),
+            ("ts_ns", DataType::Timestamp(TimeUnit::Nanosecond, None)),
+            (
+                "ts_tz",
+                DataType::Timestamp(TimeUnit::Millisecond, Some("+05:30".into())),
+            ),
+            (
+                "tags",
+                DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+            ),
+            (crate::event::DEFAULT_TIMESTAMP_KEY, MILLIS),
+        ]
+        .into_iter()
+        .map(|(name, data_type)| Field::new(name, data_type, true));
+        nullable
+            .chain([Field::new("req", DataType::Utf8, false)])
+            .map(|field| (field.name().clone(), Arc::new(field)))
+            .collect()
+    }
+
+    fn direct(bytes: &[u8], schema: &HashMap<String, Arc<Field>>) -> Option<FlatJsonBatch> {
+        try_parse_flat_json_bytes_to_recordbatch(
+            bytes,
+            schema,
+            SchemaVersion::V1,
+            false,
+            &mut FlattenBudget::new(FlattenLimits::DEFAULT),
+        )
+    }
+
+    /// What the general path makes of a body that is a flat batch, for a
+    /// stream of schema version 1 with a dynamic schema and no partitions, a
+    /// `LogSource::Json` and a flatten level of 2 or more: `stage_json` up to
+    /// the batch that `add_parseable_fields` extends, decoded by Arrow's JSON
+    /// decoder. The steps are taken one by one, as `stage_json` reads the
+    /// flatten level from the server's options, which tests share.
+    struct General {
+        rb: RecordBatch,
+        origin_size: u64,
+        charged: FlattenCost,
+        /// The body took every shortcut of the general path and has no field
+        /// of a type left to Arrow: the direct path has to take it
+        direct: bool,
+    }
+
+    fn general_path(
+        bytes: &[u8],
+        schema: &HashMap<String, Arc<Field>>,
+        limits: FlattenLimits,
+    ) -> Result<General, String> {
+        let json = serde_json::from_slice::<StrictValue>(bytes)
+            .map_err(|e| e.to_string())?
+            .into_inner();
+        let mut budget = FlattenBudget::new(limits);
+        // `process_non_partitioned`. A body that is not a flat batch within
+        // the limits is flattened, or refused, by a pipeline of no interest
+        // here: the direct path has to leave it alone.
+        let origin_size = flat_batch_len(&json, &mut budget)
+            .ok_or("not a flat batch within the flatten limits")?;
+        let rows = match json {
+            Value::Array(rows) => rows,
+            row => vec![row],
+        };
+        let known = known_scalar_schema(&rows, schema, SchemaVersion::V1, false).is_some();
+        let (data, fields, is_first) = Event::new(Value::Array(rows), Utc::now())
+            .to_data(schema, None, SchemaVersion::V1, false, true)
+            .map_err(|e| e.to_string())?;
+        if fields
+            .iter()
+            .any(|field| field.name() == crate::event::DEFAULT_TIMESTAMP_KEY)
+        {
+            return Err("reserved field".to_owned());
+        }
+        if data.is_empty() {
+            return Err("JSON batch must contain at least one event".to_owned());
+        }
+        let built = fields
+            .iter()
+            .all(|field| ColumnBuilder::new(field.data_type(), 0).is_some());
+        let rb = decode_rows_arrow_json(&data, Arc::new(Schema::new(fields)))
+            .map_err(|e| e.to_string())?;
+        Ok(General {
+            rb,
+            origin_size,
+            charged: budget.used(),
+            direct: known && !is_first && built,
+        })
+    }
+
+    /// Checks the direct path against the general one for a body, and returns
+    /// whether the direct path took it.
+    fn check_body(
+        bytes: &[u8],
+        schema: &HashMap<String, Arc<Field>>,
+        limits: FlattenLimits,
+    ) -> bool {
+        let body = String::from_utf8_lossy(bytes);
+        let mut budget = FlattenBudget::new(limits);
+        let direct = try_parse_flat_json_bytes_to_recordbatch(
+            bytes,
+            schema,
+            SchemaVersion::V1,
+            false,
+            &mut budget,
+        );
+        match (direct, general_path(bytes, schema, limits)) {
+            (Some(direct), Ok(general)) => {
+                assert!(general.direct, "taken off the shortcuts: {body}");
+                assert_eq!(direct.rb, general.rb, "{body}");
+                assert_eq!(direct.origin_size, general.origin_size, "{body}");
+                assert_eq!(budget.used(), general.charged, "{body}");
+                true
+            }
+            (Some(_), Err(error)) => panic!("took a body that is rejected ({error}): {body}"),
+            (None, general) => {
+                if let Ok(general) = general {
+                    assert!(!general.direct, "gave up on a body it takes: {body}");
+                }
+                assert_eq!(budget.used(), FlattenCost::default(), "{body}");
+                false
+            }
+        }
+    }
+
+    /// Checks `decode_rows` and `decode_rows_direct` against Arrow's JSON
+    /// decoder for rows and a schema, and returns whether the rows were built
+    /// directly.
+    fn check_rows(rows: &[Value], schema: Arc<Schema>) -> bool {
+        let arrow = decode_rows_arrow_json(rows, schema.clone()).map_err(|e| e.to_string());
+        let direct = decode_rows_direct(rows, &schema);
+        if let Some(direct) = &direct {
+            assert_eq!(Ok(direct), arrow.as_ref(), "{rows:?}");
+        }
+        if !rows.is_empty() {
+            assert_eq!(
+                decode_rows(rows, schema).map_err(|e| e.to_string()),
+                arrow,
+                "{rows:?}"
+            );
+        }
+        direct.is_some()
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+
+        fn one_in(&mut self, n: usize) -> bool {
+            self.below(n) == 0
+        }
+
+        fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+            items[self.below(items.len())]
+        }
+    }
+
+    // JSON literals, as they are written in a body
+    const STRINGS: &[&str] = &[
+        r#""""#,
+        r#""plain""#,
+        r#""with space and \"quotes\" and \\ and \/""#,
+        r#""雪 \n\t\r\b\f \u0000 \u001f \u00e9 \ud83d\ude00 é""#,
+        r#""12""#,
+        r#""true""#,
+    ];
+    const TIMESTAMPS: &[&str] = &[
+        r#""2025-01-02T03:04:05Z""#,
+        r#""2025-01-02T03:04:05.123Z""#,
+        r#""2025-01-02T03:04:05.123456789z""#,
+        r#""2025-01-02T03:04:05.1234567891234Z""#,
+        r#""2025-01-02 03:04:05""#,
+        r#""2025-01-02T03:04:05""#,
+        r#""2025-01-02T03:04:05.5""#,
+        r#""2025-01-02T03:04:05+05:30""#,
+        r#""2025-01-02T03:04:05.25-08:00""#,
+        r#""2025-01-02t03:04:05Z""#,
+        r#""1970-01-01T00:00:00Z""#,
+        r#""1969-12-31T23:59:59.999Z""#,
+        r#""9999-12-31T23:59:59Z""#,
+        r#""0000-01-01T00:00:00Z""#,
+        r#""2024-02-29T00:00:00Z""#,
+        r#""2025-02-29T00:00:00Z""#,
+        r#""2025-01-02T03:04:60Z""#,
+        r#""2025-01-02T24:00:00Z""#,
+        r#""2025-01-02T03:04:05+10:99""#,
+        r#""2025-01-02T03:04:05+0530""#,
+        r#""2025-01-02T03:04:05 +05:30""#,
+        r#""2025-01-02T03:04:05 UTC""#,
+        r#""2025-01-02T03:04:05 America/New_York""#,
+        r#""2025-01-02""#,
+        r#""2025-01-02T030405""#,
+        r#""2025-1-2""#,
+        r#""Thu, 02 Jan 2025 03:04:05 +0000""#,
+        r#""2025-01-02T03:04:05.Z""#,
+        r#""2025\u002d01-02T03:04:05Z""#,
+        r#""not a time""#,
+    ];
+    const INTEGERS: &[&str] = &[
+        "0",
+        "1",
+        "-1",
+        "7",
+        "127",
+        "128",
+        "-128",
+        "-129",
+        "255",
+        "256",
+        "32767",
+        "32768",
+        "-32768",
+        "-32769",
+        "65535",
+        "65536",
+        "2147483647",
+        "2147483648",
+        "-2147483648",
+        "-2147483649",
+        "4294967295",
+        "4294967296",
+        "9007199254740993",
+        "9223372036854775807",
+        "9223372036854775808",
+        "-9223372036854775808",
+        "-9223372036854775809",
+        "18446744073709551615",
+        "18446744073709551616",
+        "13835058055282163713",
+        "123456789012345678901234567890",
+    ];
+    const FLOATS: &[&str] = &[
+        "-0",
+        "0.0",
+        "-0.0",
+        "1.0",
+        "1.5",
+        "-2.25",
+        "0.1",
+        "0.30000000000000004",
+        "1e3",
+        "1E-3",
+        "100.0e-2",
+        "1.0E+2",
+        "3.4028235e38",
+        "3.5e38",
+        "1e39",
+        "1.7976931348623157e308",
+        "5e-324",
+        "1e-400",
+        "123456.789e3",
+        "16777217.0",
+    ];
+    const BROKEN: &[&str] = &[
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        "1e400",
+        "01",
+        "1.",
+        "+1",
+        "tru",
+        "'s'",
+        "\"\\x\"",
+        "\"\\ud800\"",
+        "",
+    ];
+    const NESTED: &[&str] = &["[]", "[1]", "{}", r#"{"a":1}"#, r#"["x"]"#];
+    // Keys of `stream_schema`, the usual ones first
+    const KEYS: &[&str] = &[
+        "s",
+        "s2",
+        "f",
+        "i",
+        "b",
+        "ts",
+        "u",
+        "f32",
+        "i8",
+        "i16",
+        "i32",
+        "u8",
+        "u16",
+        "u32",
+        "we\"ird\n",
+        "d",
+        "req",
+        "f16",
+        "ts_ns",
+        "ts_tz",
+        "tags",
+        "p_timestamp",
+    ];
+
+    /// A literal for a value of the field, mostly one of its type
+    fn literal(rng: &mut Rng, key: &str) -> &'static str {
+        if rng.one_in(12) {
+            return "null";
+        }
+        if rng.one_in(25) {
+            let any = [STRINGS, TIMESTAMPS, INTEGERS, FLOATS, &["true", "false"]];
+            let pool = any[rng.below(any.len())];
+            return rng.pick(pool);
+        }
+        match key {
+            "s" | "s2" | "we\"ird\n" | "req" => {
+                if rng.one_in(4) {
+                    rng.pick(TIMESTAMPS)
+                } else {
+                    rng.pick(STRINGS)
+                }
+            }
+            "f" | "f32" | "f16" => {
+                if rng.one_in(2) {
+                    rng.pick(FLOATS)
+                } else {
+                    rng.pick(INTEGERS)
+                }
+            }
+            "b" => rng.pick(&["true", "false"]),
+            "ts" | "ts_ns" | "ts_tz" | "p_timestamp" => rng.pick(TIMESTAMPS),
+            "d" => rng.pick(&[
+                r#""2025-01-02""#,
+                r#""2025-1-2""#,
+                r#""2025-01-02T03:04:05Z""#,
+            ]),
+            "tags" => rng.pick(NESTED),
+            _ => rng.pick(INTEGERS),
+        }
+    }
+
+    /// A key as a JSON string, sometimes spelled with an escape
+    fn key_literal(rng: &mut Rng, key: &str) -> String {
+        if rng.one_in(15) {
+            let mut chars = key.chars();
+            let first = chars.next().unwrap();
+            return format!("\"\\u{:04x}{}\"", first as u32, json_tail(chars.as_str()));
+        }
+        serde_json::to_string(key).unwrap()
+    }
+
+    fn json_tail(rest: &str) -> String {
+        let quoted = serde_json::to_string(rest).unwrap();
+        quoted[1..quoted.len() - 1].to_owned()
+    }
+
+    /// The text of a body: mostly flat rows of the usual fields, with the
+    /// faults that take a body off the direct path mixed in
+    fn body(rng: &mut Rng) -> String {
+        let space = |rng: &mut Rng| {
+            if rng.one_in(6) {
+                [" ", "\n", "\t", " \r\n "][rng.below(4)]
+            } else {
+                ""
+            }
+        };
+        // Most bodies stay with the usual fields, to be taken directly
+        let usual = !rng.one_in(4);
+        let key_count = if usual { 7 } else { KEYS.len() };
+        let faulty = rng.one_in(3);
+        let rows = if rng.one_in(30) { 0 } else { 1 + rng.below(5) };
+        let single = rows == 1 && rng.one_in(3);
+        let mut text = String::new();
+        text.push_str(space(rng));
+        if !single {
+            text.push('[');
+        }
+        for row in 0..rows {
+            if row > 0 {
+                text.push(',');
+            }
+            text.push_str(space(rng));
+            if faulty && rng.one_in(40) {
+                text.push_str(rng.pick(&["1", "null", "\"row\"", "[]", "[{}]"]));
+                continue;
+            }
+            text.push('{');
+            let mut first = true;
+            let mut used: Vec<&str> = Vec::new();
+            for _ in 0..rng.below(key_count + 2) {
+                let key = KEYS[rng.below(key_count)];
+                // A repeated key only as a fault
+                if used.contains(&key) && !(faulty && rng.one_in(10)) {
+                    continue;
+                }
+                used.push(key);
+                if !first {
+                    text.push(',');
+                }
+                first = false;
+                text.push_str(space(rng));
+                if faulty && rng.one_in(30) {
+                    text.push_str(rng.pick(&[
+                        "\"unknown\"",
+                        "\"@s\"",
+                        "\"@timestamp\"",
+                        "\"S\"",
+                        "\"\"",
+                        "\"p_timestamp\"",
+                    ]));
+                } else {
+                    text.push_str(&key_literal(rng, key));
+                }
+                text.push_str(space(rng));
+                text.push(':');
+                text.push_str(space(rng));
+                if faulty && rng.one_in(30) {
+                    text.push_str(rng.pick(NESTED));
+                } else if faulty && rng.one_in(60) {
+                    text.push_str(rng.pick(BROKEN));
+                } else {
+                    text.push_str(literal(rng, key));
+                }
+                text.push_str(space(rng));
+            }
+            text.push('}');
+            text.push_str(space(rng));
+        }
+        if !single {
+            text.push(']');
+        }
+        text.push_str(space(rng));
+        if faulty && rng.one_in(25) {
+            text.push_str(rng.pick(&["x", "{}", "]", ",", "1", "\0"]));
+        }
+        if faulty && rng.one_in(25) && !text.is_empty() {
+            let mut end = rng.below(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+        }
+        text
+    }
+
+    #[test]
+    fn flat_bodies_match_the_general_path() {
+        let schema = stream_schema();
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let (mut taken, mut total) = (0, 0);
+        for _ in 0..30_000 {
+            let body = body(&mut rng);
+            total += 1;
+            taken += check_body(body.as_bytes(), &schema, FlattenLimits::DEFAULT) as usize;
+        }
+        // The generator is of no use if it rarely yields a body that is taken
+        assert!(
+            taken * 8 > total,
+            "{taken} of {total} bodies taken directly"
+        );
+    }
+
+    #[test]
+    fn flat_bodies_are_charged_to_the_budget_like_the_general_path() {
+        let schema = stream_schema();
+        let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+        let (mut taken, mut refused) = (0, 0);
+        for _ in 0..20_000 {
+            let body = body(&mut rng);
+            let limits = FlattenLimits {
+                max_rows_per_event: [0, 1, usize::MAX][rng.below(3).max(rng.below(3))],
+                max_rows_per_request: [0, 1, 2, 3, usize::MAX][rng.below(5)],
+                max_bytes_per_request: [0, 2, 20, 60, 150, usize::MAX][rng.below(6)],
+            };
+            let unlimited = check_body(body.as_bytes(), &schema, FlattenLimits::DEFAULT);
+            let limited = check_body(body.as_bytes(), &schema, limits);
+            taken += limited as usize;
+            refused += (unlimited && !limited) as usize;
+        }
+        assert!(
+            taken > 500 && refused > 500,
+            "{taken} taken, {refused} refused"
+        );
+    }
+
+    #[test]
+    fn rows_are_decoded_like_arrow_decodes_them() {
+        let stream = stream_schema();
+        let mut sorted: Vec<_> = stream.values().cloned().collect();
+        sorted.sort_by(|a, b| a.name().cmp(b.name()));
+        // Every field that is built directly, nullable or not
+        let built: Vec<_> = sorted
+            .iter()
+            .filter(|field| ColumnBuilder::new(field.data_type(), 0).is_some())
+            .cloned()
+            .collect();
+        let nullable: Vec<_> = built
+            .iter()
+            .filter(|field| field.is_nullable())
+            .cloned()
+            .collect();
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        let (mut direct, mut known_direct, mut total) = (0, 0, 0);
+        for _ in 0..30_000 {
+            let body = body(&mut rng);
+            let Ok(json) = serde_json::from_str::<StrictValue>(&body) else {
+                continue;
+            };
+            let rows = match json.into_inner() {
+                Value::Array(rows) => rows,
+                row => vec![row],
+            };
+            total += 1;
+            direct += check_rows(&rows, Arc::new(Schema::new(nullable.clone()))) as usize;
+            check_rows(&rows, Arc::new(Schema::new(built.clone())));
+            check_rows(&rows, Arc::new(Schema::new(sorted.clone())));
+            // The schema the rows are decoded with on the known-schema path
+            for version in [SchemaVersion::V0, SchemaVersion::V1] {
+                for static_schema in [false, true] {
+                    let Some(fields) = known_scalar_schema(&rows, &stream, version, static_schema)
+                    else {
+                        continue;
+                    };
+                    let handled = fields
+                        .iter()
+                        .all(|field| ColumnBuilder::new(field.data_type(), 0).is_some());
+                    let schema = Arc::new(Schema::new(fields));
+                    let arrow = decode_rows_arrow_json(&rows, schema.clone());
+                    let is_direct = check_rows(&rows, schema);
+                    known_direct += is_direct as usize;
+                    // A static schema casts strings, which is left to Arrow
+                    if handled && !static_schema && arrow.is_ok() {
+                        assert!(is_direct, "left to Arrow: {body}");
+                    }
+                }
+            }
+        }
+        assert!(direct * 20 > total, "{direct} of {total} built directly");
+        assert!(known_direct * 2 > total, "{known_direct} of {total}");
+    }
+
+    #[test]
+    fn every_scalar_type_is_built_from_bytes() {
+        let schema = stream_schema();
+        let body = br#"[
+            {"s": "a\n\u00e9", "f": 1.5, "f32": 0.1, "i": -9223372036854775808, "i32": -2147483648,
+             "i16": 32767, "i8": -128, "u": 18446744073709551615, "u32": 4294967295, "u16": 65535,
+             "u8": 255, "b": true, "ts": "2025-01-02T03:04:05.678Z"},
+            {"ts": "2025-01-02 03:04:05", "b": false, "f": 3, "s": null},
+            {},
+            {"f": -7, "s2": "only here", "ts": "2025-01-02T03:04:05+05:30", "i": 12}
+        ]"#;
+        assert!(check_body(body, &schema, FlattenLimits::DEFAULT));
+        let batch = direct(body, &schema).unwrap();
+        let rb = &batch.rb;
+        assert_eq!(rb.num_rows(), 4);
+        // The fields the rows name, sorted, each the stream's own
+        let names: Vec<_> = rb
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "b", "f", "f32", "i", "i16", "i32", "i8", "s", "s2", "ts", "u", "u16", "u32", "u8"
+            ]
+        );
+        for field in rb.schema().fields() {
+            assert!(Arc::ptr_eq(field, &schema[field.name()]));
+        }
+        let column = |name: &str| rb.column_by_name(name).unwrap().clone();
+        assert_eq!(
+            column("s").as_any().downcast_ref::<StringArray>().unwrap(),
+            &StringArray::from(vec![Some("a\n\u{e9}"), None, None, None])
+        );
+        assert_eq!(
+            column("s2").as_any().downcast_ref::<StringArray>().unwrap(),
+            &StringArray::from(vec![None, None, None, Some("only here")])
+        );
+        assert_eq!(
+            column("f").as_any().downcast_ref::<Float64Array>().unwrap(),
+            &Float64Array::from(vec![Some(1.5), Some(3.0), None, Some(-7.0)])
+        );
+        assert_eq!(
+            column("i").as_any().downcast_ref::<Int64Array>().unwrap(),
+            &Int64Array::from(vec![Some(i64::MIN), None, None, Some(12)])
+        );
+        assert_eq!(
+            column("b").as_any().downcast_ref::<BooleanArray>().unwrap(),
+            &BooleanArray::from(vec![Some(true), Some(false), None, None])
+        );
+        assert_eq!(
+            column("ts")
+                .as_any()
+                .downcast_ref::<TimestampMillisecondArray>()
+                .unwrap(),
+            &TimestampMillisecondArray::from(vec![
+                Some(1_735_787_045_678),
+                Some(1_735_787_045_000),
+                None,
+                Some(1_735_767_245_000),
+            ])
+        );
+        // The rows as a compact JSON array
+        let rows: Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(
+            batch.origin_size,
+            serde_json::to_vec(&rows).unwrap().len() as u64
+        );
+    }
+
+    #[test]
+    fn a_single_object_is_a_batch_of_one_row() {
+        let schema = stream_schema();
+        for (body, len) in [
+            (&br#" {"s":"x","i":1} "#[..], r#"[{"s":"x","i":1}]"#.len()),
+            (b"{}", "[{}]".len()),
+            (b"[{},{}]", "[{},{}]".len()),
+        ] {
+            assert!(check_body(body, &schema, FlattenLimits::DEFAULT));
+            assert_eq!(direct(body, &schema).unwrap().origin_size, len as u64);
+        }
+        // No columns, yet a row each
+        assert_eq!(direct(b"[{},{}]", &schema).unwrap().rb.num_rows(), 2);
+        assert_eq!(direct(b"[{},{}]", &schema).unwrap().rb.num_columns(), 0);
+    }
+
+    #[test]
+    fn bodies_off_the_direct_path_are_left_to_the_general_path() {
+        let schema = stream_schema();
+        for body in [
+            // Not strict JSON
+            r#"[{"s":"a","s":"b"}]"#,
+            r#"[{"s":"a","\u0073":"b"}]"#,
+            r#"[{"s":"a"},{"i":1,"f":2,"i":3}]"#,
+            r#"[{"s":"a"}"#,
+            r#"[{"s":"a"}] x"#,
+            r#"[{"s":"a"}]{}"#,
+            r#"[{"s":"a",}]"#,
+            r#"[{"f":NaN}]"#,
+            r#"[{"f":Infinity}]"#,
+            r#"[{"f":1e400}]"#,
+            "",
+            // Not rows
+            "[]",
+            "1",
+            "null",
+            r#""s""#,
+            "[1]",
+            r#"[{"s":"a"},null]"#,
+            r#"[[{"s":"a"}]]"#,
+            // Keys that add, rename or are refused
+            r#"[{"new":1}]"#,
+            r#"[{"@s":"a"}]"#,
+            r#"[{"S":"a"}]"#,
+            r#"[{"p_timestamp":"2025-01-02T03:04:05Z"}]"#,
+            r#"[{"p_timestamp":null}]"#,
+            // Nested values
+            r#"[{"s":{"a":1}}]"#,
+            r#"[{"s":[]}]"#,
+            r#"[{"tags":["a"]}]"#,
+            r#"[{"s":"a","i":{}}]"#,
+            // Values that are not of the field's type
+            r#"[{"s":1}]"#,
+            r#"[{"s":true}]"#,
+            r#"[{"i":"1"}]"#,
+            r#"[{"i":1.5}]"#,
+            r#"[{"i":-0}]"#,
+            r#"[{"i":9223372036854775808}]"#,
+            r#"[{"u":-1}]"#,
+            r#"[{"b":"true"}]"#,
+            r#"[{"b":1}]"#,
+            r#"[{"f":"1.5"}]"#,
+            r#"[{"f32":1}]"#,
+            r#"[{"ts":1735787045678}]"#,
+            r#"[{"ts":"2025-01-02"}]"#,
+            r#"[{"ts":"Thu, 02 Jan 2025 03:04:05 +0000"}]"#,
+            r#"[{"ts":"2025-01-02T03:04:05+10:99"}]"#,
+            r#"[{"ts":"yesterday"}]"#,
+            r#"[{"d":"2025-01-02"}]"#,
+            // Values Arrow's decoder rejects for the field's type
+            r#"[{"i8":128}]"#,
+            r#"[{"i16":-32769}]"#,
+            r#"[{"i32":2147483648}]"#,
+            r#"[{"u8":256}]"#,
+            r#"[{"u16":65536}]"#,
+            r#"[{"u32":4294967296}]"#,
+            r#"[{"s":"a"},{"req":null}]"#,
+            r#"[{"req":"a"},{"s":"a"}]"#,
+            // Types left to Arrow, even for a null
+            r#"[{"f16":1.5}]"#,
+            r#"[{"f16":null}]"#,
+            r#"[{"ts_ns":"2025-01-02T03:04:05Z"}]"#,
+            r#"[{"ts_tz":"2025-01-02T03:04:05Z"}]"#,
+        ] {
+            assert!(
+                !check_body(body.as_bytes(), &schema, FlattenLimits::DEFAULT),
+                "{body}"
+            );
+        }
+        // Not UTF-8
+        assert!(!check_body(
+            b"[{\"s\":\"\xff\"}]",
+            &schema,
+            FlattenLimits::DEFAULT
+        ));
+        // Each of them only for the fault it has
+        for body in [
+            r#"[{"s":"a","s2":"b"}]"#,
+            r#"[{"s":"a"},{"i":1,"f":2,"i8":3}]"#,
+            r#"[{"f":1e300}]"#,
+            r#"[{"i":0}]"#,
+            r#"[{"i":9223372036854775807}]"#,
+            r#"[{"u":0}]"#,
+            r#"[{"f32":1.0}]"#,
+            r#"[{"ts":"2025-01-02T03:04:05+10:59"}]"#,
+            r#"[{"d":null}]"#,
+            r#"[{"i8":127}]"#,
+            r#"[{"u32":4294967295}]"#,
+            r#"[{"s":"a","req":"b"},{"req":""}]"#,
+        ] {
+            assert!(
+                check_body(body.as_bytes(), &schema, FlattenLimits::DEFAULT),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_dynamic_streams_of_schema_version_1_are_taken() {
+        let schema = stream_schema();
+        let body = br#"[{"s":"a","i":1}]"#;
+        for (version, static_schema, taken) in [
+            (SchemaVersion::V1, false, true),
+            (SchemaVersion::V1, true, false),
+            (SchemaVersion::V0, false, false),
+            (SchemaVersion::V0, true, false),
+        ] {
+            let mut budget = FlattenBudget::new(FlattenLimits::DEFAULT);
+            let batch = try_parse_flat_json_bytes_to_recordbatch(
+                body,
+                &schema,
+                version,
+                static_schema,
+                &mut budget,
+            );
+            assert_eq!(batch.is_some(), taken);
+            assert_eq!(budget.used().rows, taken as usize);
+        }
+    }
+
+    #[test]
+    fn a_body_over_the_flatten_limits_is_left_to_the_general_path() {
+        let schema = stream_schema();
+        let body = br#"[{"s":"a"},{"s":"b"},{"s":"c"}]"#;
+        let row = r#"{"s":"a"}"#.len();
+        let limits = |rows_per_event, rows, bytes| FlattenLimits {
+            max_rows_per_event: rows_per_event,
+            max_rows_per_request: rows,
+            max_bytes_per_request: bytes,
+        };
+        for (limits, taken) in [
+            (limits(1, 3, 3 * row), true),
+            (limits(0, 3, 3 * row), false),
+            (limits(1, 2, 3 * row), false),
+            (limits(1, 3, 3 * row - 1), false),
+            (limits(1, 3, row - 1), false),
+        ] {
+            assert_eq!(check_body(body, &schema, limits), taken, "{limits:?}");
+            // A request over a limit is refused by the general path, which
+            // charges its flattening to the same budget
+            if !taken {
+                let json: Value = serde_json::from_slice(body).unwrap();
+                let error =
+                    pipeline_flattening_owned(json, &mut FlattenBudget::new(limits)).unwrap_err();
+                assert!(error.is_limit_exceeded(), "{error}");
+            }
+        }
+        // What was charged before stays charged, and adds up
+        let mut budget = FlattenBudget::new(limits(1, 4, usize::MAX));
+        for (taken, rows) in [(true, 3), (false, 3)] {
+            let batch = try_parse_flat_json_bytes_to_recordbatch(
+                body,
+                &schema,
+                SchemaVersion::V1,
+                false,
+                &mut budget,
+            );
+            assert_eq!(batch.is_some(), taken);
+            assert_eq!(budget.used().rows, rows);
+        }
+    }
+
+    #[test]
+    fn rows_of_every_scalar_type_are_decoded_directly() {
+        let fields: Vec<_> = stream_schema()
+            .into_values()
+            .filter(|field| ColumnBuilder::new(field.data_type(), 0).is_some())
+            .filter(|field| field.is_nullable())
+            .sorted_by(|a, b| a.name().cmp(b.name()))
+            .collect();
+        let schema = Arc::new(Schema::new(fields));
+        let rows = vec![
+            json!({"s": "a", "f": 1.5, "f32": 0.1, "i": i64::MIN, "i32": i32::MIN, "i16": i16::MAX,
+                   "i8": i8::MIN, "u": u64::MAX, "u32": u32::MAX, "u16": u16::MAX, "u8": u8::MAX,
+                   "b": true, "ts": "2025-01-02T03:04:05.678Z", "d": "2025-01-02"}),
+            json!({"f": 3, "ts": "2025-01-02", "s": null}),
+            json!({}),
+            json!({"f": u64::MAX, "u": 0, "d": "1969-12-31"}),
+        ];
+        assert!(check_rows(&rows, schema.clone()));
+        // References decode like values
+        let references: Vec<&Value> = rows.iter().collect();
+        assert_eq!(
+            decode_rows_direct(&references, &schema),
+            decode_rows_direct(&rows, &schema)
+        );
+        // What the builders do not repeat goes to Arrow, which may decode it
+        for (row, decodes) in [
+            (json!({"i": 1.5}), true),
+            (json!({"i": "12"}), true),
+            (json!({"f": "1.5"}), true),
+            (json!({"f32": 1}), true),
+            (json!({"ts": 1_735_787_045_678_i64}), true),
+            (json!({"unknown": 1}), true),
+            (json!({"i8": 128}), false),
+            (json!({"u": -1}), false),
+            (json!({"s": 1}), false),
+            (json!({"b": "true"}), false),
+            (json!({"ts": "yesterday"}), false),
+            (json!({"d": "yesterday"}), false),
+            (json!({"s": {"nested": 1}}), false),
+            (json!("row"), false),
+        ] {
+            let rows = [rows[0].clone(), row];
+            assert!(!check_rows(&rows, schema.clone()), "{rows:?}");
+            assert_eq!(
+                decode_rows_arrow_json(&rows, schema.clone()).is_ok(),
+                decodes,
+                "{rows:?}"
+            );
+        }
+    }
+
+    /// A batch of 2,000 flat rows of 12 existing fields, as a log shipper
+    /// posts it: parsed to a `StrictValue` and decoded by Arrow's JSON decoder
+    /// (`old`), parsed to a `StrictValue` and built from the values
+    /// (`values`), or built from the bytes (`new`).
+    #[ignore = "release-profile microbenchmark; select the section with HUNT_BENCH_SECTION"]
+    #[test]
+    fn bench_flat_json_body() {
+        let iters: usize = std::env::var("HUNT_BENCH_ITERS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(200);
+        let section = std::env::var("HUNT_BENCH_SECTION").unwrap_or_else(|_| "old".to_owned());
+
+        let schema: HashMap<String, Arc<Field>> = [
+            ("timestamp", MILLIS),
+            ("level", DataType::Utf8),
+            ("message", DataType::Utf8),
+            ("service", DataType::Utf8),
+            ("host", DataType::Utf8),
+            ("trace_id", DataType::Utf8),
+            ("path", DataType::Utf8),
+            ("method", DataType::Utf8),
+            ("status", DataType::Float64),
+            ("duration_ms", DataType::Float64),
+            ("bytes", DataType::Float64),
+            ("cached", DataType::Boolean),
+        ]
+        .into_iter()
+        .map(|(name, data_type)| (name.to_owned(), Arc::new(Field::new(name, data_type, true))))
+        .collect();
+        const LEVELS: [&str; 3] = ["info", "warn", "error"];
+        let rows: Vec<Value> = (0..2000u32)
+            .map(|row| {
+                json!({
+                    "timestamp": format!("2025-01-02T03:{:02}:{:02}.{:03}Z", row / 60 % 60, row % 60, row % 1000),
+                    "level": LEVELS[row as usize % 3],
+                    "message": format!("request {row} served from the upstream pool without retries"),
+                    "service": "checkout",
+                    "host": format!("node-{}.internal", row % 17),
+                    "trace_id": format!("{:032x}", u128::from(row) * 0x9E37_79B9_7F4A_7C15),
+                    "path": format!("/api/v1/orders/{row}"),
+                    "method": "GET",
+                    "status": 200 + row % 5,
+                    "duration_ms": f64::from(row) * 0.37,
+                    "bytes": row * 13,
+                    "cached": row % 2 == 0,
+                })
+            })
+            .collect();
+        let body = serde_json::to_vec(&rows).unwrap();
+
+        let through_values = |decode: fn(&[Value], Arc<Schema>) -> RecordBatch| {
+            let json = serde_json::from_slice::<StrictValue>(&body)
+                .unwrap()
+                .into_inner();
+            let mut budget = FlattenBudget::new(FlattenLimits::DEFAULT);
+            let origin_size = flat_batch_len(&json, &mut budget).unwrap();
+            let Value::Array(rows) = json else {
+                unreachable!()
+            };
+            let fields = known_scalar_schema(&rows, &schema, SchemaVersion::V1, false).unwrap();
+            (decode(&rows, Arc::new(Schema::new(fields))), origin_size)
+        };
+        let run = || match section.as_str() {
+            "old" => through_values(|rows, schema| decode_rows_arrow_json(rows, schema).unwrap()),
+            "values" => through_values(|rows, schema| decode_rows_direct(rows, &schema).unwrap()),
+            "new" => {
+                let batch = direct(&body, &schema).unwrap();
+                (batch.rb, batch.origin_size)
+            }
+            section => panic!("no section {section}"),
+        };
+        let expected = through_values(|rows, schema| decode_rows_arrow_json(rows, schema).unwrap());
+        assert_eq!(run(), expected);
+
+        let start = std::time::Instant::now();
+        let mut checksum = 0;
+        for _ in 0..iters {
+            let (rb, origin_size) = std::hint::black_box(run());
+            checksum += rb.num_rows() as u64 + origin_size;
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "bench_flat_json_body section={section} iters={iters} body_bytes={} checksum={checksum} total_ms={:.1} per_iter_us={:.1}",
+            body.len(),
+            elapsed.as_secs_f64() * 1e3,
+            elapsed.as_secs_f64() * 1e6 / iters as f64,
+        );
+    }
+
+    fn timestamp_text() -> impl Strategy<Value = String> {
+        prop_oneof![
+            "20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])[T ]([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{1,12})?(Z|[+-][01][0-9]:[0-5][0-9])?",
+            any::<String>(),
+        ]
+    }
+
+    /// A value for a field of the stream, mostly of its type
+    fn scalar(key: &'static str) -> BoxedStrategy<Value> {
+        let typed = match key {
+            "s" | "s2" => prop_oneof![
+                any::<String>().prop_map(Value::from),
+                timestamp_text().prop_map(Value::from)
+            ]
+            .boxed(),
+            "f" | "f32" => prop_oneof![
+                any::<f64>()
+                    .prop_filter("finite", |f| f.is_finite())
+                    .prop_map(Value::from),
+                any::<i64>().prop_map(Value::from),
+                any::<u64>().prop_map(Value::from),
+            ]
+            .boxed(),
+            "i" => any::<i64>().prop_map(Value::from).boxed(),
+            "i8" => (-200i64..200).prop_map(Value::from).boxed(),
+            "u" => any::<u64>().prop_map(Value::from).boxed(),
+            "u8" => (-10i64..300).prop_map(Value::from).boxed(),
+            "b" => any::<bool>().prop_map(Value::from).boxed(),
+            "ts" => timestamp_text().prop_map(Value::from).boxed(),
+            _ => unreachable!(),
+        };
+        prop_oneof![
+            8 => typed,
+            1 => Just(Value::Null),
+            1 => prop_oneof![
+                any::<bool>().prop_map(Value::from),
+                any::<i64>().prop_map(Value::from),
+                any::<f64>().prop_filter("finite", |f| f.is_finite()).prop_map(Value::from),
+                any::<String>().prop_map(Value::from),
+                Just(json!([1])),
+                Just(json!({"a": 1})),
+            ],
+        ]
+        .boxed()
+    }
+
+    fn row() -> impl Strategy<Value = Value> {
+        const FIELDS: [&str; 10] = ["s", "s2", "f", "f32", "i", "i8", "u", "u8", "b", "ts"];
+        let fields: Vec<_> = FIELDS
+            .into_iter()
+            .map(|key| proptest::option::weighted(0.7, scalar(key)))
+            .collect();
+        (
+            fields,
+            any::<prop::sample::Index>(),
+            proptest::option::weighted(0.03, "[a-z@_]{1,6}"),
+        )
+            .prop_map(|(values, rotate, extra)| {
+                // Rows name their fields in different orders
+                let mut entries: Vec<_> = FIELDS
+                    .into_iter()
+                    .zip(values)
+                    .filter_map(|(key, value)| Some((key.to_owned(), value?)))
+                    .collect();
+                if !entries.is_empty() {
+                    let by = rotate.index(entries.len());
+                    entries.rotate_left(by);
+                }
+                if let Some(extra) = extra {
+                    entries.push((extra, json!("extra")));
+                }
+                Value::Object(entries.into_iter().collect())
+            })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2000))]
+
+        #[test]
+        fn serialized_rows_match_the_general_path(
+            rows in proptest::collection::vec(row(), 1..8),
+            single in any::<bool>(),
+            pretty in any::<bool>(),
+        ) {
+            let schema = stream_schema();
+            let body = if single { rows[0].clone() } else { Value::Array(rows.clone()) };
+            let bytes = if pretty {
+                serde_json::to_vec_pretty(&body).unwrap()
+            } else {
+                serde_json::to_vec(&body).unwrap()
+            };
+            check_body(&bytes, &schema, FlattenLimits::DEFAULT);
+
+            // The same rows, decoded from their values
+            let fields: Vec<_> = schema
+                .values()
+                .filter(|field| ColumnBuilder::new(field.data_type(), 0).is_some())
+                .filter(|field| field.is_nullable())
+                .cloned()
+                .sorted_by(|a, b| a.name().cmp(b.name()))
+                .collect();
+            check_rows(&rows, Arc::new(Schema::new(fields)));
+            for version in [SchemaVersion::V0, SchemaVersion::V1] {
+                if let Some(fields) = known_scalar_schema(&rows, &schema, version, false) {
+                    let schema = Arc::new(Schema::new(fields));
+                    let decodes = decode_rows_arrow_json(&rows, schema.clone()).is_ok();
+                    prop_assert_eq!(check_rows(&rows, schema), decodes);
+                }
+            }
+        }
     }
 }
