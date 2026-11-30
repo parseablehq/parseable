@@ -3864,6 +3864,32 @@ impl Stream {
         collect_stats_max: Option<usize>,
         in_flight: usize,
     ) -> Result<WrittenParquetArtifacts, StagingError> {
+        self.write_log_parquet_part_file_on_pool(
+            &LOG_CONVERSION_THREADPOOL,
+            part_path,
+            part_file,
+            record_reader,
+            schema,
+            props,
+            time_partition,
+            collect_stats_max,
+            in_flight,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_log_parquet_part_file_on_pool(
+        &self,
+        pool: &rayon::ThreadPool,
+        part_path: &Path,
+        part_file: &mut (impl Write + Send),
+        record_reader: ConversionRecordReader,
+        schema: &Arc<Schema>,
+        props: &WriterProperties,
+        time_partition: Option<&String>,
+        collect_stats_max: Option<usize>,
+        in_flight: usize,
+    ) -> Result<WrittenParquetArtifacts, StagingError> {
         let in_flight = in_flight.max(1);
         let max_rows = self.options.row_group_size;
         if max_rows == 0 {
@@ -3885,7 +3911,7 @@ impl Stream {
         // Startup conversion calls this from outside the pool. `install` runs
         // the pipeline on a pool thread either way, so none of its parallel
         // work can land on the global Rayon pool that HTTP ingest uses.
-        let (parquet_metadata, stats, timings) = LOG_CONVERSION_THREADPOOL.install(|| {
+        let (parquet_metadata, stats, timings) = pool.install(|| {
             let arrow_writer =
                 ArrowWriter::try_new(&mut *part_file, schema.clone(), Some(props.clone()))?;
             let (mut writer, factory) = arrow_writer.into_serialized_writer()?;
@@ -6393,6 +6419,63 @@ mod log_parquet_pipeline_tests {
             .collect::<Vec<_>>();
         assert_same_rows(&rows, &concat_batches(&schema, &expected).unwrap());
         assert!(staging.arrow_files().is_empty());
+    }
+
+    #[test]
+    fn log_conversion_completes_without_deadlock_on_one_and_two_worker_pools() {
+        let dir = TempDir::new().unwrap();
+        let files = stage_arrow_files(&dir, 2, 4, 300);
+        let schema = Arc::new(reader(&files).merged_schema().unwrap());
+        let stream = log_stream(
+            &dir,
+            "log-small-pool",
+            Options {
+                row_group_size: 400,
+                ..Default::default()
+            },
+        );
+        let props = stream.parquet_writer_props(&schema, None, None, false);
+        let expected_path = dir.path().join("expected.parquet");
+        write_sequential(&expected_path, &files, &schema, &props);
+        let expected_bytes = fs::read(&expected_path).unwrap();
+
+        for num_threads in [1usize, 2usize] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(num_threads)
+                .build()
+                .unwrap();
+            let outputs: Vec<PathBuf> = (0..6)
+                .map(|idx| {
+                    dir.path()
+                        .join(format!("pool-{num_threads}-out-{idx}.parquet"))
+                })
+                .collect();
+            pool.install(|| {
+                outputs.par_iter().for_each(|out_path| {
+                    let mut out_file = fs::File::create(out_path).unwrap();
+                    stream
+                        .write_log_parquet_part_file_on_pool(
+                            &pool,
+                            out_path,
+                            &mut out_file,
+                            reader(&files),
+                            &schema,
+                            &props,
+                            None,
+                            Some(1000),
+                            2,
+                        )
+                        .unwrap();
+                });
+            });
+            for out_path in &outputs {
+                assert_eq!(
+                    fs::read(out_path).unwrap(),
+                    expected_bytes,
+                    "pool with {num_threads} thread(s) produced divergent Parquet output"
+                );
+            }
+        }
     }
 }
 

@@ -50,6 +50,21 @@ const MESSAGE_SCAN_BUFFER_BYTES: usize = 64 * 1024;
 /// 8 KiB buffer turns those into extra system calls for every message.
 const MESSAGE_READ_BUFFER_BYTES: usize = 256 * 1024;
 
+/// Total `BufReader` budget shared across all eagerly opened reverse readers in
+/// a single `MergedReverseRecordReader` so wide multi-file schema-churn merges
+/// do not allocate hundreds of megabytes of read buffers at once.
+const MERGED_REVERSE_READ_BUFFER_BUDGET_BYTES: usize = 4 * 1024 * 1024;
+const MIN_MESSAGE_READ_BUFFER_BYTES: usize = 8 * 1024;
+
+fn reverse_reader_buffer_bytes(file_count: usize) -> usize {
+    if file_count <= 1 {
+        MESSAGE_READ_BUFFER_BYTES
+    } else {
+        (MERGED_REVERSE_READ_BUFFER_BUDGET_BYTES / file_count)
+            .clamp(MIN_MESSAGE_READ_BUFFER_BYTES, MESSAGE_READ_BUFFER_BYTES)
+    }
+}
+
 #[derive(Debug)]
 /// Merges reverse readers while retaining the source-file validation result.
 pub struct MergedReverseRecordReader {
@@ -244,6 +259,7 @@ impl MergedReverseRecordReader {
         let mut readers = Vec::with_capacity(file_paths.len());
         let mut readable_files = Vec::with_capacity(file_paths.len());
         let mut invalid_files = Vec::new();
+        let read_buffer_bytes = reverse_reader_buffer_bytes(file_paths.len());
         for path in file_paths {
             match File::open(path) {
                 Err(err) => {
@@ -251,14 +267,17 @@ impl MergedReverseRecordReader {
                     continue;
                 }
                 Ok(file) => {
-                    let reader = match get_reverse_reader(file) {
-                        Ok(r) => r,
-                        Err(err) => {
-                            error!("Invalid file detected, ignoring it: {path:?}; error = {err}");
-                            invalid_files.push(path.clone());
-                            continue;
-                        }
-                    };
+                    let reader =
+                        match get_reverse_reader_with_buffer_capacity(file, read_buffer_bytes) {
+                            Ok(r) => r,
+                            Err(err) => {
+                                error!(
+                                    "Invalid file detected, ignoring it: {path:?}; error = {err}"
+                                );
+                                invalid_files.push(path.clone());
+                                continue;
+                            }
+                        };
                     readers.push(reader);
                     readable_files.push(path.clone());
                 }
@@ -610,7 +629,14 @@ pub fn get_forward_reader<T: Read + Seek>(
 /// Preserves forward order when dictionary messages are present so batches do
 /// not arrive before the dictionaries they reference.
 pub fn get_reverse_reader<T: Read + Seek>(
+    reader: T,
+) -> Result<StreamReader<BufReader<MessageRangeReader<T>>>, io::Error> {
+    get_reverse_reader_with_buffer_capacity(reader, MESSAGE_READ_BUFFER_BYTES)
+}
+
+fn get_reverse_reader_with_buffer_capacity<T: Read + Seek>(
     mut reader: T,
+    buffer_bytes: usize,
 ) -> Result<StreamReader<BufReader<MessageRangeReader<T>>>, io::Error> {
     let mut messages = complete_messages(&mut reader)?;
 
@@ -631,10 +657,7 @@ pub fn get_reverse_reader<T: Read + Seek>(
     reader.rewind()?;
 
     StreamReader::try_new(
-        BufReader::with_capacity(
-            MESSAGE_READ_BUFFER_BYTES,
-            MessageRangeReader::new(reader, messages),
-        ),
+        BufReader::with_capacity(buffer_bytes, MessageRangeReader::new(reader, messages)),
         None,
     )
     .map_err(|e| {
