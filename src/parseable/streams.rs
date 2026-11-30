@@ -89,7 +89,7 @@ use super::{
     ARROW_FILE_EXTENSION, ARROW_PART_FILE_SUFFIX, LogStream, PARQUET_PART_FILE_SUFFIX,
     PART_FILE_EXTENSION,
     staging::{
-        StagingError,
+        StagingCapture, StagingError, memory_budget,
         reader::{
             ForwardFilePlan, ForwardStreamReader, MergedForwardRecordReader,
             MergedReverseRecordReader, get_reverse_reader,
@@ -102,6 +102,8 @@ mod conversion_journal;
 mod schema_quarantine;
 use conversion_journal::{ConversionJournal, has_journal, has_journal_for_part};
 mod log_clustering;
+mod push_queue;
+mod writeback;
 use log_clustering::LogClusterKey;
 
 static HOSTNAME: OnceCell<String> = OnceCell::new();
@@ -418,34 +420,10 @@ pub(crate) struct IngestSnapshot {
     pub infer_timestamp: bool,
 }
 
-/// Whether `cached` holds exactly the entries of `current`, each key mapped to
-/// the very same `Arc<Field>`. Allocation-free, and linear only in pointer and
-/// short key comparisons.
-///
-/// A clone of a map iterates in the same order as the map it was cloned from,
-/// so an unchanged schema matches pairwise in one pass. Any mutation since then
-/// (insert, replace, remove, reassignment) changes the length, an entry, or the
-/// order, and reports a mismatch: equal sequences of entries mean equal maps, so
-/// a match is never wrong, and a mismatch only costs a fresh clone.
-fn same_schema_entries(
-    cached: &HashMap<String, Arc<Field>>,
-    current: &HashMap<String, Arc<Field>>,
-) -> bool {
-    if cached.len() != current.len() {
-        return false;
-    }
-    if cached
-        .iter()
-        .zip(current)
-        .all(|((cached_key, cached_field), (key, field))| {
-            Arc::ptr_eq(cached_field, field) && cached_key == key
-        })
-    {
-        return true;
-    }
-    current
-        .iter()
-        .all(|(key, field)| cached.get(key).is_some_and(|cv| Arc::ptr_eq(cv, field)))
+#[derive(Default)]
+struct SchemaSnapshot {
+    revision: Option<u64>,
+    fields: Arc<HashMap<String, Arc<Field>>>,
 }
 
 #[derive(Default)]
@@ -468,6 +446,7 @@ pub struct Stream {
     /// direct writer operations do not acquire that lifecycle lock. Prefer
     /// Stream-managed flushing when recovery or conversion can run concurrently.
     pub writer: Mutex<Writer>,
+    push_queue: push_queue::PushQueue,
     /// Held exclusively while a Parquet output is renamed into place and the
     /// pending memory of its sources is released, and shared while a query
     /// captures memory and the staging Parquet set, so each staged row is seen
@@ -483,9 +462,10 @@ pub struct Stream {
     schema_writer: Mutex<Option<Schema>>,
     /// Shared copy of `metadata.schema` last handed out by `ingest_snapshot`,
     /// so ingest requests share one map instead of each deep-cloning it.
-    /// Revalidated against the live schema on every use, so it can never be
-    /// stale whichever code mutates `metadata`.
-    schema_snapshot: RwLock<Arc<HashMap<String, Arc<Field>>>>,
+    schema_snapshot: RwLock<SchemaSnapshot>,
+    /// Serializes root-directory `.arrows` discovery + `rekey_pending` + `rename`
+    /// across overlapping conversion cycles so two cycles never race on the same file.
+    root_move_lock: Mutex<()>,
     // Serializes inventory with journal install/removal, without holding claims
     // across a full scan or any durability barrier. Lock order: inventory, claims.
     journal_inventory: Mutex<()>,
@@ -1048,6 +1028,16 @@ impl Stream {
     ) -> StreamRef {
         let stream_name = stream_name.into();
         let data_path = options.local_stream_data_path(&stream_name, tenant_id);
+        // The first stream applies the configured memory staging budget; the
+        // budget is process-wide and read from the environment until then.
+        static BUDGET_CONFIGURED: std::sync::Once = std::sync::Once::new();
+        BUDGET_CONFIGURED.call_once(|| {
+            if let Some(memory_budget::MemoryStagingBudget(Some(bytes))) =
+                options.memory_staging_max_bytes
+            {
+                memory_budget::configure_memory_staging_budget(Some(bytes));
+            }
+        });
 
         Arc::new(Self {
             stream_name: stream_name.clone(),
@@ -1056,10 +1046,12 @@ impl Stream {
             data_path,
             options,
             writer: Mutex::new(Writer::default()),
+            push_queue: Default::default(),
             publication: RwLock::new(()),
             part_lifecycle: RwLock::new(()),
             schema_writer: Mutex::new(None),
             schema_snapshot: RwLock::default(),
+            root_move_lock: Mutex::new(()),
             journal_inventory: Mutex::new(()),
             conversion_claims: Arc::default(),
             #[cfg(test)]
@@ -1101,6 +1093,20 @@ impl Stream {
         )
         .entered();
 
+        let disk =
+            (self.options.mode != Mode::Query || stream_type == StreamType::Internal).then(|| {
+                self.filename_by_partition(schema_key, parsed_timestamp, custom_partition_values)
+            });
+        self.combined_push(disk, schema_key, record, parsed_timestamp)
+    }
+
+    fn write_push(
+        &self,
+        disk: Option<&str>,
+        schema_key: &str,
+        record: &RecordBatch,
+        parsed_timestamp: NaiveDateTime,
+    ) -> Result<(), StagingError> {
         let mut guard = {
             let _lock_span = info_span!("acquire_writer_lock").entered();
             match self.writer.lock() {
@@ -1118,21 +1124,18 @@ impl Stream {
                 }
             }
         };
-        if self.options.mode != Mode::Query || stream_type == StreamType::Internal {
-            let filename =
-                self.filename_by_partition(schema_key, parsed_timestamp, custom_partition_values);
+        if let Some(filename) = disk {
             let range = TimeRange::granularity_range(
                 parsed_timestamp.and_local_timezone(Utc).unwrap(),
                 OBJECT_STORE_DATA_GRANULARITY,
             );
-            let file_path = self.data_path.join(&filename);
+            let file_path = self.data_path.join(filename);
 
             // The writer may route the batch to a sibling file; its rows in
-            // memory then belong to that file, not to `filename`.
-            let writer_key = guard.push_disk_ref(&filename, record, file_path, range)?;
-            if let Some(mem) = guard.mem.as_mut() {
-                mem.push_for_file(&writer_key, schema_key, record)?;
-            }
+            // memory then belong to that file, not to `filename`. Rows are
+            // cached only while the memory staging budget allows; the rest
+            // are served from the staging file by queries.
+            guard.push_disk_and_memory(filename, schema_key, record, file_path, range)?;
         } else if let Some(mem) = guard.mem.as_mut() {
             mem.push(schema_key, record)?;
         }
@@ -1605,6 +1608,10 @@ impl Stream {
 
     /// Moves eligible arrow files to the inprocess folder and groups them by parquet path.
     fn move_arrow_files(&self, arrow_files: Vec<PathBuf>, inprocess_dir: &Path) {
+        let _root_move = self
+            .root_move_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut moves = Vec::with_capacity(arrow_files.len());
         for arrow_file_path in arrow_files {
             match arrow_file_path.metadata() {
@@ -1863,29 +1870,51 @@ impl Stream {
         Ok(())
     }
 
+    /// Every staged row, with rows that are not cached in memory read from
+    /// their staging files after the writer lock is released.
     pub fn recordbatches_cloned(
         &self,
         schema: &Arc<Schema>,
     ) -> Result<Vec<RecordBatch>, StagingError> {
-        let mut writer = self.writer.lock().map_err(|poisoned| {
+        self.capture_sources(schema)?
+            .into_record_batches(schema)
+            .map_err(|err| self.schema_mismatch(err))
+    }
+
+    /// Captures cached batches and opens the staging files of uncached rows
+    /// under the writer lock. The descriptors stay valid across later renames
+    /// and unlinks, so the files can be read after the lock is released.
+    fn capture_sources(&self, schema: &Arc<Schema>) -> Result<StagingCapture, StagingError> {
+        let writer = self.writer.lock().map_err(|poisoned| {
             StagingError::PoisonError(PoisonError::new(format!(
                 "Writer lock poisoned while cloning record batches for stream {} - {}",
                 self.stream_name, poisoned
             )))
         })?;
+        writer
+            .capture(schema)
+            .map_err(|err| self.schema_mismatch(err))
+    }
 
-        if let Some(mem) = writer.mem.as_mut() {
-            mem.recordbatch_cloned(schema).map_err(|err| match err {
-                // Rows staged with a type the stream's schema does not have.
-                StagingError::Arrow(err) => StagingError::Arrow(ArrowError::SchemaError(format!(
-                    "staged rows of stream {} do not fit its schema: {err}",
-                    self.stream_name
-                ))),
-                err => err,
-            })
-        } else {
-            Ok(Vec::new())
+    fn schema_mismatch(&self, err: StagingError) -> StagingError {
+        match err {
+            // Rows staged with a type the stream's schema does not have.
+            StagingError::Arrow(err) => StagingError::Arrow(ArrowError::SchemaError(format!(
+                "staged rows of stream {} do not fit its schema: {err}",
+                self.stream_name
+            ))),
+            err => err,
         }
+    }
+
+    /// Drops this stream's cached staging batches whose rows are on disk;
+    /// queries then read those rows from the staging files. Returns the
+    /// bytes released from the memory staging budget.
+    pub fn evict_staging_memory(&self) -> usize {
+        self.writer
+            .lock()
+            .map(|mut writer| writer.evict_pending_or_segments())
+            .unwrap_or(0)
     }
 
     /// Captures staged rows for one query consistently with Parquet
@@ -1910,8 +1939,34 @@ impl Stream {
                 self.stream_name, poisoned
             )))
         })?;
-        let records = self.recordbatches_cloned(schema)?;
-        Ok((records, capture_parquet(&self.data_path)))
+        let capture = self.capture_sources(schema)?;
+        let parquet = capture_parquet(&self.data_path);
+        drop(_publication);
+        // The staging files were opened under the locks; read them outside.
+        let records = capture
+            .into_record_batches(schema)
+            .map_err(|err| self.schema_mismatch(err))?;
+        Ok((records, parquet))
+    }
+
+    /// `capture_staging` for queries: rows that are not cached in memory are
+    /// returned as open staging-file sources with their exact acknowledged
+    /// lengths, to be streamed by the query instead of read into memory here.
+    /// Same exactly-once guarantee: each staged row is in the capture or in
+    /// the Parquet files `capture_parquet` finds, never in both.
+    pub fn capture_staging_sources<T>(
+        &self,
+        schema: &Arc<Schema>,
+        capture_parquet: impl FnOnce(&Path) -> T,
+    ) -> Result<(StagingCapture, T), StagingError> {
+        let _publication = self.publication.read().map_err(|poisoned| {
+            StagingError::PoisonError(PoisonError::new(format!(
+                "Publication lock poisoned while capturing staging for stream {} - {}",
+                self.stream_name, poisoned
+            )))
+        })?;
+        let capture = self.capture_sources(schema)?;
+        Ok((capture, capture_parquet(&self.data_path)))
     }
 
     /// Moves pending memory to the new paths of its staging files. A poisoned
@@ -1980,6 +2035,11 @@ impl Stream {
         // Sealing does I/O (IPC finish + file rename) so sealing
         // outside the lock avoids blocking concurrent push() calls.
         let stale_writers = {
+            let _admission = self
+                .push_queue
+                .lifecycle
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
             let mut writer = self.writer.lock().map_err(|poisoned| {
                 StagingError::PoisonError(PoisonError::new(format!(
                     "Writer lock poisoned while flushing data for stream {} - {}",
@@ -2030,11 +2090,12 @@ impl Stream {
         part_path: &Path,
         parquet_path: &Path,
         sources: &[PathBuf],
-    ) -> Result<(), StagingError> {
+    ) -> Result<Duration, StagingError> {
         self.conversion_phase(ConversionPhase::BeforePublish(parquet_path));
         // The lock covers the rename and the memory release together. If an
         // earlier publication panicked between them, captures fail closed;
         // keep the sources and their memory for retry instead of publishing.
+        let waiting = Instant::now();
         let _publication = match self.publication.write() {
             Ok(guard) => guard,
             Err(poisoned) => {
@@ -2044,6 +2105,7 @@ impl Stream {
                 ))));
             }
         };
+        let wait = waiting.elapsed();
         let output_exists = match fs::symlink_metadata(parquet_path) {
             Ok(_) => true,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
@@ -2066,7 +2128,7 @@ impl Stream {
         // The part and journal were synced before this rename. If the rename
         // is lost, both remain available for the resolver to publish again.
         self.conversion_phase(ConversionPhase::AfterPublish);
-        Ok(())
+        Ok(wait)
     }
 
     #[cfg(test)]
@@ -2095,8 +2157,11 @@ impl Stream {
         // Find time partition index
         let time_partition_idx = merged_schema.index_of(time_partition_field).unwrap_or(0);
 
+        let row_group_bytes =
+            (self.options.row_group_bytes > 0).then_some(self.options.row_group_bytes);
         let mut props = WriterProperties::builder()
             .set_max_row_group_row_count(Some(self.options.row_group_size))
+            .set_max_row_group_bytes(row_group_bytes)
             .set_compression(self.options.parquet_compression.into())
             .set_column_encoding(
                 ColumnPath::new(vec![time_partition_field.to_string()]),
@@ -2941,6 +3006,7 @@ impl Stream {
         let schema = Arc::new(merged_schema.clone());
         let part_path = parquet_part_path(&parquet_path);
 
+        let encode_started = Instant::now();
         let write_result = self.write_parquet_part_file(
             &part_path,
             record_reader,
@@ -2983,9 +3049,12 @@ impl Stream {
         let mut schema_error = None;
         // Files found in conflict only when the schema was staged.
         let mut staging_conflicts = Vec::new();
+        let encode_ms = encode_started.elapsed().as_millis() as u64;
         let journal_result = (|| {
             self.fail_journal_io(conversion_journal::JournalFault::PartSync)?;
+            let started = Instant::now();
             File::open(&part_path)?.sync_all()?;
+            let sync_ms = started.elapsed().as_millis() as u64;
             self.conversion_phase(ConversionPhase::PartSynced);
             if !self.get_static_schema_flag() {
                 match self.stage_conversion_schema(merged_schema.clone()) {
@@ -3017,11 +3086,13 @@ impl Stream {
                     Err(err) => return Err(err),
                 }
             }
+            let started = Instant::now();
             let journal = ConversionJournal::new(self, &parquet_path, &readable_arrow_files)?;
             self.install_conversion_journal(&journal)?;
-            Ok::<_, StagingError>(journal)
+            let journal_ms = started.elapsed().as_millis() as u64;
+            Ok::<_, StagingError>((journal, sync_ms, journal_ms))
         })();
-        let journal = match journal_result {
+        let (journal, sync_ms, journal_ms) = match journal_result {
             Ok(journal) => journal,
             Err(err) => {
                 // Before J, intact sources can rebuild T. An install that
@@ -3040,7 +3111,10 @@ impl Stream {
             }
         };
         self.conversion_phase(ConversionPhase::JournalInstalled);
-        self.publish_parquet(&part_path, &parquet_path, &readable_arrow_files)?;
+        let bytes_written = part_path.metadata().ok().map(|m| m.len());
+        let publish_wait =
+            self.publish_parquet(&part_path, &parquet_path, &readable_arrow_files)?;
+        debug!(stream = %self.stream_name, output = %parquet_path.display(), encode_close_ms = encode_ms, sync_all_ms = sync_ms, journal_ms, publish_wait_ms = publish_wait.as_millis() as u64, bytes_written, groups_converted = 1, "Converted Arrow group");
         if let Some(metadata) = artifacts.parquet_metadata {
             crate::catalog::manifest::cache_parquet_metadata(&parquet_path, metadata);
         }
@@ -3074,12 +3148,13 @@ impl Stream {
             stream_name = %self.stream_name,
         )
         .entered();
-        let mut part_file = OpenOptions::new()
+        let part_file = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .open(part_path)
             .map_err(|_| StagingError::Create)?;
+        let mut part_file = writeback::Output::from(part_file);
         #[cfg(test)]
         self.lifecycle_phase(LifecyclePhase::ParquetPartCreated(part_path.to_path_buf()));
         let collect_stats = self.options.collect_dataset_stats
@@ -3159,7 +3234,7 @@ impl Stream {
     fn write_metric_parquet_part_file(
         &self,
         part_path: &Path,
-        part_file: &mut File,
+        part_file: &mut (impl Write + Send),
         record_reader: ConversionRecordReader,
         schema: &Arc<Schema>,
         props: &WriterProperties,
@@ -3285,7 +3360,7 @@ impl Stream {
         let parquet_metadata = Arc::new(writer.close()?);
         timings.parquet_close_duration = close_started.elapsed();
         let total_duration = conversion_started.elapsed();
-        let output_bytes = part_file
+        let output_bytes = part_path
             .metadata()
             .map(|metadata| metadata.len())
             .unwrap_or_default();
@@ -3570,6 +3645,7 @@ impl Stream {
         // mark_deleting() is documented as monotonic -- a reload racing a
         // delete must not silently clear it back to false.
         updated_metadata.deleting |= metadata.deleting;
+        updated_metadata.schema_revision = metadata.schema_revision + 1;
         *metadata = updated_metadata;
     }
 
@@ -3644,7 +3720,7 @@ impl Stream {
     /// schema is shared rather than cloned while it is unchanged.
     pub(crate) fn ingest_snapshot(&self) -> IngestSnapshot {
         let metadata = self.metadata.read().expect(LOCK_EXPECT);
-        let schema = self.shared_schema(&metadata.schema);
+        let schema = self.shared_schema(&metadata);
         IngestSnapshot {
             time_partition_limit: metadata.time_partition_limit,
             static_schema_flag: metadata.static_schema_flag,
@@ -3655,31 +3731,27 @@ impl Stream {
         }
     }
 
-    /// A shared map equal to `current` (the live schema, read-locked by the
-    /// caller): the cached one while it still holds exactly the same entries,
-    /// otherwise a fresh clone that becomes the cached one.
-    fn shared_schema(
-        &self,
-        current: &HashMap<String, Arc<Field>>,
-    ) -> Arc<HashMap<String, Arc<Field>>> {
+    /// The caller holds the metadata read lock throughout snapshot publication.
+    fn shared_schema(&self, metadata: &LogStreamMetadata) -> Arc<HashMap<String, Arc<Field>>> {
         {
             let cached = self
                 .schema_snapshot
                 .read()
                 .unwrap_or_else(PoisonError::into_inner);
-            if same_schema_entries(&cached, current) {
-                return Arc::clone(&*cached);
+            if cached.revision == Some(metadata.schema_revision) {
+                return Arc::clone(&cached.fields);
             }
         }
         let mut cached = self
             .schema_snapshot
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        if same_schema_entries(&cached, current) {
-            return Arc::clone(&*cached);
+        if cached.revision == Some(metadata.schema_revision) {
+            return Arc::clone(&cached.fields);
         }
-        let fresh = Arc::new(current.clone());
-        *cached = Arc::clone(&fresh);
+        let fresh = Arc::new(metadata.schema.clone());
+        cached.revision = Some(metadata.schema_revision);
+        cached.fields = Arc::clone(&fresh);
         fresh
     }
 
@@ -4154,6 +4226,16 @@ impl Stream {
         shutdown_signal: bool,
         tenant_id: &Option<String>,
     ) -> Result<(), StagingError> {
+        let recovery = self.flush_for_conversion(init_signal, shutdown_signal, tenant_id)?;
+        self.convert_flushed(shutdown_signal, tenant_id, recovery)
+    }
+
+    fn flush_for_conversion(
+        &self,
+        init_signal: bool,
+        shutdown_signal: bool,
+        tenant_id: &Option<String>,
+    ) -> Result<Option<Result<(), StagingError>>, StagingError> {
         // Init must resolve journals before orphan cleanup. Reuse that result
         // for conversion below instead of inventorying the root a second time.
         let recovery = if init_signal {
@@ -4165,41 +4247,60 @@ impl Stream {
             None
         };
 
-        let start_flush = Instant::now();
-        // Force flush for init or shutdown signals to convert all .part files to .arrows
-        // For regular cycles, use false to only flush non-current writers
-        let forced = init_signal || shutdown_signal;
-        self.flush(forced)?;
-        if self.get_stream_type().eq(&StreamType::UserDefined) {
-            info!(
-                "Flushing stream ({}) took: {}s",
-                self.stream_name,
-                start_flush.elapsed().as_secs_f64()
-            );
+        self.flush(init_signal || shutdown_signal)?;
+        Ok(recovery)
+    }
+
+    // A scheduling estimate. Claims and journals remain authoritative when the
+    // worker starts, including when a concurrent cycle has moved a source.
+    fn pending_conversion_bytes(&self) -> u64 {
+        let Ok(entries) = self.data_path.read_dir() else {
+            return 0;
+        };
+        let mut bytes = 0;
+        let arrow_bytes = |entry: fs::DirEntry| {
+            if entry
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == ARROW_FILE_EXTENSION)
+            {
+                entry.metadata().map_or(0, |metadata| metadata.len())
+            } else {
+                0
+            }
+        };
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|s| s.starts_with(INPROCESS_DIR_PREFIX))
+            {
+                if let Ok(children) = entry.path().read_dir() {
+                    bytes += children.flatten().map(arrow_bytes).sum::<u64>();
+                }
+            } else {
+                bytes += arrow_bytes(entry);
+            }
         }
+        bytes
+    }
 
-        let start_convert = Instant::now();
-
-        if let Some(recovery) = recovery {
-            self.convert_after_journal_resolution(
-                init_signal,
+    fn convert_flushed(
+        &self,
+        shutdown_signal: bool,
+        tenant_id: &Option<String>,
+        recovery: Option<Result<(), StagingError>>,
+    ) -> Result<(), StagingError> {
+        match recovery {
+            Some(result) => self.convert_after_journal_resolution(
+                true,
                 shutdown_signal,
                 tenant_id,
                 None,
-                recovery,
-            )?;
-        } else {
-            self.prepare_parquet(init_signal, shutdown_signal, tenant_id)?;
+                result,
+            ),
+            None => self.prepare_parquet(false, shutdown_signal, tenant_id),
         }
-        if self.get_stream_type().eq(&StreamType::UserDefined) {
-            info!(
-                "Converting arrows to parquet on stream ({}) took: {}s",
-                self.stream_name,
-                start_convert.elapsed().as_secs_f64()
-            );
-        }
-
-        Ok(())
     }
 }
 
@@ -4216,6 +4317,28 @@ pub struct Streams(RwLock<HashMap<String, HashMap<String, StreamRef>>>);
 // 4. When first event is sent to stream (update the schema)
 // 5. When set alert API is called (update the alert)
 impl Streams {
+    /// Memory pressure hook: drops cached staging batches stream by stream,
+    /// keeping their rows queryable from the staging files, until the bytes
+    /// cached across all streams are at most `target_bytes`. Pending rows of
+    /// detached files never hold batches. Returns the bytes released.
+    pub fn evict_pending_or_segments(&self, target_bytes: usize) -> usize {
+        let streams = {
+            let guard = self.read().expect(LOCK_EXPECT);
+            guard
+                .values()
+                .flat_map(|streams| streams.values().cloned())
+                .collect::<Vec<_>>()
+        };
+        let mut released = 0usize;
+        for stream in streams {
+            if memory_budget::total_memory_staging_bytes() <= target_bytes {
+                break;
+            }
+            released = released.saturating_add(stream.evict_staging_memory());
+        }
+        released
+    }
+
     /// Checks after getting an exclusive lock whether the stream already exists, else creates it.
     /// NOTE: This is done to ensure we don't have contention among threads.
     pub fn get_or_create(
@@ -4342,30 +4465,89 @@ impl Streams {
         init_signal: bool,
         shutdown_signal: bool,
     ) {
-        let tenants = if let Some(tenants) = PARSEABLE.list_tenants() {
-            tenants
-        } else {
-            vec![DEFAULT_TENANT.to_owned()]
-        };
+        Self::schedule_conversion(self.sync_streams(), joinset, init_signal, shutdown_signal);
+    }
 
-        let handle = FLUSH_AND_CONVERT_RUNTIME.handle();
-        for tenant_id in tenants {
-            let guard = self.read().expect(LOCK_EXPECT);
-            let streams: Vec<Arc<Stream>> = if let Some(tenant_streams) = guard.get(&tenant_id) {
-                tenant_streams.values().map(Arc::clone).collect()
-            } else {
-                vec![]
-            };
-            for stream in streams {
-                let tenant = tenant_id.clone();
-                let span = info_span!("stream_sync", stream_name = %stream.stream_name);
-                joinset.spawn_blocking_on(
-                    move || {
-                        let _guard = span.enter();
-                        stream.flush_and_convert(init_signal, shutdown_signal, &Some(tenant))
-                    },
-                    handle,
+    fn schedule_conversion(
+        streams: Vec<(String, StreamRef)>,
+        joinset: &mut JoinSet<Result<(), StagingError>>,
+        init_signal: bool,
+        shutdown_signal: bool,
+    ) {
+        joinset.spawn_on(async move {
+            let (ready, mut failure) = FLUSH_AND_CONVERT_RUNTIME
+                .spawn_blocking(move || {
+                    let mut ready = Vec::new();
+                    let mut failure = None;
+                    for (tenant, stream) in streams {
+                        let tenant = Some(tenant);
+                        match stream.flush_for_conversion(init_signal, shutdown_signal, &tenant) {
+                            Ok(recovery) => ready.push((tenant, stream, recovery)),
+                            Err(err) => {
+                                error!(stream = %stream.stream_name, %err, "Writer rotation failed");
+                                failure.get_or_insert(err);
+                            }
+                        }
+                    }
+                    ready.sort_by_cached_key(|(_, stream, _)| std::cmp::Reverse(stream.pending_conversion_bytes()));
+                    (ready, failure)
+                })
+                .await
+                .map_err(std::io::Error::other)?;
+            let mut completions = Vec::with_capacity(ready.len());
+            for (tenant, stream, recovery) in ready {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                LOG_CONVERSION_THREADPOOL.spawn_fifo(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        stream.convert_flushed(shutdown_signal, &tenant, recovery)
+                    }))
+                    .unwrap_or_else(|_| {
+                        Err(std::io::Error::other("conversion worker panicked").into())
+                    });
+                    let _ = tx.send(result);
+                });
+                completions.push(rx);
+            }
+            for rx in completions {
+                match rx.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        error!(%err, "Stream conversion failed");
+                        failure.get_or_insert(err);
+                    }
+                    Err(err) => {
+                        let io_err = StagingError::from(std::io::Error::other(err));
+                        error!(%io_err, "Stream conversion channel closed");
+                        failure.get_or_insert(io_err);
+                    }
+                }
+            }
+            failure.map_or(Ok(()), Err)
+        }, FLUSH_AND_CONVERT_RUNTIME.handle());
+    }
+
+    fn sync_streams(&self) -> Vec<(String, StreamRef)> {
+        let tenants = PARSEABLE
+            .list_tenants()
+            .unwrap_or_else(|| vec![DEFAULT_TENANT.to_owned()]);
+        let guard = self.read().expect(LOCK_EXPECT);
+        let mut result = Vec::new();
+        for tenant in tenants {
+            if let Some(streams) = guard.get(&tenant) {
+                result.extend(
+                    streams
+                        .values()
+                        .map(|stream| (tenant.clone(), stream.clone())),
                 );
+            }
+        }
+        result
+    }
+
+    pub(crate) fn rotate_writers(&self, forced: bool) {
+        for (_, stream) in self.sync_streams() {
+            if let Err(err) = stream.flush(forced) {
+                error!(stream = %stream.stream_name, %err, "Writer rotation failed");
             }
         }
     }
@@ -4412,6 +4594,10 @@ mod log_clustering_tests;
 
 #[cfg(test)]
 mod tests {
+    mod track_e {
+        include!("streams/track_e.rs");
+    }
+
     use std::{io::Write, sync::Barrier, thread::spawn, time::Duration};
 
     use arrow_array::{Array, Int32Array, Int64Array, StringArray, TimestampMillisecondArray};
@@ -4462,8 +4648,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ingest_snapshot_shares_schema_until_it_changes() {
+    #[tokio::test]
+    async fn ingest_snapshot_shares_schema_until_it_changes() {
         let dir = TempDir::new().unwrap();
         let stream = Stream::new(
             Arc::new(Options {
@@ -4479,8 +4665,8 @@ mod tests {
         let b = Arc::new(Field::new("b", DataType::Int64, true));
         {
             let mut metadata = stream.metadata.write().unwrap();
-            metadata.schema.insert("a".into(), a.clone());
-            metadata.schema.insert("b".into(), b.clone());
+            metadata.schema_mut().insert("a".into(), a.clone());
+            metadata.schema_mut().insert("b".into(), b.clone());
             metadata.custom_partition = Some("a".into());
             metadata.static_schema_flag = true;
             metadata.infer_timestamp = false;
@@ -4507,7 +4693,7 @@ mod tests {
             .metadata
             .write()
             .unwrap()
-            .schema
+            .schema_mut()
             .insert("c".into(), c.clone());
         let third = stream.ingest_snapshot();
         assert!(!Arc::ptr_eq(&second.schema, &third.schema));
@@ -4523,7 +4709,7 @@ mod tests {
             .metadata
             .write()
             .unwrap()
-            .schema
+            .schema_mut()
             .insert("b".into(), b_float.clone());
         let fourth = stream.ingest_snapshot();
         assert_eq!(fourth.schema.len(), third.schema.len());
@@ -4532,15 +4718,23 @@ mod tests {
 
         // The schema replaced wholesale with equal entries: still correct
         let replacement = stream.get_schema_raw();
-        stream.metadata.write().unwrap().schema = replacement;
+        *stream.metadata.write().unwrap().schema_mut() = replacement;
         let fifth = stream.ingest_snapshot();
         assert_eq!(*fifth.schema, stream.get_schema_raw());
         let sixth = stream.ingest_snapshot();
         assert!(Arc::ptr_eq(&fifth.schema, &sixth.schema));
 
         // Cleared
-        stream.metadata.write().unwrap().schema.clear();
+        stream.metadata.write().unwrap().schema_mut().clear();
         assert!(stream.ingest_snapshot().schema.is_empty());
+
+        let mut loaded = LogStreamMetadata::default();
+        loaded.schema.insert(
+            "restored".into(),
+            Arc::new(Field::new("restored", DataType::Int64, true)),
+        );
+        stream.set_metadata(loaded).await;
+        assert!(stream.ingest_snapshot().schema.contains_key("restored"));
     }
 
     #[test]
@@ -5106,6 +5300,183 @@ mod tests {
         (staging, schema)
     }
 
+    // Hold the writer until one caller leads and all others have enqueued.
+    // This exercises combining deterministically, independent of CPU count.
+    fn concurrent_pushes(mixed: bool, fail: bool) {
+        let dir = TempDir::new().unwrap();
+        let (stream, schema) = conversion_stream(&dir, "concurrent");
+        if fail {
+            fs::create_dir_all(stream.data_path.parent().unwrap()).unwrap();
+            if stream.data_path.is_dir() {
+                fs::remove_dir(&stream.data_path).unwrap();
+            }
+            fs::write(&stream.data_path, b"blocks directory creation").unwrap();
+        }
+        let writer = stream.writer.lock().unwrap();
+        let workers: Vec<_> = (0..32)
+            .map(|id| {
+                let stream = stream.clone();
+                let mut fields = schema.fields().to_vec();
+                let nullable = mixed && id % 2 == 1;
+                fields[1] = Arc::new(Field::new("id", DataType::Int32, nullable));
+                let schema = Arc::new(Schema::new(fields));
+                spawn(move || {
+                    let now = conversion_now();
+                    let batch = RecordBatch::try_new(
+                        schema,
+                        vec![
+                            Arc::new(TimestampMillisecondArray::from(vec![
+                                now.timestamp_millis(),
+                            ])),
+                            Arc::new(Int32Array::from(vec![id])),
+                        ],
+                    )
+                    .unwrap();
+                    let partition = if mixed {
+                        HashMap::from([("p".to_owned(), ((id / 2) % 2).to_string())])
+                    } else {
+                        HashMap::new()
+                    };
+                    stream.push(
+                        "key",
+                        &batch,
+                        now.naive_utc(),
+                        &partition,
+                        StreamType::UserDefined,
+                    )
+                })
+            })
+            .collect();
+        let deadline = Instant::now() + CONVERSION_WAIT;
+        while stream.push_queue.queued() != 31 {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        drop(writer);
+        for worker in workers {
+            let result = worker.join().unwrap();
+            if fail {
+                assert!(result.is_err());
+            } else {
+                result.unwrap();
+            }
+        }
+        if fail {
+            assert!(stream.recordbatches_cloned(&schema).unwrap().is_empty());
+            fs::remove_file(&stream.data_path).unwrap();
+            push_ids(&stream, &schema, "key", vec![33], conversion_now());
+            return;
+        }
+        stream.flush(true).unwrap();
+        let paths = stream.arrow_files();
+        assert_eq!(paths.len(), if mixed { 4 } else { 1 });
+        let mut remaining = (0..32).collect::<Vec<_>>();
+        let mut frames = 0;
+        for path in paths {
+            let reader =
+                arrow_ipc::reader::StreamReader::try_new(File::open(&path).unwrap(), None).unwrap();
+            for batch in reader {
+                let batch = batch.unwrap();
+                frames += 1;
+                let nullable = batch.schema().field(1).is_nullable();
+                for id in batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                {
+                    if mixed {
+                        assert_eq!(nullable, id % 2 == 1);
+                        assert!(
+                            path.file_name()
+                                .unwrap()
+                                .to_string_lossy()
+                                .contains(&format!("p={}.", (id / 2) % 2))
+                        );
+                    }
+                    let pos = remaining.iter().position(|v| v == id).unwrap();
+                    remaining.remove(pos);
+                }
+            }
+            stream
+                .writer
+                .lock()
+                .unwrap()
+                .mem
+                .as_mut()
+                .unwrap()
+                .release_pending(&[path]);
+            assert_eq!(captured_ids(&stream, &schema).0, remaining);
+        }
+        assert!(remaining.is_empty());
+        if !mixed {
+            assert!(frames < 32);
+        }
+    }
+
+    #[test]
+    fn concurrent_push_combines_matching_frames() {
+        concurrent_pushes(false, false);
+    }
+    #[test]
+    fn concurrent_push_preserves_sibling_and_partition_ownership() {
+        concurrent_pushes(true, false);
+    }
+    #[test]
+    fn concurrent_push_propagates_write_errors_and_recovers() {
+        concurrent_pushes(false, true);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn occupied_conversion_slot_still_rotates_writers() {
+        let dir = TempDir::new().unwrap();
+        let (slow, schema) = conversion_stream(&dir, "slow");
+        let (other, _) = conversion_stream(&dir, "other");
+        push_ids(&slow, &schema, "key", vec![1], conversion_now());
+        push_ids(&other, &schema, "key", vec![2], conversion_now());
+        let (entered, paused) = tokio::sync::oneshot::channel();
+        let entered = Mutex::new(Some(entered));
+        let (resume, wait) = std::sync::mpsc::channel();
+        let wait = Mutex::new(wait);
+        let sibling = other.clone();
+        set_conversion_hook(&slow, move |phase| {
+            if matches!(phase, ConversionPhase::BeforePublish(_)) {
+                assert!(sibling.writer.lock().unwrap().disk.is_empty());
+                entered.lock().unwrap().take().unwrap().send(()).unwrap();
+                wait.lock().unwrap().recv_timeout(CONVERSION_WAIT).unwrap();
+            }
+        });
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = slots.clone().try_acquire_owned().unwrap();
+        let mut jobs = JoinSet::new();
+        Streams::schedule_conversion(
+            vec![
+                (DEFAULT_TENANT.to_owned(), slow.clone()),
+                (DEFAULT_TENANT.to_owned(), other),
+            ],
+            &mut jobs,
+            false,
+            true,
+        );
+        tokio::time::timeout(CONVERSION_WAIT, paused)
+            .await
+            .unwrap()
+            .unwrap();
+        push_ids(&slow, &schema, "key", vec![3], conversion_now());
+        let stream = slow.clone();
+        assert!(
+            crate::sync::conversion_slot_or_rotate(&slots, move || stream.flush(false).unwrap())
+                .await
+                .is_none()
+        );
+        assert!(slow.writer.lock().unwrap().disk.is_empty());
+        assert_eq!(slow.arrow_files().len(), 1);
+        resume.send(()).unwrap();
+        jobs.join_next().await.unwrap().unwrap().unwrap();
+        drop(permit);
+    }
+
     fn push_ids(
         staging: &Stream,
         schema: &Arc<Schema>,
@@ -5410,6 +5781,176 @@ mod tests {
         staging.prepare_parquet(true, false, &None).unwrap();
         assert_eq!(captured_ids(&staging, &schema), (vec![], all));
         assert!(staging.inprocess_arrow_files().is_empty());
+    }
+
+    fn budget_stream(
+        dir: &TempDir,
+        name: &str,
+        limit: usize,
+    ) -> (
+        StreamRef,
+        Arc<Schema>,
+        Arc<crate::parseable::staging::StagingMemoryBudget>,
+    ) {
+        let (staging, schema) = conversion_stream(dir, name);
+        let budget = crate::parseable::staging::StagingMemoryBudget::new(limit);
+        staging.writer.lock().unwrap().mem = Some(
+            crate::parseable::staging::writer::MemWriter::with_budget(Arc::clone(&budget)),
+        );
+        (staging, schema, budget)
+    }
+
+    #[test]
+    fn memory_budget_rows_visible_exactly_once_through_conversion() {
+        for limit in [0, 1, 1024, usize::MAX] {
+            let dir = TempDir::new().unwrap();
+            let (staging, schema, budget) = budget_stream(&dir, "budget", limit);
+            let now = conversion_now();
+            let mut all = Vec::new();
+            for id in 0..200 {
+                let key = if id % 3 == 0 { "schema-a" } else { "schema-b" };
+                let minute = TimeDelta::minutes(i64::from(id % 2));
+                push_ids(&staging, &schema, key, vec![id], now + minute);
+                all.push(id);
+                assert!(budget.used() <= limit, "limit {limit}: {}", budget.used());
+            }
+            push_ids(&staging, &schema, "schema-a", (200..5000).collect(), now);
+            all.extend(200..5000);
+            assert!(budget.used() <= limit, "limit {limit}: {}", budget.used());
+            if limit <= 1 {
+                assert_eq!(budget.used(), 0, "disk-only staging pins no batches");
+            }
+            assert_eq!(captured_ids(&staging, &schema), (all.clone(), vec![]));
+
+            // Sealed pending files are served from disk, pinning no memory.
+            staging.flush_with_clock(true, || now).unwrap();
+            assert_eq!(budget.used(), 0);
+            assert_eq!(staging.arrow_files().len(), 4);
+            assert_eq!(captured_ids(&staging, &schema), (all.clone(), vec![]));
+
+            staging.prepare_parquet(false, true, &None).unwrap();
+            assert_eq!(captured_ids(&staging, &schema), (vec![], all.clone()));
+            drop(staging);
+            assert_eq!(budget.used(), 0, "limit {limit}: accounting leaked");
+        }
+    }
+
+    #[test]
+    fn memory_budget_failed_conversion_keeps_rows_on_disk_without_memory() {
+        let dir = TempDir::new().unwrap();
+        let (staging, schema, budget) = budget_stream(&dir, "budget-retry", usize::MAX);
+        let now = conversion_now();
+        for (ids, minute, key) in [
+            (vec![1, 2], 0, "schema-a"),
+            (vec![3], 0, "schema-b"),
+            (vec![4, 5, 6], 1, "schema-a"),
+        ] {
+            push_ids(
+                &staging,
+                &schema,
+                key,
+                ids,
+                now + TimeDelta::minutes(minute),
+            );
+        }
+        assert!(budget.used() > 0);
+        staging.flush_with_clock(true, || now).unwrap();
+        assert_eq!(budget.used(), 0);
+        let all = vec![1, 2, 3, 4, 5, 6];
+        set_conversion_hook(&staging, move |phase| {
+            if let ConversionPhase::BeforePublish(parquet) = phase {
+                fs::create_dir(parquet).unwrap();
+                fs::write(parquet.join("blocker"), b"x").unwrap();
+            }
+        });
+        for _ in 0..3 {
+            let _ = staging.prepare_parquet(false, true, &None);
+            for entry in fs::read_dir(&staging.data_path).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|ext| ext == "parquet") && path.is_dir() {
+                    fs::remove_dir_all(path).unwrap();
+                }
+            }
+            // Retained sources stay queryable from disk, holding no memory.
+            assert!(!staging.inprocess_arrow_files().is_empty());
+            assert_eq!(captured_ids(&staging, &schema), (all.clone(), vec![]));
+            assert_eq!(budget.used(), 0);
+        }
+        *staging.conversion_hook.lock().unwrap() = None;
+        staging.prepare_parquet(true, false, &None).unwrap();
+        assert_eq!(captured_ids(&staging, &schema), (vec![], all));
+        assert!(staging.inprocess_arrow_files().is_empty());
+        drop(staging);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn memory_budget_concurrent_ingest_conversion_and_capture_see_rows_once() {
+        use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+        const ROWS: i32 = 400;
+        let dir = TempDir::new().unwrap();
+        let (staging, schema, budget) = budget_stream(&dir, "budget-race", 2048);
+        fs::create_dir_all(&staging.data_path).unwrap();
+        let acked = Arc::new(AtomicI32::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let ingest = {
+            let (staging, schema, acked, done) = (
+                Arc::clone(&staging),
+                Arc::clone(&schema),
+                Arc::clone(&acked),
+                Arc::clone(&done),
+            );
+            spawn(move || {
+                for id in 0..ROWS {
+                    let key = if id % 2 == 0 { "schema-a" } else { "schema-b" };
+                    push_ids(&staging, &schema, key, vec![id], Utc::now());
+                    acked.store(id + 1, Ordering::SeqCst);
+                }
+                done.store(true, Ordering::SeqCst);
+            })
+        };
+        let convert = {
+            let (staging, done) = (Arc::clone(&staging), Arc::clone(&done));
+            spawn(move || {
+                let mut cycles = 0;
+                while !done.load(Ordering::SeqCst) {
+                    staging.flush_with_clock(true, Utc::now).unwrap();
+                    staging.prepare_parquet(false, true, &None).unwrap();
+                    cycles += 1;
+                }
+                cycles
+            })
+        };
+        let mut captures = 0;
+        while !done.load(Ordering::SeqCst) || captures == 0 {
+            let low = acked.load(Ordering::SeqCst);
+            let (memory, parquet) = captured_ids(&staging, &schema);
+            let high = acked.load(Ordering::SeqCst);
+            let mut ids = memory;
+            ids.extend(parquet);
+            ids.sort_unstable();
+            let len = ids.len();
+            ids.dedup();
+            assert_eq!(ids.len(), len, "a row was captured twice");
+            // At most the one push in flight is visible before it is recorded.
+            assert!(ids.iter().all(|id| *id <= high), "row from the future");
+            for id in 0..low {
+                assert!(ids.binary_search(&id).is_ok(), "row {id} missing");
+            }
+            captures += 1;
+        }
+        ingest.join().unwrap();
+        assert!(convert.join().unwrap() > 0);
+        assert!(captures > 0);
+        staging.flush_with_clock(true, Utc::now).unwrap();
+        staging.prepare_parquet(false, true, &None).unwrap();
+        assert_eq!(
+            captured_ids(&staging, &schema),
+            (vec![], (0..ROWS).collect::<Vec<_>>())
+        );
+        assert!(budget.used() <= 2048);
+        drop(staging);
+        assert_eq!(budget.used(), 0);
     }
 
     #[test]
@@ -6517,7 +7058,7 @@ mod tests {
             ),
             Field::new("v", value, true),
         ];
-        staging.metadata.write().unwrap().schema = fields
+        *staging.metadata.write().unwrap().schema_mut() = fields
             .into_iter()
             .map(|field| (field.name().clone(), Arc::new(field)))
             .collect();
@@ -7311,7 +7852,7 @@ mod tests {
             loaded.field_with_name("v").unwrap().data_type(),
             &DataType::Int64
         );
-        staging.metadata.write().unwrap().schema = loaded
+        *staging.metadata.write().unwrap().schema_mut() = loaded
             .fields()
             .iter()
             .map(|field| (field.name().clone(), Arc::clone(field)))
@@ -7446,7 +7987,7 @@ mod tests {
             loaded.field_with_name("v").unwrap().data_type(),
             &DataType::Int64
         );
-        staging.metadata.write().unwrap().schema = loaded
+        *staging.metadata.write().unwrap().schema_mut() = loaded
             .fields()
             .iter()
             .map(|field| (field.name().clone(), Arc::clone(field)))

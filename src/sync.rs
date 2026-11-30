@@ -74,6 +74,9 @@ static TEST_FAST_SYNC_INTERVAL: Lazy<Option<Duration>> = Lazy::new(|| {
 });
 static LOCAL_SYNC_SLOTS: Lazy<Arc<Semaphore>> =
     Lazy::new(|| Arc::new(Semaphore::new(*MAX_PERIODIC_LOCAL_SYNC_CYCLES)));
+// A rotation-only tick may still be sealing a detached writer when the last
+// conversion permit returns. Shutdown must wait for that rename too.
+static ROTATION_ONLY: Lazy<Arc<tokio::sync::Mutex<()>>> = Lazy::new(Default::default);
 static OBJECT_STORE_SYNC_SLOT: Lazy<Arc<Semaphore>> = Lazy::new(|| Arc::new(Semaphore::new(1)));
 
 /// A sync pass's claim on a staged Parquet file, which keeps other passes
@@ -111,6 +114,7 @@ async fn wait_for_local_sync_permits() -> OwnedSemaphorePermit {
 
 pub async fn shutdown_local_sync_flush_and_convert() {
     let _permits = wait_for_local_sync_permits().await;
+    let _rotation = ROTATION_ONLY.lock().await;
     let mut local_sync_joinset = JoinSet::new();
 
     PARSEABLE
@@ -315,19 +319,16 @@ pub fn local_sync() -> (
                 Some(interval) => interval_at(Instant::now() + interval, interval),
                 None => interval_at(next_minute(), LOCAL_SYNC_INTERVAL),
             };
+            sync_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut active_cycles = JoinSet::new();
 
             loop {
                 select! {
                     _ = sync_interval.tick() => {
-                        match Arc::clone(&LOCAL_SYNC_SLOTS).try_acquire_owned() {
-                            Ok(permit) => {
-                                active_cycles.spawn(run_periodic_local_sync_cycle(permit));
-                            }
-                            Err(_) => warn!(
-                                "Maximum of {} local_sync cycles already running, skipping this tick",
-                                *MAX_PERIODIC_LOCAL_SYNC_CYCLES
-                            ),
+                        if let Some(permit) = conversion_slot_or_rotate(&LOCAL_SYNC_SLOTS, || {
+                            PARSEABLE.streams.rotate_writers(TEST_FAST_SYNC_INTERVAL.is_some());
+                        }).await {
+                            active_cycles.spawn(run_periodic_local_sync_cycle(permit));
                         }
                     },
                     completed = active_cycles.join_next(), if !active_cycles.is_empty() => {
@@ -370,6 +371,27 @@ pub fn local_sync() -> (
     });
 
     (handle, outbox_rx, inbox_tx)
+}
+
+pub(crate) async fn conversion_slot_or_rotate(
+    slots: &Arc<Semaphore>,
+    rotate: impl FnOnce() + Send + 'static,
+) -> Option<OwnedSemaphorePermit> {
+    if let Ok(permit) = slots.clone().try_acquire_owned() {
+        return Some(permit);
+    }
+    let Ok(rotation) = Arc::clone(&ROTATION_ONLY).try_lock_owned() else {
+        return None;
+    };
+    if let Err(err) = task::spawn_blocking(move || {
+        let _rotation = rotation;
+        rotate();
+    })
+    .await
+    {
+        error!(%err, "Writer rotation task failed");
+    }
+    None
 }
 
 async fn run_periodic_local_sync_cycle(_permit: OwnedSemaphorePermit) {
@@ -581,6 +603,29 @@ fn spawn_alert_evaluation(alert: Box<dyn AlertTrait>) -> task::JoinHandle<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shutdown_waits_for_rotation_after_conversion_permit_returns() {
+        let slots = Arc::new(Semaphore::new(1));
+        let permit = slots.clone().try_acquire_owned().unwrap();
+        let (entered, rotating) = oneshot::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let tick = tokio::spawn(async move {
+            conversion_slot_or_rotate(&slots, move || {
+                entered.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(30)).unwrap();
+            })
+            .await
+        });
+        rotating.await.unwrap();
+        drop(permit);
+        assert!(ROTATION_ONLY.try_lock().is_err());
+        resume.send(()).unwrap();
+        assert!(tick.await.unwrap().is_none());
+        let _shutdown = tokio::time::timeout(Duration::from_secs(30), ROTATION_ONLY.lock())
+            .await
+            .unwrap();
+    }
 
     #[test]
     fn parse_test_fast_sync_secs_validates_bounds() {

@@ -254,7 +254,9 @@ pub(crate) fn commit_schema_to_metadata(
     let mut current = metadata.write().expect(LOCK_EXPECT);
     let merged = merge(&current.schema)?;
     let changed = merged != current.schema;
-    current.schema = merged;
+    if changed {
+        *current.schema_mut() = merged;
+    }
     Ok(changed)
 }
 
@@ -308,14 +310,14 @@ pub(crate) fn commit_ingested_schema(
     let new_fields = new_field_names(&metadata.schema, [schema]).len();
     check_field_limit(stream_name, metadata.schema.len() + new_fields, limit)?;
     if is_first_event {
-        merge_into_schema(&mut metadata.schema, schema).map_err(StagingError::from)?;
+        merge_into_schema(metadata.schema_mut(), schema).map_err(StagingError::from)?;
     } else {
         if new_fields == 0 {
             return Ok(false);
         }
         // Only add the missing fields: a header field sharing a name with a
         // typed stream field was never merged and must not fail the event.
-        add_missing_fields(&mut metadata.schema, schema);
+        add_missing_fields(metadata.schema_mut(), schema);
     }
     Ok(true)
 }
@@ -371,7 +373,7 @@ pub(crate) fn commit_ingested_schemas(
             add_missing_fields(&mut merged, schema);
         }
     }
-    metadata.schema = merged;
+    *metadata.schema_mut() = merged;
     Ok(true)
 }
 
@@ -1107,7 +1109,7 @@ mod tests {
 
         // Startup load and query refresh merge without a limit
         let stream = metadata(vec![]);
-        merge_into_schema(&mut stream.write().unwrap().schema, &wide_schema).unwrap();
+        merge_into_schema(stream.write().unwrap().schema_mut(), &wide_schema).unwrap();
         let before = field_names(&stream);
         assert_eq!(before.len(), 20);
 

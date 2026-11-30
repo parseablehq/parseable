@@ -17,10 +17,7 @@
  *
  */
 
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
 use arrow::compute::{CastOptions, cast_with_options, take, take_record_batch};
 use arrow_array::{
@@ -28,7 +25,6 @@ use arrow_array::{
 };
 use arrow_schema::{ArrowError, DataType, Field, Schema, TimeUnit};
 use chrono::{DateTime, Utc};
-use itertools::Itertools;
 
 pub mod batch_adapter;
 pub mod flight;
@@ -126,42 +122,35 @@ pub fn add_parseable_fields(
     let schema = rb.schema();
     let row_count = rb.num_rows();
 
-    let mut fields = schema
-        .fields()
-        .iter()
-        .map(|f| f.as_ref().clone())
-        .collect_vec();
-    let mut field_names: HashSet<String> = fields.iter().map(|f| f.name().to_string()).collect();
-
-    fields.insert(
-        0,
-        Field::new(
-            DEFAULT_TIMESTAMP_KEY,
-            DataType::Timestamp(TimeUnit::Millisecond, None),
-            true,
-        ),
-    );
-    let mut columns = rb.columns().iter().map(Arc::clone).collect_vec();
-    columns.insert(
-        0,
-        Arc::new(get_timestamp_array(p_timestamp, row_count)) as ArrayRef,
-    );
+    let mut fields = Vec::with_capacity(1 + schema.fields().len() + sorted_keys.len());
+    fields.push(Arc::new(Field::new(
+        DEFAULT_TIMESTAMP_KEY,
+        DataType::Timestamp(TimeUnit::Millisecond, None),
+        true,
+    )));
+    fields.extend(schema.fields().iter().cloned());
+    let mut columns = Vec::with_capacity(1 + rb.num_columns() + sorted_keys.len());
+    columns.push(Arc::new(get_timestamp_array(p_timestamp, row_count)) as ArrayRef);
+    columns.extend(rb.columns().iter().cloned());
 
     //ignore the duplicate fields, no need to add them again
     for key in sorted_keys {
-        if field_names.contains(key) {
+        if key == DEFAULT_TIMESTAMP_KEY || schema.fields().find(key).is_some() {
             continue;
         }
         let value = p_custom_fields.get(key).unwrap();
-        let text = Field::new(key, DataType::Utf8, true);
+
         let typed = stream_schema.get(key).filter(|existing| {
             existing.data_type() != &DataType::Utf8
-                && Field::clone(existing).try_merge(&text).is_err()
+                && (existing.data_type() != &DataType::Null
+                    || Field::new(key, DataType::Utf8, true)
+                        .try_merge(existing)
+                        .is_err())
         });
         let (field, column) = match typed {
             // The usual case: the stream has no such field, or has it as text.
             None => (
-                text,
+                Field::new(key, DataType::Utf8, true),
                 Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
                     value, row_count,
                 ))) as ArrayRef,
@@ -173,8 +162,7 @@ pub fn add_parseable_fields(
                 None => continue,
             },
         };
-        fields.push(field);
-        field_names.insert(key.to_string());
+        fields.push(Arc::new(field));
         columns.push(column);
     }
 
@@ -251,6 +239,16 @@ mod tests {
     use arrow_schema::Schema;
 
     use super::*;
+
+    #[test]
+    fn body_field_wins_custom_collision_and_keeps_its_arc() {
+        let field = Arc::new(Field::new("source", DataType::Int64, false));
+        let rb = RecordBatch::new_empty(Arc::new(Schema::new(vec![field.clone()])));
+        let custom = HashMap::from([("source".into(), "text".into())]);
+        let rb = add_parseable_fields(rb, Utc::now(), &custom, &HashMap::new()).unwrap();
+        assert_eq!(rb.num_columns(), 2);
+        assert!(Arc::ptr_eq(&rb.schema().fields()[1], &field));
+    }
 
     #[test]
     fn check_empty_json_to_record_batches() {

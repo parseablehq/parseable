@@ -23,7 +23,7 @@ use parseable::{
     IngestServer, ParseableServer, QueryServer, Server,
     analytics::{SYS_INFO, refresh_sys_info},
     banner,
-    handlers::http::resource_check::cpu_limit_cores,
+    handlers::http::resource_check::{cpu_limit_cores, effective_memory_limit_bytes},
     metrics,
     option::Mode,
     parseable::PARSEABLE,
@@ -37,19 +37,33 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Registry, fmt};
 
-use crate::metrics::record_process_metrics_sample;
+use crate::metrics::{record_jemalloc_metrics, record_process_metrics_sample};
+
+#[cfg(all(not(target_env = "msvc"), not(feature = "hotpath")))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+#[cfg(all(not(target_env = "msvc"), not(feature = "hotpath")))]
+#[repr(transparent)]
+pub struct MallocConf(*const std::ffi::c_char);
+
+#[cfg(all(not(target_env = "msvc"), not(feature = "hotpath")))]
+// SAFETY: Points to a static NUL-terminated C string literal that is never mutated.
+unsafe impl Sync for MallocConf {}
+
+/// Compiled-in jemalloc defaults tuned for bounded RSS under bursty ingest and
+/// query workloads. Runtime `_RJEM_MALLOC_CONF` takes higher precedence and
+/// continues to override these defaults.
+#[cfg(all(not(target_env = "msvc"), not(feature = "hotpath")))]
+#[used]
+#[unsafe(export_name = "_rjem_malloc_conf")]
+pub static MALLOC_CONF: MallocConf =
+    MallocConf(c"dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:16,tcache_max:16384".as_ptr());
 
 #[actix_web::main]
 #[cfg_attr(feature = "hotpath", hotpath::main)]
 async fn main() -> anyhow::Result<()> {
     init_logger();
-
-    #[cfg(all(not(target_env = "msvc"), not(feature = "hotpath")))]
-    use tikv_jemallocator::Jemalloc;
-
-    #[cfg(all(not(target_env = "msvc"), not(feature = "hotpath")))]
-    #[global_allocator]
-    static GLOBAL: Jemalloc = Jemalloc;
 
     // Install the rustls crypto provider before any TLS operations.
     // This is required for rustls 0.23+ which needs an explicit crypto provider.
@@ -127,11 +141,7 @@ async fn main() -> anyhow::Result<()> {
     let process_metrics = tokio::task::spawn_blocking(|| {
         let process_metrics = {
             let sys = SYS_INFO.lock().unwrap();
-            let total_mem = if let Some(cgroup) = sys.cgroup_limits() {
-                cgroup.total_memory
-            } else {
-                sys.total_memory()
-            };
+            let total_mem = effective_memory_limit_bytes();
             sysinfo::get_current_pid()
                 .ok()
                 .and_then(|pid| sys.process(pid))
@@ -148,6 +158,12 @@ async fn main() -> anyhow::Result<()> {
     if let Some((cpu_usage, memory_bytes, total_mem, cpu_limit_cores)) = process_metrics {
         record_process_metrics_sample(cpu_usage, memory_bytes, total_mem, cpu_limit_cores);
     }
+    record_jemalloc_metrics();
+    parseable::handlers::http::resource_check::register_memory_pressure_hook(|| {
+        parseable::parseable::PARSEABLE
+            .streams
+            .evict_pending_or_segments(0);
+    });
 
     // Start servers
     #[cfg(feature = "kafka")]
@@ -208,5 +224,39 @@ pub async fn block_until_shutdown_signal() {
     tokio::select! {
         _ = ctrl_c() => info!("Received SIGINT signal"),
         _ = sigterm.recv() => info!("Received SIGTERM signal"),
+    }
+}
+
+#[cfg(all(test, not(target_env = "msvc"), not(feature = "hotpath")))]
+mod jemalloc_conf_tests {
+    #[test]
+    fn compiled_in_malloc_conf_is_applied_by_jemalloc() {
+        // Skip default checks if the caller explicitly overrode runtime config.
+        if std::env::var_os("_RJEM_MALLOC_CONF").is_some()
+            || std::env::var_os("MALLOC_CONF").is_some()
+        {
+            return;
+        }
+        let narenas = tikv_jemalloc_ctl::opt::narenas::read().expect("opt.narenas readable");
+        let tcache_max =
+            tikv_jemalloc_ctl::opt::tcache_max::read().expect("opt.tcache_max readable");
+        // SAFETY: `opt.dirty_decay_ms` and `opt.muzzy_decay_ms` are `ssize_t` (`isize`) in jemalloc.
+        let dirty_decay_ms: isize =
+            unsafe { tikv_jemalloc_ctl::raw::read(b"opt.dirty_decay_ms\0") }
+                .expect("opt.dirty_decay_ms readable");
+        let muzzy_decay_ms: isize =
+            unsafe { tikv_jemalloc_ctl::raw::read(b"opt.muzzy_decay_ms\0") }
+                .expect("opt.muzzy_decay_ms readable");
+
+        assert_eq!(dirty_decay_ms, 1000);
+        assert_eq!(muzzy_decay_ms, 0);
+        assert_eq!(narenas, 16);
+        assert_eq!(tcache_max, 16384);
+
+        parseable::utils::allocator::purge_all_arenas().expect("purge_all_arenas succeeds");
+        let stats = parseable::utils::allocator::read_jemalloc_stats()
+            .expect("read_jemalloc_stats returns live stats under jemalloc");
+        assert!(stats.allocated > 0);
+        assert!(stats.resident >= stats.active);
     }
 }

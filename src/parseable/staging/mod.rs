@@ -21,11 +21,21 @@ use std::sync::PoisonError;
 
 use crate::{parseable::StreamNotFound, tenants::TenantNotFound};
 
+pub mod disk_source;
+pub mod memory_budget;
 pub mod reader;
 pub mod writer;
 
+pub use disk_source::{StagingCapture, StagingDiskSource};
+pub use memory_budget::{
+    StagingMemoryBudget, configure_memory_staging_budget, memory_staging_budget_bytes,
+    set_memory_staging_external_pressure, total_memory_staging_bytes,
+};
+
 #[derive(Debug, thiserror::Error)]
 pub enum StagingError {
+    #[error(transparent)]
+    CombinedPush(std::sync::Arc<StagingError>),
     #[error("Unable to create recordbatch stream: {0}")]
     Arrow(#[from] arrow_schema::ArrowError),
     #[error("Could not generate parquet file")]

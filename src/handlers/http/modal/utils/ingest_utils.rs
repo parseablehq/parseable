@@ -76,7 +76,7 @@ use crate::{
     utils::{
         get_tenant_id_from_request,
         json::{
-            convert_array_to_object,
+            convert_array_to_object_with_len,
             flatten::{FlattenBudget, FlattenLimits, convert_to_array},
         },
     },
@@ -1143,7 +1143,7 @@ fn stage_json(
     let schema = snapshot.schema;
     let infer_timestamp = snapshot.infer_timestamp;
 
-    let data = convert_array_to_object(
+    let (data, exact_json_len) = convert_array_to_object_with_len(
         json,
         time_partition.as_ref(),
         time_partition_limit,
@@ -1166,7 +1166,7 @@ fn stage_json(
         // process_non_partitioned returns vec![Value::Array([...])], a single
         // element wrapping the whole batch. Unwrap it to avoid double-nesting.
         let json_batch = data.into_iter().next().unwrap();
-        let origin_size = json_value_byte_size(&json_batch);
+        let origin_size = exact_json_len.unwrap_or_else(|| json_value_byte_size(&json_batch));
 
         let (rb, is_first_event) = (json::Event {
             json: json_batch,

@@ -82,6 +82,8 @@ pub enum SchemaVersion {
 
 #[derive(Debug, Clone)]
 pub struct LogStreamMetadata {
+    /// In-memory revision of the field map. Use `schema_mut` for live updates.
+    pub schema_revision: u64,
     pub schema_version: SchemaVersion,
     pub schema: HashMap<String, Arc<Field>>,
     pub retention: Option<Retention>,
@@ -109,6 +111,7 @@ pub struct LogStreamMetadata {
 impl Default for LogStreamMetadata {
     fn default() -> Self {
         Self {
+            schema_revision: 0,
             schema_version: SchemaVersion::default(),
             schema: HashMap::new(),
             retention: None,
@@ -132,6 +135,11 @@ impl Default for LogStreamMetadata {
 }
 
 impl LogStreamMetadata {
+    pub fn schema_mut(&mut self) -> &mut HashMap<String, Arc<Field>> {
+        self.schema_revision = self.schema_revision.wrapping_add(1);
+        &mut self.schema
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         created_at: String,

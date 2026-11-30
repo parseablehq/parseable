@@ -789,6 +789,27 @@ fn flattening_owned<const STRUCTURAL: bool>(
     }
 }
 
+/// Returns the compact length of the output array if every row is a scalar object.
+/// A mixed batch or limit failure goes through the regular pipeline with the
+/// original budget, preserving its depth decision and error ordering.
+pub(super) fn flat_batch_len(body: &Value, budget: &mut FlattenBudget) -> Option<u64> {
+    let rows = match body {
+        Value::Array(rows) => rows.as_slice(),
+        Value::Object(_) => std::slice::from_ref(body),
+        _ => return None,
+    };
+    let mut charged = budget.clone();
+    let mut len = 2 + rows.len().saturating_sub(1);
+    for row in rows {
+        let bytes = array_free_cost::<false, true>(row.as_object()?)?.json_len;
+        // Structural flattening leaves every field and its encoded length unchanged.
+        charge_array_free(bytes, &mut charged).ok()?;
+        len = len.checked_add(bytes)?;
+    }
+    *budget = charged;
+    Some(len as u64)
+}
+
 // Charges an array-free object of `len` bytes, failing the way `charge_events` does for
 // it: its cost walk only fails on the bytes of such an object (with a positive row limit),
 // and only once they are over the limit
@@ -804,7 +825,7 @@ fn charge_array_free(len: usize, budget: &mut FlattenBudget) -> Result<(), JsonF
 // larger of that and its structurally flattened length. `None` when an array is nested
 // anywhere inside it (or a length overflows), leaving it to the full cost walk.
 fn array_free_charge<const STRUCTURAL: bool>(map: &Map<String, Value>) -> Option<usize> {
-    let cost = array_free_cost::<STRUCTURAL>(map)?;
+    let cost = array_free_cost::<STRUCTURAL, false>(map)?;
     if !STRUCTURAL {
         return Some(cost.json_len);
     }
@@ -828,7 +849,9 @@ struct ArrayFree {
     field_bytes: usize,
 }
 
-fn array_free_cost<const STRUCTURAL: bool>(map: &Map<String, Value>) -> Option<ArrayFree> {
+fn array_free_cost<const STRUCTURAL: bool, const FLAT_ONLY: bool>(
+    map: &Map<String, Value>,
+) -> Option<ArrayFree> {
     // `{`, `}`, the commas and a `:` per key. A map entry takes more memory than that, so
     // this cannot overflow
     let mut len = 2 + map.len().saturating_sub(1) + map.len();
@@ -839,7 +862,10 @@ fn array_free_cost<const STRUCTURAL: bool>(map: &Map<String, Value>) -> Option<A
         let value_len = match value {
             Value::Array(_) => return None,
             Value::Object(nested) => {
-                let nested = array_free_cost::<STRUCTURAL>(nested)?;
+                if FLAT_ONLY {
+                    return None;
+                }
+                let nested = array_free_cost::<STRUCTURAL, FLAT_ONLY>(nested)?;
                 if STRUCTURAL {
                     // Every field below is named `{key}_{name}`
                     fields = fields.checked_add(nested.fields)?;
@@ -1618,6 +1644,10 @@ pub(crate) mod shapes {
 
 #[cfg(test)]
 mod tests {
+    mod track_e {
+        include!("flatten/track_e.rs");
+    }
+
     use crate::utils::json::flatten::{flatten_array_objects, generic_flattening_with_limits};
 
     use super::{
@@ -1862,6 +1892,24 @@ mod tests {
                 generic_flattening_owned(value.clone(), &mut FlattenBudget::new(GENEROUS_LIMITS))
                     .unwrap();
             assert_eq!(Value::Array(rows), expected, "input: {value}");
+        }
+    }
+
+    #[test]
+    fn flat_batch_size_and_budget_match_compact_json() {
+        let rows =
+            serde_json::json!([{"escaped\n": "\"\\", "n": -2.5}, {}, {"b": true, "z": null}]);
+        let mut budget = FlattenBudget::new(GENEROUS_LIMITS);
+        let len = super::json_compact_len(&rows);
+        assert_eq!(super::flat_batch_len(&rows, &mut budget), Some(len));
+        assert_eq!(budget.used().bytes as u64, len - 4);
+        let used = budget.used().bytes;
+        for mixed in [
+            serde_json::json!([{}, {"x": {}}]),
+            serde_json::json!([{}, {"x": []}]),
+        ] {
+            assert_eq!(super::flat_batch_len(&mixed, &mut budget), None);
+            assert_eq!(budget.used().bytes, used);
         }
     }
 

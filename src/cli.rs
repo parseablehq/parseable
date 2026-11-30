@@ -45,6 +45,7 @@ pub const DEFAULT_MAX_FLATTEN_BYTES_PER_REQUEST: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_CONCURRENT_OBJECT_STORE_UPLOADS: usize = 100;
 pub const DEFAULT_MAX_CONCURRENT_STREAM_SYNCS: usize = 100;
 const DEFAULT_PARQUET_METADATA_CACHE_SIZE: usize = 50 * 1024 * 1024; // 50 MB
+pub const DEFAULT_PARQUET_ROW_GROUP_BYTES: usize = 128 * 1024 * 1024; // 128 MiB
 #[derive(Parser)]
 #[command(
     name = "parseable",
@@ -500,6 +501,14 @@ pub struct Options {
 
     #[arg(
         long,
+        env = "P_MEMORY_STAGING_MAX_BYTES",
+        help = "Maximum bytes of Arrow batches cached in memory across all streams to serve queries of staged (not yet converted) rows. Rows over the budget are read from their staging files instead. 0 disables the cache, auto/empty uses 25% of effective memory"
+    )]
+    pub memory_staging_max_bytes:
+        Option<crate::parseable::staging::memory_budget::MemoryStagingBudget>,
+
+    #[arg(
+        long,
         env = "P_PARQUET_METADATA_CACHE_SIZE",
         default_value_t = DEFAULT_PARQUET_METADATA_CACHE_SIZE,
         help = "Maximum size in bytes of the DataFusion Parquet metadata cache"
@@ -535,6 +544,14 @@ pub struct Options {
         help = "Number of rows in a row group"
     )]
     pub row_group_size: usize,
+
+    #[arg(
+        long,
+        env = "P_PARQUET_ROW_GROUP_BYTES",
+        default_value_t = DEFAULT_PARQUET_ROW_GROUP_BYTES,
+        help = "Maximum encoded size in bytes of a Parquet row group (0 disables the byte cap)"
+    )]
+    pub row_group_bytes: usize,
 
     /// Top-level scalar columns only; names are trimmed, and absent columns and metrics
     /// streams are ignored.
@@ -612,17 +629,29 @@ pub struct Options {
 
     #[arg(
         long,
-        env = "P_MEMORY_THRESHOLD",
-        default_value = "100.0",
+        env = "P_MEMORY_SOFT_THRESHOLD",
+        default_value = "75.0",
         value_parser = validation::validate_percentage,
-        help = "Memory utilization threshold percentage (0.0-100.0) for resource monitoring"
+        help = "Soft memory utilization threshold percentage (0.0-100.0) that triggers cache trimming, eviction hooks, and jemalloc arena purging"
+    )]
+    pub memory_soft_threshold: f32,
+
+    #[arg(
+        long,
+        env = "P_MEMORY_THRESHOLD",
+        default_value = "85.0",
+        value_parser = validation::validate_percentage,
+        help = "Hard memory utilization threshold percentage (0.0-100.0) for ingest backpressure"
     )]
     pub memory_utilization_threshold: f32,
 
     #[arg(
         long,
         env = "P_RESOURCE_CHECK_ENABLED",
-        default_value = "false",
+        default_value = "true",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set,
         help = "Flag to enable resource check"
     )]
     pub resource_check_enabled: bool,
@@ -1032,5 +1061,167 @@ impl Options {
                     "{err}, failed to parse `{address}` as Url. Please set the environment variable `P_ADDR` to `<ip address>:<port>` without the scheme (e.g., 192.168.1.1:8000). Please refer to the documentation: https://logg.ing/env for more details."
                 );
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::{RecordBatch, StringArray, TimestampMillisecondArray};
+    use arrow_schema::{DataType, Field, Schema, TimeUnit};
+    use clap::Parser;
+    use parquet::arrow::ArrowWriter;
+
+    use super::{DEFAULT_PARQUET_ROW_GROUP_BYTES, Options};
+    use crate::{event::DEFAULT_TIMESTAMP_KEY, metadata::LogStreamMetadata, parseable::Stream};
+
+    #[test]
+    fn parquet_row_group_bytes_cli_defaults_and_overrides() {
+        let defaults = Options::try_parse_from(["parseable"]).unwrap();
+        assert_eq!(defaults.row_group_bytes, DEFAULT_PARQUET_ROW_GROUP_BYTES);
+        assert_eq!(defaults.row_group_bytes, 128 * 1024 * 1024);
+        assert_eq!(defaults.memory_soft_threshold, 75.0);
+        assert_eq!(defaults.memory_utilization_threshold, 85.0);
+        assert!(defaults.resource_check_enabled);
+
+        let custom = Options::try_parse_from([
+            "parseable",
+            "--row-group-bytes",
+            "67108864",
+            "--memory-soft-threshold",
+            "70.0",
+            "--memory-utilization-threshold",
+            "80.0",
+            "--resource-check-enabled",
+            "false",
+        ])
+        .unwrap();
+        assert_eq!(custom.row_group_bytes, 67_108_864);
+        assert_eq!(custom.memory_soft_threshold, 70.0);
+        assert_eq!(custom.memory_utilization_threshold, 80.0);
+        assert!(!custom.resource_check_enabled);
+
+        let disabled = Options::try_parse_from(["parseable", "--row-group-bytes", "0"]).unwrap();
+        assert_eq!(disabled.row_group_bytes, 0);
+    }
+
+    #[test]
+    fn parquet_writer_props_wires_row_group_bytes_and_splits_row_groups() {
+        let dir = temp_dir::TempDir::new().unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                DEFAULT_TIMESTAMP_KEY,
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+
+        // Zero disables the byte cap (None).
+        let stream_uncapped = Stream::new(
+            Arc::new(Options {
+                local_staging_path: dir.path().to_path_buf(),
+                row_group_size: 262_144,
+                row_group_bytes: 0,
+                ..Default::default()
+            }),
+            "rg-bytes-uncapped",
+            LogStreamMetadata::default(),
+            None,
+            &None,
+        );
+        let uncapped_props = stream_uncapped.parquet_writer_props(&schema, None, None, false);
+        assert_eq!(uncapped_props.max_row_group_bytes(), None);
+        assert_eq!(uncapped_props.max_row_group_row_count(), Some(262_144));
+
+        // Positive cap wires Some(bytes) and causes ArrowWriter to split row groups
+        // well before max_row_group_row_count is reached.
+        let stream_capped = Stream::new(
+            Arc::new(Options {
+                local_staging_path: dir.path().to_path_buf(),
+                row_group_size: 262_144,
+                row_group_bytes: 4096,
+                ..Default::default()
+            }),
+            "rg-bytes-capped",
+            LogStreamMetadata::default(),
+            None,
+            &None,
+        );
+        let capped_props = stream_capped.parquet_writer_props(&schema, None, None, false);
+        assert_eq!(capped_props.max_row_group_bytes(), Some(4096));
+
+        let mut buf = Vec::new();
+        let mut writer =
+            ArrowWriter::try_new(&mut buf, schema.clone(), Some(capped_props)).unwrap();
+        // Write several batches with incompressible-ish distinct payloads totaling > 4 KiB
+        for batch_idx in 0..8 {
+            let rows = 32usize;
+            let ts = TimestampMillisecondArray::from_iter_values(
+                (0..rows).map(|i| (batch_idx * rows + i) as i64),
+            );
+            let payload = StringArray::from_iter_values((0..rows).map(|i| {
+                format!(
+                    "row-{batch_idx}-{i}-{}",
+                    "abcdefghijklmnopqrstuvwxyz0123456789".repeat(4)
+                )
+            }));
+            let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(ts), Arc::new(payload)])
+                .unwrap();
+            writer.write(&batch).unwrap();
+        }
+        let metadata = writer.close().unwrap();
+        assert!(
+            metadata.num_row_groups() > 1,
+            "expected byte cap to split into multiple row groups, got {}",
+            metadata.num_row_groups()
+        );
+    }
+}
+
+#[cfg(test)]
+mod track_e {
+    use super::*;
+    use crate::parseable::staging::memory_budget::MEMORY_STAGING_MAX_BYTES_VAR;
+
+    #[test]
+    fn cli_accepts_budget_environment_values_and_bare_resource_flag() {
+        if let Ok(raw) = std::env::var("PARSEABLE_TRACK_E_CLI_BUDGET") {
+            let cli = Cli::try_parse_from(["parseable", "local-store", "--resource-check-enabled"])
+                .unwrap();
+            let StorageOptions::Local(args) = cli.storage else {
+                panic!("expected local storage");
+            };
+            assert_eq!(
+                args.options.memory_staging_max_bytes.unwrap().0,
+                raw.parse::<usize>().ok()
+            );
+            assert!(args.options.resource_check_enabled);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let name = format!(
+            "{}::cli_accepts_budget_environment_values_and_bare_resource_flag",
+            module_path!().split_once("::").unwrap().1,
+        );
+        for value in ["auto", "", "0", "16384"] {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .current_dir(dir.path())
+                .env("P_FS_DIR", dir.path())
+                .env(MEMORY_STAGING_MAX_BYTES_VAR, value)
+                .env("P_RESOURCE_CHECK_ENABLED", "false")
+                .env("PARSEABLE_TRACK_E_CLI_BUDGET", value)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "budget={value:?}\n{}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
     }
 }

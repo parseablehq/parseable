@@ -25,7 +25,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::{Schema, SchemaRef};
 use chrono::{DateTime, NaiveDateTime, TimeDelta, Timelike, Utc};
 use datafusion::{
-    catalog::{SchemaProvider, Session},
+    catalog::{SchemaProvider, Session, streaming::StreamingTable},
     common::{
         Constraints, ToDFSchema,
         stats::Precision,
@@ -40,13 +40,15 @@ use datafusion::{
     },
     error::{DataFusionError, Result as DataFusionResult},
     execution::object_store::ObjectStoreUrl,
+    execution::{SendableRecordBatchStream, TaskContext},
     logical_expr::{
         BinaryExpr, Operator, TableProviderFilterPushDown, TableSource, TableType,
         physical_planning_context::PhysicalPlanningContext, utils::conjunction,
     },
     physical_expr::create_physical_expr,
     physical_plan::{
-        ExecutionPlan, Statistics, empty::EmptyExec, filter::FilterExecBuilder, union::UnionExec,
+        ExecutionPlan, Statistics, empty::EmptyExec, filter::FilterExecBuilder,
+        stream::RecordBatchReceiverStream, streaming::PartitionStream, union::UnionExec,
     },
     prelude::Expr,
     scalar::ScalarValue,
@@ -76,8 +78,9 @@ use crate::{
         increment_files_scanned_in_query_by_date,
     },
     option::Mode,
-    parseable::{DEFAULT_TENANT, PARSEABLE, STREAM_EXISTS},
+    parseable::{DEFAULT_TENANT, PARSEABLE, STREAM_EXISTS, StagingCapture, StagingDiskSource},
     storage::{ObjectStorage, ObjectStoreFormat},
+    utils::arrow::batch_adapter::BatchAdapter,
 };
 
 use super::listing_table_builder::ListingTableBuilder;
@@ -602,10 +605,14 @@ impl StandardTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
         state: &dyn Session,
-        captured: (Vec<RecordBatch>, Vec<PartitionedFile>),
+        captured: (StagingCapture, Vec<PartitionedFile>),
     ) -> Result<(), DataFusionError> {
         // Both sources were captured before the remote snapshot was read.
-        let (records, partitioned_files) = captured;
+        let (staged, partitioned_files) = captured;
+        let StagingCapture {
+            memory: records,
+            disk: disk_sources,
+        } = staged;
         // Keep the reverse traversal within one partition when the scan is
         // asked to stop early. Without a limit, contiguous groups can run
         // independently and any SQL ordering is enforced by DataFusion.
@@ -634,6 +641,21 @@ impl StandardTableProvider {
         )
         .await?;
         execution_plans.push(arrow_exec);
+
+        // Rows the staging memory cache does not hold are streamed from the
+        // staging files captured with it, one partition per file.
+        if let Some(disk_exec) = staging_disk_plan(
+            self.schema.clone(),
+            disk_sources,
+            state,
+            projection,
+            filters,
+            limit,
+        )
+        .await?
+        {
+            execution_plans.push(disk_exec);
+        }
 
         // Keep the native scan and its file extensions: each extension owns the
         // hard-link lease through optimizer rewrites and execution streams.
@@ -1100,7 +1122,7 @@ impl TableProvider for StandardTableProvider {
             match PARSEABLE.get_stream(&self.stream, &self.tenant_id) {
                 Ok(staging) => {
                     let (records, files) = staging
-                        .capture_staging(&self.schema, lease_staging_parquet)
+                        .capture_staging_sources(&self.schema, lease_staging_parquet)
                         .map_err(|error| {
                             DataFusionError::Execution(format!(
                                 "Cannot capture staging record batches: {error}"
@@ -1110,7 +1132,7 @@ impl TableProvider for StandardTableProvider {
                     // publication lock is released.
                     Ok((records, validate_staging_parquet(files?)?))
                 }
-                Err(_) => Ok((Vec::new(), Vec::new())),
+                Err(_) => Ok((StagingCapture::default(), Vec::new())),
             }
         };
         let captured_before_read =
@@ -1317,6 +1339,106 @@ pub fn reversed_mem_table(
     schema: Arc<Schema>,
 ) -> Result<MemTable, DataFusionError> {
     partitioned_reversed_mem_table(records, schema, 1)
+}
+
+/// A scan over staging files whose rows the memory cache does not hold,
+/// bucketed into bounded partitions, enforcing exact filters like the in-memory scan.
+async fn staging_disk_plan(
+    schema: SchemaRef,
+    sources: Vec<StagingDiskSource>,
+    state: &dyn Session,
+    projection: Option<&Vec<usize>>,
+    filters: &[Expr],
+    limit: Option<usize>,
+) -> DataFusionResult<Option<Arc<dyn ExecutionPlan>>> {
+    if sources.is_empty() {
+        return Ok(None);
+    }
+    let max_partitions = if limit.is_some() {
+        1
+    } else {
+        state
+            .config_options()
+            .execution
+            .target_partitions
+            .min(num_cpus::get())
+            .max(1)
+    };
+    let num_buckets = sources.len().min(max_partitions);
+    let mut buckets: Vec<Vec<StagingDiskSource>> = (0..num_buckets).map(|_| Vec::new()).collect();
+    for (idx, source) in sources.into_iter().enumerate() {
+        buckets[idx % num_buckets].push(source);
+    }
+    let partitions = buckets
+        .into_iter()
+        .filter(|b| !b.is_empty())
+        .map(|bucket| {
+            Arc::new(StagingDiskPartition {
+                schema: schema.clone(),
+                sources: bucket,
+            }) as Arc<dyn PartitionStream>
+        })
+        .collect();
+    let table = StreamingTable::try_new(schema, partitions)?;
+    scan_enforcing_exact_filters(&table, state, projection, filters, limit)
+        .await
+        .map(Some)
+}
+
+/// The acknowledged rows of one or more staging files, streamed newest batch
+/// first and adapted to the table schema. Any I/O or decode error fails the
+/// query: a short read would otherwise silently drop acknowledged rows.
+#[derive(Debug)]
+struct StagingDiskPartition {
+    schema: SchemaRef,
+    sources: Vec<StagingDiskSource>,
+}
+
+impl PartitionStream for StagingDiskPartition {
+    fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let mut builder = RecordBatchReceiverStream::builder(self.schema.clone(), 2);
+        let tx = builder.tx();
+        let sources = self.sources.clone();
+        let schema = self.schema.clone();
+        builder.spawn_blocking(move || {
+            let mut adapter = BatchAdapter::new(schema);
+            'sources: for source in sources {
+                let reader = source.reader(true).map_err(|err| {
+                    DataFusionError::Execution(format!("Cannot read staging rows: {err}"))
+                })?;
+                for batch in reader {
+                    let batch = batch.map_err(|err| {
+                        DataFusionError::Execution(format!(
+                            "Cannot read staging rows: {}",
+                            source.decode_error(err)
+                        ))
+                    })?;
+                    let batch = adapter.adapt(&batch).map_err(|err| {
+                        DataFusionError::Execution(format!(
+                            "staged rows in {:?} do not fit the stream schema: {err}",
+                            source.path()
+                        ))
+                    })?;
+                    // Newest rows first, like the in-memory staging scan.
+                    let batch = if batch.num_rows() > 1 && batch.num_columns() > 0 {
+                        crate::utils::arrow::reverse(&batch)
+                    } else {
+                        batch
+                    };
+                    if tx.blocking_send(Ok(batch)).is_err() {
+                        // The query was cancelled or finished early.
+                        break 'sources;
+                    }
+                }
+            }
+            Ok(())
+        });
+        builder.build()
+    }
 }
 
 fn projected_reversed_mem_table(
@@ -2894,5 +3016,198 @@ mod snapshot_capture_tests {
             .await;
             assert_eq!(result.is_err(), needed);
         }
+    }
+}
+
+#[cfg(test)]
+mod staging_disk_tests {
+    use std::sync::Arc;
+
+    use arrow_array::{Int32Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use chrono::Utc;
+    use datafusion::{
+        execution::context::SessionContext,
+        physical_plan::collect,
+        prelude::{col, lit},
+    };
+    use temp_dir::TempDir;
+
+    use super::staging_disk_plan;
+    use crate::{
+        OBJECT_STORE_DATA_GRANULARITY,
+        parseable::{
+            StagingCapture, StagingMemoryBudget,
+            staging::writer::{MemWriter, Writer},
+        },
+        utils::time::TimeRange,
+    };
+
+    fn file_schema() -> Arc<Schema> {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("name", DataType::Utf8, false),
+        ]))
+    }
+
+    fn table_schema() -> Arc<Schema> {
+        Arc::new(Schema::new(vec![
+            Field::new("name", DataType::Utf8, true),
+            Field::new("extra", DataType::Int32, true),
+            Field::new("id", DataType::Int32, true),
+        ]))
+    }
+
+    /// Ingests `0..rows` in batches of 7 with a disk-only budget and captures.
+    fn disk_only_capture(dir: &TempDir, rows: i32) -> (Writer, StagingCapture) {
+        let budget = StagingMemoryBudget::new(0);
+        let mut writer = Writer {
+            mem: Some(MemWriter::with_budget(Arc::clone(&budget))),
+            disk: Default::default(),
+        };
+        let range = TimeRange::granularity_range(Utc::now(), OBJECT_STORE_DATA_GRANULARITY);
+        for start in (0..rows).step_by(7) {
+            let ids = start..(start + 7).min(rows);
+            let batch = RecordBatch::try_new(
+                file_schema(),
+                vec![
+                    Arc::new(Int32Array::from_iter_values(ids.clone())),
+                    Arc::new(StringArray::from_iter_values(
+                        ids.map(|id| format!("n{id}")),
+                    )),
+                ],
+            )
+            .unwrap();
+            for name in [
+                "a.date=2020-01-02.data.arrows",
+                "b.date=2020-01-02.data.arrows",
+            ] {
+                writer
+                    .push_disk_and_memory(name, "k", &batch, dir.path().join(name), range.clone())
+                    .unwrap();
+            }
+        }
+        assert_eq!(budget.used(), 0);
+        let capture = writer.capture(&table_schema()).unwrap();
+        assert!(capture.memory.is_empty());
+        assert_eq!(capture.disk.len(), 2);
+        (writer, capture)
+    }
+
+    fn ids(batches: &[RecordBatch]) -> Vec<i32> {
+        let mut ids = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column_by_name("id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .iter()
+                    .map(Option::unwrap)
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids
+    }
+
+    #[tokio::test]
+    async fn staging_disk_plan_streams_every_row_with_projection_and_filters() {
+        let dir = TempDir::new().unwrap();
+        let (_writer, capture) = disk_only_capture(&dir, 100);
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+
+        let plan = staging_disk_plan(
+            table_schema(),
+            capture.disk.clone(),
+            &state,
+            None,
+            &[],
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let all = collect(plan, ctx.task_ctx()).await.unwrap();
+        assert!(all.iter().all(|batch| batch.schema() == table_schema()));
+        let mut expected = (0..100).chain(0..100).collect::<Vec<_>>();
+        expected.sort_unstable();
+        assert_eq!(ids(&all), expected);
+
+        // Project `id` only. Filters this scan does not report as exact are
+        // applied by DataFusion above it; the scan must still read their
+        // columns and return every row.
+        let filter = col("name").eq(lit("n42"));
+        let plan = staging_disk_plan(
+            table_schema(),
+            capture.disk.clone(),
+            &state,
+            Some(&vec![2]),
+            &[filter],
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let filtered = collect(plan, ctx.task_ctx()).await.unwrap();
+        assert!(filtered.iter().all(|batch| batch.num_columns() == 1));
+        assert_eq!(ids(&filtered), expected);
+
+        assert!(
+            staging_disk_plan(table_schema(), vec![], &state, None, &[], None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn staging_disk_plan_reads_unlinked_files_and_fails_closed_when_short() {
+        let dir = TempDir::new().unwrap();
+        let (writer, capture) = disk_only_capture(&dir, 50);
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+        // Detach, seal and delete the files: the captured descriptors still read.
+        let mut writer = writer;
+        for detached in writer.detach_flushable_disk_at(true, Utc::now()) {
+            let sealed = detached.seal().unwrap_or_else(|(_, err)| panic!("{err}"));
+            std::fs::remove_file(sealed.part).unwrap();
+        }
+        let plan = staging_disk_plan(
+            table_schema(),
+            capture.disk.clone(),
+            &state,
+            None,
+            &[],
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            ids(&collect(plan, ctx.task_ctx()).await.unwrap()).len(),
+            100
+        );
+
+        // A file shorter than its acknowledged length is an error, not fewer rows.
+        let dir = TempDir::new().unwrap();
+        let (writer, capture) = disk_only_capture(&dir, 50);
+        let path = writer.disk.values().next().unwrap().path().to_path_buf();
+        let len = std::fs::metadata(&path).unwrap().len();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(len - 3)
+            .unwrap();
+        let plan = staging_disk_plan(table_schema(), capture.disk, &state, None, &[], None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(collect(plan, ctx.task_ctx()).await.is_err());
+        drop(writer);
     }
 }

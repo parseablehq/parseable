@@ -378,6 +378,83 @@ pub static PROCESS_MEMORY_LIMIT_BYTES: Lazy<Gauge> = Lazy::new(|| {
     .expect("metric can be created")
 });
 
+pub static JEMALLOC_ALLOCATED_BYTES: Lazy<Gauge> = Lazy::new(|| {
+    Gauge::with_opts(
+        Opts::new(
+            "jemalloc_allocated_bytes",
+            "Total bytes allocated by the application as reported by jemalloc stats.allocated",
+        )
+        .namespace(METRICS_NAMESPACE),
+    )
+    .expect("metric can be created")
+});
+
+pub static MEMORY_STAGING_BYTES: Lazy<Gauge> = Lazy::new(|| {
+    Gauge::with_opts(
+        Opts::new(
+            "memory_staging_bytes",
+            "Total Arrow heap bytes currently cached by in-memory staging across all streams",
+        )
+        .namespace(METRICS_NAMESPACE),
+    )
+    .expect("metric can be created")
+});
+
+pub static MEMORY_STAGING_BUDGET_BYTES: Lazy<Gauge> = Lazy::new(|| {
+    Gauge::with_opts(
+        Opts::new(
+            "memory_staging_budget_bytes",
+            "Configured global memory staging cache budget in bytes",
+        )
+        .namespace(METRICS_NAMESPACE),
+    )
+    .expect("metric can be created")
+});
+
+pub static JEMALLOC_ACTIVE_BYTES: Lazy<Gauge> = Lazy::new(|| {
+    Gauge::with_opts(
+        Opts::new(
+            "jemalloc_active_bytes",
+            "Total bytes in active pages allocated by the application as reported by jemalloc stats.active",
+        )
+        .namespace(METRICS_NAMESPACE),
+    )
+    .expect("metric can be created")
+});
+
+pub static JEMALLOC_RESIDENT_BYTES: Lazy<Gauge> = Lazy::new(|| {
+    Gauge::with_opts(
+        Opts::new(
+            "jemalloc_resident_bytes",
+            "Total bytes in physically resident data pages mapped by jemalloc stats.resident",
+        )
+        .namespace(METRICS_NAMESPACE),
+    )
+    .expect("metric can be created")
+});
+
+pub static JEMALLOC_RETAINED_BYTES: Lazy<Gauge> = Lazy::new(|| {
+    Gauge::with_opts(
+        Opts::new(
+            "jemalloc_retained_bytes",
+            "Total bytes in retained virtual memory mappings as reported by jemalloc stats.retained",
+        )
+        .namespace(METRICS_NAMESPACE),
+    )
+    .expect("metric can be created")
+});
+
+pub static JEMALLOC_MAPPED_BYTES: Lazy<Gauge> = Lazy::new(|| {
+    Gauge::with_opts(
+        Opts::new(
+            "jemalloc_mapped_bytes",
+            "Total bytes in active extents mapped by jemalloc stats.mapped",
+        )
+        .namespace(METRICS_NAMESPACE),
+    )
+    .expect("metric can be created")
+});
+
 pub static PROCESS_METRICS_INIT: OnceLock<(f64, u64)> = OnceLock::new();
 pub struct ProcessMetricsAccumulator {
     cpu_usage_avg: AtomicF64,
@@ -533,6 +610,22 @@ pub fn record_process_metrics_sample(
     PROCESS_CPU_LIMIT_CORES.set(cpu_limit_cores);
     PROCESS_MEMORY_BYTES_AVG.set(average_memory_bytes);
     PROCESS_MEMORY_LIMIT_BYTES.set(total_mem as f64);
+}
+
+pub fn record_jemalloc_metrics_sample(stats: crate::utils::allocator::JemallocStats) {
+    JEMALLOC_ALLOCATED_BYTES.set(stats.allocated as f64);
+    JEMALLOC_ACTIVE_BYTES.set(stats.active as f64);
+    JEMALLOC_RESIDENT_BYTES.set(stats.resident as f64);
+    JEMALLOC_RETAINED_BYTES.set(stats.retained as f64);
+    JEMALLOC_MAPPED_BYTES.set(stats.mapped as f64);
+}
+
+pub fn record_jemalloc_metrics() {
+    if let Some(stats) = crate::utils::allocator::read_jemalloc_stats() {
+        record_jemalloc_metrics_sample(stats);
+    }
+    MEMORY_STAGING_BYTES.set(crate::parseable::total_memory_staging_bytes() as f64);
+    MEMORY_STAGING_BUDGET_BYTES.set(crate::parseable::memory_staging_budget_bytes() as f64);
 }
 
 #[cfg(test)]
@@ -722,6 +815,37 @@ mod process_metrics_tests {
         assert_eq!(exported(), 0.0, "the first reading is not a rate");
         record_process_cpu_time(start + seconds(10.0), seconds(45.0));
         assert_eq!(exported(), 1.5);
+    }
+
+    #[test]
+    fn jemalloc_gauges_are_registered_and_updated() {
+        let registry = prometheus::Registry::new();
+        custom_metrics(&registry);
+
+        super::record_jemalloc_metrics_sample(crate::utils::allocator::JemallocStats {
+            allocated: 1_000,
+            active: 2_000,
+            resident: 3_000,
+            retained: 4_000,
+            mapped: 5_000,
+        });
+
+        let families = registry.gather();
+        let value_of = |name: &str| {
+            families
+                .iter()
+                .find(|family| family.get_name() == name)
+                .unwrap_or_else(|| panic!("missing metric {name}"))
+                .get_metric()[0]
+                .get_gauge()
+                .get_value()
+        };
+
+        assert_eq!(value_of("parseable_jemalloc_allocated_bytes"), 1_000.0);
+        assert_eq!(value_of("parseable_jemalloc_active_bytes"), 2_000.0);
+        assert_eq!(value_of("parseable_jemalloc_resident_bytes"), 3_000.0);
+        assert_eq!(value_of("parseable_jemalloc_retained_bytes"), 4_000.0);
+        assert_eq!(value_of("parseable_jemalloc_mapped_bytes"), 5_000.0);
     }
 }
 
@@ -1298,6 +1422,19 @@ fn custom_metrics(registry: &Registry) {
     registry
         .register(Box::new(PROCESS_MEMORY_LIMIT_BYTES.clone()))
         .expect("metric can be registered");
+    for metric in [
+        &*JEMALLOC_ALLOCATED_BYTES,
+        &*JEMALLOC_ACTIVE_BYTES,
+        &*JEMALLOC_RESIDENT_BYTES,
+        &*JEMALLOC_RETAINED_BYTES,
+        &*JEMALLOC_MAPPED_BYTES,
+        &*MEMORY_STAGING_BYTES,
+        &*MEMORY_STAGING_BUDGET_BYTES,
+    ] {
+        registry
+            .register(Box::new(metric.clone()))
+            .expect("metric can be registered");
+    }
     registry
         .register(Box::new(QUERY_EXECUTE_TIME.clone()))
         .expect("metric can be registered");

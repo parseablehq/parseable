@@ -21,7 +21,7 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
-    io::BufWriter,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -47,7 +47,16 @@ use crate::{
     utils::{arrow::batch_adapter::BatchAdapter, time::TimeRange},
 };
 
-use super::StagingError;
+use super::{
+    StagingError,
+    disk_source::{StagingCapture, StagingDiskSource},
+    memory_budget::{StagingMemoryBudget, global_budget},
+};
+
+/// Buffered batches that trigger coalescing into one read batch even when
+/// they hold fewer than `N` rows, so a stream of tiny requests does not pin
+/// thousands of separately allocated batches.
+const MAX_MUTABLE_BATCHES: usize = 64;
 
 // The app-log sweep at 1/10/100/1000 rows shows substantial space savings
 // starting at 100 rows. Below that, frame setup dominates encoding CPU while
@@ -138,6 +147,38 @@ impl Writer {
     /// The returned key is the sibling's when one took the batch, and memory
     /// segments must be keyed by it as well: a segment follows the file of the
     /// writer with its key.
+    fn write_or_retire(&mut self, key: &str, rb: &RecordBatch) -> Result<(), StagingError> {
+        let res = self
+            .disk
+            .get_mut(key)
+            .expect("caller verified writer presence")
+            .write(rb);
+        if res.is_err() {
+            // Retire a writer on its first write/flush error so no later append
+            // can drain partial bytes from the failed call into an acknowledged
+            // prefix. Preserve any already-acknowledged prefix in `pending` so
+            // earlier rows stay queryable until recovery/conversion.
+            if let Some(writer) = self.disk.remove(key) {
+                let acknowledged = writer.acknowledged_len();
+                let path = writer.path().to_path_buf();
+                if let Some(mem) = self.mem.as_mut()
+                    && let Some(mut segment) = mem.segments.remove(key)
+                {
+                    let start = segment.disk.as_ref().map_or(0, |d| d.start);
+                    segment.drop_cached();
+                    if acknowledged > start {
+                        mem.pending.entry(path).or_default().push(PendingSource {
+                            start,
+                            len: acknowledged,
+                            previous: None,
+                        });
+                    }
+                }
+            }
+        }
+        res
+    }
+
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub(crate) fn push_disk_ref<'a>(
         &mut self,
@@ -146,30 +187,47 @@ impl Writer {
         file_path: PathBuf,
         range: TimeRange,
     ) -> Result<Cow<'a, str>, StagingError> {
-        let sibling = match self.disk.get_mut(filename) {
-            Some(writer) if writer.has_schema(rb.schema_ref()) => {
-                writer.write(rb)?;
-                return Ok(Cow::Borrowed(filename));
-            }
+        enum Action {
+            WriteExisting,
+            WriteReordered(RecordBatch),
+            TrySibling(Option<String>),
+            OpenNew,
+        }
+        let action = match self.disk.get(filename) {
+            Some(writer) if writer.has_schema(rb.schema_ref()) => Action::WriteExisting,
             Some(writer) => {
                 if let Some(reordered) = writer.in_writer_order(rb) {
-                    writer.write(&reordered)?;
-                    return Ok(Cow::Borrowed(filename));
+                    Action::WriteReordered(reordered)
+                } else {
+                    Action::TrySibling(writer.siblings.get(rb.schema_ref()).cloned())
                 }
-                writer.siblings.get(rb.schema_ref()).cloned()
             }
-            None => {
+            None => Action::OpenNew,
+        };
+        let sibling = match action {
+            Action::WriteExisting => {
+                self.write_or_retire(filename, rb)?;
+                return Ok(Cow::Borrowed(filename));
+            }
+            Action::WriteReordered(reordered) => {
+                self.write_or_retire(filename, &reordered)?;
+                return Ok(Cow::Borrowed(filename));
+            }
+            Action::OpenNew => {
                 self.open_disk_writer(filename.to_owned(), rb, file_path, range)?;
                 return Ok(Cow::Borrowed(filename));
             }
+            Action::TrySibling(sibling) => sibling,
         };
         // A recorded sibling is used only while its writer is still open with
         // this schema: `disk` is public and its entries can be removed.
         if let Some(key) = sibling
-            && let Some(writer) = self.disk.get_mut(&key)
-            && writer.has_schema(rb.schema_ref())
+            && self
+                .disk
+                .get(&key)
+                .is_some_and(|writer| writer.has_schema(rb.schema_ref()))
         {
-            writer.write(rb)?;
+            self.write_or_retire(&key, rb)?;
             return Ok(Cow::Owned(key));
         }
         // Open a new sibling under the first free key. This walks the keys in
@@ -187,6 +245,52 @@ impl Writer {
             writer.siblings.insert(rb.schema(), key.clone());
         }
         Ok(Cow::Owned(key))
+    }
+
+    /// Writes `rb` to its staging file and then caches it for queries, as the
+    /// tail of that file's rows, while the memory staging budget allows.
+    /// The disk write comes first: a cached row is always already durable,
+    /// so the cache can drop it at any time and serve the file instead.
+    pub(crate) fn push_disk_and_memory(
+        &mut self,
+        filename: &str,
+        schema_key: &str,
+        rb: &RecordBatch,
+        file_path: PathBuf,
+        range: TimeRange,
+    ) -> Result<(), StagingError> {
+        let key = self.push_disk_ref(filename, rb, file_path, range)?;
+        if let Some(mem) = self.mem.as_mut() {
+            match self.disk.get(key.as_ref()) {
+                Some(writer) => mem.push_for_disk_file(
+                    &key,
+                    schema_key,
+                    rb,
+                    writer.path(),
+                    writer.last_batch_start(),
+                    writer.acknowledged_len(),
+                )?,
+                None => mem.push_for_file(&key, schema_key, rb)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops every cached batch whose rows are on disk, keeping them
+    /// queryable from their staging files. Returns the bytes released.
+    pub fn evict_pending_or_segments(&mut self) -> usize {
+        self.mem
+            .as_mut()
+            .map_or(0, MemWriter::evict_pending_or_segments)
+    }
+
+    /// Captures the staged rows for a query: cached batches and the staging
+    /// files of rows that are not cached. See `MemWriter::capture`.
+    pub fn capture(&self, schema: &Arc<Schema>) -> Result<StagingCapture, StagingError> {
+        match self.mem.as_ref() {
+            Some(mem) => mem.capture(schema),
+            None => Ok(StagingCapture::default()),
+        }
     }
 
     /// Opens the writer `key` on a new file for `rb`'s schema and writes `rb`.
@@ -223,9 +327,11 @@ impl Writer {
     }
 
     /// Detaches like `take_flushable_disk_at`, but keeps each detached writer's
-    /// rows queryable as pending memory keyed by its part path. The caller must
-    /// seal the writers and follow their files with `MemWriter::rekey_pending`
-    /// until their rows are published in Parquet or discarded.
+    /// rows queryable as a pending disk source keyed by its part path: the
+    /// writer's acknowledged prefix, read from the file by queries. The cached
+    /// batches of its segment are dropped. The caller must seal the writers
+    /// and follow their files with `MemWriter::rekey_pending` until their rows
+    /// are published in Parquet or discarded.
     pub(crate) fn detach_flushable_disk_at(
         &mut self,
         forced: bool,
@@ -235,10 +341,25 @@ impl Writer {
         if let Some(mem) = self.mem.as_mut() {
             for (filename, writer) in &flushable_disk {
                 if let Some(segment) = mem.segments.remove(filename) {
-                    mem.pending
-                        .entry(writer.path.clone())
-                        .or_default()
-                        .push(segment);
+                    // The file holds every row of the segment from its start,
+                    // cached or not: serve the file from now on.
+                    let start = segment
+                        .disk
+                        .as_ref()
+                        .filter(|disk| disk.path == writer.path)
+                        .map_or(0, |disk| disk.start);
+                    drop(segment);
+                    let len = writer.acknowledged_len();
+                    if len > start {
+                        mem.pending
+                            .entry(writer.path.clone())
+                            .or_default()
+                            .push(PendingSource {
+                                start,
+                                len,
+                                previous: None,
+                            });
+                    }
                 }
             }
         }
@@ -309,8 +430,28 @@ pub(crate) struct SealedPart {
     pub(crate) arrow: PathBuf,
 }
 
+/// Counts the bytes handed to the file, so the writer knows the exact length
+/// of its flushed IPC stream without a `stat`.
+#[derive(Debug)]
+struct CountingFile {
+    file: File,
+    written: u64,
+}
+
+impl Write for CountingFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.file.write(buf)?;
+        self.written = self.written.saturating_add(written as u64);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
 pub struct DiskWriter {
-    inner: StreamWriter<BufWriter<File>>,
+    inner: StreamWriter<BufWriter<CountingFile>>,
     // StreamWriter owns schema validation, the compressed path and EOS/flush.
     // Only dictionary-free small messages bypass its fixed write options.
     small: Option<SmallBatchEncoder>,
@@ -321,6 +462,13 @@ pub struct DiskWriter {
     siblings: HashMap<SchemaRef, String>,
     path: PathBuf,
     range: TimeRange,
+    // Bytes of the file covering every acknowledged batch. Advanced only after
+    // a batch is written and flushed, so it always ends on an IPC message
+    // boundary, and a failed write leaves it at the last complete batch.
+    acknowledged: u64,
+    // `acknowledged` before the last successful write: where that batch's
+    // messages begin.
+    last_batch_start: u64,
     // Set once `seal` has taken over finishing and renaming from Drop.
     sealed: bool,
 }
@@ -337,10 +485,10 @@ struct SmallBatchEncoder {
 impl SmallBatchEncoder {
     // Keep IPC encoding machinery out of the large-batch append path.
     #[inline(never)]
-    fn write(
+    fn write<W: Write>(
         &mut self,
         rb: &RecordBatch,
-        sink: &mut BufWriter<File>,
+        sink: &mut W,
     ) -> Result<(), arrow_schema::ArrowError> {
         let (dictionaries, message) = IpcDataGenerator::default().encode(
             rb,
@@ -398,7 +546,7 @@ impl DiskWriter {
         // ONE_PARQUET_PER_ARROW is a rudimentary way to ensure one parquet per arrow file
         let (file, path) = Self::create_part_file(&base, *ONE_PARQUET_PER_ARROW)?;
         let inner = StreamWriter::try_new_with_options(
-            BufWriter::new(file),
+            BufWriter::new(CountingFile { file, written: 0 }),
             &schema,
             IpcWriteOptions::default()
                 .try_with_compression(Some(CompressionType::LZ4_FRAME))
@@ -412,6 +560,8 @@ impl DiskWriter {
             siblings: HashMap::new(),
             path,
             range,
+            acknowledged: 0,
+            last_batch_start: 0,
             sealed: false,
         })
     }
@@ -508,6 +658,19 @@ impl DiskWriter {
         &self.path
     }
 
+    /// Length of the file's IPC stream up to and including the last batch
+    /// that was written and flushed: an exact message boundary covering
+    /// every acknowledged row. Zero before the first batch.
+    pub(crate) fn acknowledged_len(&self) -> u64 {
+        self.acknowledged
+    }
+
+    /// Where the messages of the last acknowledged batch begin; `0` for the
+    /// first batch, whose bytes follow the schema message.
+    pub(crate) fn last_batch_start(&self) -> u64 {
+        self.last_batch_start
+    }
+
     /// Returns whether this writer belongs to the current time range.
     pub fn is_current(&self) -> bool {
         self.range.contains(Utc::now())
@@ -528,6 +691,8 @@ impl DiskWriter {
         // acknowledged record batch only in BufWriter's userspace buffer.
         // The EOS marker can be recovered, but missing batch bytes cannot.
         self.inner.flush().map_err(StagingError::Arrow)?;
+        self.last_batch_start = self.acknowledged;
+        self.acknowledged = self.inner.get_ref().get_ref().written;
         Ok(())
     }
 }
@@ -554,14 +719,21 @@ impl Drop for DiskWriter {
 /// `.arrows.part` becomes `.arrows` while preserving a per-file ULID.
 fn sealed_arrow_path(part: &Path) -> PathBuf {
     let mut arrow_path = part.with_extension("");
-    // If file exists, append a random string before .date to avoid overwriting
-    if arrow_path.exists() {
-        let file_name = arrow_path.file_name().unwrap().to_string_lossy();
-        let date_pos = file_name
-            .find(".date")
-            .expect("File name should contain .date");
+    // If file exists (e.g. an earlier rotation-only tick left a sealed `.arrows`
+    // file in the root), generate a unique prefix before `.date` until free so
+    // `seal_detached`'s rename can never clobber existing rows.
+    let base_name = arrow_path
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let date_pos = base_name.find(".date");
+    while std::fs::symlink_metadata(&arrow_path).is_ok() {
         let random_suffix = Alphanumeric.sample_string(&mut rand::thread_rng(), 8);
-        let new_name = format!("{}{}", random_suffix, &file_name[date_pos..]);
+        let new_name = match date_pos {
+            Some(pos) => format!("{random_suffix}{}", &base_name[pos..]),
+            None => format!("{random_suffix}.{base_name}"),
+        };
         arrow_path.set_file_name(new_name);
     }
     arrow_path
@@ -572,32 +744,86 @@ fn sealed_arrow_path(part: &Path) -> PathBuf {
 /// Any new schema is updated in the schema map.
 /// Small recordbatches are coalesced through the mutable buffer. Oversized
 /// inputs become bounded single-source read batches, including their tails.
+///
+/// Memory staging is a bounded read cache over the staging files: every
+/// batch is flushed to its file before it is cached here. The bytes cached
+/// are charged to a process-wide `StagingMemoryBudget`; a batch that does not
+/// fit is not cached, and the rows of that file up to its acknowledged length
+/// are then read from disk by queries instead.
 #[derive(Debug)]
 pub struct MemWriter<const N: usize> {
     // Private file-owned buffers preserve the existing public MemWriter shape.
     // Stream query callers use recordbatch_cloned to read every segment.
     segments: HashMap<String, MemWriter<N>>,
-    // Segments of detached writers, keyed by the current path of the staging
-    // file holding their rows: the part, then its `.arrows` name, then its
-    // processing-directory name. Released only when that exact file is
-    // published in Parquet or discarded, so a reused writer key or a colliding
-    // physical name never releases another file's rows. These rows share the
-    // ingested Arrow buffers. A failed conversion leaves its sources in a
-    // processing directory, retried on the next cycles and then at startup, so
-    // their rows stay in RAM until one succeeds and can exceed the usual one or
-    // two minutes of staging; so do rows of parts that could not be sealed.
-    // Rows of sources discarded as
+    // Rows of detached writers, as disk sources keyed by the current path of
+    // the staging file holding them: the part, then its `.arrows` name, then
+    // its processing-directory name. No Arrow batches are kept: queries open
+    // the file while holding the publication and writer locks. Released only
+    // when that exact file is published in Parquet or discarded, so a reused
+    // writer key or a colliding physical name never releases another file's
+    // rows. A failed conversion leaves its sources in a processing directory,
+    // retried on the next cycles and then at startup; their rows stay
+    // queryable from disk until one succeeds, without holding memory, and so
+    // do rows of parts that could not be sealed. Rows of sources discarded as
     // invalid are released, matching what is persisted.
-    pending: HashMap<PathBuf, Vec<MemWriter<N>>>,
+    pending: HashMap<PathBuf, Vec<PendingSource>>,
     schema: Schema,
     // for checking uniqueness of schema
     schema_map: HashSet<String>,
     pub read_buffer: Vec<RecordBatch>,
     pub mutable_buffer: MutableBuffer<N>,
+    // For a segment of an attached disk writer: its file and the rows of that
+    // file served from disk instead of from `read_buffer`/`mutable_buffer`.
+    disk: Option<SegmentDisk>,
+    // Arrow bytes of `read_buffer`, as charged when its batches were added.
+    read_bytes: usize,
+    // Bytes this writer (not its segments) has charged to `budget`. Each
+    // segment charges and releases its own, also when dropped.
+    accounted: usize,
+    budget: Arc<StagingMemoryBudget>,
+}
+
+/// The staging file behind a segment. Its rows are the file's messages in
+/// `[start, evicted)` followed by the segment's cached batches. `start` is
+/// where the segment's first batch begins, so rows written to the file
+/// before the segment existed (for instance before `clear`) stay hidden.
+#[derive(Debug)]
+struct SegmentDisk {
+    path: PathBuf,
+    start: u64,
+    // The writer's acknowledged length after the last batch cached or skipped.
+    acknowledged: u64,
+    // End of the range whose rows are no longer cached; `start` when
+    // everything is cached.
+    evicted: u64,
+}
+
+/// Acknowledged rows of a detached staging file, read from disk by queries.
+#[derive(Debug, Clone)]
+struct PendingSource {
+    start: u64,
+    len: u64,
+    // The name before the last re-key: the file is renamed just after its
+    // entry is re-keyed, outside the writer lock, so a capture may find it
+    // still under this name.
+    previous: Option<PathBuf>,
 }
 
 impl<const N: usize> Default for MemWriter<N> {
     fn default() -> Self {
+        Self::with_budget(Arc::clone(global_budget()))
+    }
+}
+
+impl<const N: usize> Drop for MemWriter<N> {
+    fn drop(&mut self) {
+        self.budget.sub(std::mem::take(&mut self.accounted));
+    }
+}
+
+impl<const N: usize> MemWriter<N> {
+    /// A writer charging its cached bytes to `budget` instead of the global one.
+    pub fn with_budget(budget: Arc<StagingMemoryBudget>) -> Self {
         Self {
             segments: HashMap::new(),
             pending: HashMap::new(),
@@ -605,53 +831,213 @@ impl<const N: usize> Default for MemWriter<N> {
             schema_map: HashSet::default(),
             read_buffer: Vec::default(),
             mutable_buffer: MutableBuffer::default(),
+            disk: None,
+            read_bytes: 0,
+            accounted: 0,
+            budget,
         }
     }
-}
 
-impl<const N: usize> MemWriter<N> {
+    /// The budget this writer charges.
+    pub fn budget(&self) -> &Arc<StagingMemoryBudget> {
+        &self.budget
+    }
+
+    /// Bytes currently charged by this writer and its segments.
+    pub fn memory_bytes(&self) -> usize {
+        self.accounted
+            + self
+                .segments
+                .values()
+                .map(MemWriter::memory_bytes)
+                .sum::<usize>()
+    }
+
+    /// Charges the budget with the current size of this writer's own buffers.
+    fn reaccount(&mut self) {
+        let now = self.read_bytes.saturating_add(self.mutable_buffer.bytes);
+        if now > self.accounted {
+            self.budget.add(now - self.accounted);
+        } else {
+            self.budget.sub(self.accounted - now);
+        }
+        self.accounted = now;
+    }
+
+    /// Caches `rb` for the memory-only segment `filename`: rows with no disk
+    /// writer, which are never evicted.
     pub(crate) fn push_for_file(
         &mut self,
         filename: &str,
         schema_key: &str,
         rb: &RecordBatch,
     ) -> Result<(), StagingError> {
-        if let Some(segment) = self.segments.get_mut(filename) {
-            return segment.push(schema_key, rb);
+        self.segment(filename).push(schema_key, rb)
+    }
+
+    /// Caches `rb`, just written to `path` whose acknowledged length is now
+    /// `acknowledged`, as the tail of segment `filename` if the budget allows.
+    /// Otherwise the segment drops its cached batches and serves the file's
+    /// whole acknowledged prefix from disk; it caches again once the budget
+    /// has room, as the tail after that prefix.
+    pub(crate) fn push_for_disk_file(
+        &mut self,
+        filename: &str,
+        schema_key: &str,
+        rb: &RecordBatch,
+        path: &Path,
+        batch_start: u64,
+        acknowledged: u64,
+    ) -> Result<(), StagingError> {
+        self.segment(filename)
+            .push_disk_backed(schema_key, rb, path, batch_start, acknowledged)
+    }
+
+    fn segment(&mut self, filename: &str) -> &mut Self {
+        if !self.segments.contains_key(filename) {
+            let segment = Self::with_budget(Arc::clone(&self.budget));
+            self.segments.insert(filename.to_owned(), segment);
         }
-        let mut segment = Self::default();
-        segment.push(schema_key, rb)?;
-        self.segments.insert(filename.to_owned(), segment);
-        Ok(())
+        self.segments
+            .get_mut(filename)
+            .expect("segment was just inserted")
+    }
+
+    fn push_disk_backed(
+        &mut self,
+        schema_key: &str,
+        rb: &RecordBatch,
+        path: &Path,
+        batch_start: u64,
+        acknowledged: u64,
+    ) -> Result<(), StagingError> {
+        match self.disk.as_mut() {
+            Some(disk) if disk.path == path => disk.acknowledged = acknowledged,
+            _ => {
+                // A segment follows one file; a new file under the same key
+                // starts over. Rows cached for another file must not be served
+                // alongside this one.
+                // The segment covers its file from this batch on: a segment
+                // created after `clear` must not resurrect cleared rows.
+                self.drop_cached();
+                let start = batch_start;
+                self.disk = Some(SegmentDisk {
+                    path: path.to_path_buf(),
+                    start,
+                    acknowledged,
+                    evicted: start,
+                });
+            }
+        }
+        let incoming = rb.get_array_memory_size();
+        if self.budget.try_reserve(incoming) {
+            self.accounted = self.accounted.saturating_add(incoming);
+            if let Err(err) = self.push(schema_key, rb) {
+                // Disk append already succeeded; fall back to serving this
+                // segment from disk rather than failing an already-committed
+                // write and causing client retries to duplicate rows.
+                tracing::warn!(
+                    path = %path.display(),
+                    %err,
+                    "In-memory staging cache update failed after disk append; falling back to disk reads"
+                );
+                self.evict_to_disk();
+            }
+            Ok(())
+        } else {
+            self.evict_to_disk();
+            Ok(())
+        }
+    }
+
+    /// Serves every acknowledged row of this segment's file from disk and
+    /// drops its cached batches. Returns the bytes released.
+    fn evict_to_disk(&mut self) -> usize {
+        let Some(disk) = self.disk.as_mut() else {
+            return 0;
+        };
+        disk.evicted = disk.acknowledged;
+        self.drop_cached()
+    }
+
+    fn drop_cached(&mut self) -> usize {
+        let released = self.accounted;
+        self.clear_unsegmented();
+        released
+    }
+
+    /// Drops every cached batch that is backed by a staging file. Pending
+    /// rows hold no batches; memory-only rows (query mode) stay. Returns the
+    /// bytes released.
+    pub fn evict_pending_or_segments(&mut self) -> usize {
+        self.segments
+            .values_mut()
+            .map(MemWriter::evict_to_disk)
+            .sum()
     }
 
     pub fn push(&mut self, schema_key: &str, rb: &RecordBatch) -> Result<(), StagingError> {
         if !self.schema_map.contains(schema_key) {
+            let merged = Schema::try_merge([self.schema.clone(), (*rb.schema()).clone()])?;
+            self.schema = merged;
             self.schema_map.insert(schema_key.to_owned());
-            self.schema = Schema::try_merge([self.schema.clone(), (*rb.schema()).clone()])?;
         }
 
+        let had_buffered = !self.mutable_buffer.inner.is_empty();
+        let oversized = rb.num_rows() > N;
         let chunks = self.mutable_buffer.push(rb);
-        if !chunks.is_empty() {
-            // Each chunk holds at most N rows, so no concatenation under the
-            // writer lock copies more than N rows. A chunk that is a single
-            // slice of `rb` is concatenated without copying.
-            let mut adapter = BatchAdapter::new(Arc::new(self.schema.clone()));
-            for chunk in chunks {
-                let record = concat_records(&mut adapter, &chunk)?;
-                self.read_buffer.push(record);
+        let result = self.append_chunks(chunks, had_buffered, oversized, rb);
+        self.reaccount();
+        result
+    }
+
+    fn append_chunks(
+        &mut self,
+        chunks: Vec<Vec<RecordBatch>>,
+        had_buffered: bool,
+        oversized: bool,
+        rb: &RecordBatch,
+    ) -> Result<(), StagingError> {
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        // Each chunk holds at most N rows, so no concatenation under the
+        // writer lock copies more than N rows. A chunk that is a single
+        // slice of `rb` is concatenated without copying.
+        let mut adapter = BatchAdapter::new(Arc::new(self.schema.clone()));
+        // An oversized input is split into slices sharing its buffers:
+        // charge those buffers once, not once per slice.
+        let own_slices_from = if oversized {
+            usize::from(had_buffered)
+        } else {
+            usize::MAX
+        };
+        let mut charged_oversized = false;
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            let record = concat_records(&mut adapter, &chunk)?;
+            if oversized && !charged_oversized && index >= own_slices_from {
+                self.read_bytes = self.read_bytes.saturating_add(rb.get_array_memory_size());
+                charged_oversized = true;
+            } else if index < own_slices_from {
+                self.read_bytes = self
+                    .read_bytes
+                    .saturating_add(record.get_array_memory_size());
             }
+            self.read_buffer.push(record);
         }
         Ok(())
     }
 
     /// Moves pending rows to the new path of their staging file.
     pub(crate) fn rekey_pending(&mut self, from: &Path, to: &Path) {
-        if let Some(segments) = self.pending.remove(from) {
+        if let Some(mut sources) = self.pending.remove(from) {
+            for source in &mut sources {
+                source.previous = Some(from.to_path_buf());
+            }
             self.pending
                 .entry(to.to_path_buf())
                 .or_default()
-                .extend(segments);
+                .extend(sources);
         }
     }
 
@@ -679,40 +1065,77 @@ impl<const N: usize> MemWriter<N> {
         self.schema_map.clear();
         self.read_buffer.clear();
         self.mutable_buffer.clear();
+        self.read_bytes = 0;
+        self.reaccount();
     }
 
+    /// Every staged row: cached batches adapted to `schema`, followed by the
+    /// rows read from staging files. Reads files while the caller holds this
+    /// writer; prefer `capture` and read after releasing locks.
     pub fn recordbatch_cloned(
         &self,
         schema: &Arc<Schema>,
     ) -> Result<Vec<RecordBatch>, StagingError> {
-        let mut adapter = BatchAdapter::new(Arc::clone(schema));
-        let mut batches = Vec::new();
-        self.append_recordbatches(&mut adapter, &mut batches)?;
-        Ok(batches)
+        self.capture(schema)?.into_record_batches(schema)
     }
 
-    // One bounded last-layout cache covers this capture's attached and pending
-    // segments. Borrow stored batches to avoid cloning every ArrayRef before
-    // adaptation immediately clones the selected columns again.
-    fn append_recordbatches(
+    /// Captures every staged row exactly once: cached batches adapted to
+    /// `schema`, and an open descriptor plus exact acknowledged length for
+    /// each staging file whose rows are not cached (evicted prefixes of
+    /// attached files and pending files of detached ones).
+    ///
+    /// The caller must hold the stream's writer lock (this `&self`) and, for
+    /// pending files, its publication lock shared: publication and discard
+    /// release a pending entry before the file can be unlinked, and every
+    /// rename re-keys the entry first, so each entry's file exists under its
+    /// key or its previous name. Read the sources after releasing the locks.
+    pub fn capture(&self, schema: &Arc<Schema>) -> Result<StagingCapture, StagingError> {
+        let mut adapter = BatchAdapter::new(Arc::clone(schema));
+        let mut capture = StagingCapture::default();
+        self.append_capture(&mut adapter, &mut capture)?;
+        for (path, sources) in &self.pending {
+            for source in sources {
+                if source.len <= source.start {
+                    continue;
+                }
+                let candidates = match source.previous.as_deref() {
+                    Some(previous) => vec![path.as_path(), previous, path.as_path()],
+                    None => vec![path.as_path()],
+                };
+                let disk = StagingDiskSource::open_first(&candidates, source.start, source.len)?;
+                capture.disk.push(disk);
+            }
+        }
+        Ok(capture)
+    }
+
+    // One bounded last-layout cache covers this capture's segments. Borrow
+    // stored batches to avoid cloning every ArrayRef before adaptation
+    // immediately clones the selected columns again.
+    fn append_capture(
         &self,
         adapter: &mut BatchAdapter,
-        batches: &mut Vec<RecordBatch>,
+        capture: &mut StagingCapture,
     ) -> Result<(), StagingError> {
+        if let Some(disk) = self.disk.as_ref().filter(|disk| disk.evicted > disk.start) {
+            // An attached writer's file is never renamed while the writer
+            // lock is held, so its own path is the file.
+            capture.disk.push(StagingDiskSource::open_first(
+                &[disk.path.as_path()],
+                disk.start,
+                disk.evicted,
+            )?);
+        }
         let mutable = if self.mutable_buffer.inner.is_empty() {
             None
         } else {
             Some(concat_records(adapter, &self.mutable_buffer.inner)?)
         };
         for rb in self.read_buffer.iter().chain(mutable.iter()) {
-            batches.push(adapter.adapt(rb)?);
+            capture.memory.push(adapter.adapt(rb)?);
         }
-        for segment in self
-            .segments
-            .values()
-            .chain(self.pending.values().flatten())
-        {
-            segment.append_recordbatches(adapter, batches)?;
+        for segment in self.segments.values() {
+            segment.append_capture(adapter, capture)?;
         }
         Ok(())
     }
@@ -730,13 +1153,15 @@ fn concat_records(
 }
 
 /// Batches not yet concatenated into the read buffer, holding fewer than `N`
-/// rows and fewer than `N` batches between pushes.
+/// rows and fewer than `min(N, MAX_MUTABLE_BATCHES)` batches between pushes.
 #[derive(Debug, Default)]
 pub struct MutableBuffer<const N: usize> {
     /// Mutate only through `MutableBuffer` methods, which keep the row count;
     /// a count left by direct mutation is reset once `inner` is empty.
     pub inner: Vec<RecordBatch>,
     rows: usize,
+    // Arrow bytes of `inner`, as charged to the staging budget.
+    bytes: usize,
 }
 
 impl<const N: usize> MutableBuffer<N> {
@@ -748,26 +1173,34 @@ impl<const N: usize> MutableBuffer<N> {
     pub fn clear(&mut self) {
         self.inner.clear();
         self.rows = 0;
+        self.bytes = 0;
+    }
+
+    fn take_inner(&mut self) -> Vec<RecordBatch> {
+        let src = Vec::with_capacity(self.inner.len());
+        self.rows = 0;
+        self.bytes = 0;
+        std::mem::replace(&mut self.inner, src)
     }
 
     /// Appends `rb` and returns chunks in row order, each holding at most `N`
-    /// rows. Small inputs coalesce until `N` rows or `N` batches are buffered.
-    /// An oversized input flushes earlier fragments separately and emits only
-    /// single-source slices, including its tail. None of that parent's slices
-    /// may be buffered and copied with a later input while sibling slices keep
-    /// the parent allocation alive.
+    /// rows. Small inputs coalesce until `N` rows or `min(N, 64)` batches are
+    /// buffered. An oversized input flushes earlier fragments separately and
+    /// emits only single-source slices, including its tail. None of that
+    /// parent's slices may be buffered and copied with a later input while
+    /// sibling slices keep the parent allocation alive.
     fn push(&mut self, rb: &RecordBatch) -> Vec<Vec<RecordBatch>> {
         const { assert!(N > 0, "MutableBuffer capacity must be positive") };
+        let max_batches = N.min(MAX_MUTABLE_BATCHES);
         if self.inner.is_empty() {
             self.rows = 0;
+            self.bytes = 0;
         }
         let mut full = Vec::new();
         let total = rb.num_rows();
         if total > N {
             if !self.inner.is_empty() {
-                let src = Vec::with_capacity(self.inner.len());
-                full.push(std::mem::replace(&mut self.inner, src));
-                self.rows = 0;
+                full.push(self.take_inner());
             }
             for offset in (0..total).step_by(N) {
                 full.push(vec![rb.slice(offset, N.min(total - offset))]);
@@ -783,13 +1216,12 @@ impl<const N: usize> MutableBuffer<N> {
             } else {
                 rb.slice(offset, len)
             };
+            self.bytes = self.bytes.saturating_add(part.get_array_memory_size());
             self.inner.push(part);
             self.rows += len;
             offset += len;
-            if self.rows >= N || self.inner.len() >= N {
-                let src = Vec::with_capacity(self.inner.len());
-                full.push(std::mem::replace(&mut self.inner, src));
-                self.rows = 0;
+            if self.rows >= N || self.inner.len() >= max_batches {
+                full.push(self.take_inner());
             }
             if offset == total {
                 return full;
@@ -800,7 +1232,7 @@ impl<const N: usize> MutableBuffer<N> {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, fs::File, path::PathBuf, sync::Arc};
+    use std::{collections::HashMap, fs::File, sync::Arc};
 
     use arrow::array::ArrayData;
     use arrow_array::{
@@ -1058,7 +1490,7 @@ mod tests {
             let mut writer =
                 DiskWriter::try_new(dir.path().join("full.data.arrows"), &schema, range).unwrap();
             // Both paths must report a failed flush instead of acknowledging rows.
-            *writer.inner.get_mut().get_mut() = std::fs::OpenOptions::new()
+            writer.inner.get_mut().get_mut().file = std::fs::OpenOptions::new()
                 .write(true)
                 .open("/dev/full")
                 .unwrap();
@@ -1180,15 +1612,14 @@ mod tests {
             RecordBatch::try_new(Arc::new(source.as_ref().clone()), batch.columns().to_vec())
                 .unwrap(),
         );
+        attached.read_buffer.push(batch.slice(1, 2));
         mem.segments.insert("attached".to_owned(), attached);
-        let mut pending = MemWriter::default();
-        pending.read_buffer.push(batch.slice(1, 2));
-        mem.pending.insert(PathBuf::from("pending"), vec![pending]);
 
         let mut adapter = super::BatchAdapter::new(query.clone());
-        let mut captured = Vec::new();
-        mem.append_recordbatches(&mut adapter, &mut captured)
-            .unwrap();
+        let mut capture = super::StagingCapture::default();
+        mem.append_capture(&mut adapter, &mut capture).unwrap();
+        assert!(capture.disk.is_empty());
+        let captured = capture.memory;
         assert_eq!(adapter.plan_builds(), 1);
         assert_eq!(captured, mem.recordbatch_cloned(&query).unwrap());
         assert_eq!(
@@ -1485,17 +1916,10 @@ mod tests {
         let allocation = batch.column(0).to_data().buffers()[0].clone();
         mem.push_for_file("old", "id", &batch).unwrap();
         drop(batch);
-        let segment = mem.segments.remove("old").unwrap();
-        let part = std::path::PathBuf::from("pending.arrows.part");
-        let processing = std::path::PathBuf::from("processing/pending.arrows");
-        mem.pending.insert(part.clone(), vec![segment]);
         let snapshot = mem.recordbatch_cloned(&schema).unwrap();
-        mem.rekey_pending(&part, &processing);
-        mem.release_pending(&[part]);
-        assert_eq!(rows(&mem.recordbatch_cloned(&schema).unwrap()), 8204);
-        mem.release_pending(&[processing]);
-        assert!(mem.recordbatch_cloned(&schema).unwrap().is_empty());
+        assert_eq!(rows(&snapshot), 8204);
         mem.clear();
+        assert!(mem.recordbatch_cloned(&schema).unwrap().is_empty());
         assert!(allocation.strong_count() > 1);
         assert_eq!(ids_of(&snapshot), (0..8204).collect::<Vec<_>>());
         drop(snapshot);
@@ -1670,8 +2094,14 @@ mod tests {
         ids.sort_unstable();
         let expected = (0..14002).chain(20000..20005).collect::<Vec<_>>();
         assert_eq!(ids, expected);
-        // Rows of one pending file stay in order.
-        let pending = mem.pending[&part][0].recordbatch_cloned(&schema).unwrap();
+        // Rows of one pending file are served from disk, in order.
+        let capture = mem.capture(&schema).unwrap();
+        assert_eq!(capture.disk.len(), 1);
+        assert_eq!(capture.disk[0].path(), part);
+        let mut pending = Vec::new();
+        capture.disk[0]
+            .read_adapted(&mut super::BatchAdapter::new(schema.clone()), &mut pending)
+            .unwrap();
         assert_eq!(ids_of(&pending), (0..14000).collect::<Vec<_>>());
 
         mem.release_pending(std::slice::from_ref(&part));
@@ -2113,5 +2543,377 @@ mod tests {
             })
             .collect();
         assert_eq!(rows, vec![(0, 0), (1, 0), (2, 0), (7, 70)]);
+    }
+
+    mod memory_budget {
+        use std::sync::Arc;
+
+        use chrono::Utc;
+        use temp_dir::TempDir;
+
+        use super::{id_schema, ids_batch, ids_of, rows};
+        use crate::{
+            OBJECT_STORE_DATA_GRANULARITY,
+            parseable::staging::{
+                memory_budget::StagingMemoryBudget,
+                writer::{MemWriter, Writer},
+            },
+            utils::time::TimeRange,
+        };
+
+        const FILE: &str = "ids.date=2020-01-02.data.arrows";
+
+        fn writer(budget: &Arc<StagingMemoryBudget>) -> Writer {
+            Writer {
+                mem: Some(MemWriter::with_budget(Arc::clone(budget))),
+                disk: Default::default(),
+            }
+        }
+
+        fn current() -> TimeRange {
+            TimeRange::granularity_range(Utc::now(), OBJECT_STORE_DATA_GRANULARITY)
+        }
+
+        fn push(writer: &mut Writer, dir: &TempDir, ids: std::ops::Range<i32>) {
+            let batch = ids_batch(&id_schema(), ids);
+            writer
+                .push_disk_and_memory(FILE, "id", &batch, dir.path().join(FILE), current())
+                .unwrap();
+        }
+
+        fn sorted_ids(writer: &Writer) -> Vec<i32> {
+            let schema = id_schema();
+            let mut ids = ids_of(
+                &writer
+                    .capture(&schema)
+                    .unwrap()
+                    .into_record_batches(&schema)
+                    .unwrap(),
+            );
+            ids.sort_unstable();
+            ids
+        }
+
+        fn mem(writer: &Writer) -> &MemWriter<4096> {
+            writer.mem.as_ref().unwrap()
+        }
+
+        #[test]
+        fn large_budget_serves_active_rows_from_memory() {
+            let dir = TempDir::new().unwrap();
+            let budget = StagingMemoryBudget::new(usize::MAX);
+            let mut writer = writer(&budget);
+            for start in (0..1000).step_by(100) {
+                push(&mut writer, &dir, start..start + 100);
+            }
+            let capture = writer.capture(&id_schema()).unwrap();
+            assert!(capture.disk.is_empty());
+            assert_eq!(rows(&capture.memory), 1000);
+            assert_eq!(budget.used(), mem(&writer).memory_bytes());
+            assert!(budget.used() > 0);
+            assert_eq!(sorted_ids(&writer), (0..1000).collect::<Vec<_>>());
+            drop(capture);
+            drop(writer);
+            assert_eq!(budget.used(), 0);
+        }
+
+        #[test]
+        fn evicted_prefix_and_cached_tail_cover_every_row_once() {
+            let dir = TempDir::new().unwrap();
+            let one = ids_batch(&id_schema(), 0..100).get_array_memory_size();
+            // Room for two batches; the third evicts, the fourth is the tail.
+            let budget = StagingMemoryBudget::new(2 * one + one / 2);
+            let mut writer = writer(&budget);
+            push(&mut writer, &dir, 0..100);
+            push(&mut writer, &dir, 100..200);
+            assert!(writer.capture(&id_schema()).unwrap().disk.is_empty());
+            push(&mut writer, &dir, 200..300);
+            assert_eq!(budget.used(), 0, "eviction releases the segment");
+            let capture = writer.capture(&id_schema()).unwrap();
+            assert_eq!(capture.disk.len(), 1);
+            assert!(capture.memory.is_empty());
+            let acknowledged = writer.disk[FILE].acknowledged_len();
+            assert_eq!(capture.disk[0].len(), acknowledged);
+            push(&mut writer, &dir, 300..400);
+            assert!(budget.used() > 0, "caching resumes below the resume mark");
+            let capture = writer.capture(&id_schema()).unwrap();
+            assert_eq!(capture.disk.len(), 1);
+            assert_eq!(capture.disk[0].len(), acknowledged);
+            assert_eq!(ids_of(&capture.memory), (300..400).collect::<Vec<_>>());
+            assert_eq!(sorted_ids(&writer), (0..400).collect::<Vec<_>>());
+            // The pressure hook evicts the tail too, and nothing is lost.
+            assert!(writer.evict_pending_or_segments() > 0);
+            assert_eq!(budget.used(), 0);
+            let capture = writer.capture(&id_schema()).unwrap();
+            assert!(capture.memory.is_empty());
+            assert_eq!(capture.disk[0].len(), writer.disk[FILE].acknowledged_len());
+            assert_eq!(sorted_ids(&writer), (0..400).collect::<Vec<_>>());
+        }
+
+        #[test]
+        fn zero_and_tiny_budgets_read_everything_from_disk() {
+            for limit in [0, 1, 1024] {
+                let dir = TempDir::new().unwrap();
+                let budget = StagingMemoryBudget::new(limit);
+                let mut writer = writer(&budget);
+                for id in 0..200 {
+                    push(&mut writer, &dir, id..id + 1);
+                    assert!(budget.used() <= limit, "limit {limit}: {}", budget.used());
+                }
+                push(&mut writer, &dir, 200..9000);
+                assert!(budget.used() <= limit);
+                assert_eq!(sorted_ids(&writer), (0..9000).collect::<Vec<_>>());
+                if limit < 1024 {
+                    assert_eq!(budget.used(), 0);
+                    assert!(writer.capture(&id_schema()).unwrap().memory.is_empty());
+                }
+                drop(writer);
+                assert_eq!(budget.used(), 0);
+            }
+        }
+
+        #[test]
+        fn sealed_pending_rows_hold_no_memory_and_follow_renames() {
+            let dir = TempDir::new().unwrap();
+            let budget = StagingMemoryBudget::new(usize::MAX);
+            let mut writer = writer(&budget);
+            for start in (0..500).step_by(50) {
+                push(&mut writer, &dir, start..start + 50);
+            }
+            assert!(budget.used() > 0);
+            let mut detached = writer.detach_flushable_disk_at(true, Utc::now());
+            assert_eq!(detached.len(), 1);
+            assert_eq!(budget.used(), 0, "pending rows are not pinned in memory");
+            let part = detached[0].path().to_path_buf();
+            assert_eq!(sorted_ids(&writer), (0..500).collect::<Vec<_>>());
+
+            let sealed = detached
+                .pop()
+                .unwrap()
+                .seal()
+                .unwrap_or_else(|(_, e)| panic!("{e}"));
+            // Re-keyed but not yet renamed: the capture finds the old name.
+            mem_mut(&mut writer).rekey_pending(&sealed.part, &sealed.arrow);
+            assert!(part.exists() && !sealed.arrow.exists());
+            assert_eq!(sorted_ids(&writer), (0..500).collect::<Vec<_>>());
+            std::fs::rename(&sealed.part, &sealed.arrow).unwrap();
+            assert_eq!(sorted_ids(&writer), (0..500).collect::<Vec<_>>());
+
+            // A capture taken before the move and the unlink still reads.
+            let schema = id_schema();
+            let before = writer.capture(&schema).unwrap();
+            let processing = dir.path().join("processing_1");
+            std::fs::create_dir(&processing).unwrap();
+            let moved = processing.join(sealed.arrow.file_name().unwrap());
+            mem_mut(&mut writer).rekey_pending(&sealed.arrow, &moved);
+            std::fs::rename(&sealed.arrow, &moved).unwrap();
+            assert_eq!(sorted_ids(&writer), (0..500).collect::<Vec<_>>());
+            mem_mut(&mut writer).release_pending(std::slice::from_ref(&moved));
+            std::fs::remove_file(&moved).unwrap();
+            assert!(sorted_ids(&writer).is_empty());
+            let mut ids = ids_of(&before.into_record_batches(&schema).unwrap());
+            ids.sort_unstable();
+            assert_eq!(ids, (0..500).collect::<Vec<_>>());
+            assert_eq!(budget.used(), 0);
+        }
+
+        #[test]
+        fn a_missing_pending_file_fails_closed() {
+            let dir = TempDir::new().unwrap();
+            let budget = StagingMemoryBudget::new(usize::MAX);
+            let mut writer = writer(&budget);
+            push(&mut writer, &dir, 0..10);
+            let detached = writer.detach_flushable_disk_at(true, Utc::now());
+            let part = detached[0].path().to_path_buf();
+            std::fs::remove_file(&part).unwrap();
+            assert!(writer.capture(&id_schema()).is_err());
+            drop(detached);
+        }
+
+        #[test]
+        fn a_short_staging_file_fails_closed() {
+            let dir = TempDir::new().unwrap();
+            let budget = StagingMemoryBudget::new(0);
+            let mut writer = writer(&budget);
+            push(&mut writer, &dir, 0..10);
+            push(&mut writer, &dir, 10..20);
+            let path = writer.disk[FILE].path().to_path_buf();
+            let len = writer.disk[FILE].acknowledged_len();
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_len(len - 4).unwrap();
+            let schema = id_schema();
+            let capture = writer.capture(&schema).unwrap();
+            assert!(capture.into_record_batches(&schema).is_err());
+        }
+
+        #[test]
+        fn tiny_batches_coalesce_and_accounting_is_exact() {
+            let budget = StagingMemoryBudget::new(usize::MAX);
+            let schema = id_schema();
+            let mut mem = MemWriter::<4096>::with_budget(Arc::clone(&budget));
+            for id in 0..200 {
+                mem.push_for_file("tiny", "id", &ids_batch(&schema, id..id + 1))
+                    .unwrap();
+                assert_eq!(budget.used(), mem.memory_bytes());
+            }
+            let segment = &mem.segments["tiny"];
+            assert_eq!(segment.read_buffer.len(), 3);
+            assert!(segment.read_buffer.iter().all(|rb| rb.num_rows() == 64));
+            assert_eq!(segment.mutable_buffer.inner.len(), 8);
+            let all = mem.recordbatch_cloned(&schema).unwrap();
+            assert_eq!(all.len(), 4);
+            assert_eq!(ids_of(&all), (0..200).collect::<Vec<_>>());
+            // Coalescing replaced 192 batches with 3: fewer tracked bytes.
+            let per_batch = ids_batch(&schema, 0..1).get_array_memory_size();
+            assert!(budget.used() < 200 * per_batch);
+            mem.clear();
+            assert_eq!(budget.used(), 0);
+            mem.push("id", &ids_batch(&schema, 0..9000)).unwrap();
+            assert_eq!(budget.used(), mem.memory_bytes());
+            drop(mem);
+            assert_eq!(budget.used(), 0);
+        }
+
+        #[test]
+        fn oversized_inputs_are_charged_once() {
+            let budget = StagingMemoryBudget::new(usize::MAX);
+            let schema = id_schema();
+            let mut mem = MemWriter::<4096>::with_budget(Arc::clone(&budget));
+            let batch = ids_batch(&schema, 0..40960);
+            mem.push("id", &batch).unwrap();
+            assert_eq!(mem.read_buffer.len(), 10);
+            assert_eq!(budget.used(), batch.get_array_memory_size());
+            drop(mem);
+            assert_eq!(budget.used(), 0);
+        }
+
+        #[test]
+        fn accounting_returns_to_zero_across_many_writers() {
+            let dir = TempDir::new().unwrap();
+            let budget = StagingMemoryBudget::new(usize::MAX);
+            let mut writers = (0..8).map(|_| writer(&budget)).collect::<Vec<_>>();
+            for (index, writer) in writers.iter_mut().enumerate() {
+                let dir = dir.path().join(index.to_string());
+                std::fs::create_dir(&dir).unwrap();
+                for start in (0..300).step_by(30) {
+                    let batch = ids_batch(&id_schema(), start..start + 30);
+                    writer
+                        .push_disk_and_memory(FILE, "id", &batch, dir.join(FILE), current())
+                        .unwrap();
+                }
+            }
+            let held: usize = writers.iter().map(|w| mem(w).memory_bytes()).sum();
+            assert_eq!(budget.used(), held);
+            // Detach half: their segments are released into pending sources.
+            let detached = writers[..4]
+                .iter_mut()
+                .flat_map(|w| w.detach_flushable_disk_at(true, Utc::now()))
+                .collect::<Vec<_>>();
+            let held: usize = writers.iter().map(|w| mem(w).memory_bytes()).sum();
+            assert_eq!(budget.used(), held);
+            for writer in &mut writers[4..6] {
+                writer.evict_pending_or_segments();
+            }
+            for writer in &writers {
+                assert_eq!(sorted_ids(writer), (0..300).collect::<Vec<_>>());
+            }
+            drop(detached);
+            drop(writers);
+            assert_eq!(budget.used(), 0);
+        }
+
+        fn mem_mut(writer: &mut Writer) -> &mut MemWriter<4096> {
+            writer.mem.as_mut().unwrap()
+        }
+    }
+}
+
+#[cfg(test)]
+mod track_e {
+    use super::*;
+    use crate::OBJECT_STORE_DATA_GRANULARITY;
+    use arrow_array::{DictionaryArray, Int8Array, StringArray, types::Int8Type};
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+        #[test]
+        fn cleared_dictionary_segment_reads_only_its_live_evicted_prefix(
+            keys in proptest::collection::vec(0i8..3, 1..32),
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("dict.arrows");
+            let budget = StagingMemoryBudget::new(1 << 20);
+            let mut writer = Writer {
+                mem: Some(MemWriter::with_budget(budget.clone())),
+                disk: Default::default(),
+            };
+            let values = Arc::new(StringArray::from(vec!["alpha", "beta", "雪"]));
+            let batch = |keys| {
+                let dict = DictionaryArray::<Int8Type>::try_new(Int8Array::from(keys), values.clone()).unwrap();
+                RecordBatch::try_from_iter([("dict", Arc::new(dict) as arrow_array::ArrayRef)]).unwrap()
+            };
+            let old = batch(vec![2]);
+            let current = batch(keys);
+            let tail = batch(vec![1, 0]);
+            let schema = current.schema();
+            let time = TimeRange::granularity_range(Utc::now(), OBJECT_STORE_DATA_GRANULARITY);
+
+            writer.push_disk_and_memory("dict.arrows", "dict", &old, path.clone(), time.clone()).unwrap();
+            prop_assert!(budget.used() > 0);
+            writer.mem.as_mut().unwrap().clear();
+            prop_assert_eq!(budget.used(), 0);
+            let start = writer.disk["dict.arrows"].acknowledged_len();
+
+            writer.push_disk_and_memory("dict.arrows", "dict", &current, path.clone(), time.clone()).unwrap();
+            prop_assert!(budget.used() > 0);
+            let end = writer.disk["dict.arrows"].acknowledged_len();
+            prop_assert!(writer.evict_pending_or_segments() > 0);
+            prop_assert_eq!(budget.used(), 0);
+            let capture = writer.capture(&schema).unwrap();
+            prop_assert!(capture.memory.is_empty());
+            prop_assert_eq!(capture.disk.len(), 1);
+            prop_assert!(start > 0);
+            prop_assert_eq!((capture.disk[0].start(), capture.disk[0].len()), (start, end));
+
+            writer.push_disk_and_memory("dict.arrows", "dict", &tail, path, time).unwrap();
+            for reverse in [false, true] {
+                let rows = capture.disk[0].reader(reverse).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+                prop_assert_eq!(rows, vec![current.clone()]);
+            }
+            let live = writer.capture(&schema).unwrap();
+            prop_assert_eq!(live.into_record_batches(&schema).unwrap(), vec![tail, current]);
+            prop_assert!(budget.used() > 0);
+            drop(writer);
+            prop_assert_eq!(budget.used(), 0);
+        }
+    }
+
+    #[test]
+    fn sealed_paths_preserve_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("schema.date=2026-11-30.arrows");
+        let part = base.with_extension("arrows.part");
+        std::fs::write(&base, b"original").unwrap();
+        for row in 0..32u8 {
+            let path = sealed_arrow_path(&part);
+            assert!(
+                path.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .ends_with(".date=2026-11-30.arrows")
+            );
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .unwrap()
+                .write_all(&[row])
+                .unwrap();
+        }
+        assert_eq!(std::fs::read(&base).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 33);
     }
 }
