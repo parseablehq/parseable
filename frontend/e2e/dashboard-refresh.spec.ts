@@ -240,6 +240,7 @@ test('rolling ranges advance together; relative and absolute tile overrides surv
       title: 'Dashboard range',
       tile_id: createUlid(),
       chartQuery: 'SELECT 1 AS events FROM "app-logs"',
+      layout: { x: 0, y: 0, w: 4, h: 4 },
     },
     {
       ...valueTile,
@@ -247,6 +248,7 @@ test('rolling ranges advance together; relative and absolute tile overrides surv
       tile_id: createUlid(),
       chartQuery: 'SELECT 2 AS events FROM "app-logs"',
       timeRange: { type: 'fixed', startTime: '10m', endTime: 'now' },
+      layout: { x: 4, y: 0, w: 4, h: 4 },
     },
     {
       ...valueTile,
@@ -254,6 +256,7 @@ test('rolling ranges advance together; relative and absolute tile overrides surv
       tile_id: createUlid(),
       chartQuery: 'SELECT 3 AS events FROM "app-logs"',
       timeRange: fixed,
+      layout: { x: 8, y: 0, w: 4, h: 4 },
     },
   ];
   const calls = await setup(page, { tiles });
@@ -646,10 +649,12 @@ test('query timeouts exclude time spent waiting in the dashboard concurrency que
   page,
 }) => {
   const requests: Route[] = [];
-  const tiles = Array.from({ length: 8 }, (_, index) => ({
+  const tiles = Array.from({ length: 12 }, (_, index) => ({
     ...valueTile,
     tile_id: createUlid(),
     title: `Query ${index + 1}`,
+    chartQuery: `SELECT ${index + 1} AS events FROM "app-logs"`,
+    layout: { x: (index % 4) * 3, y: Math.floor(index / 4) * 2, w: 3, h: 2 },
   }));
   await setup(page, {
     tiles,
@@ -657,15 +662,15 @@ test('query timeouts exclude time spent waiting in the dashboard concurrency que
       requests.push(route);
     },
   });
-  await expect.poll(() => requests.length).toBe(4);
+  await expect.poll(() => requests.length).toBe(8);
   await freeze(page);
   await page.clock.fastForward(90_000);
-  await Promise.all(requests.slice(0, 4).map((route) => route.fulfill({ json: [{ events: 42 }] })));
-  await expect.poll(() => requests.length).toBe(8);
+  await Promise.all(requests.slice(0, 8).map((route) => route.fulfill({ json: [{ events: 42 }] })));
+  await expect.poll(() => requests.length).toBe(12);
   await page.clock.fastForward(90_000);
   await expect(page.locator('.dashboard-tile-error')).toHaveCount(0);
   await expect(refresh(page)).toBeDisabled();
-  await Promise.all(requests.slice(4).map((route) => route.fulfill({ json: [{ events: 42 }] })));
+  await Promise.all(requests.slice(8).map((route) => route.fulfill({ json: [{ events: 42 }] })));
   await idle(page);
-  await expect(page.locator('.dashboard-stat')).toHaveText(Array(8).fill('42'));
+  await expect(page.locator('.dashboard-stat')).toHaveText(Array(12).fill('42'));
 });

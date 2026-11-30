@@ -4,6 +4,7 @@ import type { TimeSeriesChartProps } from '../../components/charts/TimeSeriesCha
 import type { Dashboard, DashboardTile as Tile } from '../../lib/types';
 import type { QueryLimiter } from '../../lib/concurrency';
 import { DashboardTile } from './DashboardTile';
+import type { QueryDeduplicator } from './queries';
 import { sectionGroups } from './layout';
 import { dashboardSections } from './sections';
 import { DashboardTileGrid } from './DashboardTileGrid';
@@ -18,6 +19,8 @@ export function DashboardSections({
   promqlAlerts,
   resolutions,
   limit,
+  dedup,
+  eager = false,
   onAction,
   onZoomRange,
   onLayoutChange,
@@ -31,6 +34,8 @@ export function DashboardSections({
   promqlAlerts: boolean;
   resolutions: VariableResolutions;
   limit: QueryLimiter;
+  dedup?: QueryDeduplicator;
+  eager?: boolean;
   onAction: (action: 'edit' | 'duplicate' | 'earlier' | 'later' | 'delete', tile: Tile) => void;
   onZoomRange?: TimeSeriesChartProps['onZoomRange'];
   onLayoutChange: (tiles: Tile[], message?: string) => void;
@@ -172,6 +177,8 @@ export function DashboardSections({
                         promqlEnabled={promqlEnabled}
                         promqlAlerts={promqlAlerts}
                         limit={limit}
+                        dedup={dedup}
+                        eager={eager}
                         first={index === 0}
                         last={index === count - 1}
                         onAction={onAction}

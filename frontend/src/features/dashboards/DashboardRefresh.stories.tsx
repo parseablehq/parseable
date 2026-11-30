@@ -7,6 +7,7 @@ import { createLimiter } from '../../lib/concurrency';
 import { timeBounds } from '../../lib/query';
 import { DashboardRefreshControls, DashboardRefreshProvider } from './DashboardRefresh';
 import { DashboardTile } from './DashboardTile';
+import { DASHBOARD_QUERY_CONCURRENCY } from './queries';
 import valueTile from './__fixtures__/query-value/query-value.json';
 import './dashboards.css';
 
@@ -17,7 +18,7 @@ function Example({ scenario }: { scenario: Scenario }) {
   revisionRef.current = revision;
   const refresh = useCallback(() => setRevision((value) => value + 1), []);
   const anchor = useMemo(() => Date.now(), [revision]);
-  const limit = useMemo(() => createLimiter(4), []);
+  const limit = useMemo(() => createLimiter(DASHBOARD_QUERY_CONCURRENCY), []);
   // Use the production tile and controller with an abort-aware fake transport.
   const client = useMemo(() => {
     const failed = new Set<number>();

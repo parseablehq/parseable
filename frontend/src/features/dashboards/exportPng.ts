@@ -19,9 +19,13 @@ const ignored =
   '[data-dashboard-export-ignore], [data-dashboard-edit-control], .dashboard-breadcrumb, .dashboard-add-actions, .page-heading > .inline, .dashboard-tile-heading button[aria-haspopup="menu"]';
 
 export async function downloadDashboardPng(element: HTMLElement, title: string) {
-  // Allow pending queries and chart ResizeObserver work to settle before cloning.
+  // Allow deferred tiles to activate and pending queries / ResizeObserver work to settle before cloning.
   const deadline = Date.now() + 20_000;
-  while (element.querySelector('[data-tile-id][aria-busy="true"]')) {
+  while (
+    element.querySelector(
+      '[data-tile-id][aria-busy="true"], [data-tile-id][data-tile-deferred="true"]',
+    )
+  ) {
     if (Date.now() >= deadline)
       throw new Error('Tiles are still loading. Wait for them to finish and try again.');
     await new Promise((resolve) => setTimeout(resolve, 100));

@@ -229,6 +229,9 @@ test.beforeEach(async ({ page, baseURL }) => {
   await page.addInitScript(() => localStorage.setItem('parseable-theme', 'light'));
   await page.goto(`/dashboards/${dashboard.dashboardId}`);
   await expect(page.getByRole('heading', { name: dashboard.title, exact: true })).toBeVisible();
+  for (const card of await page.locator('[data-tile-id]').all())
+    await card.scrollIntoViewIfNeeded();
+  await page.evaluate(() => window.scrollTo(0, 0));
   await expect(page.getByRole('meter')).toHaveCount(states.length);
   await expect(tile(page, 'Empty gauge').locator('.charts-empty')).toHaveText('No values returned');
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');

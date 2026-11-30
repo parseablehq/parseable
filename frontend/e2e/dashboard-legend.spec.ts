@@ -261,6 +261,9 @@ async function openDashboard(page: Page, theme: 'light' | 'dark' = 'light', over
   await page.goto(`/dashboards/${dashboard.dashboardId}`);
   await expect(page.getByRole('heading', { name: dashboard.title, exact: true })).toBeVisible();
   await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+  for (const card of await page.locator('[data-tile-id]').all())
+    await card.scrollIntoViewIfNeeded();
+  await page.evaluate(() => window.scrollTo(0, 0));
   await expect(page.locator('[data-tile-id] canvas')).toHaveCount(samples.length - 2);
   await expect(tile(page, 'pie').locator('path.pie-chart-slice')).toHaveCount(5);
   await expect(tile(page, 'bubble').locator('circle.charts-bubble-point')).toHaveCount(5);
