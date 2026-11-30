@@ -17,6 +17,7 @@
  */
 
 pub mod actix;
+pub mod allocator;
 pub mod arrow;
 pub mod disk;
 pub mod error;
