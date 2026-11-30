@@ -3724,7 +3724,15 @@ pub(crate) fn is_delimiter_listing_marker(
 /// the exact stripped key (a HEAD): a marker has no object at that key, a real
 /// zero-byte object does. Non-empty objects are never probed. Output is sorted
 /// and deduplicated (both `dir` and `dir/` list as `dir`).
+///
+/// `prefix` is the listing prefix. A recursive listing of `prefix` covers only
+/// keys under `prefix/`, so an entry whose stripped location equals `prefix` can
+/// only be the raw key `prefix/` — the marker of the listed directory itself —
+/// and is always skipped. Probing it would be wrong: when a sibling object
+/// `prefix` exists the HEAD succeeds, and the marker's timestamp would shadow
+/// the real object's in the caller's deduplicated inventory.
 pub(crate) async fn drop_recursive_listing_markers<F, Fut>(
+    prefix: &object_store::path::Path,
     objects: Vec<object_store::ObjectMeta>,
     exists: F,
 ) -> Result<Vec<(String, chrono::DateTime<chrono::Utc>)>, ObjectStorageError>
@@ -3734,6 +3742,9 @@ where
 {
     let mut keys = Vec::with_capacity(objects.len());
     for object in objects {
+        if &object.location == prefix {
+            continue;
+        }
         if object.size == 0 && !exists(object.location.clone()).await? {
             continue;
         }
@@ -3933,40 +3944,91 @@ mod directory_marker_tests {
 
     #[tokio::test]
     async fn recursive_listing_preserves_zero_byte_metadata_and_drops_lone_marker() {
-        let stream: Vec<_> = drop_recursive_listing_markers(recursive("logs"), head)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|(k, _)| k)
-            .collect();
-        assert_eq!(
-            stream,
-            ["logs/.stream/.schema", "logs/.stream/.stream.json"],
-            "zero-byte schema must reach validation"
-        );
-        let users: Vec<_> = drop_recursive_listing_markers(recursive(".users"), head)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|(k, _)| k)
-            .collect();
-        assert_eq!(users, [".users/alice/filters/one.json"]);
-        let foo: Vec<_> =
-            drop_recursive_listing_markers(vec![meta("foo", 0), meta("foo/bar", 2)], head)
+        let stream: Vec<_> =
+            drop_recursive_listing_markers(&Path::from("logs"), recursive("logs"), head)
                 .await
                 .unwrap()
                 .into_iter()
                 .map(|(k, _)| k)
                 .collect();
+        assert_eq!(
+            stream,
+            ["logs/.stream/.schema", "logs/.stream/.stream.json"],
+            "zero-byte schema must reach validation"
+        );
+        let users: Vec<_> =
+            drop_recursive_listing_markers(&Path::from(".users"), recursive(".users"), head)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect();
+        assert_eq!(users, [".users/alice/filters/one.json"]);
+        let foo: Vec<_> = drop_recursive_listing_markers(
+            &Path::from(""),
+            vec![meta("foo", 0), meta("foo/bar", 2)],
+            head,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
         assert_eq!(foo, ["foo", "foo/bar"]);
+    }
+
+    /// `logs/.schema` (real) and zero-byte `logs/.schema/` (marker) both exist.
+    /// The hidden-prefix walk of `logs/.schema` must not report the marker, or
+    /// its timestamp would shadow the real schema's after deduplication.
+    #[tokio::test]
+    async fn recursive_listing_skips_own_prefix_marker_next_to_sibling_object() {
+        let at = |secs| chrono::DateTime::from_timestamp(secs, 0).unwrap();
+        let schema_at = at(2_000);
+        let raw: BTreeMap<&str, (u64, i64)> = BTreeMap::from([
+            ("logs/.schema", (10, 2_000)),
+            ("logs/.schema/", (0, 1_000)),
+            ("logs/.schema/inner.json", (2, 1_500)),
+        ]);
+        let obj = |key: &str, (size, secs): (u64, i64)| ObjectMeta {
+            last_modified: at(secs),
+            ..meta(key, size)
+        };
+        let prefix = Path::from("logs/.schema");
+        let listed: Vec<_> = raw
+            .iter()
+            .filter(|(k, _)| k.starts_with("logs/.schema/"))
+            .map(|(k, v)| obj(k, *v))
+            .collect();
+        let exists = |path: Path| {
+            let found = raw.contains_key(path.as_ref());
+            async move { Ok(found) }
+        };
+        let hidden = drop_recursive_listing_markers(&prefix, listed, exists)
+            .await
+            .unwrap();
+        assert_eq!(
+            hidden,
+            [("logs/.schema/inner.json".to_owned(), at(1_500))],
+            "the listed prefix's own marker must be skipped"
+        );
+
+        // Inventory order: hidden-prefix keys first, then the parent's objects;
+        // after a stable sort + dedup the real object's timestamp must survive.
+        let mut keys = hidden;
+        keys.push(("logs/.schema".to_owned(), schema_at));
+        keys.sort_by(|a, b| a.0.cmp(&b.0));
+        keys.dedup_by(|a, b| a.0 == b.0);
+        let schema = keys.iter().find(|(k, _)| k == "logs/.schema").unwrap();
+        assert_eq!(schema.1, schema_at);
     }
 
     #[tokio::test]
     async fn probe_errors_propagate() {
-        let result = drop_recursive_listing_markers(vec![meta("foo", 0)], |_| async {
-            Err(super::ObjectStorageError::Custom("boom".into()))
-        })
-        .await;
+        let result =
+            drop_recursive_listing_markers(&Path::from(""), vec![meta("foo", 0)], |_| async {
+                Err(super::ObjectStorageError::Custom("boom".into()))
+            })
+            .await;
         assert!(result.is_err());
     }
 

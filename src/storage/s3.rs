@@ -1436,13 +1436,17 @@ impl ObjectStorage for S3 {
         use futures::TryStreamExt;
         let objects: Vec<_> = self.client.list(Some(&prefix)).try_collect().await?;
         let client = &self.client;
-        crate::storage::object_storage::drop_recursive_listing_markers(objects, |path| async move {
-            match client.head(&path).await {
-                Ok(_) => Ok(true),
-                Err(object_store::Error::NotFound { .. }) => Ok(false),
-                Err(e) => Err(e.into()),
-            }
-        })
+        crate::storage::object_storage::drop_recursive_listing_markers(
+            &prefix,
+            objects,
+            |path| async move {
+                match client.head(&path).await {
+                    Ok(_) => Ok(true),
+                    Err(object_store::Error::NotFound { .. }) => Ok(false),
+                    Err(e) => Err(e.into()),
+                }
+            },
+        )
         .await
     }
 
