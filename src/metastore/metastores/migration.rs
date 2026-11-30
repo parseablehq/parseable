@@ -48,6 +48,10 @@ pub struct MigrationOptions {
     /// Permit missing snapshot manifests during import, retaining the dangling reference.
     #[arg(long, hide = !migration_help_requested(), requires = "metadata_migration")]
     pub allow_dangling_snapshot_references: bool,
+    /// Explicitly exclude non-Parseable bucket prefixes (e.g. shared-bucket sibling apps)
+    /// from the migration inventory. Repeatable.
+    #[arg(long, hide = !migration_help_requested(), requires = "metadata_migration")]
+    pub ignore_prefix: Vec<String>,
     #[cfg(test)]
     #[arg(skip)]
     pub injected_failure: Option<&'static str>,
@@ -240,7 +244,53 @@ pub async fn run(
             .abort_migration(store.as_ref(), action, &transfer_lock)
             .await;
     }
-    let inventory = store.metadata_inventory().await?;
+    let ignored_prefixes: Vec<String> = opts
+        .ignore_prefix
+        .iter()
+        .map(|raw| {
+            let trimmed = raw.trim().trim_start_matches('/');
+            ensure!(!trimmed.is_empty(), "--ignore-prefix cannot be empty");
+            let normalized = if trimmed.ends_with('/') {
+                trimmed.to_owned()
+            } else {
+                format!("{trimmed}/")
+            };
+            let first = normalized.split('/').next().unwrap_or("");
+            ensure!(
+                !matches!(
+                    first,
+                    ".parseable"
+                        | ".keystone"
+                        | ".users"
+                        | ".alerts"
+                        | ".targets"
+                        | ".settings"
+                        | ".correlations"
+                        | ".dashboard-titles"
+                        | ".dashboard-locators"
+                        | ".dashboard-locations"
+                ),
+                "--ignore-prefix cannot exclude Parseable system metadata prefix: {normalized}"
+            );
+            Ok(normalized)
+        })
+        .collect::<anyhow::Result<_>>()?;
+    let raw_inventory = store.metadata_inventory().await?;
+    let mut ignored_count = 0usize;
+    let inventory: Vec<_> = raw_inventory
+        .into_iter()
+        .filter(|(key, _)| {
+            if ignored_prefixes.iter().any(|p| key.starts_with(p)) {
+                ignored_count += 1;
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    if ignored_count > 0 {
+        eprintln!("ignored keys under --ignore-prefix: {ignored_count}");
+    }
     let mut skipped = 0;
     for (key, _) in &inventory {
         if document_scope(key).is_none() {
