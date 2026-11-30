@@ -57,7 +57,6 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
-use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 use tokio::runtime::Runtime;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
@@ -244,29 +243,53 @@ impl InMemorySessionContext {
 }
 
 async fn enough_available_memory() -> Result<(), ExecuteError> {
-    let mut s = System::new_with_specifics(
-        RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()),
-    );
-    let threshold = (PARSEABLE.options.memory_utilization_threshold / 100.0) as f64;
+    let threshold_pct = PARSEABLE.options.memory_utilization_threshold as f64;
     let f = async {
         loop {
-            if let Some(cgroup) = s.cgroup_limits() {
-                if (cgroup.rss as f64) < threshold * (cgroup.total_memory as f64) {
-                    return;
-                }
-            } else {
-                s.refresh_memory();
-                if (s.used_memory() as f64) < threshold * (s.total_memory() as f64) {
-                    return;
-                }
+            let within_limit = tokio::task::spawn_blocking(
+                crate::handlers::http::resource_check::read_memory_snapshot,
+            )
+            .await
+            .ok()
+            .flatten()
+            .is_none_or(|snapshot| snapshot.utilization_pct() < threshold_pct);
+            if within_limit {
+                return;
             }
-            tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+            tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
         }
     };
     if let Err(e) = tokio::time::timeout(tokio::time::Duration::from_secs(10), f).await {
         Err(ExecuteError::ServerBusy(e))
     } else {
         Ok(())
+    }
+}
+
+/// Evicts all resident small-file cache entries under memory pressure and
+/// returns the number of cached bytes released.
+pub fn clear_small_file_cache() -> usize {
+    small_file_cache::clear_cache()
+}
+
+/// Resolves the DataFusion memory pool `(pool_size_bytes, fraction)` for a query
+/// session. In combined `Mode::All` nodes, the default pool is capped at 50% of
+/// the effective memory limit so ingest, staging, and Parquet conversion retain
+/// deterministic headroom. Dedicated `Mode::Query` nodes keep 85%.
+pub(crate) fn resolve_query_memory_pool(
+    configured_pool_size: Option<usize>,
+    mode: Mode,
+    effective_memory_limit_bytes: u64,
+) -> (usize, f64) {
+    match configured_pool_size {
+        Some(size) => (size, 1.0),
+        None => {
+            let fraction = match mode {
+                Mode::All => 0.50,
+                _ => 0.85,
+            };
+            (effective_memory_limit_bytes as usize, fraction)
+        }
     }
 }
 
@@ -369,19 +392,11 @@ impl Query {
             .with_disk_manager_builder(DiskManager::builder())
             .with_metadata_cache_limit(PARSEABLE.options.parquet_metadata_cache_size);
 
-        let (pool_size, fraction) = match PARSEABLE.options.query_memory_pool_size {
-            Some(size) => (size, 1.),
-            None => {
-                let mut system = System::new();
-                system.refresh_memory();
-                let available_mem = if let Some(cgroup) = system.cgroup_limits() {
-                    cgroup.total_memory
-                } else {
-                    system.total_memory()
-                };
-                (available_mem as usize, 0.85)
-            }
-        };
+        let (pool_size, fraction) = resolve_query_memory_pool(
+            PARSEABLE.options.query_memory_pool_size,
+            PARSEABLE.options.mode,
+            crate::handlers::http::resource_check::effective_memory_limit_bytes(),
+        );
 
         let runtime_config = runtime_config.with_memory_limit(pool_size, fraction);
         let runtime = Arc::new(runtime_config.build().unwrap());
@@ -2442,6 +2457,39 @@ mod tests {
 
         let out = flatten_objects_for_count(val.clone());
         assert_eq!(val, out);
+    }
+}
+
+#[cfg(test)]
+mod memory_pool_tests {
+    use super::resolve_query_memory_pool;
+    use crate::option::Mode;
+
+    #[test]
+    fn mode_all_caps_query_pool_at_half_effective_memory_and_mode_query_keeps_85_percent() {
+        let limit = 8 * 1024 * 1024 * 1024u64; // 8 GiB
+        assert_eq!(
+            resolve_query_memory_pool(None, Mode::All, limit),
+            (limit as usize, 0.50)
+        );
+        assert_eq!(
+            resolve_query_memory_pool(None, Mode::Query, limit),
+            (limit as usize, 0.85)
+        );
+        assert_eq!(
+            resolve_query_memory_pool(None, Mode::Ingest, limit),
+            (limit as usize, 0.85)
+        );
+        // Explicit P_QUERY_MEMORY_LIMIT overrides mode defaults.
+        let explicit = 2 * 1024 * 1024 * 1024usize;
+        assert_eq!(
+            resolve_query_memory_pool(Some(explicit), Mode::All, limit),
+            (explicit, 1.0)
+        );
+        assert_eq!(
+            resolve_query_memory_pool(Some(explicit), Mode::Query, limit),
+            (explicit, 1.0)
+        );
     }
 }
 

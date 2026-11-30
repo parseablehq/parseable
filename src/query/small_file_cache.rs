@@ -110,8 +110,25 @@ impl Cache {
         );
         self.last = Some(key);
     }
+    fn clear(&mut self) -> usize {
+        let freed = self.bytes;
+        self.entries.clear();
+        self.first = None;
+        self.last = None;
+        self.bytes = 0;
+        freed
+    }
 }
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
+
+/// Evicts all resident small-file cache entries under memory pressure and
+/// returns the number of cached bytes released.
+pub(crate) fn clear_cache() -> usize {
+    CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear()
+}
 
 async fn load(
     cache: &Mutex<Cache>,

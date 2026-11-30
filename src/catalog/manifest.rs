@@ -303,6 +303,16 @@ pub fn evict_parquet_metadata(path: &Path) {
     PARQUET_METADATA_CACHE.remove(path);
 }
 
+/// Clears all cached staged `ParquetMetaData` entries under memory pressure and
+/// returns the number of evicted entries.
+pub fn clear_parquet_metadata_cache() -> usize {
+    let len = PARQUET_METADATA_CACHE.len();
+    if len > 0 {
+        PARQUET_METADATA_CACHE.clear();
+    }
+    len
+}
+
 /// Builds a manifest `File` entry directly from in-memory `ParquetMetaData` and
 /// the known on-disk `file_size`, avoiding any disk I/O or footer re-parse.
 pub fn create_from_parquet_metadata(

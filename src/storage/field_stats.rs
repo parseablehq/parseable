@@ -198,6 +198,16 @@ pub fn evict_staged_field_stats(path: &Path) {
     STAGED_FIELD_STATS_CACHE.remove(path);
 }
 
+/// Clears all cached staged field statistics under memory pressure and returns
+/// the number of evicted entries.
+pub fn clear_staged_field_stats_cache() -> usize {
+    let len = STAGED_FIELD_STATS_CACHE.len();
+    if len > 0 {
+        STAGED_FIELD_STATS_CACHE.clear();
+    }
+    len
+}
+
 fn filter_field_stats_for_schema(cached: Vec<FieldStat>, schema: &Schema) -> Vec<FieldStat> {
     let mut by_name: HashMap<String, FieldStat> = cached
         .into_iter()

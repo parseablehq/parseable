@@ -37,13 +37,13 @@ use tracing::{error, info_span};
 
 use crate::{
     event::DEFAULT_TIMESTAMP_KEY,
-    utils::arrow::{reverse, try_adapt_batch},
+    utils::arrow::{batch_adapter::BatchAdapter, reverse},
 };
 
 #[derive(Debug)]
 /// Merges reverse readers while retaining the source-file validation result.
 pub struct MergedReverseRecordReader {
-    pub readers: Vec<StreamReader<BufReader<OffsetReader<File>>>>,
+    pub readers: Vec<StreamReader<BufReader<MessageRangeReader<File>>>>,
     pub readable_files: Vec<PathBuf>,
     pub invalid_files: Vec<PathBuf>,
 }
@@ -265,10 +265,20 @@ impl MergedReverseRecordReader {
         schema: Arc<Schema>,
         time_partition: Option<String>,
     ) -> impl Iterator<Item = Result<RecordBatch, ArrowError>> {
-        let adapted_readers = self.readers;
+        // Keep one `BatchAdapter` per source stream so interleaved multi-file
+        // schemas never invalidate each other's cached column mapping.
+        let mut adapters: Vec<BatchAdapter> = (0..self.readers.len())
+            .map(|_| BatchAdapter::new(Arc::clone(&schema)))
+            .collect();
+        let indexed_readers = self
+            .readers
+            .into_iter()
+            .enumerate()
+            .map(|(reader_idx, reader)| reader.map(move |batch| (reader_idx, batch)));
         kmerge_by(
-            adapted_readers,
-            move |a: &Result<RecordBatch, ArrowError>, b: &Result<RecordBatch, ArrowError>| {
+            indexed_readers,
+            move |(_, a): &(usize, Result<RecordBatch, ArrowError>),
+                  (_, b): &(usize, Result<RecordBatch, ArrowError>)| {
                 match (a, b) {
                     (Ok(a), Ok(b)) => {
                         let a_time = get_timestamp_millis(a, time_partition.as_deref());
@@ -282,10 +292,14 @@ impl MergedReverseRecordReader {
                 }
             },
         )
-        .map(|batch| batch.map(|batch| reverse(&batch)))
         // A batch that cannot be presented under `schema` is an error for the
         // conversion to handle, like a batch that cannot be decoded.
-        .map(move |batch| batch.and_then(|batch| try_adapt_batch(schema.clone(), &batch)))
+        .map(move |(reader_idx, batch)| {
+            batch.and_then(|batch| {
+                let reversed = reverse(&batch);
+                adapters[reader_idx].adapt(&reversed)
+            })
+        })
     }
 
     /// Returns the union of schemas exposed by all readable Arrow streams, or
@@ -336,97 +350,11 @@ fn get_default_timestamp_millis(batch: &RecordBatch) -> i64 {
     }
 }
 
-/// OffsetReader takes in a reader and list of offset and sizes and
-/// provides a reader over the file by reading only the offsets
-/// from start of the list to end.
-///
-/// Safety Invariant: Reader is already validated and all offset and limit are valid to read.
-///
-/// On empty list the reader returns no bytes read.
-pub struct OffsetReader<R: Read + Seek> {
-    reader: R,
-    offset_list: IntoIter<(u64, usize)>,
-    current_offset: u64,
-    current_size: usize,
-    buffer: Vec<u8>,
-    buffer_position: usize,
-    finished: bool,
-}
-
-impl<R: Read + Seek> OffsetReader<R> {
-    fn new(reader: R, offset_list: Vec<(u64, usize)>) -> Self {
-        let mut offset_list = offset_list.into_iter();
-        let mut finished = false;
-
-        let (current_offset, current_size) = offset_list.next().unwrap_or_default();
-        if current_offset == 0 && current_size == 0 {
-            finished = true
-        }
-
-        OffsetReader {
-            reader,
-            offset_list,
-            current_offset,
-            current_size,
-            buffer: vec![0; 4096],
-            buffer_position: 0,
-            finished,
-        }
-    }
-}
-
-impl<R: Read + Seek> Read for OffsetReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let offset = self.current_offset;
-        let size = self.current_size;
-
-        if self.finished {
-            return Ok(0);
-        }
-        // on empty buffer load current data represented by
-        // current_offset and current_size into self buffer
-        if self.buffer_position == 0 {
-            self.reader.seek(SeekFrom::Start(offset))?;
-            // resize for current message
-            if self.buffer.len() < size {
-                self.buffer.resize(size, 0)
-            }
-            self.reader.read_exact(&mut self.buffer[0..size])?;
-        }
-
-        let remaining_bytes = size - self.buffer_position;
-        let max_read = usize::min(remaining_bytes, buf.len());
-
-        // Copy data from the buffer to the provided buffer
-        let read_data = &self.buffer[self.buffer_position..self.buffer_position + max_read];
-        buf[..max_read].copy_from_slice(read_data);
-
-        self.buffer_position += max_read;
-
-        if self.buffer_position >= size {
-            // If we've read the entire section, move to the next offset
-            match self.offset_list.next() {
-                Some((offset, size)) => {
-                    self.current_offset = offset;
-                    self.current_size = size;
-                    self.buffer_position = 0;
-                }
-                None => {
-                    // iter is exhausted, no more read can be done
-                    self.finished = true
-                }
-            }
-        }
-
-        Ok(max_read)
-    }
-}
-
 /// Presents disjoint IPC message ranges as one continuous Arrow stream.
-/// Unlike `OffsetReader`, bytes are read directly into the caller's buffer;
-/// an entire record-batch message is never copied into an intermediate buffer.
+/// Bytes are read directly into the caller's buffer without retaining an
+/// intermediate high-water-mark message buffer.
 #[derive(Debug)]
-pub(crate) struct MessageRangeReader<R: Read + Seek> {
+pub struct MessageRangeReader<R: Read + Seek> {
     reader: R,
     ranges: IntoIter<(u64, usize)>,
     current_offset: u64,
@@ -575,7 +503,7 @@ pub fn get_forward_reader<T: Read + Seek>(
 /// Builds a reverse Arrow stream reader from complete IPC messages.
 pub fn get_reverse_reader<T: Read + Seek>(
     mut reader: T,
-) -> Result<StreamReader<BufReader<OffsetReader<T>>>, io::Error> {
+) -> Result<StreamReader<BufReader<MessageRangeReader<T>>>, io::Error> {
     let mut messages = complete_messages(&mut reader)?;
 
     // Reverse everything leaving the first because it has schema message.
@@ -588,7 +516,11 @@ pub fn get_reverse_reader<T: Read + Seek>(
     // reset reader
     reader.rewind()?;
 
-    StreamReader::try_new(BufReader::new(OffsetReader::new(reader, messages)), None).map_err(|e| {
+    StreamReader::try_new(
+        BufReader::new(MessageRangeReader::new(reader, messages)),
+        None,
+    )
+    .map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("Invalid arrow stream: {e}"),
@@ -675,7 +607,7 @@ mod tests {
     use crate::{
         OBJECT_STORE_DATA_GRANULARITY,
         parseable::staging::{
-            reader::{MergedForwardRecordReader, MergedReverseRecordReader, OffsetReader},
+            reader::{MergedForwardRecordReader, MergedReverseRecordReader, MessageRangeReader},
             writer::DiskWriter,
         },
         utils::time::TimeRange,
@@ -1033,7 +965,7 @@ mod tests {
     }
 
     #[test]
-    fn test_offset_reader() {
+    fn test_message_range_reader() {
         // Create a simple binary file in memory
         let data = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
         let cursor = Cursor::new(data);
@@ -1041,7 +973,7 @@ mod tests {
         // Define offset list: (offset, size)
         let offsets = vec![(2, 3), (7, 2)]; // Read bytes 2-4 (3, 4, 5) and then 7-8 (8, 9)
 
-        let mut reader = OffsetReader::new(cursor, offsets);
+        let mut reader = MessageRangeReader::new(cursor, offsets);
         let mut buffer = [0u8; 10];
 
         // First read should get bytes 3, 4, 5
@@ -1212,12 +1144,12 @@ mod tests {
     }
 
     #[test]
-    fn test_empty_offset_list() {
-        // Test with empty offset list
+    fn test_empty_range_list() {
+        // Test with empty range list
         let data = vec![1, 2, 3, 4, 5];
         let cursor = Cursor::new(data);
 
-        let mut reader = OffsetReader::new(cursor, vec![]);
+        let mut reader = MessageRangeReader::new(cursor, vec![]);
         let mut buffer = [0u8; 10];
 
         // Should return 0 bytes read
@@ -1234,7 +1166,7 @@ mod tests {
         // One offset of 5 bytes
         let offsets = vec![(2, 5)]; // Read bytes 2-6 (3, 4, 5, 6, 7)
 
-        let mut reader = OffsetReader::new(cursor, offsets);
+        let mut reader = MessageRangeReader::new(cursor, offsets);
         let mut buffer = [0u8; 3]; // Buffer smaller than the 5 bytes we want to read
 
         // First read should get first 3 bytes: 3, 4, 5
@@ -1290,15 +1222,16 @@ mod tests {
     }
 
     #[test]
-    fn test_large_buffer_resizing() {
-        // Test that buffer resizes correctly for large sections
+    fn test_large_range_direct_read() {
+        // Test reading a large section directly into caller's buffer without an
+        // intermediate MessageRangeReader buffer.
         let data = vec![1; 10000]; // 10KB of data
         let cursor = Cursor::new(data);
 
         // One large offset (8KB)
         let offsets = vec![(1000, 8000)];
 
-        let mut reader = OffsetReader::new(cursor, offsets);
+        let mut reader = MessageRangeReader::new(cursor, offsets);
         let mut buffer = [0u8; 10000];
 
         // Should read 8KB
@@ -1306,8 +1239,203 @@ mod tests {
         assert_eq!(read_bytes, 8000);
 
         // All bytes should be 1
-        for i in 0..read_bytes {
-            assert_eq!(buffer[i], 1);
+        for &byte in &buffer[..read_bytes] {
+            assert_eq!(byte, 1);
         }
+    }
+
+    #[test]
+    fn merged_reverse_reader_orders_multifile_timestamps_and_evolves_schema() -> io::Result<()> {
+        use arrow_array::TimestampMillisecondArray;
+        use arrow_schema::TimeUnit;
+
+        let dir = TempDir::new().unwrap();
+        let file_a = dir.path().join("a.data.arrows");
+        let file_b = dir.path().join("b.data.arrows");
+
+        // File A has (p_timestamp, msg); File B evolves schema with extra nullable column `extra`
+        // and widens `code` from Int32 (missing in A) to Int64 (in target merged schema).
+        let schema_a = Arc::new(Schema::new(vec![
+            Field::new(
+                crate::event::DEFAULT_TIMESTAMP_KEY,
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("msg", DataType::Utf8, true),
+        ]));
+        let schema_b = Arc::new(Schema::new(vec![
+            Field::new(
+                crate::event::DEFAULT_TIMESTAMP_KEY,
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("msg", DataType::Utf8, true),
+            Field::new("extra", DataType::Int64, true),
+        ]));
+
+        // Interleaved batch timestamps:
+        // File A batches: [100, 101], [300, 301]
+        // File B batches: [200, 201], [400, 401]
+        let batches_a = vec![
+            RecordBatch::try_new(
+                schema_a.clone(),
+                vec![
+                    Arc::new(TimestampMillisecondArray::from(vec![100, 101])),
+                    Arc::new(StringArray::from(vec![Some("a1"), Some("a2")])),
+                ],
+            )
+            .unwrap(),
+            RecordBatch::try_new(
+                schema_a.clone(),
+                vec![
+                    Arc::new(TimestampMillisecondArray::from(vec![300, 301])),
+                    Arc::new(StringArray::from(vec![Some("a3"), Some("a4")])),
+                ],
+            )
+            .unwrap(),
+        ];
+        let batches_b = vec![
+            RecordBatch::try_new(
+                schema_b.clone(),
+                vec![
+                    Arc::new(TimestampMillisecondArray::from(vec![200, 201])),
+                    Arc::new(StringArray::from(vec![Some("b1"), Some("b2")])),
+                    Arc::new(Int64Array::from(vec![Some(20), Some(21)])),
+                ],
+            )
+            .unwrap(),
+            RecordBatch::try_new(
+                schema_b.clone(),
+                vec![
+                    Arc::new(TimestampMillisecondArray::from(vec![400, 401])),
+                    Arc::new(StringArray::from(vec![Some("b3"), Some("b4")])),
+                    Arc::new(Int64Array::from(vec![Some(40), Some(41)])),
+                ],
+            )
+            .unwrap(),
+        ];
+
+        write_test_batches(&file_a, &schema_a, &batches_a)?;
+        write_test_batches(&file_b, &schema_b, &batches_b)?;
+
+        let merged = MergedReverseRecordReader::try_new(&[file_a.clone(), file_b.clone()]);
+        assert_eq!(merged.readable_files, vec![file_a, file_b]);
+        assert!(merged.invalid_files.is_empty());
+
+        let target_schema = Arc::new(merged.merged_schema().unwrap());
+        let results = merged
+            .merged_iter(target_schema.clone(), None)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(results.len(), 4);
+
+        let all_timestamps: Vec<i64> = results
+            .iter()
+            .flat_map(|batch| {
+                assert_eq!(batch.schema(), target_schema);
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<TimestampMillisecondArray>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        // Reverse batch order (400s, 300s, 200s, 100s) and reversed rows inside each batch
+        assert_eq!(all_timestamps, vec![401, 400, 301, 300, 201, 200, 101, 100]);
+
+        // Verify schema evolution filled `extra` with nulls for File A batches and preserved values for File B
+        let extras: Vec<Option<i64>> = results
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column_by_name("extra")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .iter()
+            })
+            .collect();
+        assert_eq!(
+            extras,
+            vec![
+                Some(41),
+                Some(40),
+                None,
+                None,
+                Some(21),
+                Some(20),
+                None,
+                None
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn merged_reverse_reader_attributes_invalid_and_truncated_files() -> io::Result<()> {
+        use arrow_array::TimestampMillisecondArray;
+        use arrow_schema::TimeUnit;
+
+        let dir = TempDir::new().unwrap();
+        let valid_path = dir.path().join("valid.data.arrows");
+        let truncated_tail_path = dir.path().join("truncated_tail.data.arrows");
+        let corrupt_path = dir.path().join("corrupt.data.arrows");
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                crate::event::DEFAULT_TIMESTAMP_KEY,
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("id", DataType::Int32, false),
+        ]));
+        let make_batch = |ts: i64, id: i32| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(TimestampMillisecondArray::from(vec![ts])),
+                    Arc::new(Int32Array::from(vec![id])),
+                ],
+            )
+            .unwrap()
+        };
+
+        write_test_batches(&valid_path, &schema, &[make_batch(10, 1)])?;
+
+        // A file with 2 batches whose second batch is crash-truncated recovers the first batch
+        let mut truncated_bytes = write_mem(&[make_batch(20, 2), make_batch(30, 3)]);
+        truncate_last_record_batch(&mut truncated_bytes);
+        std::fs::write(&truncated_tail_path, &truncated_bytes)?;
+
+        // A file with garbage bytes is attributed to invalid_files
+        std::fs::write(&corrupt_path, b"not an arrow ipc stream")?;
+
+        let merged = MergedReverseRecordReader::try_new(&[
+            valid_path.clone(),
+            truncated_tail_path.clone(),
+            corrupt_path.clone(),
+        ]);
+        assert_eq!(merged.readable_files, vec![valid_path, truncated_tail_path]);
+        assert_eq!(merged.invalid_files, vec![corrupt_path]);
+
+        let ids: Vec<i32> = merged
+            .merged_iter(schema, None)
+            .map(|batch| {
+                batch
+                    .unwrap()
+                    .column_by_name("id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .value(0)
+            })
+            .collect();
+        assert_eq!(ids, vec![2, 1]);
+        Ok(())
     }
 }
