@@ -88,25 +88,64 @@ fn document_response(document: Value) -> HttpResponse {
         .json(document)
 }
 
-/// RFC 9110 §13.1.2 `If-None-Match` evaluation for a GET: `*` matches any
-/// current representation, otherwise any listed entity tag matches by weak
-/// comparison (the `W/` prefix is ignored). Unquoted members are accepted
-/// leniently as bare opaque tags.
+/// RFC 9110 §13.1.2 `If-None-Match` evaluation for a GET: `*` (as the entire
+/// field value) matches any current representation; otherwise the header is
+/// parsed with quote-aware entity-tag grammar (`[W/]"opaque-tag"` separated by
+/// commas) and compared using weak comparison.
 fn if_none_match_matches(header: &str, revision: &str) -> bool {
     if revision.is_empty() {
         return false;
     }
-    header.split(',').map(str::trim).any(|tag| {
-        if tag == "*" {
-            return true;
+    let trimmed = header.trim();
+    if trimmed == "*" {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    let mut matched = false;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b',') {
+            i += 1;
         }
-        let tag = tag.strip_prefix("W/").unwrap_or(tag);
-        let opaque = tag
-            .strip_prefix('"')
-            .and_then(|tag| tag.strip_suffix('"'))
-            .unwrap_or(tag);
-        opaque == revision
-    })
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i..].starts_with(b"W/") {
+            i += 2;
+        }
+        if i >= bytes.len() || bytes[i] != b'"' {
+            // Invalid / unquoted member: reject the malformed header.
+            return false;
+        }
+        i += 1;
+        let start = i;
+        while i < bytes.len() && bytes[i] != b'"' {
+            // RFC 9110 §8.8.3: etagc = %x21 / %x23-7E / obs-text
+            if !(bytes[i] == 0x21 || (0x23..=0x7e).contains(&bytes[i]) || bytes[i] >= 0x80) {
+                return false;
+            }
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'"' {
+            // Unclosed quote.
+            return false;
+        }
+        let opaque = &trimmed[start..i];
+        i += 1;
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+        if i < bytes.len() {
+            if bytes[i] != b',' {
+                return false;
+            }
+            i += 1;
+        }
+        if opaque == revision {
+            matched = true;
+        }
+    }
+    matched
 }
 
 /// Answer a conditional GET with `304 Not Modified` when the client's
@@ -804,14 +843,27 @@ mod conditional_get_tests {
             "\"abc123\"",
             "W/\"abc123\"",
             "*",
+            "  *  ",
             "\"other\", \"abc123\"",
             "\"other\",W/\"abc123\"",
+            "\"a,b\", W/\"abc123\"",
             "  \"abc123\"  ",
-            "abc123",
         ] {
             assert!(if_none_match_matches(header, rev), "{header}");
         }
-        for header in ["\"abc\"", "\"abc1234\"", "W/\"other\"", "", "\"\""] {
+        for header in [
+            "\"abc\"",
+            "\"abc1234\"",
+            "W/\"other\"",
+            "",
+            "\"\"",
+            "\"*\"",
+            "\"other,*,tag\"",
+            "\"abc123\", *",
+            "abc123",
+            "\"abc123",
+            "\"abc123\" trailing",
+        ] {
             assert!(!if_none_match_matches(header, rev), "{header}");
         }
         assert!(!if_none_match_matches("\"\"", ""));

@@ -859,16 +859,14 @@ pub async fn collect_from_snapshot(
     .await
 }
 
-/// Whether a manifest may be read from the process-wide metadata cache. A
-/// historical scan shares every manifest; a scan reaching into the staging
-/// window shares only manifests whose partitions closed before that window,
-/// since uploads into those partitions have already been published.
-fn shares_manifest(historical_scan: bool, item: &ManifestItem) -> bool {
-    METADATA_CACHE.enabled()
-        && (historical_scan
-            || !is_within_staging_window(&[PartialTimeFilter::High(Bound::Included(
-                item.time_upper_bound.naive_utc(),
-            ))]))
+/// Whether manifests may be read from the process-wide metadata cache.
+///
+/// Historical scans share decoded manifests across concurrent queries. Scans
+/// that reach into the staging window bypass the shared manifest cache so a
+/// fresh stream snapshot cannot pair with a stale manifest after a late upload
+/// into an older partition.
+fn shares_manifest(historical_scan: bool) -> bool {
+    METADATA_CACHE.enabled() && historical_scan
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -886,7 +884,10 @@ async fn collect_from_snapshot_cached(
     // latency, so run them concurrently instead of serially. `buffered` keeps
     // the snapshot ordering, which the `rev()` below depends on.
     let items = snapshot.manifests(time_filters);
+    let share_manifests = shares_manifest(shared);
     let mut uncached = Vec::new();
+    let mut reserved_slots = HashMap::new();
+    let mut batch_leases = HashMap::new();
     for item in &items {
         if let Some(cache) = cache
             && cache
@@ -897,23 +898,45 @@ async fn collect_from_snapshot_cached(
         {
             continue;
         }
-        if shares_manifest(shared, item)
-            && METADATA_CACHE
-                .cached_manifest(stream_name, tenant_id, &item.manifest_path)
-                .is_some()
-        {
-            continue;
+        if share_manifests {
+            if let Some((slot, lease)) =
+                METADATA_CACHE.reserve_manifest_slot(stream_name, tenant_id, &item.manifest_path)
+            {
+                reserved_slots.insert(item.manifest_path.clone(), slot);
+                if let Some(lease) = lease {
+                    uncached.push(item.manifest_path.clone());
+                    batch_leases.insert(item.manifest_path.clone(), lease);
+                }
+                continue;
+            }
         }
         uncached.push(item.manifest_path.clone());
     }
-    let batch = PARSEABLE
-        .metastore
-        .manifest_batch(&uncached, tenant_id)
-        .await
-        .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+    let batch = if uncached.is_empty() {
+        None
+    } else {
+        PARSEABLE
+            .metastore
+            .manifest_batch(&uncached, tenant_id)
+            .await
+            .map_err(|e| DataFusionError::Plan(e.to_string()))?
+    };
+    // Fulfill reserved batch slots immediately into their originally reserved
+    // slots (so mid-batch invalidations cannot be repopulated with stale data)
+    // and release leases so concurrent waiters unblock right away.
+    if let Some(batch_map) = batch.as_ref() {
+        for (path, lease) in batch_leases {
+            if let Some(manifest) = batch_map.get(&path) {
+                lease.fulfill(manifest.clone());
+            }
+        }
+    } else {
+        // Object-store metastore does not implement manifest_batch: drop leases
+        // so individual concurrent gets populate the slots via `get_or_load`.
+        drop(batch_leases);
+    }
     let manifest_files = futures_util::stream::iter(items)
         .map(|manifest_item| {
-            let shared = shares_manifest(shared, &manifest_item);
             let ManifestItem {
                 time_lower_bound,
                 time_upper_bound,
@@ -921,6 +944,7 @@ async fn collect_from_snapshot_cached(
                 ..
             } = manifest_item;
             let batch = batch.as_ref();
+            let reserved_slot = reserved_slots.get(&manifest_path).cloned();
             async move {
                 if let Some(cache) = cache
                     && let Some(manifest) =
@@ -929,8 +953,6 @@ async fn collect_from_snapshot_cached(
                     return Ok(manifest);
                 }
                 let fetch = || async {
-                    // A path absent from the batch was resident when the batch
-                    // was planned but has since expired: fetch it on its own.
                     let manifest_opt =
                         if let Some(manifest) = batch.and_then(|batch| batch.get(&manifest_path)) {
                             manifest.clone()
@@ -957,10 +979,8 @@ async fn collect_from_snapshot_cached(
                     }
                     Ok::<_, DataFusionError>(manifest_opt)
                 };
-                let manifest_opt = if shared {
-                    METADATA_CACHE
-                        .manifest(stream_name, tenant_id, &manifest_path, fetch)
-                        .await?
+                let manifest_opt = if let Some(slot) = reserved_slot {
+                    slot.get_or_load(fetch).await?
                 } else {
                     Arc::new(fetch().await?)
                 };
@@ -1955,26 +1975,15 @@ mod tests {
     }
 
     #[test]
-    fn staging_scans_share_only_closed_manifests() {
+    fn staging_scans_bypass_shared_manifest_cache() {
         use crate::metastore::metadata_cache::METADATA_CACHE;
-        use chrono::TimeDelta;
-        let item = |upper: DateTime<Utc>| ManifestItem {
-            manifest_path: String::new(),
-            time_lower_bound: upper - TimeDelta::hours(1),
-            time_upper_bound: upper,
-            events_ingested: 0,
-            ingestion_size: 0,
-            storage_size: 0,
-        };
         if !METADATA_CACHE.enabled() {
-            assert!(!super::shares_manifest(true, &item(Utc::now())));
+            assert!(!super::shares_manifest(true));
+            assert!(!super::shares_manifest(false));
             return;
         }
-        let closed = item(Utc::now() - TimeDelta::hours(1));
-        let open = item(Utc::now() + TimeDelta::hours(1));
-        assert!(super::shares_manifest(false, &closed));
-        assert!(!super::shares_manifest(false, &open));
-        assert!(super::shares_manifest(true, &open));
+        assert!(!super::shares_manifest(false));
+        assert!(super::shares_manifest(true));
     }
 
     #[test]

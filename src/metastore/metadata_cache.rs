@@ -92,9 +92,73 @@ fn tenant_key(tenant: &Option<String>) -> Option<String> {
 /// One cached value. The cell is filled by the first caller; concurrent
 /// callers that find the slot unfilled wait for that load instead of issuing
 /// their own. A failed load leaves the cell empty so the next caller retries.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Slot<T> {
     cell: tokio::sync::OnceCell<(Instant, Arc<T>)>,
+    /// Gates concurrent waiters while a batch owner is fetching for this slot.
+    /// Released automatically if the batch owner fulfills or is cancelled.
+    batch_sem: Arc<tokio::sync::Semaphore>,
+}
+
+impl<T> Slot<T> {
+    fn new() -> Self {
+        Self {
+            cell: tokio::sync::OnceCell::new(),
+            batch_sem: Arc::new(tokio::sync::Semaphore::new(1)),
+        }
+    }
+}
+
+/// Handle to a reserved manifest slot in [`MetadataCache`].
+#[derive(Clone, Debug)]
+pub struct ManifestSlot(Arc<Slot<Option<Manifest>>>);
+
+impl ManifestSlot {
+    /// Returns the cached manifest if populated, waiting for any in-flight
+    /// batch owner first and falling back to `load` if no batch populated it.
+    pub async fn get_or_load<E, F, Fut>(&self, load: F) -> Result<Arc<Option<Manifest>>, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Option<Manifest>, E>>,
+    {
+        if let Some((_, value)) = self.0.cell.get() {
+            return Ok(value.clone());
+        }
+        let _permit = self
+            .0
+            .batch_sem
+            .acquire()
+            .await
+            .expect("slot semaphore is never closed");
+        let (_, value) = self
+            .0
+            .cell
+            .get_or_try_init(|| async {
+                let value = load().await?;
+                Ok((Instant::now(), Arc::new(value)))
+            })
+            .await?;
+        Ok(value.clone())
+    }
+}
+
+/// Ownership of a single reserved manifest slot for a batched fetch.
+///
+/// Fulfilling populates ONLY the originally reserved slot; if an invalidation
+/// detached that slot mid-batch, subsequent queries will never see the stale
+/// value. Dropping without fulfilling releases the semaphore so waiters fall
+/// back cleanly to a single fetch.
+#[derive(Debug)]
+pub struct ManifestBatchLease {
+    slot: Arc<Slot<Option<Manifest>>>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl ManifestBatchLease {
+    pub fn fulfill(self, value: Option<Manifest>) {
+        let _ = self.slot.cell.set((Instant::now(), Arc::new(value)));
+        // Dropping `self` releases `_permit` and wakes any waiters.
+    }
 }
 
 #[derive(Debug)]
@@ -117,26 +181,37 @@ impl<K: Eq + Hash + Clone, T> SlotMap<K, T> {
             .is_some_and(|(filled, _)| now.duration_since(*filled) >= ttl)
     }
 
-    /// Returns the live slot for `key`, replacing an expired one.
-    fn slot(&mut self, key: &K, ttl: Duration, now: Instant) -> Arc<Slot<T>> {
+    /// Returns `(slot, is_new, evicted)` so the caller can drop evicted slots
+    /// after releasing the cache mutex.
+    fn slot(&mut self, key: &K, ttl: Duration, now: Instant) -> (Arc<Slot<T>>, Vec<Arc<Slot<T>>>) {
+        let mut evicted = Vec::new();
         if let Some(slot) = self.slots.get(key)
             && !Self::expired(slot, ttl, now)
         {
-            return slot.clone();
+            return (slot.clone(), evicted);
         }
         if !self.slots.contains_key(key) && self.slots.len() >= self.capacity {
-            self.slots.retain(|_, slot| !Self::expired(slot, ttl, now));
+            let expired_keys: Vec<K> = self
+                .slots
+                .iter()
+                .filter_map(|(k, slot)| Self::expired(slot, ttl, now).then(|| k.clone()))
+                .collect();
+            for expired_key in expired_keys {
+                if let Some(old) = self.slots.remove(&expired_key) {
+                    evicted.push(old);
+                }
+            }
             if self.slots.len() >= self.capacity {
                 // Still full of live entries: start over rather than track
                 // recency. In-flight loads keep their detached slot.
-                self.slots.clear();
+                evicted.extend(self.slots.drain().map(|(_, slot)| slot));
             }
         }
-        let slot = Arc::new(Slot {
-            cell: tokio::sync::OnceCell::new(),
-        });
-        self.slots.insert(key.clone(), slot.clone());
-        slot
+        let slot = Arc::new(Slot::new());
+        if let Some(old) = self.slots.insert(key.clone(), slot.clone()) {
+            evicted.push(old);
+        }
+        (slot, evicted)
     }
 }
 
@@ -173,7 +248,7 @@ impl MetadataCache {
 
     async fn get_or_load<T, E, F, Fut>(
         &self,
-        select: impl FnOnce(&mut Inner, Duration, Instant) -> Arc<Slot<T>>,
+        select: impl FnOnce(&mut Inner, Duration, Instant) -> (Arc<Slot<T>>, Vec<Arc<Slot<T>>>),
         load: F,
     ) -> Result<Arc<T>, E>
     where
@@ -183,7 +258,9 @@ impl MetadataCache {
         if !self.enabled() {
             return load().await.map(Arc::new);
         }
-        let slot = select(&mut self.inner.lock().unwrap(), self.ttl, Instant::now());
+        let (slot, evicted) = select(&mut self.inner.lock().unwrap(), self.ttl, Instant::now());
+        // Drop evicted entries outside the mutex.
+        drop(evicted);
         // The lock is not held across the load.
         let (_, value) = slot
             .cell
@@ -231,6 +308,7 @@ impl MetadataCache {
     }
 
     /// Decoded manifest at `path` of `stream`; `None` when it does not exist.
+    #[cfg(test)]
     pub async fn manifest<E, F, Fut>(
         &self,
         stream: &str,
@@ -247,7 +325,44 @@ impl MetadataCache {
             .await
     }
 
+    /// Reserve a manifest slot before issuing a batched fetch.
+    ///
+    /// Returns `None` when caching is disabled. Otherwise returns the slot and
+    /// an optional [`ManifestBatchLease`] if this caller should include `path`
+    /// in its batch fetch; concurrent callers receive `None` for the lease and
+    /// await the owner's result via [`ManifestSlot::get_or_load`].
+    pub fn reserve_manifest_slot(
+        &self,
+        stream: &str,
+        tenant: &Option<String>,
+        path: &str,
+    ) -> Option<(ManifestSlot, Option<ManifestBatchLease>)> {
+        if !self.enabled() {
+            return None;
+        }
+        let key = (StreamKey::new(stream, tenant), path.to_owned());
+        let (slot, evicted) = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.manifests.slot(&key, self.ttl, Instant::now())
+        };
+        drop(evicted);
+        let lease = if slot.cell.get().is_none() {
+            slot.batch_sem
+                .clone()
+                .try_acquire_owned()
+                .ok()
+                .map(|permit| ManifestBatchLease {
+                    slot: slot.clone(),
+                    _permit: permit,
+                })
+        } else {
+            None
+        };
+        Some((ManifestSlot(slot), lease))
+    }
+
     /// A resident manifest, without loading it.
+    #[cfg(test)]
     pub fn cached_manifest(
         &self,
         stream: &str,
@@ -284,30 +399,50 @@ impl MetadataCache {
     /// not contain the stream (stream creation) or is still loading.
     pub fn invalidate_stream(&self, stream: &str, tenant: &Option<String>) {
         let key = StreamKey::new(stream, tenant);
-        let mut inner = self.inner.lock().unwrap();
-        inner.formats.slots.remove(&key);
-        inner.all_stream_jsons.slots.remove(&key);
-        inner.manifests.slots.retain(|(owner, _), _| *owner != key);
-        let listed = inner
-            .listings
-            .slots
-            .get(&key.tenant)
-            .and_then(|slot| slot.cell.get())
-            .is_some_and(|(_, names)| names.contains(stream));
-        if !listed {
-            inner.listings.slots.remove(&key.tenant);
-        }
+        let (old_format, old_jsons, old_manifests, old_listing) = {
+            let mut inner = self.inner.lock().unwrap();
+            let old_format = inner.formats.slots.remove(&key);
+            let old_jsons = inner.all_stream_jsons.slots.remove(&key);
+            let manifest_keys: Vec<_> = inner
+                .manifests
+                .slots
+                .keys()
+                .filter(|(owner, _)| *owner == key)
+                .cloned()
+                .collect();
+            let mut old_manifests = Vec::with_capacity(manifest_keys.len());
+            for manifest_key in manifest_keys {
+                if let Some(slot) = inner.manifests.slots.remove(&manifest_key) {
+                    old_manifests.push(slot);
+                }
+            }
+            let listed = inner
+                .listings
+                .slots
+                .get(&key.tenant)
+                .and_then(|slot| slot.cell.get())
+                .is_some_and(|(_, names)| names.contains(stream));
+            let old_listing = if !listed {
+                inner.listings.slots.remove(&key.tenant)
+            } else {
+                None
+            };
+            (old_format, old_jsons, old_manifests, old_listing)
+        };
+        drop((old_format, old_jsons, old_manifests, old_listing));
     }
 
     /// The stream was deleted (or marked for deletion) on this node.
     pub fn invalidate_stream_removed(&self, stream: &str, tenant: &Option<String>) {
         self.invalidate_stream(stream, tenant);
-        self.inner
+        let old_listing = self
+            .inner
             .lock()
             .unwrap()
             .listings
             .slots
             .remove(&tenant_key(tenant));
+        drop(old_listing);
     }
 }
 
@@ -507,23 +642,97 @@ mod tests {
         let ttl = Duration::from_secs(60);
         let now = Instant::now();
         for key in 0..10 {
-            let slot = map.slot(&key, ttl, now);
+            let (slot, _evicted) = map.slot(&key, ttl, now);
             slot.cell.set((now, Arc::new(()))).unwrap();
             assert!(map.slots.len() <= 4);
         }
         // Expired entries are evicted before live ones.
         let later = now + ttl;
         let mut map = SlotMap::<usize, ()>::new(2);
-        map.slot(&0, ttl, now)
-            .cell
-            .set((now, Arc::new(())))
-            .unwrap();
-        map.slot(&1, ttl, later)
-            .cell
-            .set((later, Arc::new(())))
-            .unwrap();
-        map.slot(&2, ttl, later);
+        let (slot0, _) = map.slot(&0, ttl, now);
+        slot0.cell.set((now, Arc::new(()))).unwrap();
+        let (slot1, _) = map.slot(&1, ttl, later);
+        slot1.cell.set((later, Arc::new(()))).unwrap();
+        let (_slot2, evicted) = map.slot(&2, ttl, later);
+        assert_eq!(evicted.len(), 1);
         assert!(map.slots.contains_key(&1) && map.slots.contains_key(&2));
         assert!(!map.slots.contains_key(&0));
+    }
+
+    #[tokio::test]
+    async fn batch_reservation_coalesces_and_prevents_stale_repopulation() {
+        let cache = Arc::new(MetadataCache::new(Duration::from_secs(60)));
+        let (slot_a, lease_a) = cache
+            .reserve_manifest_slot("logs", &None, "m")
+            .expect("cache enabled");
+        assert!(lease_a.is_some(), "first caller should own batch lease");
+
+        // Concurrent caller sees the same slot with no duplicate batch lease.
+        let (slot_b, lease_b) = cache
+            .reserve_manifest_slot("logs", &None, "m")
+            .expect("cache enabled");
+        assert!(lease_b.is_none(), "concurrent caller must coalesce");
+
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let waiter = {
+            let fallback_calls = fallback_calls.clone();
+            tokio::spawn(async move {
+                slot_b
+                    .get_or_load(|| async move {
+                        fallback_calls.fetch_add(1, Ordering::SeqCst);
+                        R::Ok(Some(manifest(99)))
+                    })
+                    .await
+            })
+        };
+
+        // A writer invalidates while the batch is in flight.
+        cache.invalidate_stream("logs", &None);
+
+        // Fulfilling the detached lease unblocks caller A and coalesced waiter B
+        // with the batch value, without repopulating the cache for future reads.
+        lease_a.unwrap().fulfill(Some(manifest(1)));
+        let got_a = slot_a
+            .get_or_load(|| async { R::Ok(Some(manifest(99))) })
+            .await
+            .unwrap();
+        let got_b = waiter.await.unwrap().unwrap();
+        assert_eq!(got_a.as_ref().as_ref().unwrap().files[0].num_rows, 1);
+        assert_eq!(got_b.as_ref().as_ref().unwrap().files[0].num_rows, 1);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+
+        // A subsequent query sees a fresh slot, never the invalidated batch value.
+        let (slot_c, lease_c) = cache
+            .reserve_manifest_slot("logs", &None, "m")
+            .expect("cache enabled");
+        assert!(lease_c.is_some());
+        lease_c.unwrap().fulfill(Some(manifest(2)));
+        let got_c = slot_c
+            .get_or_load(|| async { R::Ok(Some(manifest(99))) })
+            .await
+            .unwrap();
+        assert_eq!(got_c.as_ref().as_ref().unwrap().files[0].num_rows, 2);
+    }
+
+    #[tokio::test]
+    async fn dropped_batch_lease_unblocks_waiter_to_fallback() {
+        let cache = MetadataCache::new(Duration::from_secs(60));
+        let (_slot_a, lease_a) = cache
+            .reserve_manifest_slot("logs", &None, "m")
+            .expect("cache enabled");
+        let (slot_b, lease_b) = cache
+            .reserve_manifest_slot("logs", &None, "m")
+            .expect("cache enabled");
+        assert!(lease_a.is_some() && lease_b.is_none());
+
+        let waiter = tokio::spawn(async move {
+            slot_b
+                .get_or_load(|| async { R::Ok(Some(manifest(7))) })
+                .await
+        });
+        // Simulate batch cancellation/error by dropping the lease unfulfilled.
+        drop(lease_a);
+        let got = waiter.await.unwrap().unwrap();
+        assert_eq!(got.as_ref().as_ref().unwrap().files[0].num_rows, 7);
     }
 }

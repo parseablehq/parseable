@@ -380,6 +380,9 @@ impl PostgresDocuments {
         let marker =
             crate::storage::object_storage::stream_data_path(stream, &[".stream", ".deleting"], t);
         self.put_object(&marker, Bytes::new(), t).await?;
+        // Hide the tombstoned stream immediately even before data cleanup finishes
+        // or if the delete is interrupted/cancelled mid-cleanup.
+        crate::metastore::metadata_cache::METADATA_CACHE.invalidate_stream_removed(stream, t);
         let path = crate::storage::object_storage::stream_data_path(stream, &[], t);
         #[cfg(test)]
         if self
