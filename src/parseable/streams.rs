@@ -102,6 +102,8 @@ mod conversion_journal;
 mod schema_quarantine;
 use conversion_journal::{ConversionJournal, has_journal, has_journal_for_part};
 mod log_clustering;
+mod push_queue;
+mod writeback;
 use log_clustering::LogClusterKey;
 
 static HOSTNAME: OnceCell<String> = OnceCell::new();
@@ -444,6 +446,7 @@ pub struct Stream {
     /// direct writer operations do not acquire that lifecycle lock. Prefer
     /// Stream-managed flushing when recovery or conversion can run concurrently.
     pub writer: Mutex<Writer>,
+    push_queue: push_queue::PushQueue,
     /// Held exclusively while a Parquet output is renamed into place and the
     /// pending memory of its sources is released, and shared while a query
     /// captures memory and the staging Parquet set, so each staged row is seen
@@ -1038,6 +1041,7 @@ impl Stream {
             data_path,
             options,
             writer: Mutex::new(Writer::default()),
+            push_queue: Default::default(),
             publication: RwLock::new(()),
             part_lifecycle: RwLock::new(()),
             schema_writer: Mutex::new(None),
@@ -1083,6 +1087,20 @@ impl Stream {
         )
         .entered();
 
+        let disk =
+            (self.options.mode != Mode::Query || stream_type == StreamType::Internal).then(|| {
+                self.filename_by_partition(schema_key, parsed_timestamp, custom_partition_values)
+            });
+        self.combined_push(disk, schema_key, record, parsed_timestamp)
+    }
+
+    fn write_push(
+        &self,
+        disk: Option<&str>,
+        schema_key: &str,
+        record: &RecordBatch,
+        parsed_timestamp: NaiveDateTime,
+    ) -> Result<(), StagingError> {
         let mut guard = {
             let _lock_span = info_span!("acquire_writer_lock").entered();
             match self.writer.lock() {
@@ -1100,20 +1118,18 @@ impl Stream {
                 }
             }
         };
-        if self.options.mode != Mode::Query || stream_type == StreamType::Internal {
-            let filename =
-                self.filename_by_partition(schema_key, parsed_timestamp, custom_partition_values);
+        if let Some(filename) = disk {
             let range = TimeRange::granularity_range(
                 parsed_timestamp.and_local_timezone(Utc).unwrap(),
                 OBJECT_STORE_DATA_GRANULARITY,
             );
-            let file_path = self.data_path.join(&filename);
+            let file_path = self.data_path.join(filename);
 
             // The writer may route the batch to a sibling file; its rows in
             // memory then belong to that file, not to `filename`. Rows are
             // cached only while the memory staging budget allows; the rest
             // are served from the staging file by queries.
-            guard.push_disk_and_memory(&filename, schema_key, record, file_path, range)?;
+            guard.push_disk_and_memory(filename, schema_key, record, file_path, range)?;
         } else if let Some(mem) = guard.mem.as_mut() {
             mem.push(schema_key, record)?;
         }
@@ -2009,6 +2025,11 @@ impl Stream {
         // Sealing does I/O (IPC finish + file rename) so sealing
         // outside the lock avoids blocking concurrent push() calls.
         let stale_writers = {
+            let _admission = self
+                .push_queue
+                .lifecycle
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
             let mut writer = self.writer.lock().map_err(|poisoned| {
                 StagingError::PoisonError(PoisonError::new(format!(
                     "Writer lock poisoned while flushing data for stream {} - {}",
@@ -2059,11 +2080,12 @@ impl Stream {
         part_path: &Path,
         parquet_path: &Path,
         sources: &[PathBuf],
-    ) -> Result<(), StagingError> {
+    ) -> Result<Duration, StagingError> {
         self.conversion_phase(ConversionPhase::BeforePublish(parquet_path));
         // The lock covers the rename and the memory release together. If an
         // earlier publication panicked between them, captures fail closed;
         // keep the sources and their memory for retry instead of publishing.
+        let waiting = Instant::now();
         let _publication = match self.publication.write() {
             Ok(guard) => guard,
             Err(poisoned) => {
@@ -2073,6 +2095,7 @@ impl Stream {
                 ))));
             }
         };
+        let wait = waiting.elapsed();
         let output_exists = match fs::symlink_metadata(parquet_path) {
             Ok(_) => true,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
@@ -2095,7 +2118,7 @@ impl Stream {
         // The part and journal were synced before this rename. If the rename
         // is lost, both remain available for the resolver to publish again.
         self.conversion_phase(ConversionPhase::AfterPublish);
-        Ok(())
+        Ok(wait)
     }
 
     #[cfg(test)]
@@ -2973,6 +2996,7 @@ impl Stream {
         let schema = Arc::new(merged_schema.clone());
         let part_path = parquet_part_path(&parquet_path);
 
+        let encode_started = Instant::now();
         let write_result = self.write_parquet_part_file(
             &part_path,
             record_reader,
@@ -3015,9 +3039,12 @@ impl Stream {
         let mut schema_error = None;
         // Files found in conflict only when the schema was staged.
         let mut staging_conflicts = Vec::new();
+        let encode_ms = encode_started.elapsed().as_millis() as u64;
         let journal_result = (|| {
             self.fail_journal_io(conversion_journal::JournalFault::PartSync)?;
+            let started = Instant::now();
             File::open(&part_path)?.sync_all()?;
+            let sync_ms = started.elapsed().as_millis() as u64;
             self.conversion_phase(ConversionPhase::PartSynced);
             if !self.get_static_schema_flag() {
                 match self.stage_conversion_schema(merged_schema.clone()) {
@@ -3049,11 +3076,13 @@ impl Stream {
                     Err(err) => return Err(err),
                 }
             }
+            let started = Instant::now();
             let journal = ConversionJournal::new(self, &parquet_path, &readable_arrow_files)?;
             self.install_conversion_journal(&journal)?;
-            Ok::<_, StagingError>(journal)
+            let journal_ms = started.elapsed().as_millis() as u64;
+            Ok::<_, StagingError>((journal, sync_ms, journal_ms))
         })();
-        let journal = match journal_result {
+        let (journal, sync_ms, journal_ms) = match journal_result {
             Ok(journal) => journal,
             Err(err) => {
                 // Before J, intact sources can rebuild T. An install that
@@ -3072,7 +3101,10 @@ impl Stream {
             }
         };
         self.conversion_phase(ConversionPhase::JournalInstalled);
-        self.publish_parquet(&part_path, &parquet_path, &readable_arrow_files)?;
+        let bytes_written = part_path.metadata().ok().map(|m| m.len());
+        let publish_wait =
+            self.publish_parquet(&part_path, &parquet_path, &readable_arrow_files)?;
+        info!(stream = %self.stream_name, output = %parquet_path.display(), encode_close_ms = encode_ms, sync_all_ms = sync_ms, journal_ms, publish_wait_ms = publish_wait.as_millis() as u64, bytes_written, groups_converted = 1, "Converted Arrow group");
         if let Some(metadata) = artifacts.parquet_metadata {
             crate::catalog::manifest::cache_parquet_metadata(&parquet_path, metadata);
         }
@@ -3106,12 +3138,13 @@ impl Stream {
             stream_name = %self.stream_name,
         )
         .entered();
-        let mut part_file = OpenOptions::new()
+        let part_file = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .open(part_path)
             .map_err(|_| StagingError::Create)?;
+        let mut part_file = writeback::Output::from(part_file);
         #[cfg(test)]
         self.lifecycle_phase(LifecyclePhase::ParquetPartCreated(part_path.to_path_buf()));
         let collect_stats = self.options.collect_dataset_stats
@@ -3191,7 +3224,7 @@ impl Stream {
     fn write_metric_parquet_part_file(
         &self,
         part_path: &Path,
-        part_file: &mut File,
+        part_file: &mut (impl Write + Send),
         record_reader: ConversionRecordReader,
         schema: &Arc<Schema>,
         props: &WriterProperties,
@@ -3317,7 +3350,7 @@ impl Stream {
         let parquet_metadata = Arc::new(writer.close()?);
         timings.parquet_close_duration = close_started.elapsed();
         let total_duration = conversion_started.elapsed();
-        let output_bytes = part_file
+        let output_bytes = part_path
             .metadata()
             .map(|metadata| metadata.len())
             .unwrap_or_default();
@@ -4183,6 +4216,16 @@ impl Stream {
         shutdown_signal: bool,
         tenant_id: &Option<String>,
     ) -> Result<(), StagingError> {
+        let recovery = self.flush_for_conversion(init_signal, shutdown_signal, tenant_id)?;
+        self.convert_flushed(shutdown_signal, tenant_id, recovery)
+    }
+
+    fn flush_for_conversion(
+        &self,
+        init_signal: bool,
+        shutdown_signal: bool,
+        tenant_id: &Option<String>,
+    ) -> Result<Option<Result<(), StagingError>>, StagingError> {
         // Init must resolve journals before orphan cleanup. Reuse that result
         // for conversion below instead of inventorying the root a second time.
         let recovery = if init_signal {
@@ -4194,41 +4237,60 @@ impl Stream {
             None
         };
 
-        let start_flush = Instant::now();
-        // Force flush for init or shutdown signals to convert all .part files to .arrows
-        // For regular cycles, use false to only flush non-current writers
-        let forced = init_signal || shutdown_signal;
-        self.flush(forced)?;
-        if self.get_stream_type().eq(&StreamType::UserDefined) {
-            info!(
-                "Flushing stream ({}) took: {}s",
-                self.stream_name,
-                start_flush.elapsed().as_secs_f64()
-            );
+        self.flush(init_signal || shutdown_signal)?;
+        Ok(recovery)
+    }
+
+    // A scheduling estimate. Claims and journals remain authoritative when the
+    // worker starts, including when a concurrent cycle has moved a source.
+    fn pending_conversion_bytes(&self) -> u64 {
+        let Ok(entries) = self.data_path.read_dir() else {
+            return 0;
+        };
+        let mut bytes = 0;
+        let arrow_bytes = |entry: fs::DirEntry| {
+            if entry
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == ARROW_FILE_EXTENSION)
+            {
+                entry.metadata().map_or(0, |metadata| metadata.len())
+            } else {
+                0
+            }
+        };
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|s| s.starts_with(INPROCESS_DIR_PREFIX))
+            {
+                if let Ok(children) = entry.path().read_dir() {
+                    bytes += children.flatten().map(arrow_bytes).sum::<u64>();
+                }
+            } else {
+                bytes += arrow_bytes(entry);
+            }
         }
+        bytes
+    }
 
-        let start_convert = Instant::now();
-
-        if let Some(recovery) = recovery {
-            self.convert_after_journal_resolution(
-                init_signal,
+    fn convert_flushed(
+        &self,
+        shutdown_signal: bool,
+        tenant_id: &Option<String>,
+        recovery: Option<Result<(), StagingError>>,
+    ) -> Result<(), StagingError> {
+        match recovery {
+            Some(result) => self.convert_after_journal_resolution(
+                true,
                 shutdown_signal,
                 tenant_id,
                 None,
-                recovery,
-            )?;
-        } else {
-            self.prepare_parquet(init_signal, shutdown_signal, tenant_id)?;
+                result,
+            ),
+            None => self.prepare_parquet(false, shutdown_signal, tenant_id),
         }
-        if self.get_stream_type().eq(&StreamType::UserDefined) {
-            info!(
-                "Converting arrows to parquet on stream ({}) took: {}s",
-                self.stream_name,
-                start_convert.elapsed().as_secs_f64()
-            );
-        }
-
-        Ok(())
     }
 }
 
@@ -4393,30 +4455,81 @@ impl Streams {
         init_signal: bool,
         shutdown_signal: bool,
     ) {
-        let tenants = if let Some(tenants) = PARSEABLE.list_tenants() {
-            tenants
-        } else {
-            vec![DEFAULT_TENANT.to_owned()]
-        };
+        Self::schedule_conversion(self.sync_streams(), joinset, init_signal, shutdown_signal);
+    }
 
-        let handle = FLUSH_AND_CONVERT_RUNTIME.handle();
-        for tenant_id in tenants {
-            let guard = self.read().expect(LOCK_EXPECT);
-            let streams: Vec<Arc<Stream>> = if let Some(tenant_streams) = guard.get(&tenant_id) {
-                tenant_streams.values().map(Arc::clone).collect()
-            } else {
-                vec![]
-            };
-            for stream in streams {
-                let tenant = tenant_id.clone();
-                let span = info_span!("stream_sync", stream_name = %stream.stream_name);
-                joinset.spawn_blocking_on(
-                    move || {
-                        let _guard = span.enter();
-                        stream.flush_and_convert(init_signal, shutdown_signal, &Some(tenant))
-                    },
-                    handle,
+    fn schedule_conversion(
+        streams: Vec<(String, StreamRef)>,
+        joinset: &mut JoinSet<Result<(), StagingError>>,
+        init_signal: bool,
+        shutdown_signal: bool,
+    ) {
+        joinset.spawn_on(async move {
+            let (ready, mut failure) = FLUSH_AND_CONVERT_RUNTIME
+                .spawn_blocking(move || {
+                    let mut ready = Vec::new();
+                    let mut failure = None;
+                    for (tenant, stream) in streams {
+                        let tenant = Some(tenant);
+                        match stream.flush_for_conversion(init_signal, shutdown_signal, &tenant) {
+                            Ok(recovery) => ready.push((tenant, stream, recovery)),
+                            Err(err) => {
+                                error!(stream = %stream.stream_name, %err, "Writer rotation failed");
+                                failure.get_or_insert(err);
+                            }
+                        }
+                    }
+                    ready.sort_by_cached_key(|(_, stream, _)| std::cmp::Reverse(stream.pending_conversion_bytes()));
+                    (ready, failure)
+                })
+                .await
+                .map_err(std::io::Error::other)?;
+            let mut completions = Vec::with_capacity(ready.len());
+            for (tenant, stream, recovery) in ready {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                LOG_CONVERSION_THREADPOOL.spawn_fifo(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        stream.convert_flushed(shutdown_signal, &tenant, recovery)
+                    }))
+                    .unwrap_or_else(|_| {
+                        Err(std::io::Error::other("conversion worker panicked").into())
+                    });
+                    let _ = tx.send(result);
+                });
+                completions.push(rx);
+            }
+            for rx in completions {
+                if let Err(err) = rx.await.map_err(std::io::Error::other)? {
+                    error!(%err, "Stream conversion failed");
+                    failure.get_or_insert(err);
+                }
+            }
+            failure.map_or(Ok(()), Err)
+        }, FLUSH_AND_CONVERT_RUNTIME.handle());
+    }
+
+    fn sync_streams(&self) -> Vec<(String, StreamRef)> {
+        let tenants = PARSEABLE
+            .list_tenants()
+            .unwrap_or_else(|| vec![DEFAULT_TENANT.to_owned()]);
+        let guard = self.read().expect(LOCK_EXPECT);
+        let mut result = Vec::new();
+        for tenant in tenants {
+            if let Some(streams) = guard.get(&tenant) {
+                result.extend(
+                    streams
+                        .values()
+                        .map(|stream| (tenant.clone(), stream.clone())),
                 );
+            }
+        }
+        result
+    }
+
+    pub(crate) fn rotate_writers(&self, forced: bool) {
+        for (_, stream) in self.sync_streams() {
+            if let Err(err) = stream.flush(forced) {
+                error!(stream = %stream.stream_name, %err, "Writer rotation failed");
             }
         }
     }
@@ -5163,6 +5276,183 @@ mod tests {
             Field::new("id", DataType::Int32, false),
         ]));
         (staging, schema)
+    }
+
+    // Hold the writer until one caller leads and all others have enqueued.
+    // This exercises combining deterministically, independent of CPU count.
+    fn concurrent_pushes(mixed: bool, fail: bool) {
+        let dir = TempDir::new().unwrap();
+        let (stream, schema) = conversion_stream(&dir, "concurrent");
+        if fail {
+            fs::create_dir_all(stream.data_path.parent().unwrap()).unwrap();
+            if stream.data_path.is_dir() {
+                fs::remove_dir(&stream.data_path).unwrap();
+            }
+            fs::write(&stream.data_path, b"blocks directory creation").unwrap();
+        }
+        let writer = stream.writer.lock().unwrap();
+        let workers: Vec<_> = (0..32)
+            .map(|id| {
+                let stream = stream.clone();
+                let mut fields = schema.fields().to_vec();
+                let nullable = mixed && id % 2 == 1;
+                fields[1] = Arc::new(Field::new("id", DataType::Int32, nullable));
+                let schema = Arc::new(Schema::new(fields));
+                spawn(move || {
+                    let now = conversion_now();
+                    let batch = RecordBatch::try_new(
+                        schema,
+                        vec![
+                            Arc::new(TimestampMillisecondArray::from(vec![
+                                now.timestamp_millis(),
+                            ])),
+                            Arc::new(Int32Array::from(vec![id])),
+                        ],
+                    )
+                    .unwrap();
+                    let partition = if mixed {
+                        HashMap::from([("p".to_owned(), ((id / 2) % 2).to_string())])
+                    } else {
+                        HashMap::new()
+                    };
+                    stream.push(
+                        "key",
+                        &batch,
+                        now.naive_utc(),
+                        &partition,
+                        StreamType::UserDefined,
+                    )
+                })
+            })
+            .collect();
+        let deadline = Instant::now() + CONVERSION_WAIT;
+        while stream.push_queue.queued() != 31 {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        drop(writer);
+        for worker in workers {
+            let result = worker.join().unwrap();
+            if fail {
+                assert!(result.is_err());
+            } else {
+                result.unwrap();
+            }
+        }
+        if fail {
+            assert!(stream.recordbatches_cloned(&schema).unwrap().is_empty());
+            fs::remove_file(&stream.data_path).unwrap();
+            push_ids(&stream, &schema, "key", vec![33], conversion_now());
+            return;
+        }
+        stream.flush(true).unwrap();
+        let paths = stream.arrow_files();
+        assert_eq!(paths.len(), if mixed { 4 } else { 1 });
+        let mut remaining = (0..32).collect::<Vec<_>>();
+        let mut frames = 0;
+        for path in paths {
+            let reader =
+                arrow_ipc::reader::StreamReader::try_new(File::open(&path).unwrap(), None).unwrap();
+            for batch in reader {
+                let batch = batch.unwrap();
+                frames += 1;
+                let nullable = batch.schema().field(1).is_nullable();
+                for id in batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                {
+                    if mixed {
+                        assert_eq!(nullable, id % 2 == 1);
+                        assert!(
+                            path.file_name()
+                                .unwrap()
+                                .to_string_lossy()
+                                .contains(&format!("p={}.", (id / 2) % 2))
+                        );
+                    }
+                    let pos = remaining.iter().position(|v| v == id).unwrap();
+                    remaining.remove(pos);
+                }
+            }
+            stream
+                .writer
+                .lock()
+                .unwrap()
+                .mem
+                .as_mut()
+                .unwrap()
+                .release_pending(&[path]);
+            assert_eq!(captured_ids(&stream, &schema).0, remaining);
+        }
+        assert!(remaining.is_empty());
+        if !mixed {
+            assert!(frames < 32);
+        }
+    }
+
+    #[test]
+    fn concurrent_push_combines_matching_frames() {
+        concurrent_pushes(false, false);
+    }
+    #[test]
+    fn concurrent_push_preserves_sibling_and_partition_ownership() {
+        concurrent_pushes(true, false);
+    }
+    #[test]
+    fn concurrent_push_propagates_write_errors_and_recovers() {
+        concurrent_pushes(false, true);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn occupied_conversion_slot_still_rotates_writers() {
+        let dir = TempDir::new().unwrap();
+        let (slow, schema) = conversion_stream(&dir, "slow");
+        let (other, _) = conversion_stream(&dir, "other");
+        push_ids(&slow, &schema, "key", vec![1], conversion_now());
+        push_ids(&other, &schema, "key", vec![2], conversion_now());
+        let (entered, paused) = tokio::sync::oneshot::channel();
+        let entered = Mutex::new(Some(entered));
+        let (resume, wait) = std::sync::mpsc::channel();
+        let wait = Mutex::new(wait);
+        let sibling = other.clone();
+        set_conversion_hook(&slow, move |phase| {
+            if matches!(phase, ConversionPhase::BeforePublish(_)) {
+                assert!(sibling.writer.lock().unwrap().disk.is_empty());
+                entered.lock().unwrap().take().unwrap().send(()).unwrap();
+                wait.lock().unwrap().recv_timeout(CONVERSION_WAIT).unwrap();
+            }
+        });
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = slots.clone().try_acquire_owned().unwrap();
+        let mut jobs = JoinSet::new();
+        Streams::schedule_conversion(
+            vec![
+                (DEFAULT_TENANT.to_owned(), slow.clone()),
+                (DEFAULT_TENANT.to_owned(), other),
+            ],
+            &mut jobs,
+            false,
+            true,
+        );
+        tokio::time::timeout(CONVERSION_WAIT, paused)
+            .await
+            .unwrap()
+            .unwrap();
+        push_ids(&slow, &schema, "key", vec![3], conversion_now());
+        let stream = slow.clone();
+        assert!(
+            crate::sync::conversion_slot_or_rotate(&slots, move || stream.flush(false).unwrap())
+                .await
+                .is_none()
+        );
+        assert!(slow.writer.lock().unwrap().disk.is_empty());
+        assert_eq!(slow.arrow_files().len(), 1);
+        resume.send(()).unwrap();
+        jobs.join_next().await.unwrap().unwrap().unwrap();
+        drop(permit);
     }
 
     fn push_ids(
