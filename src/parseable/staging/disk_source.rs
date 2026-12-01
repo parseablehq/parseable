@@ -36,15 +36,15 @@ use std::{
     sync::Arc,
 };
 
-use arrow_array::RecordBatch;
+use arrow_array::{BooleanArray, RecordBatch};
 use arrow_ipc::reader::StreamReader;
 use arrow_schema::{ArrowError, Schema};
 
 use super::{
     StagingError,
     reader::{
-        MessageRangeReader, ValidatedPrefixPlan, exact_prefix_reader, plan_exact_prefix,
-        stream_reader_for_ranges,
+        MessageRangeReader, TwoPhaseFilteredReader, ValidatedPrefixPlan, exact_prefix_reader,
+        plan_exact_prefix, stream_reader_for_ranges, two_phase_filtered_reader,
     },
 };
 use crate::utils::arrow::batch_adapter::BatchAdapter;
@@ -120,6 +120,10 @@ pub struct StagingDiskSource {
 
 /// Forward or reverse record batches of a [`StagingDiskSource`].
 pub(crate) type StagingDiskReader = StreamReader<io::BufReader<MessageRangeReader<BoundedFile>>>;
+
+/// Two-phase filter-first record batch reader over a [`StagingDiskSource`].
+#[allow(dead_code)] // Wired into StagingDiskPartition during Q4 integration.
+pub(crate) type StagingTwoPhaseDiskReader<F> = TwoPhaseFilteredReader<BoundedFile, F>;
 
 impl StagingDiskSource {
     /// Opens the first of `candidates` that exists.
@@ -245,6 +249,40 @@ impl StagingDiskSource {
         })
     }
 
+    /// Builds a two-phase filter-first Arrow IPC reader over pre-validated
+    /// non-dictionary message ranges of this file (`ranges[0]` = schema,
+    /// `ranges[1..]` = record batches), re-checking file length at open time.
+    ///
+    /// For each message, decodes only `filter_indices`, evaluates `eval_filter`
+    /// on that narrow batch, and decodes `output_indices \ filter_indices` only
+    /// when at least one row matches.
+    #[allow(dead_code)] // Wired into StagingDiskPartition during Q4 integration.
+    pub(crate) fn two_phase_filtered_reader<F, E>(
+        &self,
+        ranges: Arc<[(u64, usize)]>,
+        filter_indices: Vec<usize>,
+        output_indices: Vec<usize>,
+        eval_filter: F,
+    ) -> Result<StagingTwoPhaseDiskReader<F>, StagingError>
+    where
+        F: FnMut(&RecordBatch) -> Result<BooleanArray, E>,
+    {
+        self.validate_file_len()?;
+        two_phase_filtered_reader(
+            BoundedFile::new(Arc::clone(&self.file), self.len),
+            ranges,
+            filter_indices,
+            output_indices,
+            eval_filter,
+        )
+        .map_err(|err| {
+            StagingError::ObjectStorage(io::Error::new(
+                err.kind(),
+                format!("staging file {:?}: {err}", self.path),
+            ))
+        })
+    }
+
     /// Record batches of the prefix, in file order or newest first. Fails
     /// unless the complete IPC messages end exactly at the recorded length.
     pub(crate) fn reader(&self, reverse: bool) -> Result<StagingDiskReader, StagingError> {
@@ -314,5 +352,342 @@ impl StagingCapture {
             .iter()
             .map(|source| source.len.saturating_sub(source.start))
             .sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs::OpenOptions, io, sync::Arc};
+
+    use arrow_array::{
+        BinaryArray, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
+        cast::AsArray, types::Int64Type,
+    };
+    use arrow_ipc::{
+        CompressionType, root_as_message,
+        writer::{IpcWriteOptions, StreamWriter},
+    };
+    use arrow_schema::{DataType, Field, Schema};
+    use arrow_select::filter::filter_record_batch;
+    use temp_dir::TempDir;
+
+    use super::StagingDiskSource;
+    use crate::parseable::staging::{StagingError, reader::TwoPhaseReadError};
+
+    fn test_schema() -> Arc<Schema> {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("level", DataType::Utf8, true),
+            Field::new("score", DataType::Float64, true),
+            Field::new("payload", DataType::Binary, false),
+            Field::new("message", DataType::Utf8, true),
+        ]))
+    }
+
+    fn make_batch(schema: &Arc<Schema>, start_id: i64, rows: usize) -> RecordBatch {
+        let id = Int64Array::from_iter_values((0..rows).map(|i| start_id + i as i64));
+        let level = StringArray::from_iter((0..rows).map(|i| match (start_id as usize + i) % 4 {
+            0 => Some("error"),
+            1 => Some("warn"),
+            2 => Some("info"),
+            _ => None,
+        }));
+        let score = Float64Array::from_iter(
+            (0..rows).map(|i| (i % 5 != 0).then_some(start_id as f64 + i as f64 * 0.5)),
+        );
+        let payload = BinaryArray::from_iter_values(
+            (0..rows)
+                .map(|i| format!("disk-payload-{start_id}-{i}-{}", "Z".repeat(96)).into_bytes()),
+        );
+        let message =
+            StringArray::from_iter((0..rows).map(|i| {
+                (i % 6 != 0).then(|| format!("log-msg-{start_id}-{i}-{}", "M".repeat(64)))
+            }));
+        RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![
+                Arc::new(id),
+                Arc::new(level),
+                Arc::new(score),
+                Arc::new(payload),
+                Arc::new(message),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn write_lz4_stream(schema: &Arc<Schema>, batches: &[RecordBatch]) -> (Vec<u8>, Vec<u64>) {
+        let options = IpcWriteOptions::default()
+            .try_with_compression(Some(CompressionType::LZ4_FRAME))
+            .unwrap();
+        let mut writer = StreamWriter::try_new_with_options(Vec::new(), schema, options).unwrap();
+        let mut batch_offsets = Vec::with_capacity(batches.len());
+        for batch in batches {
+            batch_offsets.push(writer.get_ref().len() as u64);
+            writer.write(batch).unwrap();
+        }
+        (writer.get_ref().clone(), batch_offsets)
+    }
+
+    fn single_phase_disk_reference(
+        source: &StagingDiskSource,
+        ranges: Arc<[(u64, usize)]>,
+        output_indices: &[usize],
+        filter_positions_in_output: &[usize],
+        mut eval: impl FnMut(&RecordBatch) -> BooleanArray,
+    ) -> Vec<RecordBatch> {
+        let reader = source
+            .reader_for_ranges(ranges, Some(output_indices.to_vec()), 64 * 1024)
+            .unwrap();
+        let mut out = Vec::new();
+        for batch in reader {
+            let batch = batch.unwrap();
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            let filter_batch = batch.project(filter_positions_in_output).unwrap();
+            let mask = eval(&filter_batch);
+            if mask.true_count() == 0 {
+                continue;
+            }
+            out.push(filter_record_batch(&batch, &mask).unwrap());
+        }
+        out
+    }
+
+    #[test]
+    fn disk_source_two_phase_matches_single_phase_forward_reverse_and_nonzero_start() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("wide_lz4.arrows");
+        let schema = test_schema();
+        let batches: Vec<_> = (0..5).map(|b| make_batch(&schema, b * 40, 40)).collect();
+        let (bytes, batch_offsets) = write_lz4_stream(&schema, &batches);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let filter_indices = vec![0usize, 1usize]; // id, level
+        let output_indices = vec![0usize, 1, 2, 3, 4];
+
+        // Test both start == 0 (full file) and start > 0 (slice from batch 2 onward)
+        for &start in &[0u64, batch_offsets[2]] {
+            let source =
+                StagingDiskSource::open_first(&[&path], start, bytes.len() as u64).unwrap();
+            let plan = source.plan_prefix().unwrap();
+            assert!(!plan.has_dictionaries);
+            if start == 0 {
+                assert_eq!(plan.messages.len(), 5);
+            } else {
+                assert_eq!(plan.messages.len(), 3);
+            }
+
+            for reverse in [false, true] {
+                let mut messages = plan.messages.clone();
+                if reverse {
+                    messages.reverse();
+                }
+                let mut ranges = Vec::with_capacity(messages.len() + 1);
+                ranges.push(plan.schema_range);
+                ranges.extend(messages.into_iter().map(|m| (m.offset, m.size)));
+                let ranges: Arc<[(u64, usize)]> = Arc::from(ranges);
+
+                // 0% match
+                let eval_none = |fb: &RecordBatch| BooleanArray::from(vec![false; fb.num_rows()]);
+                let expected_none = single_phase_disk_reference(
+                    &source,
+                    Arc::clone(&ranges),
+                    &output_indices,
+                    &[0, 1],
+                    eval_none,
+                );
+                let mut reader_none = source
+                    .two_phase_filtered_reader(
+                        Arc::clone(&ranges),
+                        filter_indices.clone(),
+                        output_indices.clone(),
+                        |fb| Ok::<_, io::Error>(eval_none(fb)),
+                    )
+                    .unwrap();
+                let actual_none: Vec<_> =
+                    (&mut reader_none).collect::<Result<Vec<_>, _>>().unwrap();
+                assert_eq!(actual_none, expected_none);
+                assert!(actual_none.is_empty());
+                assert_eq!(reader_none.stats().phase2_decodes, 0);
+
+                // Selective predicate with nulls (`level == "error" && id % 8 == 0`)
+                let eval_selective = |fb: &RecordBatch| {
+                    let ids = fb.column(0).as_primitive::<Int64Type>();
+                    let levels = fb.column(1).as_string::<i32>();
+                    BooleanArray::from_iter(
+                        ids.values()
+                            .iter()
+                            .zip(levels.iter())
+                            .map(|(&id, level)| level.map(|lvl| lvl == "error" && id % 8 == 0)),
+                    )
+                };
+                let expected_selective = single_phase_disk_reference(
+                    &source,
+                    Arc::clone(&ranges),
+                    &output_indices,
+                    &[0, 1],
+                    eval_selective,
+                );
+                let actual_selective: Vec<_> = source
+                    .two_phase_filtered_reader(
+                        Arc::clone(&ranges),
+                        filter_indices.clone(),
+                        output_indices.clone(),
+                        |fb| Ok::<_, io::Error>(eval_selective(fb)),
+                    )
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                assert_eq!(actual_selective, expected_selective);
+                assert!(!actual_selective.is_empty());
+
+                // 100% match
+                let eval_all = |fb: &RecordBatch| BooleanArray::from(vec![true; fb.num_rows()]);
+                let expected_all = single_phase_disk_reference(
+                    &source,
+                    Arc::clone(&ranges),
+                    &output_indices,
+                    &[0, 1],
+                    eval_all,
+                );
+                let mut reader_all = source
+                    .two_phase_filtered_reader(
+                        ranges,
+                        filter_indices.clone(),
+                        output_indices.clone(),
+                        |fb| Ok::<_, io::Error>(eval_all(fb)),
+                    )
+                    .unwrap();
+                let actual_all: Vec<_> = (&mut reader_all).collect::<Result<Vec<_>, _>>().unwrap();
+                assert_eq!(actual_all, expected_all);
+                assert_eq!(reader_all.stats().batches_partially_matched, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn disk_source_two_phase_fails_closed_on_post_plan_truncation() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("trunc.arrows");
+        let schema = test_schema();
+        let batches = vec![make_batch(&schema, 0, 20), make_batch(&schema, 20, 20)];
+        let (bytes, _) = write_lz4_stream(&schema, &batches);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let source = StagingDiskSource::open_first(&[&path], 0, bytes.len() as u64).unwrap();
+        let plan = source.plan_prefix().unwrap();
+        let mut ranges = Vec::with_capacity(plan.messages.len() + 1);
+        ranges.push(plan.schema_range);
+        ranges.extend(plan.messages.iter().map(|m| (m.offset, m.size)));
+        let ranges: Arc<[(u64, usize)]> = Arc::from(ranges);
+
+        // Case B: Open reader while file is intact, read batch 0, then truncate
+        // the file mid-batch-1 before reading batch 1 -> fails closed with Io(InvalidData).
+        let mut live_reader = source
+            .two_phase_filtered_reader(Arc::clone(&ranges), vec![0], vec![0, 1, 2, 3, 4], |fb| {
+                Ok::<_, io::Error>(BooleanArray::from(vec![true; fb.num_rows()]))
+            })
+            .unwrap();
+        assert_eq!(live_reader.next().unwrap().unwrap().num_rows(), 20);
+
+        let trunc_len = (plan.messages[1].offset as usize + plan.messages[1].size / 2) as u64;
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(trunc_len)
+            .unwrap();
+
+        match live_reader.next().unwrap().unwrap_err() {
+            TwoPhaseReadError::Io(io_err) => {
+                assert_eq!(io_err.kind(), io::ErrorKind::InvalidData);
+            }
+            other => panic!("expected Io(InvalidData) on mid-scan truncation, got {other:?}"),
+        }
+        assert!(live_reader.next().is_none());
+
+        // Case A: Opening a new reader after truncation fails immediately at
+        // `validate_file_len()`.
+        let open_err = source
+            .two_phase_filtered_reader(ranges, vec![0], vec![0, 1, 2, 3, 4], |fb| {
+                Ok::<_, io::Error>(BooleanArray::from(vec![true; fb.num_rows()]))
+            })
+            .unwrap_err();
+        assert!(
+            matches!(
+                open_err,
+                StagingError::ObjectStorage(ref e) if e.kind() == io::ErrorKind::UnexpectedEof
+            ),
+            "expected UnexpectedEof from validate_file_len, got {open_err:?}"
+        );
+    }
+
+    #[test]
+    fn disk_source_two_phase_skips_non_filter_columns_on_zero_match_batch() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("skip_non_filter.arrows");
+        let schema = test_schema();
+        let batches = vec![make_batch(&schema, 0, 32), make_batch(&schema, 100, 32)];
+        let (mut bytes, _) = write_lz4_stream(&schema, &batches);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let source = StagingDiskSource::open_first(&[&path], 0, bytes.len() as u64).unwrap();
+        let plan = source.plan_prefix().unwrap();
+        let mut ranges = Vec::with_capacity(plan.messages.len() + 1);
+        ranges.push(plan.schema_range);
+        ranges.extend(plan.messages.iter().map(|m| (m.offset, m.size)));
+        let ranges: Arc<[(u64, usize)]> = Arc::from(ranges);
+
+        // Corrupt the LZ4-compressed `payload` column (col 3 -> buffer index 9:
+        // col 0 Int64 = 2 bufs [0,1], col 1 Utf8 = 3 bufs [2,3,4],
+        // col 2 Float64 = 2 bufs [5,6], col 3 Binary = 3 bufs [7,8,9]) in batch 1.
+        let (rb1_off, rb1_size) = ranges[2];
+        let rb1_slice = &bytes[rb1_off as usize..(rb1_off as usize + rb1_size)];
+        let meta_len = i32::from_le_bytes(rb1_slice[4..8].try_into().unwrap()) as usize;
+        let msg = root_as_message(&rb1_slice[8..8 + meta_len]).unwrap();
+        let rb_msg = msg.header_as_record_batch().unwrap();
+        let payload_values_buf = rb_msg.buffers().unwrap().get(9);
+        let corrupt_start = rb1_off as usize + 8 + meta_len + payload_values_buf.offset() as usize;
+        let corrupt_end = corrupt_start + payload_values_buf.length() as usize;
+        for byte in &mut bytes[corrupt_start + 8..corrupt_end] {
+            *byte ^= 0xFF;
+        }
+        std::fs::write(&path, &bytes).unwrap();
+
+        let source = StagingDiskSource::open_first(&[&path], 0, bytes.len() as u64).unwrap();
+
+        // Predicate matches only rows in batch 0 (id < 10); batch 1 has 0 matches,
+        // so its corrupted `payload` column must NEVER be decompressed.
+        let mut reader = source
+            .two_phase_filtered_reader(Arc::clone(&ranges), vec![0], vec![0, 1, 2, 3, 4], |fb| {
+                let ids = fb.column(0).as_primitive::<Int64Type>();
+                Ok::<_, io::Error>(BooleanArray::from_iter(
+                    ids.values().iter().map(|&id| Some(id < 10)),
+                ))
+            })
+            .unwrap();
+        let out: Vec<_> = (&mut reader).collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].num_rows(), 10);
+        assert_eq!(reader.stats().messages_scanned, 2);
+        assert_eq!(reader.stats().batches_partially_matched, 1);
+        assert_eq!(reader.stats().batches_skipped_zero_matches, 1);
+        assert_eq!(reader.stats().phase2_decodes, 1);
+
+        // Matching a row in batch 1 forces Phase 2 on batch 1 and fails closed.
+        let mut failing_reader = source
+            .two_phase_filtered_reader(ranges, vec![0], vec![0, 1, 2, 3, 4], |fb| {
+                let ids = fb.column(0).as_primitive::<Int64Type>();
+                Ok::<_, io::Error>(BooleanArray::from_iter(
+                    ids.values().iter().map(|&id| Some(id == 105)),
+                ))
+            })
+            .unwrap();
+        assert!(matches!(
+            failing_reader.next().unwrap().unwrap_err(),
+            TwoPhaseReadError::Arrow(_)
+        ));
     }
 }
