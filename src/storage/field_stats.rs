@@ -165,10 +165,47 @@ pub struct FieldStat {
 const MAX_STAGED_FIELD_STATS_CACHE_ENTRIES: usize = 512;
 const STAGED_FIELD_STATS_CACHE_TTL: Duration = Duration::from_secs(900);
 
+/// Approximate bytes of tracked distinct values an inline
+/// [`FieldStatsAccumulator`] may retain for one converted file. A conversion
+/// whose accumulator grows past it (or whose counts become approximate, see
+/// [`FieldStatsAccumulator::exceeds_inline_budget`]) drops the accumulator
+/// and leaves the statistics to the post-write reread of the Parquet file.
+/// It also bounds the size of one entry in the staged statistics cache.
+pub const MAX_INLINE_FIELD_STATS_BYTES: usize = 16 * 1024 * 1024;
+
+/// Approximate bytes all staged statistics cache entries may hold together,
+/// so statistics waiting for a lagging upload cannot pin unbounded strings.
+const MAX_STAGED_FIELD_STATS_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Approximate heap overhead of one tracked distinct value besides its text:
+/// the `String` header, its count and the hash table slot.
+const TRACKED_VALUE_OVERHEAD_BYTES: usize =
+    std::mem::size_of::<String>() + std::mem::size_of::<i64>() + 8;
+
 struct CachedFieldStats {
     max_field_statistics: usize,
     stats: Vec<FieldStat>,
+    /// Approximate heap bytes of `stats`, see [`field_stats_bytes`].
+    bytes: usize,
     inserted_at: Instant,
+}
+
+/// Approximate heap bytes retained by finished statistics.
+fn field_stats_bytes(stats: &[FieldStat]) -> usize {
+    stats
+        .iter()
+        .map(|stat| {
+            std::mem::size_of::<FieldStat>()
+                + stat.field_name.len()
+                + stat
+                    .distinct_stats
+                    .iter()
+                    .map(|distinct| {
+                        std::mem::size_of::<DistinctStat>() + distinct.distinct_value.len()
+                    })
+                    .sum::<usize>()
+        })
+        .sum()
 }
 
 static STAGED_FIELD_STATS_CACHE: LazyLock<DashMap<PathBuf, CachedFieldStats>> =
@@ -177,11 +214,26 @@ static STAGED_FIELD_STATS_CACHE: LazyLock<DashMap<PathBuf, CachedFieldStats>> =
 /// Caches precomputed per-field statistics for a newly staged Parquet file so
 /// post-upload field stats publication can consume them in memory without
 /// re-opening and re-decoding the Parquet file from disk.
+///
+/// Entries are bounded in number, age and approximate bytes: an entry larger
+/// than [`MAX_INLINE_FIELD_STATS_BYTES`] is not cached (the upload path then
+/// reads the file back), and older entries are evicted so that all entries
+/// together stay within `MAX_STAGED_FIELD_STATS_CACHE_BYTES`.
 pub fn cache_staged_field_stats(path: &Path, max_field_statistics: usize, stats: Vec<FieldStat>) {
+    let bytes = field_stats_bytes(&stats);
+    // Replacing an entry never keeps the old statistics.
+    STAGED_FIELD_STATS_CACHE.remove(path);
+    if bytes > MAX_INLINE_FIELD_STATS_BYTES {
+        debug!(
+            path = %path.display(),
+            bytes,
+            "Not caching staged field statistics over the inline byte budget"
+        );
+        return;
+    }
     let now = Instant::now();
-    if !STAGED_FIELD_STATS_CACHE.contains_key(path)
-        && STAGED_FIELD_STATS_CACHE.len() >= MAX_STAGED_FIELD_STATS_CACHE_ENTRIES
-    {
+    evict_staged_field_stats_over_bytes(MAX_STAGED_FIELD_STATS_CACHE_BYTES.saturating_sub(bytes));
+    if STAGED_FIELD_STATS_CACHE.len() >= MAX_STAGED_FIELD_STATS_CACHE_ENTRIES {
         STAGED_FIELD_STATS_CACHE.retain(|_, entry| {
             now.duration_since(entry.inserted_at) < STAGED_FIELD_STATS_CACHE_TTL
         });
@@ -207,9 +259,50 @@ pub fn cache_staged_field_stats(path: &Path, max_field_statistics: usize, stats:
         CachedFieldStats {
             max_field_statistics,
             stats,
+            bytes,
             inserted_at: now,
         },
     );
+}
+
+/// Evicts expired, then oldest, staged statistics until the entries hold at
+/// most `max_bytes` approximate bytes together.
+fn evict_staged_field_stats_over_bytes(max_bytes: usize) {
+    let total = || {
+        STAGED_FIELD_STATS_CACHE
+            .iter()
+            .map(|entry| entry.value().bytes)
+            .fold(0usize, usize::saturating_add)
+    };
+    if total() <= max_bytes {
+        return;
+    }
+    let now = Instant::now();
+    STAGED_FIELD_STATS_CACHE
+        .retain(|_, entry| now.duration_since(entry.inserted_at) < STAGED_FIELD_STATS_CACHE_TTL);
+    let mut entries: Vec<(Instant, PathBuf, usize)> = STAGED_FIELD_STATS_CACHE
+        .iter()
+        .map(|entry| {
+            (
+                entry.value().inserted_at,
+                entry.key().clone(),
+                entry.value().bytes,
+            )
+        })
+        .collect();
+    entries.sort_by_key(|(inserted_at, _, _)| *inserted_at);
+    let mut held = entries
+        .iter()
+        .map(|(_, _, bytes)| *bytes)
+        .fold(0usize, usize::saturating_add);
+    for (_, path, bytes) in entries {
+        if held <= max_bytes {
+            break;
+        }
+        if STAGED_FIELD_STATS_CACHE.remove(&path).is_some() {
+            held = held.saturating_sub(bytes);
+        }
+    }
 }
 
 /// Takes and removes cached field statistics for `path` if present, fresh, and computed
@@ -639,6 +732,30 @@ impl FieldStatsAccumulator {
                 },
             );
         });
+    }
+
+    /// Whether any field has seen more distinct values than it tracks. Its
+    /// top values are then approximate and depend on the order rows are
+    /// counted in, so they can differ from a count of the written file when
+    /// that file's rows are in another order (such as clustered files).
+    pub fn is_approximate(&self) -> bool {
+        self.field_counts.iter().any(|(_, state)| state.approximate)
+    }
+
+    /// Approximate heap bytes of the distinct values tracked by all fields.
+    pub fn retained_bytes(&self) -> usize {
+        self.field_counts
+            .iter()
+            .map(|(_, state)| state.retained_bytes)
+            .fold(0, usize::saturating_add)
+    }
+
+    /// Whether statistics collected inline, while rows are written in
+    /// another order than they are counted in, should be dropped and left to
+    /// the post-write reread: when their counts became approximate, or when
+    /// they retain more than `max_bytes` (see [`MAX_INLINE_FIELD_STATS_BYTES`]).
+    pub fn exceeds_inline_budget(&self, max_bytes: usize) -> bool {
+        self.is_approximate() || self.retained_bytes() > max_bytes
     }
 
     pub fn finish(self) -> Vec<FieldStat> {
@@ -1257,6 +1374,8 @@ struct FieldCountState {
     min_count_hint: i64,
     approximate: bool,
     log_cardinality_cap: bool,
+    /// Approximate heap bytes of the values in `counts`.
+    retained_bytes: usize,
 }
 
 impl FieldCountState {
@@ -1285,6 +1404,7 @@ impl FieldCountState {
             min_count_hint: i64::MAX,
             approximate: false,
             log_cardinality_cap,
+            retained_bytes: 0,
         }
     }
 
@@ -1326,6 +1446,9 @@ impl FieldCountState {
 
         if self.counts.len() < self.max_tracked_values {
             self.min_count_hint = self.min_count_hint.min(count);
+            self.retained_bytes = self
+                .retained_bytes
+                .saturating_add(value.len() + TRACKED_VALUE_OVERHEAD_BYTES);
             self.counts.insert(value.into_owned(), count);
             return;
         }
@@ -1345,6 +1468,10 @@ impl FieldCountState {
             self.min_count_hint = min_count;
             if count > min_count {
                 self.counts.remove(&min_value);
+                self.retained_bytes = self
+                    .retained_bytes
+                    .saturating_sub(min_value.len())
+                    .saturating_add(value.len());
                 self.counts.insert(value.into_owned(), count);
             }
         }
@@ -3197,6 +3324,83 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn accumulator_reports_retained_bytes_and_approximate_mode() {
+        use super::{
+            FieldStatsAccumulator, MAX_INLINE_FIELD_STATS_BYTES, TRACKED_VALUE_OVERHEAD_BYTES,
+        };
+
+        let schema = Schema::new(vec![Field::new("v", DataType::Utf8, true)]);
+        let batch_of = |values: std::ops::Range<usize>| {
+            RecordBatch::try_new(
+                Arc::new(schema.clone()),
+                vec![Arc::new(StringArray::from_iter_values(
+                    values.map(|value| format!("{value:0100}")),
+                ))],
+            )
+            .unwrap()
+        };
+        let mut accumulator = FieldStatsAccumulator::new("s", &schema, 5);
+        assert_eq!(accumulator.retained_bytes(), 0);
+        assert!(!accumulator.exceeds_inline_budget(0));
+
+        // 1,000 distinct 100-byte values: exact, and counted by their bytes.
+        accumulator.update(&batch_of(0..1000));
+        let exact = 1000 * (100 + TRACKED_VALUE_OVERHEAD_BYTES);
+        assert_eq!(accumulator.retained_bytes(), exact);
+        assert!(!accumulator.is_approximate());
+        assert!(!accumulator.exceeds_inline_budget(MAX_INLINE_FIELD_STATS_BYTES));
+        assert!(accumulator.exceeds_inline_budget(exact - 1));
+        // Repeated values add no bytes.
+        accumulator.update(&batch_of(0..1000));
+        assert_eq!(accumulator.retained_bytes(), exact);
+
+        // Past the 1,024 tracked values the counts are approximate, and the
+        // tracked bytes stay bounded by the tracked-value limit.
+        accumulator.update(&batch_of(1000..5000));
+        assert!(accumulator.is_approximate());
+        assert!(accumulator.exceeds_inline_budget(MAX_INLINE_FIELD_STATS_BYTES));
+        assert_eq!(
+            accumulator.retained_bytes(),
+            1024 * (100 + TRACKED_VALUE_OVERHEAD_BYTES)
+        );
+    }
+
+    #[test]
+    fn staged_cache_skips_statistics_over_the_inline_budget() {
+        use super::{
+            MAX_INLINE_FIELD_STATS_BYTES, cache_staged_field_stats, field_stats_bytes,
+            take_staged_field_stats,
+        };
+
+        let stats_of = |value_bytes: usize| {
+            vec![FieldStat {
+                field_name: "message".to_string(),
+                count: 1,
+                distinct_count: 1,
+                distinct_stats: vec![DistinctStat {
+                    distinct_value: "m".repeat(value_bytes),
+                    count: 1,
+                }],
+            }]
+        };
+        let path = std::path::PathBuf::from(format!(
+            "/nonexistent/budget.{}.parquet",
+            uuid::Uuid::new_v4()
+        ));
+        let small = stats_of(16);
+        assert!(field_stats_bytes(&small) < 1024);
+        cache_staged_field_stats(&path, 5, small.clone());
+        assert_eq!(take_staged_field_stats(&path, 5), Some(small.clone()));
+
+        // An oversized entry is not cached, and does not keep an older one.
+        cache_staged_field_stats(&path, 5, small);
+        let large = stats_of(MAX_INLINE_FIELD_STATS_BYTES + 1);
+        assert!(field_stats_bytes(&large) > MAX_INLINE_FIELD_STATS_BYTES);
+        cache_staged_field_stats(&path, 5, large);
+        assert_eq!(take_staged_field_stats(&path, 5), None);
     }
 
     #[test]

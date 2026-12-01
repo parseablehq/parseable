@@ -35,8 +35,23 @@
 //! pool, each row group's columns in parallel, with the same bytes as the
 //! sequential [`write_clustered_log_parquet`], which remains the
 //! memory-bounded fallback for row groups too large to pipeline.
+//!
+//! Memory is bounded by the rows themselves, not only by the schema: rows stop
+//! accumulating into a clustered row group once their Arrow data reaches
+//! [`CLUSTER_ROW_GROUP_MAX_BYTES`] (so a row group of large string payloads
+//! has fewer rows than the target), and once a row group's finished rows
+//! retain more than [`CLUSTER_OVERLAP_MAX_RETAINED_BYTES`], the rest of the
+//! file is read and encoded one row group at a time.
 
-use std::{io::Write, sync::Arc, time::Duration, time::Instant};
+use std::{
+    io::Write,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+    time::Instant,
+};
 
 use arrow::{
     compute::{concat, interleave},
@@ -64,7 +79,8 @@ use rayon::{
 use super::{
     DecodedLogBatches, LOG_PARALLEL_ENCODE_MIN_ROWS, LOG_PARALLEL_ROW_GROUP_MAX_ADAPTED_BYTES,
     LOG_PARALLEL_WAVE_SOFT_BYTES, LogBatchFinisher, LogRowGroup, LogRowGroupSource,
-    log_batch_data_bytes, log_columns_per_rayon_task, merged_schema_adapted_row_bytes,
+    log_batch_bytes_per_row, log_batch_data_bytes, log_columns_per_rayon_task,
+    merged_schema_adapted_row_bytes,
 };
 #[cfg(test)]
 use super::{LogPipelineStage, record_log_pipeline_thread};
@@ -72,8 +88,54 @@ use crate::{
     event::{DEFAULT_TIMESTAMP_KEY, format::LogSource},
     handlers::TelemetryType,
     parseable::staging::StagingError,
-    storage::{StreamType, field_stats::FieldStatsAccumulator},
+    storage::{
+        StreamType,
+        field_stats::{FieldStatsAccumulator, MAX_INLINE_FIELD_STATS_BYTES},
+    },
 };
+
+/// Arrow data at which rows stop accumulating into a clustered row group.
+///
+/// A clustered row group is buffered whole before it is ordered, so its rows
+/// must be bounded in bytes as well as in count: at 2 KiB per row, a group of
+/// the default 262,144 rows would hold 512 MiB. A group closes at the row
+/// target or once its rows reach this many bytes, whichever comes first, so
+/// row groups of ordinary rows keep exactly the rows the unclustered writer
+/// gives them, and only groups of large rows are cut short. Rows are counted
+/// at the data size per row of the batch they come from, as the unclustered
+/// writer counts them against `row_group_bytes`.
+pub(super) const CLUSTER_ROW_GROUP_MAX_BYTES: usize = LOG_PARALLEL_ROW_GROUP_MAX_ADAPTED_BYTES;
+
+/// Retained memory of one clustered row group's finished rows above which
+/// the rest of a file is written without overlap: one row group is read,
+/// then clustered and encoded, then appended, and no other is read while it
+/// is held. Measured from the allocations the finished rows keep alive, so
+/// string payloads, adapter padding and shared buffers all count.
+pub(super) const CLUSTER_OVERLAP_MAX_RETAINED_BYTES: usize = LOG_PARALLEL_WAVE_SOFT_BYTES;
+
+/// Memory limits of one clustered conversion. Tests lower them to exercise
+/// the large-row paths with small inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ClusterMemoryLimits {
+    /// See [`CLUSTER_ROW_GROUP_MAX_BYTES`].
+    pub(super) row_group_max_bytes: usize,
+    /// See [`CLUSTER_OVERLAP_MAX_RETAINED_BYTES`].
+    pub(super) overlap_max_retained_bytes: usize,
+    /// Inline field statistics are dropped, and left to the post-write
+    /// reread of the file, once they retain more than this or become
+    /// approximate: see `FieldStatsAccumulator::exceeds_inline_budget`.
+    pub(super) inline_stats_max_bytes: usize,
+}
+
+impl Default for ClusterMemoryLimits {
+    fn default() -> Self {
+        Self {
+            row_group_max_bytes: CLUSTER_ROW_GROUP_MAX_BYTES,
+            overlap_max_retained_bytes: CLUSTER_OVERLAP_MAX_RETAINED_BYTES,
+            inline_stats_max_bytes: MAX_INLINE_FIELD_STATS_BYTES,
+        }
+    }
+}
 
 /// Column positions in the merged conversion schema used to cluster one file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,18 +393,28 @@ pub(super) fn cluster_row_group(
 pub(super) struct LogClusterWriteStats {
     pub(super) rows: usize,
     /// Clustered row groups: groups of `target_rows` rows, or fewer for the
-    /// last one. The writer's own limits may split one into several Parquet
-    /// row groups, as `ArrowWriter` would.
+    /// last one and for groups cut at [`CLUSTER_ROW_GROUP_MAX_BYTES`]. The
+    /// writer's own limits may split one into several Parquet row groups, as
+    /// `ArrowWriter` would.
     pub(super) row_groups: usize,
     /// Time spent ordering rows, and in the sequential writer gathering them;
     /// the parallel writer gathers each column as it encodes it.
     pub(super) cluster_duration: Duration,
-    /// Clustered row groups the parallel writer encoded again batch by batch
-    /// because the writer's limits split them.
+    /// Clustered row groups the writer's limits split into several Parquet
+    /// row groups.
     pub(super) split_row_groups: usize,
+    /// Clustered row groups the parallel writer encoded twice: column by
+    /// column, then again batch by batch because the writer's byte limit
+    /// split them. After the first, the rest of the file's row groups are
+    /// encoded batch by batch straight away.
+    pub(super) reencoded_row_groups: usize,
     /// Whether the file was written by the sequential writer because one of
     /// its row groups was estimated too large to pipeline.
     pub(super) sequential: bool,
+    /// Whether the parallel writer stopped overlapping reading, encoding and
+    /// appending because a row group's rows retained more than
+    /// [`CLUSTER_OVERLAP_MAX_RETAINED_BYTES`].
+    pub(super) serial: bool,
     pub(super) columns_per_task: usize,
     pub(super) prepare_duration: Duration,
     pub(super) encode_duration: Duration,
@@ -367,16 +439,37 @@ pub(super) fn write_clustered_log_parquet<W: Write + Send>(
     target_rows: usize,
     key: LogClusterKey,
 ) -> Result<LogClusterWriteStats, StagingError> {
-    write_clustered_log_parquet_sequential(file, records, schema, props, target_rows, key)
-        .map(|(_, stats)| stats)
+    // Finished batches have every column of the merged schema.
+    let records = records.map(|record| {
+        record.map(|batch| {
+            let bytes_per_row = log_batch_bytes_per_row(&batch, 0, 0);
+            (batch, bytes_per_row)
+        })
+    });
+    write_clustered_log_parquet_sequential(
+        file,
+        records,
+        schema,
+        props,
+        target_rows,
+        CLUSTER_ROW_GROUP_MAX_BYTES,
+        key,
+    )
+    .map(|(_, stats)| stats)
 }
 
+/// Writes `records`, each finished batch with the bytes per row its rows
+/// count against `max_bytes` (see `log_batch_bytes_per_row`), one clustered
+/// row group at a time. A row group closes at `target_rows` rows or once its
+/// rows reach `max_bytes`, as [`LogRowGroupSource`] cuts them for the
+/// parallel writer.
 fn write_clustered_log_parquet_sequential<W: Write + Send>(
     file: &mut W,
-    records: impl Iterator<Item = Result<RecordBatch, ArrowError>>,
+    records: impl Iterator<Item = Result<(RecordBatch, usize), ArrowError>>,
     schema: &Arc<Schema>,
     props: &WriterProperties,
     target_rows: usize,
+    max_bytes: usize,
     key: LogClusterKey,
 ) -> Result<(ParquetMetaData, LogClusterWriteStats), StagingError> {
     if target_rows == 0 {
@@ -386,6 +479,7 @@ fn write_clustered_log_parquet_sequential<W: Write + Send>(
     let mut stats = LogClusterWriteStats::default();
     let mut buffer: Vec<RecordBatch> = Vec::new();
     let mut buffered_rows = 0;
+    let mut buffered_bytes = 0usize;
 
     let emit = |buffer: Vec<RecordBatch>,
                 writer: &mut ArrowWriter<&mut W>,
@@ -407,17 +501,29 @@ fn write_clustered_log_parquet_sequential<W: Write + Send>(
     };
 
     for record in records {
-        let record = record?;
+        let (record, bytes_per_row) = record?;
+        let bytes_per_row = bytes_per_row.max(1);
         let record_rows = record.num_rows();
         let mut offset = 0;
         while offset < record_rows {
-            let rows = (target_rows - buffered_rows).min(record_rows - offset);
-            buffer.push(record.slice(offset, rows));
-            buffered_rows += rows;
-            offset += rows;
-            if buffered_rows == target_rows {
+            // An empty row group takes a row whatever its size, so a row
+            // larger than the limit is still written.
+            let rows_within_bytes = (max_bytes.saturating_sub(buffered_bytes) / bytes_per_row)
+                .max(usize::from(buffered_rows == 0));
+            let rows = (target_rows - buffered_rows)
+                .min(record_rows - offset)
+                .min(rows_within_bytes);
+            if rows > 0 {
+                buffer.push(record.slice(offset, rows));
+                buffered_rows += rows;
+                buffered_bytes = buffered_bytes.saturating_add(rows.saturating_mul(bytes_per_row));
+                offset += rows;
+            }
+            // A batch whose rows do not all fit closes the row group.
+            if offset < record_rows || buffered_rows == target_rows || buffered_bytes >= max_bytes {
                 emit(std::mem::take(&mut buffer), &mut writer, &mut stats)?;
                 buffered_rows = 0;
+                buffered_bytes = 0;
             }
         }
     }
@@ -467,20 +573,31 @@ pub(super) struct ClusteredParquetOutput {
 /// rows. When `ArrowWriter` would split the row group by the writer's row or
 /// byte limits, the row group is encoded again batch by batch, as it would.
 ///
-/// Memory: a row group estimated larger than the unclustered writer's
-/// parallel ceiling under the merged schema is written by the sequential
-/// writer, which holds one row group at a time (as are files written with
-/// content-defined chunking); above the wave target, waves
-/// hold one row group; and a wave whose decoded rows exceed the read-ahead
-/// budget is encoded before the next one is read.
+/// Once the writer's limits split one row group, the rest are encoded batch
+/// by batch straight away rather than encoded twice.
+///
+/// Memory: rows stop accumulating into a row group once their Arrow data
+/// reaches [`CLUSTER_ROW_GROUP_MAX_BYTES`], in both writers. A row group
+/// estimated larger than the unclustered writer's parallel ceiling under the
+/// merged schema is written by the sequential writer, which holds one row
+/// group at a time (as are files written with content-defined chunking);
+/// above the wave target, waves hold one row group; a wave whose decoded
+/// rows exceed the read-ahead budget is encoded before the next one is read;
+/// and once a row group's finished rows retain more than
+/// [`CLUSTER_OVERLAP_MAX_RETAINED_BYTES`], the rest of the file is read,
+/// encoded and appended one row group at a time.
 ///
 /// `stats`, when given, sees every finished batch whole and in source order.
+/// It is dropped, releasing its values, as soon as it exceeds the inline
+/// budget or becomes approximate (its top values could then differ from a
+/// count of the clustered file); the caller then computes the statistics
+/// from the written file.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn write_clustered_log_parquet_on_pool<W: Write + Send>(
     pool: &rayon::ThreadPool,
     file: &mut W,
     batches: DecodedLogBatches,
-    mut finisher: LogBatchFinisher,
+    finisher: LogBatchFinisher,
     schema: &Arc<Schema>,
     props: &WriterProperties,
     target_rows: usize,
@@ -489,11 +606,44 @@ pub(super) fn write_clustered_log_parquet_on_pool<W: Write + Send>(
     stats: Option<FieldStatsAccumulator>,
     part_path: &std::path::Path,
 ) -> Result<ClusteredParquetOutput, StagingError> {
+    write_clustered_log_parquet_on_pool_with_limits(
+        pool,
+        file,
+        batches,
+        finisher,
+        schema,
+        props,
+        target_rows,
+        key,
+        in_flight,
+        stats,
+        part_path,
+        ClusterMemoryLimits::default(),
+    )
+}
+
+/// [`write_clustered_log_parquet_on_pool`] under `limits`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_clustered_log_parquet_on_pool_with_limits<W: Write + Send>(
+    pool: &rayon::ThreadPool,
+    file: &mut W,
+    batches: DecodedLogBatches,
+    finisher: LogBatchFinisher,
+    schema: &Arc<Schema>,
+    props: &WriterProperties,
+    target_rows: usize,
+    key: LogClusterKey,
+    in_flight: usize,
+    stats: Option<FieldStatsAccumulator>,
+    part_path: &std::path::Path,
+    limits: ClusterMemoryLimits,
+) -> Result<ClusteredParquetOutput, StagingError> {
     #[cfg(not(test))]
     let _ = part_path;
     if target_rows == 0 {
         return Err(zero_target_error());
     }
+    let merged_columns = schema.fields().len();
     let merged_row_bytes = merged_schema_adapted_row_bytes(schema.as_ref());
     let estimated_rg_bytes = target_rows.saturating_mul(merged_row_bytes);
 
@@ -505,35 +655,20 @@ pub(super) fn write_clustered_log_parquet_on_pool<W: Write + Send>(
         if estimated_rg_bytes > LOG_PARALLEL_ROW_GROUP_MAX_ADAPTED_BYTES
             || props.content_defined_chunking().is_some()
         {
-            let mut stats = stats;
-            let stats_ref = &mut stats;
-            let records = batches.map(|(reader, batch)| {
-                let mut finished = finisher.finish(vec![(reader, batch?)])?;
-                let batch = finished.pop().ok_or_else(|| {
-                    ArrowError::ComputeError("Finishing a log batch returned no batch".into())
-                })?;
-                if let Some(stats) = stats_ref.as_mut() {
-                    stats.update(&batch);
-                }
-                Ok(batch)
-            });
-            let (metadata, mut write_stats) = write_clustered_log_parquet_sequential(
+            return write_clustered_decoded_sequential(
                 file,
-                records,
+                batches,
+                finisher,
                 schema,
                 props,
                 target_rows,
                 key,
-            )?;
-            write_stats.sequential = true;
-            return Ok(ClusteredParquetOutput {
-                metadata,
                 stats,
-                write_stats,
-            });
+                limits,
+            );
         }
 
-        let in_flight = if estimated_rg_bytes > LOG_PARALLEL_WAVE_SOFT_BYTES {
+        let mut in_flight = if estimated_rg_bytes > LOG_PARALLEL_WAVE_SOFT_BYTES {
             1
         } else {
             in_flight.max(1)
@@ -556,18 +691,29 @@ pub(super) fn write_clustered_log_parquet_on_pool<W: Write + Send>(
             key,
             max_rows: props.max_row_group_row_count(),
             max_bytes: props.max_row_group_bytes(),
+            split_fallback: AtomicBool::new(false),
             #[cfg(test)]
             part_path,
         };
-        // Row groups are cut by row count only, at the sequential writer's
-        // boundaries; the writer's byte limit applies after clustering.
-        let mut source = LogRowGroupSource::new(batches, finisher, target_rows, None, stats)
-            .with_merged_schema(schema.fields().len(), merged_row_bytes);
+        // Row groups are cut at the sequential writer's boundaries: by row
+        // count, or by the clustered row-group byte cap for large rows. The
+        // writer's own byte limit applies after clustering.
+        let mut source = LogRowGroupSource::new(
+            batches,
+            finisher,
+            target_rows,
+            Some(limits.row_group_max_bytes),
+            stats,
+        )
+        .with_merged_schema(merged_columns, merged_row_bytes)
+        .with_inline_stats_budget(limits.inline_stats_max_bytes)
+        .measuring_retained_bytes();
         let mut write_stats = LogClusterWriteStats {
             columns_per_task: encoder.columns_per_task,
             ..Default::default()
         };
         let prepare = |source: &mut LogRowGroupSource<DecodedLogBatches>,
+                       in_flight: usize,
                        write_stats: &mut LogClusterWriteStats| {
             #[cfg(test)]
             record_log_pipeline_thread(part_path, LogPipelineStage::Prepare);
@@ -590,18 +736,44 @@ pub(super) fn write_clustered_log_parquet_on_pool<W: Write + Send>(
         };
 
         let mut next_index = 0;
-        let mut row_groups = prepare(&mut source, &mut write_stats)?;
+        let mut row_groups = prepare(&mut source, in_flight, &mut write_stats)?;
         let mut encoded = Vec::new();
         while !row_groups.is_empty() {
             let first_index = next_index;
             next_index += row_groups.len();
-            let read_ahead = wave_data_bytes(&row_groups) <= CLUSTER_READ_AHEAD_MAX_BYTES;
+            if !write_stats.serial
+                && row_groups
+                    .iter()
+                    .any(|row_group| row_group.retained_bytes > limits.overlap_max_retained_bytes)
+            {
+                // Large rows: from here on, hold one row group at a time.
+                write_stats.serial = true;
+                in_flight = 1;
+            }
+            if write_stats.serial {
+                append(&mut writer, std::mem::take(&mut encoded), &mut write_stats)?;
+                for (offset, row_group) in row_groups.into_iter().enumerate() {
+                    let started = Instant::now();
+                    let encoded_row_group =
+                        encoder.encode_row_group(row_group, first_index + offset);
+                    write_stats.encode_duration += started.elapsed();
+                    append(&mut writer, vec![encoded_row_group?], &mut write_stats)?;
+                }
+                row_groups = if source.is_exhausted() {
+                    Vec::new()
+                } else {
+                    prepare(&mut source, in_flight, &mut write_stats)?
+                };
+                continue;
+            }
+            let read_ahead = wave_data_bytes(&row_groups).max(wave_retained_bytes(&row_groups))
+                <= CLUSTER_READ_AHEAD_MAX_BYTES;
             let overlap = !encoded.is_empty() || (read_ahead && !source.is_exhausted());
             let file_side = || {
                 let appended = append(&mut writer, std::mem::take(&mut encoded), &mut write_stats);
                 // Nothing more is read for a file that cannot be written.
                 let prepared = if read_ahead && appended.is_ok() && !source.is_exhausted() {
-                    prepare(&mut source, &mut write_stats)
+                    prepare(&mut source, in_flight, &mut write_stats)
                 } else {
                     Ok(Vec::new())
                 };
@@ -626,7 +798,7 @@ pub(super) fn write_clustered_log_parquet_on_pool<W: Write + Send>(
             row_groups = prepared?;
             if !read_ahead && !source.is_exhausted() {
                 // The rows of a large wave are released before more are read.
-                row_groups = prepare(&mut source, &mut write_stats)?;
+                row_groups = prepare(&mut source, in_flight, &mut write_stats)?;
             }
         }
         append(&mut writer, encoded, &mut write_stats)?;
@@ -644,12 +816,76 @@ pub(super) fn write_clustered_log_parquet_on_pool<W: Write + Send>(
     })
 }
 
+/// Writes decoded log batches with the sequential writer, one clustered row
+/// group at a time, finishing each batch as it is read: the fallback of
+/// [`write_clustered_log_parquet_on_pool_with_limits`], with its row groups
+/// and bytes. Run it on the conversion pool.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_clustered_decoded_sequential<W: Write + Send>(
+    file: &mut W,
+    batches: DecodedLogBatches,
+    mut finisher: LogBatchFinisher,
+    schema: &Arc<Schema>,
+    props: &WriterProperties,
+    target_rows: usize,
+    key: LogClusterKey,
+    stats: Option<FieldStatsAccumulator>,
+    limits: ClusterMemoryLimits,
+) -> Result<ClusteredParquetOutput, StagingError> {
+    let merged_columns = schema.fields().len();
+    let merged_row_bytes = merged_schema_adapted_row_bytes(schema.as_ref());
+    let mut stats = stats;
+    let stats_ref = &mut stats;
+    let records = batches.map(|(reader, batch)| {
+        let batch = batch?;
+        // Counted as the parallel writer's source counts it, from the
+        // decoded batch, so both writers cut the same row groups.
+        let bytes_per_row = log_batch_bytes_per_row(&batch, merged_columns, merged_row_bytes);
+        let mut finished = finisher.finish(vec![(reader, batch)])?;
+        let batch = finished.pop().ok_or_else(|| {
+            ArrowError::ComputeError("Finishing a log batch returned no batch".into())
+        })?;
+        let over_budget = stats_ref.as_mut().is_some_and(|stats| {
+            stats.update(&batch);
+            stats.exceeds_inline_budget(limits.inline_stats_max_bytes)
+        });
+        if over_budget {
+            // Releases the tracked values now, not at the end of the file.
+            *stats_ref = None;
+        }
+        Ok((batch, bytes_per_row))
+    });
+    let (metadata, mut write_stats) = write_clustered_log_parquet_sequential(
+        file,
+        records,
+        schema,
+        props,
+        target_rows,
+        limits.row_group_max_bytes,
+        key,
+    )?;
+    write_stats.sequential = true;
+    Ok(ClusteredParquetOutput {
+        metadata,
+        stats,
+        write_stats,
+    })
+}
+
 /// Bytes of Arrow data in the decoded rows of a wave.
 fn wave_data_bytes(row_groups: &[LogRowGroup]) -> usize {
     row_groups
         .iter()
         .flat_map(|row_group| &row_group.batches)
         .map(log_batch_data_bytes)
+        .fold(0, usize::saturating_add)
+}
+
+/// Bytes of the allocations the decoded rows of a wave keep alive.
+fn wave_retained_bytes(row_groups: &[LogRowGroup]) -> usize {
+    row_groups
+        .iter()
+        .map(|row_group| row_group.retained_bytes)
         .fold(0, usize::saturating_add)
 }
 
@@ -672,6 +908,7 @@ fn append_clustered_row_groups<W: Write + Send>(
         write_stats.rows += row_group.rows;
         write_stats.row_groups += 1;
         write_stats.split_row_groups += usize::from(row_group.parts.len() > 1);
+        write_stats.reencoded_row_groups += usize::from(row_group.reencoded);
         write_stats.cluster_duration += row_group.cluster_duration;
         for chunks in row_group.parts {
             let mut row_group_writer = writer.next_row_group()?;
@@ -783,6 +1020,9 @@ struct EncodedClusteredRowGroup {
     parts: Vec<Vec<ArrowColumnChunk>>,
     rows: usize,
     cluster_duration: Duration,
+    /// Whether the row group was encoded twice, see
+    /// [`LogClusterWriteStats::reencoded_row_groups`].
+    reencoded: bool,
 }
 
 /// Clusters and encodes the row groups of one log Parquet file.
@@ -796,6 +1036,10 @@ struct ClusteredRowGroupEncoder<'a> {
     /// The writer's limits, which `ArrowWriter` applies to every batch.
     max_rows: Option<usize>,
     max_bytes: Option<usize>,
+    /// Set once the writer's limits split a row group: every later row group
+    /// of the file is encoded batch by batch straight away, once, instead of
+    /// column by column and then again.
+    split_fallback: AtomicBool,
     #[cfg(test)]
     part_path: &'a std::path::Path,
 }
@@ -834,6 +1078,14 @@ impl ClusteredRowGroupEncoder<'_> {
         let rows = row_group.rows;
         let plan = ClusteredRowGroupPlan::new(row_group.batches, rows, self.key)?;
         let cluster_duration = started.elapsed();
+
+        // The row limit splits exactly the row groups with more rows; after
+        // a split by the byte limit, later row groups likely split too.
+        if self.max_rows.is_some_and(|max_rows| rows > max_rows)
+            || self.split_fallback.load(Ordering::Relaxed)
+        {
+            return self.encode_split(&plan, index, rows, cluster_duration, false);
+        }
 
         // The row-group ordinal only matters to Parquet modular encryption,
         // which conversion never enables; without splits it is the position
@@ -927,9 +1179,26 @@ impl ClusteredRowGroupEncoder<'_> {
                 parts: vec![encoded.into_iter().flat_map(|(chunks, _)| chunks).collect()],
                 rows,
                 cluster_duration,
+                reencoded: false,
             });
         }
         drop(encoded);
+        self.split_fallback.store(true, Ordering::Relaxed);
+        self.encode_split(&plan, index, rows, cluster_duration, true)
+    }
+
+    /// Encodes the output batches of `plan` in order as `ArrowWriter` would,
+    /// closing a Parquet row group wherever the writer's limits do. The
+    /// bytes are those of [`Self::encode_row_group`]'s column-parallel
+    /// encoding when no limit is reached.
+    fn encode_split(
+        &self,
+        plan: &ClusteredRowGroupPlan,
+        index: usize,
+        rows: usize,
+        cluster_duration: Duration,
+        reencoded: bool,
+    ) -> Result<EncodedClusteredRowGroup, StagingError> {
         let mut writer = SplitRowGroupWriter {
             factory: self.factory,
             schema: self.schema,
@@ -949,6 +1218,7 @@ impl ClusteredRowGroupEncoder<'_> {
             parts: writer.parts,
             rows,
             cluster_duration,
+            reencoded,
         })
     }
 }
