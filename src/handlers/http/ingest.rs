@@ -164,6 +164,22 @@ impl Default for JsonBytesConfig {
 /// JSON on the Actix worker thread.
 pub struct JsonBytes(pub web::Bytes);
 
+/// The most a declared `Content-Length` reserves for a body before any of it
+/// beyond the first chunk has arrived. A longer body grows the buffer as it
+/// comes in, so a header that declares more than is sent reserves no more
+/// than this.
+const BODY_RESERVE_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// Capacity of the buffer that joins the chunks of a body, of which `arrived`
+/// bytes are here: the declared length, so that the buffer is allocated once
+/// and holds nothing but the body, within [`BODY_RESERVE_MAX_BYTES`].
+fn body_buffer_capacity(declared: Option<usize>, arrived: usize) -> usize {
+    declared
+        .unwrap_or(0)
+        .min(BODY_RESERVE_MAX_BYTES)
+        .max(arrived)
+}
+
 impl From<web::Bytes> for JsonBytes {
     fn from(bytes: web::Bytes) -> Self {
         Self(bytes)
@@ -183,11 +199,12 @@ impl actix_web::FromRequest for JsonBytes {
             .map_or_else(crate::handlers::http::max_event_payload_size, |cfg| {
                 cfg.limit
             });
-        if let Some(len) = req
+        let declared = req
             .headers()
             .get(actix_web::http::header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<usize>().ok())
+            .and_then(|s| s.parse::<usize>().ok());
+        if let Some(len) = declared
             && len > limit
         {
             return Box::pin(async move {
@@ -197,15 +214,36 @@ impl actix_web::FromRequest for JsonBytes {
         let mut stream = payload.take();
         Box::pin(async move {
             use futures_util::StreamExt;
-            let mut buf = actix_web::web::BytesMut::new();
+            // A body that arrives in one chunk is that chunk, not a copy of
+            // it. The chunks of any other body are joined in a buffer, which
+            // is allocated when the second one arrives.
+            let mut body = web::Bytes::new();
+            let mut joined: Option<actix_web::web::BytesMut> = None;
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk.map_err(JsonPayloadError::Payload)?;
-                if buf.len().saturating_add(chunk.len()) > limit {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let len = joined.as_ref().map_or(body.len(), |buf| buf.len());
+                if len.saturating_add(chunk.len()) > limit {
                     return Err(JsonPayloadError::Overflow { limit }.into());
                 }
-                buf.extend_from_slice(&chunk);
+                if let Some(buf) = joined.as_mut() {
+                    buf.extend_from_slice(&chunk);
+                } else if body.is_empty() {
+                    body = chunk;
+                } else {
+                    let mut buf = actix_web::web::BytesMut::with_capacity(body_buffer_capacity(
+                        declared,
+                        len + chunk.len(),
+                    ));
+                    buf.extend_from_slice(&body);
+                    buf.extend_from_slice(&chunk);
+                    body = web::Bytes::new();
+                    joined = Some(buf);
+                }
             }
-            Ok(JsonBytes(buf.freeze()))
+            Ok(JsonBytes(joined.map_or(body, |buf| buf.freeze())))
         })
     }
 }
@@ -457,6 +495,11 @@ async fn stage_flat_body_async(
         }
         return Ok(());
     }
+    // The body was kept for the general path above only. Staging can wait for
+    // its turn behind other requests, and from here it does so without the
+    // body, which is otherwise the largest thing the request still holds
+    // besides its batch.
+    drop(bytes);
 
     let stream_name = stream.stream_name.clone();
     count_custom_fields_not_applied(&rb, &p_custom_fields, &stream_name, &tenant_id);
@@ -2541,6 +2584,116 @@ mod ingest_body_tests {
                 }
             }
         }
+    }
+
+    /// A body is the chunks it arrives in, joined in order, whatever length
+    /// the request declares. A body of one chunk is that chunk.
+    #[actix_web::test]
+    async fn a_body_is_the_chunks_it_arrives_in() {
+        use actix_web::error::PayloadError;
+
+        const LIMIT: usize = 64;
+        async fn extract(
+            declared: Option<usize>,
+            chunks: Vec<Result<web::Bytes, PayloadError>>,
+        ) -> Result<web::Bytes, StatusCode> {
+            let mut request = TestRequest::post()
+                .app_data(JsonBytesConfig { limit: LIMIT })
+                .insert_header((CONTENT_TYPE, "application/json"));
+            if let Some(declared) = declared {
+                request = request.insert_header(("content-length", declared.to_string()));
+            }
+            let req = request.to_http_request();
+            let mut payload: actix_web::dev::Payload = actix_web::dev::Payload::Stream {
+                payload: Box::pin(futures_util::stream::iter(chunks)),
+            };
+            match JsonBytes::from_request(&req, &mut payload).await {
+                Ok(JsonBytes(body)) => Ok(body),
+                Err(error) => Err(error.error_response().status()),
+            }
+        }
+        let chunk = |text: &'static str| -> Result<web::Bytes, PayloadError> {
+            Ok(web::Bytes::from_static(text.as_bytes()))
+        };
+
+        // One chunk is returned as it arrived: the same bytes, not a copy of
+        // them. Chunks without bytes do not count.
+        let one = web::Bytes::from(r#"[{"a":1}]"#.to_owned());
+        for chunks in [
+            vec![Ok(one.clone())],
+            vec![chunk(""), Ok(one.clone()), chunk(""), chunk("")],
+        ] {
+            let body = extract(Some(one.len()), chunks).await.unwrap();
+            assert_eq!(body, one);
+            assert_eq!(body.as_ptr(), one.as_ptr());
+        }
+        assert!(extract(None, vec![]).await.unwrap().is_empty());
+        assert!(extract(Some(0), vec![chunk("")]).await.unwrap().is_empty());
+
+        // Several chunks are joined, with the declared length only a hint of
+        // how many bytes there are
+        let parts = [r#"[{"a":"#, "", r#"1},"#, r#"{"b":"two"}"#, "]"];
+        let whole = parts.concat();
+        for declared in [None, Some(whole.len()), Some(1), Some(LIMIT)] {
+            let chunks = parts.iter().copied().map(chunk).collect();
+            assert_eq!(
+                extract(declared, chunks).await.unwrap(),
+                whole,
+                "{declared:?}"
+            );
+        }
+
+        // The limit is that of the bytes that arrive, at the chunk that
+        // crosses it, and of the declared length before any arrive
+        let half = "x".repeat(LIMIT / 2);
+        let halves = |count: usize| -> Vec<Result<web::Bytes, PayloadError>> {
+            (0..count)
+                .map(|_| Ok(web::Bytes::from(half.clone())))
+                .collect()
+        };
+        assert_eq!(extract(None, halves(2)).await.unwrap().len(), LIMIT);
+        for declared in [None, Some(LIMIT), Some(1)] {
+            let mut over = halves(2);
+            over.push(chunk("x"));
+            assert_eq!(
+                extract(declared, over).await,
+                Err(StatusCode::PAYLOAD_TOO_LARGE),
+                "{declared:?}"
+            );
+        }
+        assert_eq!(
+            extract(Some(LIMIT + 1), vec![chunk("{}")]).await,
+            Err(StatusCode::PAYLOAD_TOO_LARGE)
+        );
+
+        // A chunk that fails is the answer, also after chunks that arrived
+        for chunks in [
+            vec![Err(PayloadError::EncodingCorrupted)],
+            vec![chunk("{"), Err(PayloadError::EncodingCorrupted)],
+            vec![chunk("{"), chunk("}"), Err(PayloadError::EncodingCorrupted)],
+        ] {
+            assert_eq!(extract(None, chunks).await, Err(StatusCode::BAD_REQUEST));
+        }
+    }
+
+    #[test]
+    fn the_declared_length_sizes_the_buffer_of_a_body_within_bounds() {
+        // As declared, so that the buffer is the body and nothing more
+        assert_eq!(body_buffer_capacity(Some(4096), 100), 4096);
+        // Never less than what is here already
+        assert_eq!(body_buffer_capacity(Some(50), 100), 100);
+        assert_eq!(body_buffer_capacity(None, 100), 100);
+        assert_eq!(body_buffer_capacity(Some(0), 0), 0);
+        // And no more than the bound, whatever is declared
+        for declared in [BODY_RESERVE_MAX_BYTES + 1, 10 << 20, usize::MAX] {
+            assert_eq!(
+                body_buffer_capacity(Some(declared), 100),
+                BODY_RESERVE_MAX_BYTES
+            );
+        }
+        // A body that is longer grows the buffer as it arrives
+        let arrived = BODY_RESERVE_MAX_BYTES + 100;
+        assert_eq!(body_buffer_capacity(Some(usize::MAX), arrived), arrived);
     }
 
     /// What the extractor answered for the usual mistakes, which come before

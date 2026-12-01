@@ -17,13 +17,13 @@
  */
 
 use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-    sync::{Arc, LazyLock},
+    collections::{HashMap, VecDeque},
+    io::{Read, Write},
+    path::Path,
+    sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
-use dashmap::DashMap;
 use parquet::{
     basic::{
         ConvertedType, LogicalType, SortOrder as ParquetSortOrder, TimeUnit as ParquetTimeUnit,
@@ -74,13 +74,38 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 /// this cheap level; higher levels cost write time for very little extra.
 const ZSTD_LEVEL: i32 = 3;
 
-/// Cap on manifests being decoded at once by [`decode_manifest_blocking`].
+/// JSON the serializer hands to the compressor at a time.
 ///
-/// Decoding is CPU bound, so there is nothing to gain past the core count, and
-/// each in-flight decode holds a fully decompressed manifest in memory — which
-/// is two orders of magnitude larger than the compressed form.
-static DECODE_PERMITS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
-    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(num_cpus::get())));
+/// A manifest's JSON is 15-25x its stored size, so it is never held whole:
+/// it is produced and compressed in pieces of about this size, and read back
+/// through a window of [`DECODE_WINDOW_BYTES`].
+const ENCODE_CHUNK_BYTES: usize = 256 * 1024;
+
+/// Buffer between the serializer, which writes a few bytes at a time, and the
+/// compressor in [`encode_manifest`].
+const ENCODE_BUFFER_BYTES: usize = 64 * 1024;
+
+/// Decompressed JSON a decode reads ahead of its parser. One file entry of a
+/// wide stream is tens of kilobytes; an entry larger than the window grows it.
+const DECODE_WINDOW_BYTES: usize = 1024 * 1024;
+
+/// Manifests [`decode_manifest_blocking`] decodes at once: half the cores,
+/// but no fewer than two and no more than four.
+///
+/// Decoding is CPU bound, and each in-flight decode holds the manifest it is
+/// building, which for a large daily manifest is hundreds of megabytes. One
+/// decode per core let a burst of them hold gigabytes on a large machine.
+fn decode_permits(cores: Option<usize>) -> usize {
+    cores.map_or(4, |cores| (cores / 2).clamp(2, 4))
+}
+
+/// Cap on manifests being decoded at once by [`decode_manifest_blocking`].
+static DECODE_PERMITS: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLock::new(|| {
+    let cores = std::thread::available_parallelism()
+        .ok()
+        .map(std::num::NonZeroUsize::get);
+    Arc::new(tokio::sync::Semaphore::new(decode_permits(cores)))
+});
 
 #[derive(Debug, thiserror::Error)]
 pub enum ManifestCodecError {
@@ -100,35 +125,342 @@ pub enum ManifestCodecError {
     Parse(serde_json::Error),
 }
 
-/// Encode a manifest for storage. This and [`decode_manifest`] are the only
-/// places manifest bytes are produced or interpreted; going around them would
-/// write a manifest nothing else can read.
+type ManifestEncoder = zstd::stream::write::Encoder<'static, Vec<u8>>;
+
+fn manifest_encoder() -> Result<ManifestEncoder, ManifestCodecError> {
+    zstd::stream::write::Encoder::new(Vec::new(), ZSTD_LEVEL).map_err(ManifestCodecError::Compress)
+}
+
+/// The error of a serializer that writes into the compressor: its own, or the
+/// compressor's, which it reports as an I/O error.
+fn encode_error(err: serde_json::Error) -> ManifestCodecError {
+    if err.is_io() {
+        ManifestCodecError::Compress(err.into())
+    } else {
+        ManifestCodecError::Serialize(err)
+    }
+}
+
+/// Encode a manifest for storage. This, [`encode_manifest_blocking`] and
+/// [`decode_manifest`] are the only places manifest bytes are produced or
+/// interpreted; going around them would write a manifest nothing else can
+/// read.
+///
+/// The JSON is compressed as it is written, so the uncompressed form is never
+/// in memory beyond a buffer.
 pub fn encode_manifest(manifest: &Manifest) -> Result<bytes::Bytes, ManifestCodecError> {
-    let json = serde_json::to_vec(manifest).map_err(ManifestCodecError::Serialize)?;
-    let compressed =
-        zstd::encode_all(json.as_slice(), ZSTD_LEVEL).map_err(ManifestCodecError::Compress)?;
+    let mut writer = std::io::BufWriter::with_capacity(ENCODE_BUFFER_BYTES, manifest_encoder()?);
+    serde_json::to_writer(&mut writer, manifest).map_err(encode_error)?;
+    let encoder = writer
+        .into_inner()
+        .map_err(|err| ManifestCodecError::Compress(err.into_error()))?;
+    let compressed = encoder.finish().map_err(ManifestCodecError::Compress)?;
     Ok(bytes::Bytes::from(compressed))
 }
 
-/// Encode a manifest on the blocking pool so JSON serialization and zstd
-/// compression for large daily manifests do not stall async Tokio workers.
+/// Compresses `json` on the blocking pool, and returns the encoder with the
+/// emptied buffer for the next chunk.
+async fn compress_chunk(
+    encoder: Option<ManifestEncoder>,
+    mut json: Vec<u8>,
+) -> Result<(ManifestEncoder, Vec<u8>), ManifestCodecError> {
+    tokio::task::spawn_blocking(move || {
+        let mut encoder = match encoder {
+            Some(encoder) => encoder,
+            None => manifest_encoder()?,
+        };
+        encoder
+            .write_all(&json)
+            .map_err(ManifestCodecError::Compress)?;
+        json.clear();
+        Ok::<_, ManifestCodecError>((encoder, json))
+    })
+    .await?
+}
+
+/// Encode a manifest with the compression on the blocking pool, so zstd for a
+/// large daily manifest does not stall async Tokio workers.
+///
+/// The manifest is only borrowed. Its JSON is written here, a chunk of file
+/// entries at a time, and each chunk is handed to the blocking pool, which
+/// this awaits: the caller's task yields between chunks, and neither a copy
+/// of the manifest nor its whole JSON is ever held. The bytes decompress to
+/// exactly the JSON [`encode_manifest`] compresses.
 pub async fn encode_manifest_blocking(
-    manifest: Manifest,
+    manifest: &Manifest,
 ) -> Result<bytes::Bytes, ManifestCodecError> {
-    tokio::task::spawn_blocking(move || encode_manifest(&manifest)).await?
+    // Every field is named, so that one added to `Manifest` has to be written
+    // here as the derived `Serialize` writes it.
+    let Manifest { version, files } = manifest;
+    let mut json = Vec::new();
+    json.extend_from_slice(b"{\"version\":");
+    serde_json::to_writer(&mut json, version).map_err(ManifestCodecError::Serialize)?;
+    json.extend_from_slice(b",\"files\":[");
+    let mut encoder = None;
+    for (index, file) in files.iter().enumerate() {
+        if index > 0 {
+            json.push(b',');
+        }
+        serde_json::to_writer(&mut json, file).map_err(ManifestCodecError::Serialize)?;
+        if json.len() >= ENCODE_CHUNK_BYTES {
+            let (next, emptied) = compress_chunk(encoder.take(), json).await?;
+            encoder = Some(next);
+            json = emptied;
+        }
+    }
+    json.extend_from_slice(b"]}");
+    tokio::task::spawn_blocking(move || {
+        let mut encoder = match encoder {
+            Some(encoder) => encoder,
+            None => manifest_encoder()?,
+        };
+        encoder
+            .write_all(&json)
+            .map_err(ManifestCodecError::Compress)?;
+        // Not needed while the last blocks are flushed
+        drop(json);
+        let compressed = encoder.finish().map_err(ManifestCodecError::Compress)?;
+        Ok::<_, ManifestCodecError>(bytes::Bytes::from(compressed))
+    })
+    .await?
 }
 
 /// Decode a manifest, accepting both the compressed and the plain JSON form.
 ///
 /// Existing manifests are never rewritten, so uncompressed ones stay readable
 /// indefinitely rather than being migrated.
+///
+/// A compressed manifest is parsed as it is decompressed, one file entry at a
+/// time, so its JSON is never in memory beyond a window. That path only takes
+/// a manifest laid out as the encoders write it; any other compressed
+/// manifest, and every one that fails to decode, is decompressed whole and
+/// parsed as before, which also keeps the errors what they were.
 pub fn decode_manifest(bytes: &[u8]) -> Result<Manifest, ManifestCodecError> {
-    if bytes.starts_with(&ZSTD_MAGIC) {
-        let json = zstd::decode_all(bytes).map_err(ManifestCodecError::Decompress)?;
-        serde_json::from_slice(&json).map_err(ManifestCodecError::Parse)
-    } else {
-        serde_json::from_slice(bytes).map_err(ManifestCodecError::Parse)
+    if !bytes.starts_with(&ZSTD_MAGIC) {
+        return serde_json::from_slice(bytes).map_err(ManifestCodecError::Parse);
     }
+    match decode_compressed_streaming(bytes, DECODE_WINDOW_BYTES) {
+        Some(manifest) => Ok(manifest),
+        None => decode_compressed_buffered(bytes),
+    }
+}
+
+/// Decompresses a manifest whole, then parses it. This is the reference
+/// [`decode_compressed_streaming`] must agree with wherever it succeeds.
+fn decode_compressed_buffered(bytes: &[u8]) -> Result<Manifest, ManifestCodecError> {
+    let json = zstd::decode_all(bytes).map_err(ManifestCodecError::Decompress)?;
+    serde_json::from_slice(&json).map_err(ManifestCodecError::Parse)
+}
+
+/// Decodes a compressed manifest through a window of about `window` bytes of
+/// its JSON, without ever holding the whole of it.
+///
+/// `Some` only for a stream that decompresses to its end without error into
+/// exactly `{"version": <string>, "files": [<object>, ...]}`, with any JSON
+/// whitespace between the tokens and nothing but whitespace after it. For
+/// that shape the derived `Deserialize` of `Manifest` does what is done here:
+/// it reads the version as a `String` and each element with `File`'s
+/// `Deserialize`, from the same bytes. The one difference is that an element
+/// is parsed on its own, so serde_json's nesting limit counts from the
+/// element instead of from two levels above it. No manifest comes near it.
+///
+/// `None` for everything else: other key orders, unknown or repeated keys,
+/// values of other types, invalid JSON and broken streams. The caller then
+/// decodes the manifest whole, so nothing is accepted or refused here that
+/// was not before.
+fn decode_compressed_streaming(bytes: &[u8], window: usize) -> Option<Manifest> {
+    let mut json = JsonWindow::new(bytes, window)?;
+    json.token(b'{')?;
+    json.literal(b"\"version\"")?;
+    json.token(b':')?;
+    let version: String = json.value(b'"')?;
+    json.token(b',')?;
+    json.literal(b"\"files\"")?;
+    json.token(b':')?;
+    json.token(b'[')?;
+    let mut files = Vec::new();
+    if json.peek()? == b']' {
+        json.token(b']')?;
+    } else {
+        loop {
+            files.push(json.value::<File>(b'{')?);
+            if json.peek()? == b']' {
+                json.token(b']')?;
+                break;
+            }
+            json.token(b',')?;
+        }
+    }
+    json.token(b'}')?;
+    json.end()?;
+    Some(Manifest { version, files })
+}
+
+/// The decompressed JSON of a manifest, read a window at a time. Every
+/// method returns `None` to give up on the stream.
+struct JsonWindow<'a> {
+    decoder: zstd::stream::read::Decoder<'static, &'a [u8]>,
+    /// Decompressed bytes; those before `pos` have been parsed.
+    buf: Vec<u8>,
+    pos: usize,
+    /// Bytes to read at the next refill
+    chunk: usize,
+    /// Upper bound of `chunk`
+    window: usize,
+    /// The decoder reached the end of its last frame
+    exhausted: bool,
+}
+
+impl<'a> JsonWindow<'a> {
+    fn new(compressed: &'a [u8], window: usize) -> Option<Self> {
+        let window = window.max(1);
+        Some(Self {
+            decoder: zstd::stream::read::Decoder::with_buffer(compressed).ok()?,
+            buf: Vec::new(),
+            pos: 0,
+            // A small manifest is read in one piece of about its size, not
+            // into a window sized for a large one.
+            chunk: compressed.len().saturating_mul(32).clamp(1, window),
+            window,
+            exhausted: false,
+        })
+    }
+
+    /// Drops the parsed bytes and reads on behind the others, by at least
+    /// `at_least` bytes if the stream has them. `Some(false)` at the end of
+    /// the stream.
+    fn refill(&mut self, at_least: usize) -> Option<bool> {
+        if self.exhausted {
+            return Some(false);
+        }
+        let start = self.buf.len() - self.pos;
+        self.buf.copy_within(self.pos.., 0);
+        self.buf.truncate(start);
+        self.pos = 0;
+        let want = self.chunk.max(at_least);
+        self.chunk = self.chunk.saturating_mul(2).min(self.window);
+        self.buf.resize(start.saturating_add(want), 0);
+        let mut end = start;
+        while end < self.buf.len() {
+            match self.decoder.read(&mut self.buf[end..]) {
+                Ok(0) => {
+                    self.exhausted = true;
+                    break;
+                }
+                Ok(read) => end += read,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return None,
+            }
+        }
+        self.buf.truncate(end);
+        Some(end > start)
+    }
+
+    /// The next byte that is not whitespace, left in place. `Some(None)` at
+    /// the end of the stream.
+    fn skip_whitespace(&mut self) -> Option<Option<u8>> {
+        loop {
+            while let Some(&byte) = self.buf.get(self.pos) {
+                // The whitespace of JSON
+                if !matches!(byte, b' ' | b'\n' | b'\t' | b'\r') {
+                    return Some(Some(byte));
+                }
+                self.pos += 1;
+            }
+            if !self.refill(0)? {
+                return Some(None);
+            }
+        }
+    }
+
+    /// The next byte that is not whitespace, left in place
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_whitespace().flatten()
+    }
+
+    /// Takes the next byte that is not whitespace, which has to be `expected`
+    fn token(&mut self, expected: u8) -> Option<()> {
+        if self.peek()? != expected {
+            return None;
+        }
+        self.pos += 1;
+        Some(())
+    }
+
+    /// Takes `expected`, after any whitespace
+    fn literal(&mut self, expected: &[u8]) -> Option<()> {
+        self.peek()?;
+        while self.buf.len() - self.pos < expected.len() {
+            if !self.refill(0)? {
+                return None;
+            }
+        }
+        if !self.buf[self.pos..].starts_with(expected) {
+            return None;
+        }
+        self.pos += expected.len();
+        Some(())
+    }
+
+    /// Takes the JSON value after any whitespace, which has to start with
+    /// `first`: a `"` or a `{`, so that the value ends where its own syntax
+    /// says and not where the window does.
+    fn value<T: serde::de::DeserializeOwned>(&mut self, first: u8) -> Option<T> {
+        debug_assert!(matches!(first, b'"' | b'{'));
+        if self.peek()? != first {
+            return None;
+        }
+        loop {
+            let unparsed = &self.buf[self.pos..];
+            let parsed = {
+                let mut values = serde_json::Deserializer::from_slice(unparsed).into_iter::<T>();
+                values.next().map(|value| (value, values.byte_offset()))
+            };
+            match parsed {
+                Some((Ok(value), consumed)) => {
+                    self.pos += consumed;
+                    return Some(value);
+                }
+                // The window ends inside the value: read on and parse it
+                // again, from at least twice the bytes, so a value larger
+                // than the window is not parsed again for every chunk of it.
+                Some((Err(err), _)) if stopped_at_end(&err, unparsed) => {
+                    let pending = unparsed.len();
+                    if !self.refill(pending)? {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// Reads to the end of the stream, which may only hold whitespace
+    fn end(&mut self) -> Option<()> {
+        match self.skip_whitespace()? {
+            None => Some(()),
+            Some(_) => None,
+        }
+    }
+}
+
+/// Whether serde_json gave up on `json` at its very end, as it does for a
+/// value that is cut off. Most such errors are of its EOF category, but a
+/// number cut after its sign or exponent mark is reported as invalid, at the
+/// position this compares: the line and column of the end of the input.
+fn stopped_at_end(err: &serde_json::Error, json: &[u8]) -> bool {
+    if err.is_eof() {
+        return true;
+    }
+    let line_start = json
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |newline| newline + 1);
+    let line = 1 + json[..line_start]
+        .iter()
+        .filter(|&&byte| byte == b'\n')
+        .count();
+    err.line() == line && err.column() == json.len() - line_start
 }
 
 /// Decode a manifest on the blocking pool.
@@ -186,7 +518,46 @@ impl Default for Manifest {
     }
 }
 
+impl File {
+    /// Estimate of the bytes this entry holds in memory, its columns
+    /// included. Like `ParquetMetaData::memory_size`, it counts what was
+    /// asked of the allocator and not what the allocator adds to it.
+    pub fn memory_size(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.file_path.capacity()
+            + self.columns.capacity() * std::mem::size_of::<Column>()
+            + self
+                .columns
+                .iter()
+                .map(|column| {
+                    column.name.capacity()
+                        + match &column.stats {
+                            Some(TypedStatistics::String(stats)) => {
+                                stats.min.capacity() + stats.max.capacity()
+                            }
+                            _ => 0,
+                        }
+                })
+                .sum::<usize>()
+            + self.sort_order_id.capacity() * std::mem::size_of::<SortInfo>()
+            + self
+                .sort_order_id
+                .iter()
+                .map(|(column, _)| column.capacity())
+                .sum::<usize>()
+    }
+}
+
 impl Manifest {
+    /// Estimate of the bytes a decoded manifest holds in memory: what a
+    /// cache of manifests is bounded by. See [`File::memory_size`].
+    pub fn memory_size(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.version.capacity()
+            + (self.files.capacity() - self.files.len()) * std::mem::size_of::<File>()
+            + self.files.iter().map(File::memory_size).sum::<usize>()
+    }
+
     pub fn apply_change(&mut self, change: File) {
         if let Some(pos) = self
             .files
@@ -250,74 +621,194 @@ impl MetastoreObject for Manifest {
 }
 
 const MAX_PARQUET_METADATA_CACHE_ENTRIES: usize = 2048;
+/// Bytes of footers kept for staged files, as `ParquetMetaData::memory_size`
+/// estimates them. The footer of a wide file is megabytes, so a count alone
+/// let a backlog of them hold gigabytes.
+const MAX_PARQUET_METADATA_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const PARQUET_METADATA_CACHE_TTL: Duration = Duration::from_secs(900);
 
 struct CachedParquetMetaData {
     metadata: Arc<ParquetMetaData>,
     inserted_at: Instant,
+    /// `ParquetMetaData::memory_size` of `metadata`
+    bytes: usize,
+    /// Tells this entry from an earlier one cached under the same path
+    sequence: u64,
 }
 
-static PARQUET_METADATA_CACHE: LazyLock<DashMap<PathBuf, CachedParquetMetaData>> =
-    LazyLock::new(DashMap::new);
+/// Footers of staged Parquet files by path, bounded in entries and in bytes.
+///
+/// Entries leave in the order they were cached, which is also the order they
+/// expire in, so making room is a pop from the front of `order` rather than a
+/// scan for the oldest entry.
+struct ParquetMetadataCache {
+    entries: HashMap<Arc<Path>, CachedParquetMetaData>,
+    /// Paths as they were cached, oldest first. An entry that was taken,
+    /// removed or replaced leaves its path here; its sequence then matches no
+    /// entry, and it is skipped when it reaches the front.
+    order: VecDeque<(u64, Arc<Path>)>,
+    bytes: usize,
+    next_sequence: u64,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl ParquetMetadataCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            next_sequence: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    fn remove(&mut self, path: &Path) -> Option<CachedParquetMetaData> {
+        let entry = self.entries.remove(path)?;
+        self.bytes = self.bytes.saturating_sub(entry.bytes);
+        Some(entry)
+    }
+
+    /// When the oldest entry was cached. Paths at the front of `order` whose
+    /// entry is gone are dropped on the way.
+    fn oldest(&mut self) -> Option<Instant> {
+        loop {
+            let (sequence, path) = self.order.front()?;
+            let cached = self
+                .entries
+                .get::<Path>(path)
+                .filter(|entry| entry.sequence == *sequence)
+                .map(|entry| entry.inserted_at);
+            if cached.is_some() {
+                return cached;
+            }
+            drop(self.order.pop_front());
+        }
+    }
+
+    fn remove_oldest(&mut self) -> Option<CachedParquetMetaData> {
+        self.oldest()?;
+        let (_, path) = self.order.pop_front()?;
+        self.remove(&path)
+    }
+
+    /// Caches `metadata` of `bytes` for `path` as of `now`, and returns the
+    /// entries this displaced for the caller to drop once it holds no lock:
+    /// an earlier one of the same path, those that expired, and the oldest
+    /// ones for as long as the cache is over one of its limits.
+    ///
+    /// A footer larger than the whole byte limit is not cached. It is then
+    /// read back from its file, like any other that is no longer here.
+    fn insert(
+        &mut self,
+        path: &Path,
+        metadata: Arc<ParquetMetaData>,
+        bytes: usize,
+        now: Instant,
+    ) -> Vec<CachedParquetMetaData> {
+        // The footer of an earlier file of this path is never served for
+        // this one, whether or not this one is cached.
+        let mut displaced: Vec<_> = self.remove(path).into_iter().collect();
+        if bytes > self.max_bytes || self.max_entries == 0 {
+            return displaced;
+        }
+        while self
+            .oldest()
+            .is_some_and(|cached| now.duration_since(cached) >= PARQUET_METADATA_CACHE_TTL)
+            || self.entries.len() >= self.max_entries
+            || self.bytes.saturating_add(bytes) > self.max_bytes
+        {
+            match self.remove_oldest() {
+                Some(entry) => displaced.push(entry),
+                None => break,
+            }
+        }
+        let path: Arc<Path> = Arc::from(path);
+        let sequence = self.next_sequence;
+        self.next_sequence += 1;
+        self.order.push_back((sequence, path.clone()));
+        self.entries.insert(
+            path,
+            CachedParquetMetaData {
+                metadata,
+                inserted_at: now,
+                bytes,
+                sequence,
+            },
+        );
+        self.bytes += bytes;
+        // Paths of entries that left by `remove` are only dropped from the
+        // front. Staged files are cached and taken in about the same order,
+        // which keeps the front moving; this bounds the queue when they are
+        // not, at a cost spread over the removals that made it necessary.
+        if self.order.len() > 2 * self.entries.len() + 64 {
+            let entries = &self.entries;
+            self.order.retain(|(sequence, path)| {
+                entries
+                    .get::<Path>(path)
+                    .is_some_and(|entry| entry.sequence == *sequence)
+            });
+        }
+        displaced
+    }
+
+    /// Empties the cache and returns what it held
+    fn clear(&mut self) -> HashMap<Arc<Path>, CachedParquetMetaData> {
+        self.order.clear();
+        self.bytes = 0;
+        std::mem::take(&mut self.entries)
+    }
+}
+
+static PARQUET_METADATA_CACHE: LazyLock<Mutex<ParquetMetadataCache>> = LazyLock::new(|| {
+    Mutex::new(ParquetMetadataCache::new(
+        MAX_PARQUET_METADATA_CACHE_ENTRIES,
+        MAX_PARQUET_METADATA_CACHE_BYTES,
+    ))
+});
+
+/// The cache is only ever a shortcut for reading a footer back from its file,
+/// so a panic while it was locked is no reason to stop using it.
+fn parquet_metadata_cache() -> MutexGuard<'static, ParquetMetadataCache> {
+    PARQUET_METADATA_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Caches the `ParquetMetaData` returned by `ArrowWriter::close()` for a newly
 /// staged Parquet file so upload manifest creation can reuse it in memory
 /// without re-opening the file and re-parsing its footer.
+///
+/// The cache is bounded in entries and in bytes, and makes room by dropping
+/// the footers cached first. A footer that is no longer cached is read from
+/// its file.
 pub fn cache_parquet_metadata(path: &Path, metadata: Arc<ParquetMetaData>) {
-    let now = Instant::now();
-    if !PARQUET_METADATA_CACHE.contains_key(path)
-        && PARQUET_METADATA_CACHE.len() >= MAX_PARQUET_METADATA_CACHE_ENTRIES
-    {
-        PARQUET_METADATA_CACHE
-            .retain(|_, entry| now.duration_since(entry.inserted_at) < PARQUET_METADATA_CACHE_TTL);
-        let mut attempts = 0usize;
-        while PARQUET_METADATA_CACHE.len() >= MAX_PARQUET_METADATA_CACHE_ENTRIES && attempts < 8 {
-            attempts += 1;
-            let mut oldest: Option<(Instant, PathBuf)> = None;
-            for entry in PARQUET_METADATA_CACHE.iter() {
-                let ts = entry.value().inserted_at;
-                if oldest.as_ref().is_none_or(|(min_ts, _)| ts < *min_ts) {
-                    oldest = Some((ts, entry.key().clone()));
-                }
-            }
-            let Some((_, key)) = oldest else {
-                break;
-            };
-            PARQUET_METADATA_CACHE.remove(&key);
-        }
-    }
-    PARQUET_METADATA_CACHE.insert(
-        path.to_path_buf(),
-        CachedParquetMetaData {
-            metadata,
-            inserted_at: now,
-        },
-    );
+    // Sized before the lock is taken: it walks every column of every row group
+    let bytes = metadata.memory_size();
+    let displaced = parquet_metadata_cache().insert(path, metadata, bytes, Instant::now());
+    // Freed here, with the lock released
+    drop(displaced);
 }
 
 /// Takes and removes cached `ParquetMetaData` for a staged Parquet path, if present and fresh.
 pub fn take_parquet_metadata(path: &Path) -> Option<Arc<ParquetMetaData>> {
-    let (_, entry) = PARQUET_METADATA_CACHE.remove(path)?;
-    if entry.inserted_at.elapsed() < PARQUET_METADATA_CACHE_TTL {
-        Some(entry.metadata)
-    } else {
-        None
-    }
+    let entry = parquet_metadata_cache().remove(path)?;
+    (entry.inserted_at.elapsed() < PARQUET_METADATA_CACHE_TTL).then_some(entry.metadata)
 }
 
 /// Removes any cached `ParquetMetaData` for `path` (e.g. when a staged file is retired).
 pub fn evict_parquet_metadata(path: &Path) {
-    PARQUET_METADATA_CACHE.remove(path);
+    let removed = parquet_metadata_cache().remove(path);
+    drop(removed);
 }
 
 /// Clears all cached staged `ParquetMetaData` entries under memory pressure and
 /// returns the number of evicted entries.
 pub fn clear_parquet_metadata_cache() -> usize {
-    let len = PARQUET_METADATA_CACHE.len();
-    if len > 0 {
-        PARQUET_METADATA_CACHE.clear();
-    }
-    len
+    let cleared = parquet_metadata_cache().clear();
+    cleared.len()
 }
 
 /// Builds a manifest `File` entry directly from in-memory `ParquetMetaData` and
@@ -678,6 +1169,541 @@ mod codec_tests {
             decode_manifest(b"not json, not zstd"),
             Err(ManifestCodecError::Parse(_))
         ));
+    }
+
+    /// A manifest with every kind of value a manifest holds: strings that
+    /// are escaped, numbers with signs and exponents, absent optional fields.
+    fn varied_manifest(file_count: usize) -> Manifest {
+        use crate::catalog::column::{BoolType, Float64Type, Int64Type, Utf8Type};
+
+        let column = |file: usize, index: usize| Column {
+            name: format!("col\t{index} \u{1f600}"),
+            stats: match (file + index) % 5 {
+                0 => None,
+                1 => Some(TypedStatistics::Bool(BoolType {
+                    min: false,
+                    max: true,
+                })),
+                2 => Some(TypedStatistics::Int(Int64Type {
+                    min: i64::MIN + index as i64,
+                    max: -(file as i64),
+                })),
+                3 => Some(TypedStatistics::Float(Float64Type {
+                    min: -1.5e-7 * (file as f64 + 1.0),
+                    max: 2.5e300,
+                })),
+                _ => Some(TypedStatistics::String(Utf8Type {
+                    min: "a\\\"\u{0}".to_owned(),
+                    max: "z\u{7f}\u{e9}\n".to_owned(),
+                })),
+            },
+            null_count: (index % 2 == 0).then_some(index as u64),
+            uncompressed_size: 1024 + index as u64,
+            compressed_size: 512,
+            stats_provenance: (index % 3 == 0).then_some(StatsProvenance {
+                complete_row_groups: true,
+                exact_min_max: index % 2 == 0,
+                timestamp_unit: (index % 6 == 0).then_some(ManifestTimeUnit::Millisecond),
+            }),
+        };
+        let files = (0..file_count)
+            .map(|file| File {
+                file_path: format!("tenant/a \"stream\"\\{file}/date=2026-07-29/\u{96ea}.parquet"),
+                num_rows: file as u64 * 7,
+                file_size: u64::MAX - file as u64,
+                ingestion_size: file as u64,
+                columns: (0..file % 7).map(|index| column(file, index)).collect(),
+                sort_order_id: if file % 3 == 0 {
+                    vec![("ts".to_owned(), SortOrder::DescNullsLast)]
+                } else {
+                    Vec::new()
+                },
+            })
+            .collect();
+        Manifest {
+            version: CURRENT_MANIFEST_VERSION.to_string(),
+            files,
+        }
+    }
+
+    fn json_of(manifest: &Manifest) -> Vec<u8> {
+        serde_json::to_vec(manifest).unwrap()
+    }
+
+    /// A manifest as it was stored while it was compressed in one piece
+    fn compress(json: &[u8]) -> Vec<u8> {
+        zstd::encode_all(json, ZSTD_LEVEL).unwrap()
+    }
+
+    fn manifests() -> Vec<Manifest> {
+        vec![
+            Manifest::default(),
+            Manifest {
+                version: "a \"quoted\" \\ version\n".to_owned(),
+                files: Vec::new(),
+            },
+            sample_manifest(1),
+            varied_manifest(1),
+            varied_manifest(40),
+        ]
+    }
+
+    #[test]
+    fn memory_size_counts_the_entries_and_what_they_point_to() {
+        let empty = Manifest::default();
+        assert_eq!(
+            empty.memory_size(),
+            std::mem::size_of::<Manifest>() + empty.version.capacity()
+        );
+        let manifest = sample_manifest(8);
+        let file = &manifest.files[3];
+        // The entry, its path, its columns and their names
+        assert!(
+            file.memory_size()
+                >= std::mem::size_of::<File>()
+                    + file.file_path.len()
+                    + file.columns.len() * std::mem::size_of::<Column>()
+                    + file
+                        .columns
+                        .iter()
+                        .map(|column| column.name.len())
+                        .sum::<usize>()
+        );
+        assert!(
+            manifest.memory_size() >= manifest.files.iter().map(File::memory_size).sum::<usize>()
+        );
+        // More than the JSON it was decoded from would suggest is never
+        // charged: the estimate stays in the range of the data itself
+        let json = json_of(&manifest).len();
+        assert!((json / 4..json * 4).contains(&manifest.memory_size()));
+        // Strings of statistics and sort columns are counted
+        let varied = varied_manifest(30);
+        let fixed: usize = varied
+            .files
+            .iter()
+            .map(|file| {
+                std::mem::size_of::<File>()
+                    + file.file_path.capacity()
+                    + file.columns.capacity() * std::mem::size_of::<Column>()
+                    + file
+                        .columns
+                        .iter()
+                        .map(|column| column.name.capacity())
+                        .sum::<usize>()
+            })
+            .sum();
+        assert!(varied.memory_size() > fixed + varied.version.capacity());
+    }
+
+    #[test]
+    fn decode_permits_are_half_the_cores_between_two_and_four() {
+        for (cores, permits) in [
+            (None, 4),
+            (Some(1), 2),
+            (Some(2), 2),
+            (Some(4), 2),
+            (Some(5), 2),
+            (Some(6), 3),
+            (Some(7), 3),
+            (Some(8), 4),
+            (Some(64), 4),
+        ] {
+            assert_eq!(decode_permits(cores), permits, "{cores:?}");
+        }
+    }
+
+    /// The stored form is still the zstd frame of the JSON serde writes, so
+    /// every reader of it, old or new, reads what it read before.
+    #[test]
+    fn a_manifest_is_stored_as_the_compressed_json_serde_writes() {
+        // Larger than the buffer between the serializer and the compressor
+        let large = sample_manifest(40);
+        assert!(json_of(&large).len() > 2 * ENCODE_BUFFER_BYTES);
+        for manifest in manifests().into_iter().chain([large]) {
+            let encoded = encode_manifest(&manifest).unwrap();
+            assert!(encoded.starts_with(&ZSTD_MAGIC));
+            assert_eq!(zstd::decode_all(&encoded[..]).unwrap(), json_of(&manifest));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_borrowing_encoder_stores_the_same_json() {
+        // Compressed in several chunks
+        let large = sample_manifest(140);
+        assert!(json_of(&large).len() > 3 * ENCODE_CHUNK_BYTES);
+        // One file entry that is a chunk of its own
+        let mut wide = sample_manifest(3);
+        wide.files[1].columns = (0..4096)
+            .map(|c| Column {
+                name: format!("a_column_of_a_very_wide_stream_{c}"),
+                stats: None,
+                null_count: Some(c),
+                uncompressed_size: 1024,
+                compressed_size: 512,
+                stats_provenance: None,
+            })
+            .collect();
+        assert!(serde_json::to_vec(&wide.files[1]).unwrap().len() > ENCODE_CHUNK_BYTES);
+        for manifest in manifests().into_iter().chain([large, wide]) {
+            let json = json_of(&manifest);
+            let encoded = encode_manifest_blocking(&manifest).await.unwrap();
+            assert!(encoded.starts_with(&ZSTD_MAGIC));
+            assert_eq!(zstd::decode_all(&encoded[..]).unwrap(), json);
+            // And it is read back like any other manifest
+            assert_eq!(json_of(&decode_manifest(&encoded).unwrap()), json);
+            assert_eq!(
+                json_of(&decode_manifest_blocking(encoded).await.unwrap()),
+                json
+            );
+        }
+    }
+
+    /// The decoder that never holds the whole JSON returns what parsing the
+    /// whole JSON returns, wherever its window happens to cut the JSON.
+    #[test]
+    fn a_manifest_is_decoded_the_same_through_any_window() {
+        for manifest in manifests() {
+            let json = json_of(&manifest);
+            // As both encoders store it, and as it was stored before them
+            for encoded in [
+                encode_manifest(&manifest).unwrap().to_vec(),
+                compress(&json),
+                // Whitespace between the tokens is skipped
+                compress(&serde_json::to_vec_pretty(&manifest).unwrap()),
+            ] {
+                for window in (1..=67).chain([256, 4096, DECODE_WINDOW_BYTES]) {
+                    let decoded = decode_compressed_streaming(&encoded, window)
+                        .unwrap_or_else(|| panic!("not streamed through a window of {window}"));
+                    assert_eq!(json_of(&decoded), json, "window {window}");
+                }
+                assert_eq!(
+                    json_of(&decode_compressed_buffered(&encoded).unwrap()),
+                    json
+                );
+                assert_eq!(json_of(&decode_manifest(&encoded).unwrap()), json);
+            }
+            // Plain JSON never was compressed, and is parsed as it always was
+            assert_eq!(json_of(&decode_manifest(&json).unwrap()), json);
+        }
+    }
+
+    /// Several windows of a manifest larger than the window of a decode
+    #[test]
+    fn a_manifest_larger_than_the_window_is_decoded() {
+        let manifest = sample_manifest(400);
+        let json = json_of(&manifest);
+        assert!(json.len() > 2 * DECODE_WINDOW_BYTES);
+        let encoded = encode_manifest(&manifest).unwrap();
+        let decoded = decode_compressed_streaming(&encoded, DECODE_WINDOW_BYTES)
+            .expect("an encoded manifest is streamed");
+        assert_eq!(json_of(&decoded), json);
+        assert_eq!(json_of(&decode_manifest(&encoded).unwrap()), json);
+    }
+
+    /// A value the window cuts off is read again with more of the stream,
+    /// whatever byte it is cut after; a value that is wrong is not.
+    #[test]
+    fn a_cut_off_value_is_told_from_an_invalid_one() {
+        fn error(json: &[u8]) -> serde_json::Error {
+            serde_json::Deserializer::from_slice(json)
+                .into_iter::<File>()
+                .next()
+                .expect("not only whitespace")
+                .expect_err("not a whole file entry")
+        }
+        for file in &varied_manifest(12).files {
+            for json in [
+                serde_json::to_vec(file).unwrap(),
+                serde_json::to_vec_pretty(file).unwrap(),
+            ] {
+                for cut in 1..json.len() {
+                    let cut_off = &json[..cut];
+                    assert!(
+                        stopped_at_end(&error(cut_off), cut_off),
+                        "{}",
+                        String::from_utf8_lossy(cut_off)
+                    );
+                }
+            }
+        }
+        for invalid in [
+            &br#"{"file_path":1,"num_rows":2,"file_size":3}"#[..],
+            br#"{"file_path":"a","num_rows":-1,"file_size":3}"#,
+            b"{\"file_path\":\"a\",\n\"num_rows\":tru,\n\"file_size\":3}",
+            br#"{"file_path":"a" "num_rows":1}"#,
+            br#"[1,2,3]   "#,
+        ] {
+            assert!(
+                !stopped_at_end(&error(invalid), invalid),
+                "{}",
+                String::from_utf8_lossy(invalid)
+            );
+        }
+    }
+
+    /// Manifests laid out in another way than the encoders write them are
+    /// left to the decoder that parses the whole JSON.
+    #[test]
+    fn other_layouts_are_decoded_whole() {
+        let manifest = varied_manifest(9);
+        let json = json_of(&manifest);
+        let files = serde_json::to_string(&manifest.files).unwrap();
+        for body in [
+            format!(r#"{{"files":{files},"version":"v1"}}"#),
+            format!(r#"{{"version":"v1","since":{{"a":[1,"]}}"]}},"files":{files}}}"#),
+            format!(r#"{{"version":"v1","files":{files},"since":null}}"#),
+            format!(r#"{{"\u0076ersion":"v1","files":{files}}}"#),
+        ] {
+            let encoded = compress(body.as_bytes());
+            for window in [1, 64, DECODE_WINDOW_BYTES] {
+                assert!(
+                    decode_compressed_streaming(&encoded, window).is_none(),
+                    "{body}"
+                );
+            }
+            assert_eq!(json_of(&decode_manifest(&encoded).unwrap()), json, "{body}");
+        }
+    }
+
+    /// What the whole-JSON decoder refuses is refused with its error.
+    #[test]
+    fn refused_manifests_are_refused_as_before() {
+        let files = serde_json::to_string(&varied_manifest(5).files).unwrap();
+        for body in [
+            String::new(),
+            " ".to_owned(),
+            "null".to_owned(),
+            "[]".to_owned(),
+            r#"{"version":"v1"}"#.to_owned(),
+            r#"{"version":"v1","files":null}"#.to_owned(),
+            r#"{"version":1,"files":[]}"#.to_owned(),
+            r#"{"version":"v1","files":[1]}"#.to_owned(),
+            r#"{"version":"v1","files":[{}]}"#.to_owned(),
+            r#"{"version":"v1","files":[],}"#.to_owned(),
+            r#"{"version":"v1","files":["#.to_owned(),
+            r#"{"version":"v1","files":[]"#.to_owned(),
+            r#"{"version":"v1" "files":[]}"#.to_owned(),
+            format!(r#"{{"version":"v1","files":{files}}} x"#),
+            format!(r#"{{"version":"v1","files":{files}}}{{}}"#),
+            format!(r#"{{"version":"v1","version":"v1","files":{files}}}"#),
+            format!(r#"{{"version":"v1","files":{files},"files":[]}}"#),
+            format!(
+                r#"{{"version":"v1","files":{}}}"#,
+                files.replacen("num_rows", "rows", 1)
+            ),
+            format!(
+                r#"{{"version":"v1","files":{}}}"#,
+                &files[..files.len() - 2]
+            ),
+            format!(
+                r#"{{"version":"v1","files":{},]}}"#,
+                &files[..files.len() - 1]
+            ),
+        ] {
+            let encoded = compress(body.as_bytes());
+            for window in [1, 16, DECODE_WINDOW_BYTES] {
+                assert!(
+                    decode_compressed_streaming(&encoded, window).is_none(),
+                    "{body}"
+                );
+            }
+            let refused = decode_manifest(&encoded).expect_err(&body);
+            let before = decode_compressed_buffered(&encoded).expect_err(&body);
+            assert!(matches!(refused, ManifestCodecError::Parse(_)), "{body}");
+            assert_eq!(refused.to_string(), before.to_string(), "{body}");
+        }
+    }
+
+    /// A stream that does not decompress to its end is refused, however much
+    /// of the manifest came out of it before.
+    #[test]
+    fn broken_streams_are_refused_as_before() {
+        let encoded = encode_manifest(&sample_manifest(8)).unwrap();
+        let mut trailing = encoded.to_vec();
+        trailing.extend_from_slice(b"not a zstd frame");
+        for broken in [
+            &encoded[..encoded.len() - 1],
+            &encoded[..encoded.len() / 2],
+            &encoded[..ZSTD_MAGIC.len()],
+            &trailing[..],
+        ] {
+            for window in [1, 4096, DECODE_WINDOW_BYTES] {
+                assert!(decode_compressed_streaming(broken, window).is_none());
+            }
+            let refused = decode_manifest(broken).unwrap_err();
+            let before = decode_compressed_buffered(broken).unwrap_err();
+            assert!(matches!(refused, ManifestCodecError::Decompress(_)));
+            assert_eq!(refused.to_string(), before.to_string());
+        }
+        // Two frames are one stream, as they are to the whole-JSON decoder
+        let json = json_of(&sample_manifest(2));
+        let (head, tail) = json.split_at(json.len() / 3);
+        let mut frames = compress(head);
+        frames.extend_from_slice(&compress(tail));
+        for window in [1, 4096, DECODE_WINDOW_BYTES] {
+            let decoded = decode_compressed_streaming(&frames, window).expect("two frames");
+            assert_eq!(json_of(&decoded), json);
+        }
+        assert_eq!(json_of(&decode_manifest(&frames).unwrap()), json);
+    }
+}
+
+/// The cache of staged footers stays within its limits by dropping the
+/// footers cached first, one at a time.
+#[cfg(test)]
+mod parquet_metadata_cache_tests {
+    use std::path::PathBuf;
+
+    use parquet::{
+        file::{properties::WriterProperties, writer::SerializedFileWriter},
+        schema::parser::parse_message_type,
+    };
+
+    use super::*;
+
+    fn footer() -> Arc<ParquetMetaData> {
+        let schema = Arc::new(parse_message_type("message test { REQUIRED INT64 n; }").unwrap());
+        let writer = SerializedFileWriter::new(
+            Vec::new(),
+            schema,
+            Arc::new(WriterProperties::builder().build()),
+        )
+        .unwrap();
+        Arc::new(writer.close().unwrap())
+    }
+
+    fn path(index: usize) -> PathBuf {
+        PathBuf::from(format!("/staging/stream/file-{index}.parquet"))
+    }
+
+    fn cached(cache: &ParquetMetadataCache) -> Vec<usize> {
+        let mut cached: Vec<usize> = (0..64)
+            .filter(|&index| cache.entries.contains_key(path(index).as_path()))
+            .collect();
+        cached.sort_unstable();
+        cached
+    }
+
+    #[test]
+    fn the_byte_limit_drops_the_footers_cached_first() {
+        let footer = footer();
+        let now = Instant::now();
+        let mut cache = ParquetMetadataCache::new(1000, 100);
+        for index in 0..4 {
+            assert!(
+                cache
+                    .insert(&path(index), footer.clone(), 25, now)
+                    .is_empty()
+            );
+        }
+        assert_eq!((cache.bytes, cached(&cache)), (100, vec![0, 1, 2, 3]));
+
+        // Room is made for exactly what is added, oldest first
+        let displaced = cache.insert(&path(4), footer.clone(), 30, now);
+        assert_eq!(displaced.len(), 2);
+        assert_eq!((cache.bytes, cached(&cache)), (80, vec![2, 3, 4]));
+        let displaced = cache.insert(&path(5), footer.clone(), 100, now);
+        assert_eq!(displaced.len(), 3);
+        assert_eq!((cache.bytes, cached(&cache)), (100, vec![5]));
+
+        // A footer over the whole limit is not cached, and displaces nothing
+        // but an earlier footer of its own path
+        assert!(cache.insert(&path(6), footer.clone(), 101, now).is_empty());
+        assert_eq!((cache.bytes, cached(&cache)), (100, vec![5]));
+        assert_eq!(cache.insert(&path(5), footer.clone(), 101, now).len(), 1);
+        assert_eq!((cache.bytes, cached(&cache)), (0, vec![]));
+        assert!(cache.remove(&path(5)).is_none());
+    }
+
+    #[test]
+    fn the_entry_limit_drops_one_footer_for_each_added() {
+        let footer = footer();
+        let now = Instant::now();
+        let mut cache = ParquetMetadataCache::new(3, usize::MAX);
+        for index in 0..10 {
+            let displaced = cache.insert(&path(index), footer.clone(), 1, now);
+            assert_eq!(displaced.len(), usize::from(index >= 3), "{index}");
+            assert!(cache.entries.len() <= 3);
+        }
+        assert_eq!((cache.bytes, cached(&cache)), (3, vec![7, 8, 9]));
+    }
+
+    #[test]
+    fn a_footer_cached_again_replaces_the_earlier_one() {
+        let footer = footer();
+        let now = Instant::now();
+        let mut cache = ParquetMetadataCache::new(3, 100);
+        for index in 0..3 {
+            cache.insert(&path(index), footer.clone(), 10, now);
+        }
+        // The earlier footer of the path is displaced, and the path is now
+        // the one cached last
+        assert_eq!(cache.insert(&path(0), footer.clone(), 40, now).len(), 1);
+        assert_eq!((cache.bytes, cached(&cache)), (60, vec![0, 1, 2]));
+        assert_eq!(cache.insert(&path(3), footer.clone(), 10, now).len(), 1);
+        assert_eq!((cache.bytes, cached(&cache)), (60, vec![0, 2, 3]));
+        assert_eq!(cache.insert(&path(4), footer.clone(), 10, now).len(), 1);
+        assert_eq!((cache.bytes, cached(&cache)), (60, vec![0, 3, 4]));
+        assert_eq!(cache.remove(&path(0)).map(|entry| entry.bytes), Some(40));
+        assert_eq!((cache.bytes, cached(&cache)), (20, vec![3, 4]));
+    }
+
+    #[test]
+    fn expired_footers_are_dropped_when_one_is_cached() {
+        let footer = footer();
+        let start = Instant::now();
+        let mut cache = ParquetMetadataCache::new(1000, usize::MAX);
+        cache.insert(&path(0), footer.clone(), 1, start);
+        cache.insert(&path(1), footer.clone(), 1, start);
+        let later = start + PARQUET_METADATA_CACHE_TTL / 2;
+        assert!(cache.insert(&path(2), footer.clone(), 1, later).is_empty());
+        let expired = start + PARQUET_METADATA_CACHE_TTL;
+        assert_eq!(cache.insert(&path(3), footer.clone(), 1, expired).len(), 2);
+        assert_eq!((cache.bytes, cached(&cache)), (2, vec![2, 3]));
+    }
+
+    /// Footers are mostly taken by the upload of their file, in no fixed
+    /// order. The paths they leave in the queue do not pile up.
+    #[test]
+    fn taken_footers_do_not_grow_the_queue() {
+        let footer = footer();
+        let now = Instant::now();
+        let mut cache = ParquetMetadataCache::new(1000, usize::MAX);
+        // One footer that is never taken keeps the front of the queue still
+        cache.insert(&path(0), footer.clone(), 1, now);
+        for index in 1..10_000 {
+            let staged = PathBuf::from(format!("/staging/stream/taken-{index}.parquet"));
+            cache.insert(&staged, footer.clone(), 1, now);
+            assert!(cache.remove(&staged).is_some());
+            assert!(cache.order.len() <= 128, "{}", cache.order.len());
+        }
+        assert_eq!((cache.bytes, cached(&cache)), (1, vec![0]));
+        assert_eq!(cache.clear().len(), 1);
+        assert!(cache.order.is_empty() && cache.entries.is_empty());
+        assert_eq!(cache.bytes, 0);
+    }
+
+    #[test]
+    fn a_staged_footer_is_weighed_cached_and_taken_once() {
+        let footer = footer();
+        assert!(footer.memory_size() > 0);
+        assert!(footer.memory_size() < MAX_PARQUET_METADATA_CACHE_BYTES);
+        let staged = PathBuf::from(format!(
+            "/staging/{}/weighed.parquet",
+            ulid::Ulid::new().to_string().to_lowercase()
+        ));
+        // Another test may clear the cache under memory pressure in between
+        let taken = (0..1000)
+            .find_map(|_| {
+                cache_parquet_metadata(&staged, footer.clone());
+                take_parquet_metadata(&staged)
+            })
+            .expect("cached");
+        assert!(Arc::ptr_eq(&taken, &footer));
+        assert!(take_parquet_metadata(&staged).is_none());
+        cache_parquet_metadata(&staged, footer);
+        evict_parquet_metadata(&staged);
+        assert!(take_parquet_metadata(&staged).is_none());
     }
 }
 
@@ -1059,7 +2085,7 @@ mod handoff_and_batch_tests {
                 test_file("stream/file-1.parquet", 20),
             ],
         };
-        let encoded = encode_manifest_blocking(manifest.clone()).await.unwrap();
+        let encoded = encode_manifest_blocking(&manifest).await.unwrap();
         let decoded = decode_manifest_blocking(encoded).await.unwrap();
         assert_eq!(
             serde_json::to_value(&decoded).unwrap(),

@@ -26,8 +26,10 @@ use arrow_array::builder::{
     Int32Builder, Int64Builder, StringBuilder, TimestampMillisecondBuilder, UInt8Builder,
     UInt16Builder, UInt32Builder, UInt64Builder,
 };
-use arrow_array::types::Date32Type;
-use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
+use arrow_array::types::{ArrowPrimitiveType, Date32Type};
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, PrimitiveArray, RecordBatch, RecordBatchOptions, StringArray,
+};
 use arrow_json::reader::{ReaderBuilder, infer_json_schema_from_iterator};
 use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
@@ -250,6 +252,27 @@ macro_rules! each_builder {
 }
 
 impl ColumnBuilder {
+    /// Whether `new` builds a column of the type, without building one
+    fn builds(data_type: &DataType) -> bool {
+        matches!(
+            data_type,
+            DataType::Boolean
+                | DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+                | DataType::Float32
+                | DataType::Float64
+                | DataType::Utf8
+                | DataType::Timestamp(TimeUnit::Millisecond, None)
+                | DataType::Date32
+        )
+    }
+
     /// `None` for a type that is left to Arrow's JSON decoder: nested types,
     /// `Float16`, and timestamps of another unit or with a time zone.
     fn new(data_type: &DataType, rows: usize) -> Option<Self> {
@@ -357,8 +380,66 @@ impl ColumnBuilder {
     }
 
     fn finish(&mut self) -> ArrayRef {
-        each_builder!(self, builder => Arc::new(builder.finish()))
+        each_builder!(self, builder => finish_array(builder.finish()))
     }
+}
+
+/// Rows from which a finished column gives back buffer capacity it does not
+/// use. This is the row count from which the staging writer compresses a
+/// batch whatever its size (`MIN_COMPRESSED_BATCH_ROWS`). Below it the writer
+/// goes by the memory the batch holds, capacity included, so the buffers of a
+/// smaller batch are left as the builders made them and that choice stays
+/// what it was.
+const SHRINK_MIN_ROWS: usize = 100;
+
+/// Unused capacity a column keeps on top of a quarter of what it uses.
+/// Giving back less than this is not worth a reallocation.
+const SHRINK_MIN_SLACK_BYTES: usize = 4096;
+
+/// Bytes of the buffers of a finished column that hold its rows, as opposed
+/// to the capacity its builder allocated them with.
+trait UsedBufferBytes: Array {
+    fn used_buffer_bytes(&self) -> usize;
+}
+
+fn null_buffer_bytes(array: &impl Array) -> usize {
+    array.nulls().map_or(0, |nulls| nulls.buffer().len())
+}
+
+impl<T: ArrowPrimitiveType> UsedBufferBytes for PrimitiveArray<T> {
+    fn used_buffer_bytes(&self) -> usize {
+        self.values().inner().len() + null_buffer_bytes(self)
+    }
+}
+
+impl UsedBufferBytes for BooleanArray {
+    fn used_buffer_bytes(&self) -> usize {
+        self.values().inner().len() + null_buffer_bytes(self)
+    }
+}
+
+impl UsedBufferBytes for StringArray {
+    fn used_buffer_bytes(&self) -> usize {
+        self.offsets().inner().inner().len() + self.values().len() + null_buffer_bytes(self)
+    }
+}
+
+/// The column a builder finished, without the buffer capacity it did not
+/// come to use when that is a material part of it.
+///
+/// A builder is sized for the rows a batch is expected to have and grows by
+/// doubling, so a finished column can hold a multiple of its data in
+/// capacity, and a staged batch keeps its columns for as long as it is
+/// cached. The column's rows are not touched: its buffers, which nothing else
+/// refers to yet, are reallocated to the length they already have.
+fn finish_array<A: UsedBufferBytes + 'static>(mut array: A) -> ArrayRef {
+    if array.len() >= SHRINK_MIN_ROWS {
+        let used = array.used_buffer_bytes();
+        if array.get_buffer_memory_size() > used + used / 4 + SHRINK_MIN_SLACK_BYTES {
+            array.shrink_to_fit();
+        }
+    }
+    Arc::new(array)
 }
 
 struct DirectColumn<'a> {
@@ -367,7 +448,8 @@ struct DirectColumn<'a> {
     /// Rows the builder holds. A column is only brought up to the current row
     /// when it gets a value, so a row costs nothing for the columns it lacks.
     rows: usize,
-    /// Length of the field's name as a JSON string
+    /// Length of the field's name as a JSON string. Not measured for a
+    /// column of `add_unnamed`, whose rows are not measured either.
     key_len: usize,
 }
 
@@ -413,12 +495,44 @@ impl<'a> DirectColumns<'a> {
         Some(column)
     }
 
-    /// The column of the next key of the current row, if there is one
-    fn find(&self, key: &str) -> Option<usize> {
+    /// The columns of a batch whose keys are resolved by the caller, which
+    /// adds them with `add_unnamed`: no column is found by its name.
+    fn unnamed(columns: usize) -> Self {
+        Self {
+            columns: Vec::with_capacity(columns),
+            by_name: rustc_hash::FxHashMap::default(),
+            order: Vec::with_capacity(columns),
+            position: 0,
+            row: 0,
+        }
+    }
+
+    /// `add` without the lookup by name: the caller knows the field from its
+    /// column. `None` when the type of the field is not built here.
+    fn add_unnamed(&mut self, field: &'a Arc<Field>, rows: usize) -> Option<usize> {
+        let builder = ColumnBuilder::new(field.data_type(), rows)?;
+        self.columns.push(DirectColumn {
+            field,
+            builder,
+            rows: 0,
+            key_len: 0,
+        });
+        Some(self.columns.len() - 1)
+    }
+
+    /// The column the previous row had where the current row has its next
+    /// key, when that key is its field
+    fn predicted(&self, key: &str) -> Option<usize> {
         match self.order.get(self.position) {
             Some(&column) if self.columns[column].field.name() == key => Some(column),
-            _ => self.by_name.get(key).copied(),
+            _ => None,
         }
+    }
+
+    /// The column of the next key of the current row, if there is one
+    fn find(&self, key: &str) -> Option<usize> {
+        self.predicted(key)
+            .or_else(|| self.by_name.get(key).copied())
     }
 
     /// Records that the next key of the current row stands for `column`.
@@ -451,23 +565,43 @@ impl<'a> DirectColumns<'a> {
         self.position = 0;
     }
 
+    /// The array of `column` for the completed rows
+    fn finish_column(&mut self, column: usize) -> ArrayRef {
+        let rows = self.row;
+        let column = &mut self.columns[column];
+        if column.rows < rows {
+            column.builder.append_nulls(rows - column.rows);
+        }
+        column.builder.finish()
+    }
+
     /// The batch of the completed rows, with the columns in the order of
     /// `schema`. `None` when Arrow refuses it, as for a null in a field that
     /// is not nullable.
     fn finish(mut self, schema: Arc<Schema>) -> Option<RecordBatch> {
-        let rows = self.row;
         let mut arrays = Vec::with_capacity(schema.fields().len());
         for field in schema.fields() {
-            let column = &mut self.columns[*self.by_name.get(field.name().as_str())?];
-            if column.rows < rows {
-                column.builder.append_nulls(rows - column.rows);
-            }
-            arrays.push(column.builder.finish());
+            let column = *self.by_name.get(field.name().as_str())?;
+            arrays.push(self.finish_column(column));
         }
-        // The row count is given for a batch without columns, as of `{}`
-        let options = RecordBatchOptions::new().with_row_count(Some(rows));
-        RecordBatch::try_new_with_options(schema, arrays, &options).ok()
+        direct_batch(schema, arrays, self.row)
     }
+}
+
+/// The batch of `rows` rows of `arrays`. `None` when Arrow refuses it, as for
+/// a null in a field that is not nullable.
+fn direct_batch(schema: Arc<Schema>, arrays: Vec<ArrayRef>, rows: usize) -> Option<RecordBatch> {
+    // The row count is given for a batch without columns, as of `{}`
+    let options = RecordBatchOptions::new().with_row_count(Some(rows));
+    RecordBatch::try_new_with_options(schema, arrays, &options).ok()
+}
+
+/// A field of the schema `decode_rows_direct` decodes rows with
+enum DirectField<'a> {
+    /// No row has named it so far
+    Unseen(&'a Arc<Field>),
+    /// Its column in the batch
+    Column(usize),
 }
 
 /// Builds the batch `decode_rows_arrow_json` decodes from `data`, straight
@@ -480,19 +614,47 @@ impl<'a> DirectColumns<'a> {
 /// accepts, other than those of rare types or with a string that a static
 /// schema casts. The decoder also takes over every batch it would reject, to
 /// report the error.
+///
+/// A field gets its column, with room for every row, when a row first names
+/// it. A field that no row names holds no builder while the rows are read,
+/// and ends up as a column of nulls made in one piece.
 fn decode_rows_direct(data: &[impl Borrow<Value>], schema: &Arc<Schema>) -> Option<RecordBatch> {
     if data.is_empty() {
         return None;
     }
-    let mut columns = DirectColumns::with_capacity(schema.fields().len());
-    for field in schema.fields() {
-        columns.add(field, data.len())?;
+    let rows = data.len();
+    let fields = schema.fields();
+    let mut by_name =
+        rustc_hash::FxHashMap::with_capacity_and_hasher(fields.len(), Default::default());
+    for field in fields {
+        // What adding a column for each of them up front refused
+        if !ColumnBuilder::builds(field.data_type())
+            || by_name
+                .insert(field.name().as_str(), DirectField::Unseen(field))
+                .is_some()
+        {
+            return None;
+        }
     }
+    let mut columns = DirectColumns::unnamed(fields.len());
     for row in data {
         for (key, value) in row.borrow().as_object()? {
-            // The decoder skips a key that is not in the schema; it is rare
-            // enough to leave to it
-            let column = columns.find(key)?;
+            let column = match columns.predicted(key) {
+                Some(column) => column,
+                None => {
+                    // The decoder skips a key that is not in the schema; it
+                    // is rare enough to leave to it
+                    let field = by_name.get_mut(key.as_str())?;
+                    match *field {
+                        DirectField::Column(column) => column,
+                        DirectField::Unseen(unseen) => {
+                            let column = columns.add_unnamed(unseen, rows)?;
+                            *field = DirectField::Column(column);
+                            column
+                        }
+                    }
+                }
+            };
             columns.take_key(column)?;
             let builder = columns.value(column);
             match value {
@@ -513,7 +675,20 @@ fn decode_rows_direct(data: &[impl Borrow<Value>], schema: &Arc<Schema>) -> Opti
         }
         columns.end_row();
     }
-    columns.finish(schema.clone())
+    let mut arrays = Vec::with_capacity(fields.len());
+    for field in fields {
+        arrays.push(match by_name.get(field.name().as_str())? {
+            DirectField::Column(column) => columns.finish_column(*column),
+            DirectField::Unseen(_) => {
+                // The nulls a column added up front would have been given
+                // row by row, without the room for values it never gets
+                let mut builder = ColumnBuilder::new(field.data_type(), 0)?;
+                builder.append_nulls(rows);
+                builder.finish()
+            }
+        });
+    }
+    direct_batch(schema.clone(), arrays, rows)
 }
 
 /// A batch built from the bytes of a request body, and the length of its
@@ -3868,6 +4043,359 @@ mod direct_batch_tests {
                 "{rows:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_types_that_are_built_are_told_without_a_builder() {
+        let mut types: Vec<DataType> = stream_schema()
+            .into_values()
+            .map(|field| field.data_type().clone())
+            .collect();
+        types.extend([
+            DataType::Null,
+            DataType::Float16,
+            DataType::LargeUtf8,
+            DataType::Binary,
+            DataType::Date64,
+            DataType::Timestamp(TimeUnit::Second, None),
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+            DataType::Duration(TimeUnit::Millisecond),
+        ]);
+        let mut built = 0;
+        for data_type in &types {
+            let builder = ColumnBuilder::new(data_type, 0);
+            assert_eq!(
+                ColumnBuilder::builds(data_type),
+                builder.is_some(),
+                "{data_type}"
+            );
+            built += builder.is_some() as usize;
+        }
+        // A field of every kind of column that is built is among them
+        assert!(built >= 14, "{built}");
+    }
+
+    /// `decode_rows_direct` as it was while it gave every field of the schema
+    /// a column, with room for every row, before it read the first row
+    fn decode_rows_eagerly(data: &[Value], schema: &Arc<Schema>) -> Option<RecordBatch> {
+        if data.is_empty() {
+            return None;
+        }
+        let mut columns = DirectColumns::with_capacity(schema.fields().len());
+        for field in schema.fields() {
+            columns.add(field, data.len())?;
+        }
+        for row in data {
+            for (key, value) in row.as_object()? {
+                let column = columns.find(key)?;
+                columns.take_key(column)?;
+                let builder = columns.value(column);
+                match value {
+                    Value::Null => builder.append_nulls(1),
+                    Value::Bool(value) => builder.append_bool(*value)?,
+                    Value::Number(number) => {
+                        if let Some(value) = number.as_u64() {
+                            builder.append_u64(value)?
+                        } else if let Some(value) = number.as_i64() {
+                            builder.append_i64(value)?
+                        } else {
+                            builder.append_f64(number.as_f64()?)?
+                        }
+                    }
+                    Value::String(value) => builder.append_str(value)?,
+                    Value::Array(_) | Value::Object(_) => return None,
+                }
+            }
+            columns.end_row();
+        }
+        columns.finish(schema.clone())
+    }
+
+    /// `count` nullable fields, of every type that is built directly in turn
+    fn wide_fields(count: usize) -> Vec<Arc<Field>> {
+        let types = [
+            DataType::Utf8,
+            DataType::Float64,
+            DataType::Int64,
+            DataType::Boolean,
+            MILLIS,
+            DataType::Utf8,
+            DataType::UInt64,
+            DataType::Float32,
+            DataType::Int32,
+            DataType::Date32,
+            DataType::Int8,
+            DataType::Int16,
+            DataType::UInt8,
+            DataType::UInt16,
+            DataType::UInt32,
+        ];
+        (0..count)
+            .map(|index| {
+                let data_type = types[index % types.len()].clone();
+                Arc::new(Field::new(format!("f{index:02}"), data_type, true))
+            })
+            .collect()
+    }
+
+    /// A value the builder of the type takes, or a null
+    fn sparse_value(rng: &mut Rng, data_type: &DataType) -> Value {
+        if rng.one_in(9) {
+            return Value::Null;
+        }
+        match data_type {
+            DataType::Utf8 => Value::from("x".repeat(rng.below(40))),
+            DataType::Boolean => Value::from(rng.one_in(2)),
+            DataType::Float64 if rng.one_in(2) => Value::from(rng.below(1000) as u64),
+            DataType::Float64 => Value::from(rng.below(1000) as f64 / 8.0),
+            DataType::Float32 => Value::from(rng.below(1000) as f64 + 0.5),
+            DataType::Timestamp(_, _) => {
+                Value::from(format!("2025-01-02T03:04:{:02}Z", rng.below(60)))
+            }
+            DataType::Date32 => Value::from(format!("2025-01-{:02}", 1 + rng.below(28))),
+            // The integer types, within the range of the smallest of them
+            _ => Value::from(rng.below(100) as u64),
+        }
+    }
+
+    /// Rows that each name a few of the first `named` fields, in no order.
+    /// The later a row, the more of those fields it picks from, so that
+    /// fields are first named anywhere in the batch.
+    fn sparse_rows(rng: &mut Rng, fields: &[Arc<Field>], named: usize, rows: usize) -> Vec<Value> {
+        (0..rows)
+            .map(|row| {
+                let reach = (named * (row + 1)).div_ceil(rows).max(1);
+                let mut object = serde_json::Map::new();
+                for _ in 0..rng.below(6) {
+                    let field = &fields[rng.below(reach)];
+                    object.insert(field.name().clone(), sparse_value(rng, field.data_type()));
+                }
+                Value::Object(object)
+            })
+            .collect()
+    }
+
+    /// Columns are made when a row first names their field. The batch is the
+    /// one built with a column for every field of the schema up front, for
+    /// rows that name few of the fields, name them late, or never.
+    #[test]
+    fn sparse_rows_are_decoded_as_with_a_column_for_every_field_up_front() {
+        let fields = wide_fields(60);
+        let schema = Arc::new(Schema::new(fields.clone()));
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let (mut decoded, mut total) = (0, 0);
+        for round in 0..700 {
+            // From a single row to more rows than capacity is given back from
+            let count = [1, 2, 7, 33, 99, 100, 180][round % 7];
+            let mut rows = sparse_rows(&mut rng, &fields, 40, count);
+            // Now and then a row the builders do not take
+            if round % 5 == 4 {
+                let row = rng.below(count);
+                let fault = [
+                    ("f00", json!({"nested": 1})),
+                    ("f00", json!(["a"])),
+                    ("f01", json!("not a number")),
+                    ("f02", json!(1.5)),
+                    ("f10", json!(128)),
+                    ("unknown", json!(1)),
+                ][rng.below(6)]
+                .clone();
+                match fault {
+                    (_, Value::Array(_)) if rng.one_in(2) => rows[row] = json!("not a row"),
+                    (key, value) => {
+                        rows[row]
+                            .as_object_mut()
+                            .unwrap()
+                            .insert(key.to_owned(), value);
+                    }
+                }
+            }
+            let lazy = decode_rows_direct(&rows, &schema);
+            let eager = decode_rows_eagerly(&rows, &schema);
+            assert_eq!(lazy, eager, "{rows:?}");
+            total += 1;
+            let (Some(lazy), Some(eager)) = (lazy, eager) else {
+                // Left to Arrow, which decodes the rows or reports them
+                check_rows(&rows, schema.clone());
+                continue;
+            };
+            decoded += 1;
+            assert_eq!(lazy.num_rows(), rows.len());
+            assert_eq!(lazy.schema(), schema);
+            // The same columns: value for value, null for null
+            for (index, field) in fields.iter().enumerate() {
+                let (lazy, eager) = (lazy.column(index), eager.column(index));
+                assert_eq!(lazy.to_data(), eager.to_data(), "{}", field.name());
+                assert_eq!(lazy.null_count(), eager.null_count(), "{}", field.name());
+                assert_eq!(lazy.len(), rows.len());
+                if !rows.iter().any(|row| row.get(field.name()).is_some()) {
+                    assert_eq!(lazy.null_count(), rows.len(), "{}", field.name());
+                }
+            }
+            // Which are the columns Arrow's decoder makes of the rows
+            assert!(check_rows(&rows, schema.clone()));
+        }
+        assert!(
+            decoded * 2 > total,
+            "{decoded} of {total} batches decoded directly"
+        );
+
+        // A field that leaves the batch to Arrow does so whether or not a
+        // row names it
+        let rows = sparse_rows(&mut rng, &fields, 40, 20);
+        for extra in [
+            Field::new("required", DataType::Utf8, false),
+            Field::new("half", DataType::Float16, true),
+            // A second field of a name
+            Field::new("f00", DataType::Utf8, true),
+        ] {
+            let mut fields = fields.clone();
+            fields.push(Arc::new(extra));
+            let schema = Arc::new(Schema::new(fields));
+            assert_eq!(decode_rows_direct(&rows, &schema), None);
+            assert_eq!(decode_rows_eagerly(&rows, &schema), None);
+        }
+    }
+
+    /// A field that no row names takes no room for values it never gets.
+    #[test]
+    fn fields_that_no_row_names_hold_no_room_for_values() {
+        let fields: Vec<_> = (0..50)
+            .map(|index| Arc::new(Field::new(format!("s{index:02}"), DataType::Utf8, true)))
+            .collect();
+        let schema = Arc::new(Schema::new(fields));
+        // Fewer rows than capacity is given back from, to compare the
+        // batches as their builders left them
+        let rows: Vec<Value> = (0..SHRINK_MIN_ROWS - 1)
+            .map(|row| json!({"s00": format!("row {row}")}))
+            .collect();
+        let lazy = decode_rows_direct(&rows, &schema).unwrap();
+        let eager = decode_rows_eagerly(&rows, &schema).unwrap();
+        assert_eq!(lazy, eager);
+        // The column with values is built the same either way
+        assert_eq!(
+            lazy.column(0).get_array_memory_size(),
+            eager.column(0).get_array_memory_size()
+        );
+        // The 49 others are without the 16 bytes a row that a column made
+        // up front is given for its values. (Half of that is asked for, to
+        // leave room for how the buffers of offsets and nulls are sized.)
+        let saved = 49 * 16 * rows.len();
+        assert!(
+            lazy.get_array_memory_size() + saved / 2 <= eager.get_array_memory_size(),
+            "{} and {}",
+            lazy.get_array_memory_size(),
+            eager.get_array_memory_size()
+        );
+    }
+
+    /// The row count from which capacity is given back is the one from which
+    /// the staging writer compresses a batch whatever memory it holds. For
+    /// fewer rows the writer goes by that memory, which is then left as it is.
+    #[test]
+    fn capacity_is_given_back_where_rows_alone_decide_the_compression() {
+        use crate::parseable::staging::writer::is_compressed_batch;
+        let batch = |rows: usize| {
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, false)])),
+                vec![Arc::new(Int64Array::from(vec![0i64; rows]))],
+            )
+            .unwrap()
+        };
+        assert!(is_compressed_batch(&batch(SHRINK_MIN_ROWS)));
+        assert!(!is_compressed_batch(&batch(SHRINK_MIN_ROWS - 1)));
+    }
+
+    /// Bytes the buffers of a column use, and bytes they are allocated with
+    fn buffer_bytes(rb: &RecordBatch, name: &str) -> (usize, usize) {
+        let column = rb.column_by_name(name).unwrap();
+        let used = match column.data_type() {
+            DataType::Utf8 => column
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .used_buffer_bytes(),
+            _ => column
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap()
+                .used_buffer_bytes(),
+        };
+        (used, column.get_buffer_memory_size())
+    }
+
+    #[test]
+    fn a_column_built_from_bytes_gives_back_the_capacity_it_does_not_use() {
+        let schema = stream_schema();
+        // Rows this long are far fewer than their bytes suggest, which is
+        // what the builders of a body are sized by
+        let long = "x".repeat(2000);
+        let body = |rows: usize| {
+            let rows: Vec<Value> = (0..rows)
+                .map(|row| json!({"s": format!("{row} {long}"), "f": row as f64 + 0.5}))
+                .collect();
+            serde_json::to_vec(&rows).unwrap()
+        };
+
+        let bytes = body(SHRINK_MIN_ROWS);
+        // The batch is still the one the general path builds
+        assert!(check_body(&bytes, &schema, FlattenLimits::DEFAULT));
+        let rb = direct(&bytes, &schema).unwrap().rb;
+        assert_eq!(rb.num_rows(), SHRINK_MIN_ROWS);
+        // The numbers were given room for many times the rows there are
+        assert_eq!(
+            buffer_bytes(&rb, "f"),
+            (SHRINK_MIN_ROWS * 8, SHRINK_MIN_ROWS * 8)
+        );
+        // No column is left with more than a quarter of its bytes, and a
+        // little, to spare. One that has less to spare is not reallocated.
+        for name in ["s", "f"] {
+            let (used, allocated) = buffer_bytes(&rb, name);
+            assert!(
+                used <= allocated && allocated <= used + used / 4 + SHRINK_MIN_SLACK_BYTES,
+                "{name}: {used} of {allocated}"
+            );
+        }
+
+        // With a row less, the batch is as its builders left it
+        let bytes = body(SHRINK_MIN_ROWS - 1);
+        assert!(check_body(&bytes, &schema, FlattenLimits::DEFAULT));
+        let rb = direct(&bytes, &schema).unwrap().rb;
+        assert_eq!(rb.num_rows(), SHRINK_MIN_ROWS - 1);
+        let (used, allocated) = buffer_bytes(&rb, "f");
+        assert!(
+            allocated > used + used / 4 + SHRINK_MIN_SLACK_BYTES,
+            "{used} of {allocated}"
+        );
+    }
+
+    #[test]
+    fn a_column_built_from_values_gives_back_the_capacity_it_does_not_use() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Utf8, true),
+            Field::new("f", DataType::Float64, true),
+        ]));
+        // Strings of eight times the bytes a row is given room for: the
+        // buffer of the values grows by doubling, to nearly twice their size
+        let rows: Vec<Value> = (0..2 * SHRINK_MIN_ROWS)
+            .map(|row| {
+                if row % 3 == 0 {
+                    json!({"s": "x".repeat(130), "f": row})
+                } else {
+                    json!({"s": "y".repeat(130), "f": null})
+                }
+            })
+            .collect();
+        // The batch is still the one Arrow's decoder builds
+        assert!(check_rows(&rows, schema.clone()));
+        let rb = decode_rows_direct(&rows, &schema).unwrap();
+        let (used, allocated) = buffer_bytes(&rb, "s");
+        assert_eq!(used, rows.len() * 130 + (rows.len() + 1) * 4);
+        assert_eq!(allocated, used);
+        // A column that was sized right is left as it is
+        let (used, allocated) = buffer_bytes(&rb, "f");
+        assert!(used <= allocated && allocated <= used + SHRINK_MIN_SLACK_BYTES);
     }
 
     /// A batch of 2,000 flat rows of 12 existing fields, as a log shipper
