@@ -2094,9 +2094,9 @@ mod tests {
         let query = stream.query(&limited, "5m", "now").await;
         assert_eq!(row_count(&stream.run(&query).await), 1);
 
-        // An end that is not on a minute boundary is what the parser must never
-        // produce: the bound is then not exact, a filter stays above the scan
-        // and the limit does not reach it.
+        // Mid-minute time bounds on the partition column are now also handled
+        // as `Exact` (enforced on boundary/staging scans while interior files
+        // skip decoding the time column), so `LIMIT 1` reaches the scan here too.
         let unaligned = stream
             .query_over(
                 &limited,
@@ -2105,6 +2105,16 @@ mod tests {
             .await;
         assert_eq!(
             filter_and_fetch_at_scan(&stream.ctx, &unaligned),
+            (false, Some(1))
+        );
+        assert_eq!(row_count(&stream.run(&unaligned).await), 1);
+
+        // Non-partition predicates remain `Inexact`, so a `Filter` stays above
+        // the scan and `LIMIT` is not pushed into `TableScan`.
+        let filtered = format!("SELECT * FROM {} WHERE id > 0 LIMIT 1", stream.name);
+        let filtered_query = stream.query(&filtered, "5m", "now").await;
+        assert_eq!(
+            filter_and_fetch_at_scan(&stream.ctx, &filtered_query),
             (true, None)
         );
 

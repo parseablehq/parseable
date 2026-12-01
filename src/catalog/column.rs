@@ -140,14 +140,46 @@ impl TypedStatistics {
                 ScalarValue::Boolean(Some(stats.min)),
                 ScalarValue::Boolean(Some(stats.max)),
             ),
-            (TypedStatistics::Int(stats), DataType::Int32) => (
-                ScalarValue::Int32(Some(stats.min as i32)),
-                ScalarValue::Int32(Some(stats.max as i32)),
-            ),
-            (TypedStatistics::Int(stats), DataType::Int64) => (
-                ScalarValue::Int64(Some(stats.min)),
-                ScalarValue::Int64(Some(stats.max)),
-            ),
+            (TypedStatistics::Int(stats), DataType::Int32) => {
+                if stats.min > stats.max {
+                    return None;
+                }
+                let min = i32::try_from(stats.min).ok()?;
+                let max = i32::try_from(stats.max).ok()?;
+                (ScalarValue::Int32(Some(min)), ScalarValue::Int32(Some(max)))
+            }
+            (TypedStatistics::Int(stats), DataType::Int64) => {
+                if stats.min > stats.max {
+                    return None;
+                }
+                (
+                    ScalarValue::Int64(Some(stats.min)),
+                    ScalarValue::Int64(Some(stats.max)),
+                )
+            }
+            (TypedStatistics::Int(stats), DataType::Timestamp(unit, tz)) => {
+                if stats.min > stats.max {
+                    return None;
+                }
+                match unit {
+                    arrow_schema::TimeUnit::Second => (
+                        ScalarValue::TimestampSecond(Some(stats.min), tz.clone()),
+                        ScalarValue::TimestampSecond(Some(stats.max), tz.clone()),
+                    ),
+                    arrow_schema::TimeUnit::Millisecond => (
+                        ScalarValue::TimestampMillisecond(Some(stats.min), tz.clone()),
+                        ScalarValue::TimestampMillisecond(Some(stats.max), tz.clone()),
+                    ),
+                    arrow_schema::TimeUnit::Microsecond => (
+                        ScalarValue::TimestampMicrosecond(Some(stats.min), tz.clone()),
+                        ScalarValue::TimestampMicrosecond(Some(stats.max), tz.clone()),
+                    ),
+                    arrow_schema::TimeUnit::Nanosecond => (
+                        ScalarValue::TimestampNanosecond(Some(stats.min), tz.clone()),
+                        ScalarValue::TimestampNanosecond(Some(stats.max), tz.clone()),
+                    ),
+                }
+            }
             (TypedStatistics::Float(stats), DataType::Float32) => {
                 let min_f32 = stats.min as f32;
                 let max_f32 = stats.max as f32;
@@ -460,5 +492,50 @@ mod tests {
         let stats = TypedStatistics::Float(Float64Type { min: 0.5, max: 1.5 });
         let result = stats.min_max_as_scalar(&DataType::Float64);
         assert!(result.is_some());
+    }
+
+    #[test]
+    fn min_max_as_scalar_supports_timestamps_and_rejects_invalid_int_ranges() {
+        use arrow_schema::TimeUnit;
+        use std::sync::Arc;
+
+        let stats = TypedStatistics::Int(Int64Type {
+            min: 1_700_000_000_000,
+            max: 1_700_000_060_000,
+        });
+        assert_eq!(
+            stats
+                .clone()
+                .min_max_as_scalar(&DataType::Timestamp(TimeUnit::Millisecond, None)),
+            Some((
+                ScalarValue::TimestampMillisecond(Some(1_700_000_000_000), None),
+                ScalarValue::TimestampMillisecond(Some(1_700_000_060_000), None),
+            ))
+        );
+        let tz: Option<Arc<str>> = Some(Arc::from("UTC"));
+        assert_eq!(
+            stats
+                .clone()
+                .min_max_as_scalar(&DataType::Timestamp(TimeUnit::Microsecond, tz.clone())),
+            Some((
+                ScalarValue::TimestampMicrosecond(Some(1_700_000_000_000), tz.clone()),
+                ScalarValue::TimestampMicrosecond(Some(1_700_000_060_000), tz),
+            ))
+        );
+
+        let inverted = TypedStatistics::Int(Int64Type { min: 20, max: 10 });
+        assert!(
+            inverted
+                .clone()
+                .min_max_as_scalar(&DataType::Timestamp(TimeUnit::Millisecond, None))
+                .is_none()
+        );
+        assert!(inverted.min_max_as_scalar(&DataType::Int64).is_none());
+
+        let out_of_i32 = TypedStatistics::Int(Int64Type {
+            min: 0,
+            max: i64::from(i32::MAX) + 1,
+        });
+        assert!(out_of_i32.min_max_as_scalar(&DataType::Int32).is_none());
     }
 }

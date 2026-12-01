@@ -863,8 +863,14 @@ pub fn partitioned_files(
 ) {
     let file_groups = balanced_file_groups(manifest_files, target_partitions);
     let mut partitioned_files = Vec::with_capacity(file_groups.len());
-    let mut column_statistics = HashMap::<String, Option<TypedStatistics>>::new();
-    let mut count = 0;
+    let num_fields = schema.fields().len();
+    // Per-schema-field merged min/max across ALL files:
+    //   None             => no file processed yet
+    //   Some(Some(stat)) => valid merged bounds across every file seen so far
+    //   Some(None)       => poisoned (at least one file lacked stats or mismatched)
+    let mut merged_stats: Vec<Option<Option<TypedStatistics>>> = vec![None; num_fields];
+    let mut merged_null_counts: Vec<Option<u64>> = vec![Some(0); num_fields];
+    let mut count = 0u64;
     let mut file_count = 0u64;
     for group in file_groups {
         let mut partition = Vec::with_capacity(group.len());
@@ -895,24 +901,64 @@ pub fn partitioned_files(
                         .to_string();
                 }
             }
-            let pf = PartitionedFile::new(file_path, file_size);
-            partition.push(pf);
 
-            columns.into_iter().for_each(|col| {
-                column_statistics
-                    .entry(col.name)
-                    .and_modify(|x| {
-                        if let Some((stats, col_stats)) = x.as_ref().cloned().zip(col.stats.clone())
-                        {
-                            // update() returns None on type mismatch (e.g. column
-                            // historically written as both Utf8 and Timestamp(ms)).
-                            // Dropping to None here makes the planner skip min/max
-                            // pushdown for this column instead of crashing the worker.
-                            *x = stats.update(col_stats);
-                        }
-                    })
-                    .or_insert_with(|| col.stats.as_ref().cloned());
-            });
+            let mut file_cols: HashMap<&str, &Column> = HashMap::with_capacity(columns.len());
+            for col in &columns {
+                file_cols.entry(col.name.as_str()).or_insert(col);
+            }
+
+            let mut file_column_stats = Vec::with_capacity(num_fields);
+            for (field_idx, field) in schema.fields().iter().enumerate() {
+                let col = file_cols.get(field.name().as_str()).copied();
+                let file_null_count = col
+                    .and_then(|c| c.null_count)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .map(Precision::Exact)
+                    .unwrap_or(Precision::Absent);
+                let (file_min, file_max) = col
+                    .and_then(|c| c.stats.as_ref())
+                    .and_then(|s| s.clone().min_max_as_scalar(field.data_type()))
+                    .map(|(min, max)| (Precision::Exact(min), Precision::Exact(max)))
+                    .unwrap_or((Precision::Absent, Precision::Absent));
+
+                file_column_stats.push(datafusion::common::ColumnStatistics {
+                    null_count: file_null_count,
+                    max_value: file_max,
+                    min_value: file_min,
+                    distinct_count: Precision::Absent,
+                    sum_value: Precision::Absent,
+                    byte_size: Precision::Absent,
+                });
+
+                // Sound table-level merge: every file must provide compatible
+                // stats for a column to remain `Precision::Exact`.
+                let col_stats = col.and_then(|c| c.stats.as_ref());
+                merged_stats[field_idx] = match (merged_stats[field_idx].take(), col_stats) {
+                    (None, Some(s)) => Some(Some(s.clone())),
+                    (Some(Some(acc)), Some(s)) => Some(acc.update(s.clone())),
+                    _ => Some(None),
+                };
+                merged_null_counts[field_idx] = match (
+                    merged_null_counts[field_idx],
+                    col.and_then(|c| c.null_count),
+                ) {
+                    (Some(acc), Some(n)) => acc.checked_add(n),
+                    _ => None,
+                };
+            }
+
+            // Leave `num_rows: Absent` on individual PartitionedFiles so
+            // DataFusion never mistakes pre-filter row counts on boundary
+            // scans, while exposing certified per-file min/max/null_count for
+            // ProgressiveTopKExec and pruning.
+            let file_stats = datafusion::common::Statistics {
+                num_rows: Precision::Absent,
+                total_byte_size: Precision::Absent,
+                column_statistics: file_column_stats,
+            };
+            let pf =
+                PartitionedFile::new(file_path, file_size).with_statistics(Arc::new(file_stats));
+            partition.push(pf);
             count += num_rows;
         }
         partitioned_files.push(partition);
@@ -920,20 +966,30 @@ pub fn partitioned_files(
     let statistics = schema
         .fields()
         .iter()
-        .map(|field| {
-            column_statistics
-                .get(field.name())
+        .enumerate()
+        .map(|(field_idx, field)| {
+            let null_count = if file_count == 0 {
+                Precision::Absent
+            } else {
+                merged_null_counts[field_idx]
+                    .and_then(|n| usize::try_from(n).ok())
+                    .map(Precision::Exact)
+                    .unwrap_or(Precision::Absent)
+            };
+            let (min_value, max_value) = merged_stats[field_idx]
+                .as_ref()
                 .and_then(|stats| stats.as_ref())
                 .and_then(|stats| stats.clone().min_max_as_scalar(field.data_type()))
-                .map(|(min, max)| datafusion::common::ColumnStatistics {
-                    null_count: Precision::Absent,
-                    max_value: Precision::Exact(max),
-                    min_value: Precision::Exact(min),
-                    distinct_count: Precision::Absent,
-                    sum_value: Precision::Absent,
-                    byte_size: Precision::Absent,
-                })
-                .unwrap_or_default()
+                .map(|(min, max)| (Precision::Exact(min), Precision::Exact(max)))
+                .unwrap_or((Precision::Absent, Precision::Absent));
+            datafusion::common::ColumnStatistics {
+                null_count,
+                max_value,
+                min_value,
+                distinct_count: Precision::Absent,
+                sum_value: Precision::Absent,
+                byte_size: Precision::Absent,
+            }
         })
         .collect();
 
@@ -1697,6 +1753,124 @@ impl Drop for CancelOnDrop {
     }
 }
 
+/// Compiled deterministic predicate evaluated against a narrow column subset
+/// during two-phase filter-first Arrow IPC decoding on disk-backed staging files.
+#[derive(Debug, Clone)]
+struct StagingTwoPhaseFilter {
+    filter_schema: SchemaRef,
+    predicate: Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+}
+
+/// Minimum projected column count before two-phase filter-first IPC decoding is
+/// used (avoids extra setup when only 1–3 columns are projected anyway).
+const STAGING_TWO_PHASE_MIN_OUTPUT_COLUMNS: usize = 4;
+
+fn is_repeatable_staging_filter(expr: &Expr) -> bool {
+    !expr
+        .exists(|node| {
+            Ok(match node {
+                Expr::ScalarFunction(function) => {
+                    function.func.signature().volatility
+                        != datafusion::logical_expr::Volatility::Immutable
+                }
+                Expr::ScalarSubquery(_)
+                | Expr::Exists(_)
+                | Expr::InSubquery(_)
+                | Expr::SetComparison(_)
+                | Expr::OuterReferenceColumn(..)
+                | Expr::ScalarVariable(..)
+                | Expr::Placeholder(_)
+                | Expr::HigherOrderFunction(_)
+                | Expr::Lambda(_)
+                | Expr::LambdaVariable(_)
+                | Expr::Unnest(_)
+                | Expr::AggregateFunction(_)
+                | Expr::WindowFunction(_) => true,
+                _ => false,
+            })
+        })
+        .unwrap_or(true)
+}
+
+fn build_staging_two_phase_filter(
+    projected_schema: &SchemaRef,
+    filters: &[Expr],
+    state: &dyn Session,
+) -> Option<StagingTwoPhaseFilter> {
+    if filters.is_empty()
+        || projected_schema.fields().len() < STAGING_TWO_PHASE_MIN_OUTPUT_COLUMNS
+        || !filters.iter().all(is_repeatable_staging_filter)
+    {
+        return None;
+    }
+    let mut pred_indices = Vec::new();
+    for column in filters.iter().flat_map(Expr::column_refs) {
+        let idx = projected_schema.index_of(&column.name).ok()?;
+        pred_indices.push(idx);
+    }
+    pred_indices.sort_unstable();
+    pred_indices.dedup();
+    if pred_indices.is_empty() || pred_indices.len() >= projected_schema.fields().len() {
+        return None;
+    }
+    let filter_schema = Arc::new(projected_schema.project(&pred_indices).ok()?);
+    let expr = conjunction(filters.to_vec())?;
+    let df_schema = filter_schema.as_ref().clone().to_dfschema().ok()?;
+    let predicate = create_physical_expr(
+        &expr,
+        &df_schema,
+        state.execution_props(),
+        &PhysicalPlanningContext::default(),
+    )
+    .ok()?;
+    Some(StagingTwoPhaseFilter {
+        filter_schema,
+        predicate,
+    })
+}
+
+/// Resolves sorted unique `(filter_indices, output_indices)` in `file_schema`
+/// for two-phase filter-first IPC decoding. Returns `None` if `file_schema`
+/// contains duplicate column names or if two-phase decoding would not skip any
+/// payload columns for this file.
+fn two_phase_file_indices(
+    file_schema: &Schema,
+    filter_schema: &Schema,
+    projected_schema: &Schema,
+) -> Option<(Vec<usize>, Vec<usize>)> {
+    let mut file_indices = HashMap::with_capacity(file_schema.fields().len());
+    for (idx, field) in file_schema.fields().iter().enumerate() {
+        if file_indices.insert(field.name().as_str(), idx).is_some() {
+            return None;
+        }
+    }
+    let mut filter_cols = Vec::with_capacity(filter_schema.fields().len());
+    for field in filter_schema.fields() {
+        if let Some(&idx) = file_indices.get(field.name().as_str()) {
+            filter_cols.push(idx);
+        }
+    }
+    filter_cols.sort_unstable();
+    filter_cols.dedup();
+    if filter_cols.is_empty() {
+        return None;
+    }
+    let mut output_cols = Vec::with_capacity(projected_schema.fields().len());
+    for field in projected_schema.fields() {
+        if let Some(&idx) = file_indices.get(field.name().as_str()) {
+            output_cols.push(idx);
+        }
+    }
+    output_cols.sort_unstable();
+    output_cols.dedup();
+    if output_cols.len() < STAGING_TWO_PHASE_MIN_OUTPUT_COLUMNS
+        || filter_cols.len() >= output_cols.len()
+    {
+        return None;
+    }
+    Some((filter_cols, output_cols))
+}
+
 #[derive(Debug, Clone)]
 enum StagingDiskWork {
     Failed(String),
@@ -1713,6 +1887,13 @@ enum StagingDiskWork {
         ipc_projection: Option<Vec<usize>>,
         byte_weight: usize,
     },
+    TwoPhaseRanges {
+        source: StagingDiskSource,
+        ranges: Arc<[(u64, usize)]>,
+        filter_indices: Vec<usize>,
+        output_indices: Vec<usize>,
+        byte_weight: usize,
+    },
 }
 
 impl StagingDiskWork {
@@ -1725,7 +1906,9 @@ impl StagingDiskWork {
             Self::RowCounts { total_rows, .. } => {
                 usize::try_from(*total_rows).unwrap_or(usize::MAX)
             }
-            Self::Ranges { byte_weight, .. } => *byte_weight,
+            Self::Ranges { byte_weight, .. } | Self::TwoPhaseRanges { byte_weight, .. } => {
+                *byte_weight
+            }
         }
     }
 }
@@ -1785,6 +1968,7 @@ async fn staging_disk_plan(
     let disk_projection = needed_proj.remapped_projection;
     let reverse_rows = limit.is_some();
     let batch_size = usize::from(state.config_options().execution.batch_size).clamp(1, 65_536);
+    let two_phase_filter = build_staging_two_phase_filter(&projected_schema, filters, state);
 
     // Limited queries stay single-partition and plan each file lazily during
     // execution so `LIMIT N` stops as soon as the newest files satisfy the
@@ -1799,6 +1983,7 @@ async fn staging_disk_plan(
                 .collect(),
             reverse_rows: true,
             batch_size,
+            two_phase_filter,
         }) as Arc<dyn PartitionStream>;
         let table = StreamingTable::try_new(projected_schema, vec![partition])?;
         return scan_enforcing_exact_filters(
@@ -1823,6 +2008,7 @@ async fn staging_disk_plan(
     let _cancel_guard = CancelOnDrop(Arc::clone(&cancel_flag));
     let table_schema_for_plan = schema.clone();
     let projected_for_plan = projected_schema.clone();
+    let filter_schema_for_plan = two_phase_filter.as_ref().map(|f| f.filter_schema.clone());
     let work_units = tokio::task::spawn_blocking(move || {
         let mut units = Vec::with_capacity(sources.len());
         for source in sources {
@@ -1866,6 +2052,14 @@ async fn staging_disk_plan(
                 IpcProjection::Columns(cols) => Some(cols),
             };
 
+            let two_phase_cols = if !plan.has_dictionaries {
+                filter_schema_for_plan.as_ref().and_then(|filter_schema| {
+                    two_phase_file_indices(&plan.schema, filter_schema, &projected_for_plan)
+                })
+            } else {
+                None
+            };
+
             let mut messages = plan.messages;
             // Dictionary-encoded streams keep forward IPC order so dictionary
             // definitions precede the batches referencing them.
@@ -1887,12 +2081,22 @@ async fn staging_disk_plan(
                 let mut ranges = Vec::with_capacity(chunk.len() + 1);
                 ranges.push(plan.schema_range);
                 ranges.extend(chunk);
-                units.push(StagingDiskWork::Ranges {
-                    source: source.clone(),
-                    ranges: Arc::from(ranges),
-                    ipc_projection: ipc_projection.clone(),
-                    byte_weight,
-                });
+                if let Some((filter_indices, output_indices)) = two_phase_cols.as_ref() {
+                    units.push(StagingDiskWork::TwoPhaseRanges {
+                        source: source.clone(),
+                        ranges: Arc::from(ranges),
+                        filter_indices: filter_indices.clone(),
+                        output_indices: output_indices.clone(),
+                        byte_weight,
+                    });
+                } else {
+                    units.push(StagingDiskWork::Ranges {
+                        source: source.clone(),
+                        ranges: Arc::from(ranges),
+                        ipc_projection: ipc_projection.clone(),
+                        byte_weight,
+                    });
+                }
             }
         }
         units
@@ -1940,6 +2144,7 @@ async fn staging_disk_plan(
                 work,
                 reverse_rows: false,
                 batch_size,
+                two_phase_filter: two_phase_filter.clone(),
             }) as Arc<dyn PartitionStream>
         })
         .collect();
@@ -2034,6 +2239,84 @@ fn emit_range_batches(
     Ok(true)
 }
 
+/// Decodes pre-validated non-dictionary IPC ranges in two phases: filter
+/// columns first, skipping payload column decompression when a batch has zero
+/// matching rows. Returns `Ok(false)` if the receiver dropped.
+#[allow(clippy::too_many_arguments)]
+fn emit_two_phase_range_batches(
+    source: &StagingDiskSource,
+    ranges: Arc<[(u64, usize)]>,
+    filter_indices: Vec<usize>,
+    output_indices: Vec<usize>,
+    two_phase: &StagingTwoPhaseFilter,
+    reverse_rows: bool,
+    adapter: &mut BatchAdapter,
+    tx: &tokio::sync::mpsc::Sender<DataFusionResult<RecordBatch>>,
+) -> DataFusionResult<bool> {
+    let mut filter_adapter = BatchAdapter::new(two_phase.filter_schema.clone());
+    let predicate = Arc::clone(&two_phase.predicate);
+    let path_for_err = source.path().to_path_buf();
+    let reader = source
+        .two_phase_filtered_reader(
+            ranges,
+            filter_indices,
+            output_indices,
+            move |filter_batch| {
+                let adapted = filter_adapter.adapt(filter_batch).map_err(|err| {
+                    DataFusionError::Execution(format!(
+                        "staged rows in {:?} do not fit the stream schema: {err}",
+                        path_for_err
+                    ))
+                })?;
+                let eval = predicate.evaluate(&adapted)?;
+                let array = eval.into_array(adapted.num_rows())?;
+                let mask = array
+                    .as_any()
+                    .downcast_ref::<arrow_array::BooleanArray>()
+                    .ok_or_else(|| {
+                        DataFusionError::Execution(format!(
+                            "staging two-phase filter evaluated to non-boolean type {}",
+                            array.data_type()
+                        ))
+                    })?;
+                Ok::<_, DataFusionError>(mask.clone())
+            },
+        )
+        .map_err(|err| DataFusionError::Execution(format!("Cannot read staging rows: {err}")))?;
+    for batch in reader {
+        let batch = batch.map_err(|err| match err {
+            crate::parseable::staging::reader::TwoPhaseReadError::Io(io_err) => {
+                DataFusionError::Execution(format!(
+                    "Cannot read staging rows: staging file {:?}: {io_err}",
+                    source.path()
+                ))
+            }
+            crate::parseable::staging::reader::TwoPhaseReadError::Arrow(arrow_err) => {
+                DataFusionError::Execution(format!(
+                    "Cannot read staging rows: {}",
+                    source.decode_error(arrow_err)
+                ))
+            }
+            crate::parseable::staging::reader::TwoPhaseReadError::Filter(df_err) => df_err,
+        })?;
+        let batch = adapter.adapt(&batch).map_err(|err| {
+            DataFusionError::Execution(format!(
+                "staged rows in {:?} do not fit the stream schema: {err}",
+                source.path()
+            ))
+        })?;
+        let batch = if reverse_rows && batch.num_rows() > 1 && batch.num_columns() > 0 {
+            crate::utils::arrow::reverse(&batch)
+        } else {
+            batch
+        };
+        if tx.blocking_send(Ok(batch)).is_err() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The acknowledged rows of one or more staging file slices, projected and
 /// adapted to the scan's reduced schema. Any I/O or decode error fails closed.
 #[derive(Debug)]
@@ -2043,6 +2326,7 @@ struct StagingDiskPartition {
     work: Vec<StagingDiskWork>,
     reverse_rows: bool,
     batch_size: usize,
+    two_phase_filter: Option<StagingTwoPhaseFilter>,
 }
 
 impl PartitionStream for StagingDiskPartition {
@@ -2058,6 +2342,7 @@ impl PartitionStream for StagingDiskPartition {
         let schema = self.schema.clone();
         let reverse_rows = self.reverse_rows;
         let batch_size = self.batch_size;
+        let two_phase_filter = self.two_phase_filter.clone();
         builder.spawn_blocking(move || {
             let empty_schema = Arc::new(Schema::empty());
             let mut adapter = BatchAdapter::new(schema.clone());
@@ -2101,6 +2386,17 @@ impl PartitionStream for StagingDiskPartition {
                                     IpcProjection::Columns(cols) => Some(cols),
                                     IpcProjection::Empty => unreachable!(),
                                 };
+                                let two_phase_cols = if !plan.has_dictionaries {
+                                    two_phase_filter.as_ref().and_then(|tp| {
+                                        two_phase_file_indices(
+                                            &plan.schema,
+                                            &tp.filter_schema,
+                                            &schema,
+                                        )
+                                    })
+                                } else {
+                                    None
+                                };
                                 let mut messages = plan.messages;
                                 // Dictionary-encoded streams keep forward IPC order so
                                 // dictionary definitions precede referencing batches.
@@ -2110,14 +2406,29 @@ impl PartitionStream for StagingDiskPartition {
                                 let mut ranges = Vec::with_capacity(messages.len() + 1);
                                 ranges.push(plan.schema_range);
                                 ranges.extend(messages.into_iter().map(|m| (m.offset, m.size)));
-                                emit_range_batches(
-                                    &source,
-                                    Arc::from(ranges),
-                                    ipc_projection,
-                                    reverse_rows,
-                                    &mut adapter,
-                                    &tx,
-                                )?
+                                if let (Some(tp), Some((filter_indices, output_indices))) =
+                                    (two_phase_filter.as_ref(), two_phase_cols)
+                                {
+                                    emit_two_phase_range_batches(
+                                        &source,
+                                        Arc::from(ranges),
+                                        filter_indices,
+                                        output_indices,
+                                        tp,
+                                        reverse_rows,
+                                        &mut adapter,
+                                        &tx,
+                                    )?
+                                } else {
+                                    emit_range_batches(
+                                        &source,
+                                        Arc::from(ranges),
+                                        ipc_projection,
+                                        reverse_rows,
+                                        &mut adapter,
+                                        &tx,
+                                    )?
+                                }
                             }
                         }
                     }
@@ -2143,6 +2454,30 @@ impl PartitionStream for StagingDiskPartition {
                         &mut adapter,
                         &tx,
                     )?,
+                    StagingDiskWork::TwoPhaseRanges {
+                        source,
+                        ranges,
+                        filter_indices,
+                        output_indices,
+                        ..
+                    } => {
+                        let tp = two_phase_filter.as_ref().ok_or_else(|| {
+                            DataFusionError::Internal(
+                                "StagingDiskWork::TwoPhaseRanges requires two_phase_filter"
+                                    .to_string(),
+                            )
+                        })?;
+                        emit_two_phase_range_batches(
+                            &source,
+                            ranges,
+                            filter_indices,
+                            output_indices,
+                            tp,
+                            reverse_rows,
+                            &mut adapter,
+                            &tx,
+                        )?
+                    }
                 };
                 if !keep_going {
                     // The query was cancelled or finished early.
@@ -6080,5 +6415,275 @@ mod track_q1_tests {
             total_rows += b.num_rows();
         }
         assert_eq!(total_rows, 10);
+    }
+
+    #[test]
+    fn partitioned_files_attaches_per_file_timestamp_stats_and_merges_soundly() {
+        use crate::catalog::column::{Column, Int64Type, TypedStatistics};
+        use crate::catalog::manifest::File;
+        use datafusion::common::stats::Precision;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                DEFAULT_TIMESTAMP_KEY,
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("app", DataType::Utf8, true),
+        ]));
+
+        let f1 = File {
+            file_path: "m1.parquet".to_string(),
+            file_size: 1024,
+            num_rows: 100,
+            columns: vec![
+                Column {
+                    name: DEFAULT_TIMESTAMP_KEY.to_string(),
+                    stats: Some(TypedStatistics::Int(Int64Type {
+                        min: 1000,
+                        max: 2000,
+                    })),
+                    null_count: Some(0),
+                    uncompressed_size: 800,
+                    compressed_size: 400,
+                },
+                Column {
+                    name: "app".to_string(),
+                    stats: Some(TypedStatistics::String(crate::catalog::column::Utf8Type {
+                        min: "a".to_string(),
+                        max: "b".to_string(),
+                    })),
+                    null_count: Some(0),
+                    uncompressed_size: 800,
+                    compressed_size: 400,
+                },
+            ],
+            ..Default::default()
+        };
+        let f2 = File {
+            file_path: "m2.parquet".to_string(),
+            file_size: 1024,
+            num_rows: 200,
+            columns: vec![
+                Column {
+                    name: DEFAULT_TIMESTAMP_KEY.to_string(),
+                    stats: Some(TypedStatistics::Int(Int64Type {
+                        min: 3000,
+                        max: 4000,
+                    })),
+                    null_count: Some(0),
+                    uncompressed_size: 800,
+                    compressed_size: 400,
+                },
+                // Deliberately omit `app` stats on f2 to verify sound merging.
+                Column {
+                    name: "app".to_string(),
+                    stats: None,
+                    null_count: None,
+                    uncompressed_size: 800,
+                    compressed_size: 400,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let (groups, table_stats, ordered) = partitioned_files(
+            &schema,
+            &None,
+            vec![f1, f2],
+            2,
+            false,
+            DEFAULT_TIMESTAMP_KEY,
+        );
+        assert!(!ordered);
+        assert_eq!(table_stats.num_rows, Precision::Exact(300));
+        // Both files have valid p_timestamp stats -> table min/max/null_count Exact.
+        assert_eq!(
+            table_stats.column_statistics[0].min_value,
+            Precision::Exact(ScalarValue::TimestampMillisecond(Some(1000), None))
+        );
+        assert_eq!(
+            table_stats.column_statistics[0].max_value,
+            Precision::Exact(ScalarValue::TimestampMillisecond(Some(4000), None))
+        );
+        assert_eq!(
+            table_stats.column_statistics[0].null_count,
+            Precision::Exact(0)
+        );
+        // f2 lacked `app` stats -> merged table bounds MUST be Absent (never partial Exact).
+        assert_eq!(
+            table_stats.column_statistics[1].min_value,
+            Precision::Absent
+        );
+        assert_eq!(
+            table_stats.column_statistics[1].max_value,
+            Precision::Absent
+        );
+        assert_eq!(
+            table_stats.column_statistics[1].null_count,
+            Precision::Absent
+        );
+
+        // Each PartitionedFile carries its own certified per-file timestamp bounds.
+        let all_files: Vec<_> = groups.into_iter().flatten().collect();
+        assert_eq!(all_files.len(), 2);
+        for pf in all_files {
+            let stats = pf.statistics.expect("per-file stats attached");
+            assert_eq!(stats.num_rows, Precision::Absent);
+            assert!(matches!(
+                stats.column_statistics[0].max_value,
+                Precision::Exact(ScalarValue::TimestampMillisecond(Some(2000 | 4000), None))
+            ));
+            assert_eq!(stats.column_statistics[0].null_count, Precision::Exact(0));
+        }
+    }
+
+    #[tokio::test]
+    async fn staging_disk_plan_two_phase_filter_matches_wide_scan_across_selectivities() {
+        use super::staging_disk_plan;
+        use crate::OBJECT_STORE_DATA_GRANULARITY;
+        use crate::parseable::staging::{
+            StagingMemoryBudget,
+            writer::{MemWriter, Writer},
+        };
+        use crate::utils::time::TimeRange;
+        use arrow_array::{Int32Array, StringArray};
+        use chrono::Utc;
+        use datafusion::physical_plan::collect;
+        use datafusion::prelude::{SessionContext, col, lit};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let budget = StagingMemoryBudget::new(0);
+        let mut writer = Writer {
+            mem: Some(MemWriter::with_budget(Arc::clone(&budget))),
+            disk: Default::default(),
+        };
+        let wide_schema = Arc::new(Schema::new(vec![
+            Field::new(
+                DEFAULT_TIMESTAMP_KEY,
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("id", DataType::Int32, false),
+            Field::new("level", DataType::Utf8, true),
+            Field::new("app", DataType::Utf8, true),
+            Field::new("payload_a", DataType::Utf8, true),
+            Field::new("payload_b", DataType::Utf8, true),
+        ]));
+        let file = "wide.data.arrows";
+        let range = TimeRange::granularity_range(Utc::now(), OBJECT_STORE_DATA_GRANULARITY);
+        // Batch 0: 0 errors; Batch 1: sparse errors; Batch 2: all errors.
+        let batch_levels = [
+            vec!["info", "info", "warn", "info"],
+            vec!["info", "error", "warn", "error"],
+            vec!["error", "error", "error", "error"],
+        ];
+        for (b_idx, levels) in batch_levels.iter().enumerate() {
+            let base = (b_idx as i32) * 4;
+            let rb = RecordBatch::try_new(
+                wide_schema.clone(),
+                vec![
+                    Arc::new(TimestampMillisecondArray::from(vec![
+                        1_700_000_000_000 + i64::from(base),
+                        1_700_000_000_001 + i64::from(base),
+                        1_700_000_000_002 + i64::from(base),
+                        1_700_000_000_003 + i64::from(base),
+                    ])),
+                    Arc::new(Int32Array::from(vec![base, base + 1, base + 2, base + 3])),
+                    Arc::new(StringArray::from(levels.clone())),
+                    Arc::new(StringArray::from(vec!["svc-a", "svc-b", "svc-a", "svc-c"])),
+                    Arc::new(StringArray::from(vec!["pa0", "pa1", "pa2", "pa3"])),
+                    Arc::new(StringArray::from(vec!["pb0", "pb1", "pb2", "pb3"])),
+                ],
+            )
+            .unwrap();
+            writer
+                .push_disk_and_memory(file, "widek", &rb, dir.path().join(file), range.clone())
+                .unwrap();
+        }
+        let capture = writer.capture(&wide_schema).unwrap();
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+
+        // 1. Selective filter over wide projection (SELECT * WHERE level = 'error')
+        let err_filter = vec![col("level").eq(lit("error"))];
+        let plan = staging_disk_plan(
+            wide_schema.clone(),
+            capture.disk.clone(),
+            &state,
+            None,
+            &err_filter,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let batches = collect(plan, ctx.task_ctx()).await.unwrap();
+        let mut ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|b| {
+                assert_eq!(b.num_columns(), 6);
+                b.column(1)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![5, 7, 8, 9, 10, 11]);
+
+        // 2. Zero-match filter (all batches skipped before Phase 2 decode)
+        let none_filter = vec![col("level").eq(lit("fatal"))];
+        let none_plan = staging_disk_plan(
+            wide_schema.clone(),
+            capture.disk.clone(),
+            &state,
+            None,
+            &none_filter,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let none_rows: usize = collect(none_plan, ctx.task_ctx())
+            .await
+            .unwrap()
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert_eq!(none_rows, 0);
+
+        // 3. Limited wide scan (lazy source + two-phase + newest-first order)
+        let lim_plan = staging_disk_plan(
+            wide_schema,
+            capture.disk,
+            &state,
+            None,
+            &err_filter,
+            Some(3),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let lim_ids: Vec<i32> = collect(lim_plan, ctx.task_ctx())
+            .await
+            .unwrap()
+            .iter()
+            .flat_map(|b| {
+                b.column(1)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(lim_ids, vec![11, 10, 9]);
+        drop(writer);
     }
 }

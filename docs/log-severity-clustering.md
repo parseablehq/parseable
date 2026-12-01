@@ -40,11 +40,12 @@ keys. The final row group of a file may be partial and is clustered the same way
   manifest `sort_order_id` is empty. They contain no file-level timestamp order,
   and the query engine does not trust footer order claims for any file. Without
   clustering, the existing `p_timestamp DESC` claim is still written.
-- **Memory:** clustering holds up to one row group of decoded Arrow rows per
-  file being converted, plus one reordered batch of 8,192 rows at a time.
-  Rows are gathered from the buffered input in order; neither a concatenated
-  copy of the row group nor a full reordered copy is built. The existing
-  writer holds one row group of encoded column data. At most two conversions
+- **Memory:** parallel clustered conversion pipelines bounded waves of row groups
+  on `LOG_CONVERSION_THREADPOOL`, gathering and encoding each column independently
+  in 8,192-row chunks without building a full reordered copy of the row group.
+  Row groups estimated above 64 MiB drop to one group per wave, and groups
+  estimated above 128 MiB (e.g., wide schemas under churn) fall back to the
+  sequential writer holding a single row group at a time. At most two conversions
   run per stream.
 
 ## When clustering is skipped
