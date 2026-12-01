@@ -509,17 +509,32 @@ async fn load_planned(
     let cell = view
         .files
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .entry(key.clone())
         .or_default()
         .clone();
     let trusted_size = view.trust_immutable.then_some(planned_size);
     cell.get_or_init(|| async {
-        load_trusting(&CACHE, scope, store, path, namespace, budget, trusted_size)
-            .await
-            // The cell keeps the body until the request ends.
-            .map(|(size, bytes)| (size, bytes.filter(|bytes| view.retain(&key, bytes.len()))))
-            .map_err(Arc::new)
+        match load_trusting(&CACHE, scope, store, path, namespace, budget, trusted_size).await {
+            Ok((size, Some(bytes))) => {
+                if view.retain(&key, bytes.len()) {
+                    Ok((size, Some(bytes)))
+                } else {
+                    // Fail closed rather than falling back to unpinned path reads
+                    // that could mix footer and page bytes across versions.
+                    Err(Arc::new(object_store::Error::Generic {
+                        store: "small_file_cache",
+                        source: format!(
+                            "small file {path} ({} bytes) exceeded request view reservation budget",
+                            bytes.len()
+                        )
+                        .into(),
+                    }))
+                }
+            }
+            Ok((size, None)) => Ok((size, None)),
+            Err(err) => Err(Arc::new(err)),
+        }
     })
     .await
     .clone()
@@ -1298,14 +1313,15 @@ mod tests {
         let planned = || [((scope, path.clone()), 10)].into();
 
         // Room for what the manifest records and the slack, not for the body.
+        // Fail closed rather than falling back to unpinned path reads that could
+        // mix versions mid-query.
         let tight = RequestView::with_capacity(false, capacity(10 + RESERVATION_SLACK));
         assert!(tight.admit(planned(), MAX_BYTES));
         for _ in 0..2 {
-            assert_eq!(
+            assert!(
                 load_for_scan(&tight, scope, &store, &path, "", MAX_BYTES)
                     .await
-                    .unwrap(),
-                (body.len() as u64, None)
+                    .is_err()
             );
         }
         assert_eq!(tight.admission.lock().unwrap().held, 0);

@@ -14,6 +14,15 @@ macro_rules! postgres_list_streams {
         Ok($s.storage.list_streams($t).await?)
     };
 }
+macro_rules! postgres_manifest_files_for_dates {
+    (true, $s:ident, $stream:expr, $tenant:expr, $dates:expr, $body:block) => {
+        $body
+    };
+    (false, $s:ident, $stream:expr, $tenant:expr, $dates:expr, $body:block) => {
+        $s.get_manifest_files_for_dates_streaming($stream, $tenant, $dates)
+            .await
+    };
+}
 // Shared path, encoding and behavioral contract for document metastores.
 macro_rules! document_metastore {
 ($name:ident, $storage:ty, $local_listing:tt, {$($lifecycle:tt)*}) => {
@@ -297,101 +306,6 @@ pub fn is_missing_optional_dir(err: &ObjectStorageError) -> bool {
         ObjectStorageError::IoError(err) => err.kind() == std::io::ErrorKind::NotFound,
         _ => false,
     }
-}
-
-/// How long a `put_schema` may rely on what `get_schema` returned. The two
-/// calls of a schema merge follow each other at once; this only bounds how
-/// long a fetch that no write followed is remembered.
-const FETCHED_SCHEMA_TTL: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// Fetches remembered at a time. Beyond it a fetch is not remembered, and the
-/// write that follows it is made.
-const MAX_FETCHED_SCHEMAS: usize = 1024;
-
-/// What `get_schema` returned for a schema object, for the `put_schema` that
-/// follows it.
-struct FetchedSchema {
-    /// Holds the allocation of the store, so that its address, which is part
-    /// of the key of this entry, is not that of another store while the entry
-    /// exists.
-    _storage: std::sync::Weak<$storage>,
-    /// The task that fetched it. A write of another task does not rely on it.
-    task: Option<tokio::task::Id>,
-    fetched: std::time::Instant,
-    bytes: Bytes,
-}
-
-/// The schema objects fetched last, by store and path.
-///
-/// A sync merges a staged schema into the stored one by `get_schema`, a merge
-/// and `put_schema`. Most of the time the staged schema adds nothing, and the
-/// write would store what was just read. This lets `put_schema` see that.
-static FETCHED_SCHEMAS: std::sync::LazyLock<DashMap<(usize, String), FetchedSchema>> =
-    std::sync::LazyLock::new(DashMap::new);
-
-fn fetched_schema_key(storage: &Arc<$storage>, path: &RelativePath) -> (usize, String) {
-    (Arc::as_ptr(storage) as *const () as usize, path.to_string())
-}
-
-fn remember_fetched_schema(storage: &Arc<$storage>, path: &RelativePath, bytes: &Bytes) {
-    // Fetches no write followed are dropped once they are of no use
-    if FETCHED_SCHEMAS.len() >= 16 {
-        FETCHED_SCHEMAS.retain(|_, fetched| fetched.fetched.elapsed() < FETCHED_SCHEMA_TTL);
-    }
-    let key = fetched_schema_key(storage, path);
-    if FETCHED_SCHEMAS.len() >= MAX_FETCHED_SCHEMAS {
-        // Nor is an earlier fetch of this object left to be relied on
-        drop(FETCHED_SCHEMAS.remove(&key));
-        return;
-    }
-    FETCHED_SCHEMAS.insert(
-        key,
-        FetchedSchema {
-            _storage: Arc::downgrade(storage),
-            task: tokio::task::try_id(),
-            fetched: std::time::Instant::now(),
-            bytes: bytes.clone(),
-        },
-    );
-}
-
-/// Forgets what was fetched for a schema object that is written or removed.
-fn forget_fetched_schema(storage: &Arc<$storage>, path: &RelativePath) -> Option<FetchedSchema> {
-    FETCHED_SCHEMAS
-        .remove(&fetched_schema_key(storage, path))
-        .map(|(_, fetched)| fetched)
-}
-
-/// Whether two schemas are the same but for the order of their top-level
-/// fields, which is immaterial to a stored schema: its readers merge it by
-/// field name. Nested types, nullability and metadata all have to match.
-fn same_stored_schema(a: &Schema, b: &Schema) -> bool {
-    if a.metadata != b.metadata || a.fields.len() != b.fields.len() {
-        return false;
-    }
-    let by_name = |schema: &Schema| {
-        let mut fields = schema.fields.to_vec();
-        fields.sort_by(|left, right| left.name().cmp(right.name()));
-        fields
-    };
-    by_name(a) == by_name(b)
-}
-
-/// Whether the schema object already holds `schema`, going by what this task
-/// fetched for it just before: writing it again would change nothing.
-///
-/// Only a fetch of this same task, moments ago, with no write of the object
-/// through this store since, is relied on. What it cannot see is a write by
-/// another process in those moments. The write skipped here would have
-/// overwritten that one blindly; left alone, the object keeps what the other
-/// process stored, which the next merge reads.
-fn schema_is_stored(fetched: Option<FetchedSchema>, schema: &Schema) -> bool {
-    fetched.is_some_and(|fetched| {
-        fetched.task == tokio::task::try_id()
-            && fetched.fetched.elapsed() < FETCHED_SCHEMA_TTL
-            && serde_json::from_slice::<Schema>(&fetched.bytes)
-                .is_ok_and(|stored| same_stored_schema(&stored, schema))
-    })
 }
 
 #[async_trait]
@@ -1148,102 +1062,104 @@ impl Metastore for $name {
         tenant_id: &Option<String>,
         dates: &[String],
     ) -> Result<BTreeMap<String, Vec<Manifest>>, MetastoreError> {
-        let inventory_limit = Arc::new(tokio::sync::Semaphore::new(16));
-        let date_futures = dates.iter().map(|date| {
-            let stream = stream_name.to_string();
-            let tenant = tenant_id.clone();
-            let date = date.clone();
-            let inventory_limit = inventory_limit.clone();
-            async move {
-                let t_start = std::time::Instant::now();
-                let date_path = if let Some(tenant) = tenant.as_ref().filter(|t| !t.is_empty() && t.as_str() != DEFAULT_TENANT) {
-                    object_store::path::Path::from(format!("{}/{}/{}", tenant, stream, date))
-                } else {
-                    object_store::path::Path::from(format!("{}/{}", stream, date))
-                };
+        postgres_manifest_files_for_dates!($local_listing, self, stream_name, tenant_id, dates, {
+            let inventory_limit = Arc::new(tokio::sync::Semaphore::new(16));
+            let date_futures = dates.iter().map(|date| {
+                let stream = stream_name.to_string();
+                let tenant = tenant_id.clone();
+                let date = date.clone();
+                let inventory_limit = inventory_limit.clone();
+                async move {
+                    let t_start = std::time::Instant::now();
+                    let date_path = if let Some(tenant) = tenant.as_ref().filter(|t| !t.is_empty() && t.as_str() != DEFAULT_TENANT) {
+                        object_store::path::Path::from(format!("{}/{}/{}", tenant, stream, date))
+                    } else {
+                        object_store::path::Path::from(format!("{}/{}", stream, date))
+                    };
 
-                let t_list = std::time::Instant::now();
-                let list_permit = inventory_limit
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .expect("inventory semaphore remains open");
-                let list_result = scoped_delimiter!($local_listing, self, Some(date_path), &tenant);
-                drop(list_permit);
-                let resp = match list_result {
-                    Ok(r) => r,
-                    Err(ObjectStorageError::NoSuchKey(_)) => {
+                    let t_list = std::time::Instant::now();
+                    let list_permit = inventory_limit
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .expect("inventory semaphore remains open");
+                    let list_result = scoped_delimiter!($local_listing, self, Some(date_path), &tenant);
+                    drop(list_permit);
+                    let resp = match list_result {
+                        Ok(r) => r,
+                        Err(ObjectStorageError::NoSuchKey(_)) => {
+                            info!(
+                                stream = %stream,
+                                tenant = ?tenant,
+                                date = %date,
+                                list_ms = t_list.elapsed().as_millis() as u64,
+                                "manifest fetch: date prefix not found"
+                            );
+                            return Ok::<(String, Vec<Manifest>), MetastoreError>((date, Vec::new()));
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
+                    let list_ms = t_list.elapsed().as_millis() as u64;
+
+                    let manifest_paths: Vec<String> = resp
+                        .objects
+                        .iter()
+                        .filter(|name| name.location.filename().unwrap().ends_with("manifest.json"))
+                        .map(|name| name.location.to_string())
+                        .collect();
+                    let manifest_count = manifest_paths.len();
+
+                    let t_gets = std::time::Instant::now();
+                    let manifests = futures::stream::iter(manifest_paths)
+                        .map(|path| {
+                            let tenant = tenant.clone();
+                            let inventory_limit = inventory_limit.clone();
+                            async move {
+                                let _permit = inventory_limit
+                                    .acquire_owned()
+                                    .await
+                                    .expect("inventory semaphore remains open");
+                                let bytes = self
+                                    .storage
+                                    .get_object(&RelativePathBuf::from(path), &tenant)
+                                    .await?;
+                                Ok::<Manifest, MetastoreError>(decode_manifest_blocking(bytes).await?)
+                            }
+                        })
+                        .buffer_unordered(16)
+                        .try_collect::<Vec<_>>()
+                        .await?;
+                    let gets_ms = t_gets.elapsed().as_millis() as u64;
+                    let total_ms = t_start.elapsed().as_millis() as u64;
+
+                    if total_ms > 100 {
                         info!(
                             stream = %stream,
                             tenant = ?tenant,
                             date = %date,
-                            list_ms = t_list.elapsed().as_millis() as u64,
-                            "manifest fetch: date prefix not found"
+                            list_ms,
+                            gets_ms,
+                            total_ms,
+                            manifest_count,
+                            "manifest fetch per-date timing"
                         );
-                        return Ok::<(String, Vec<Manifest>), MetastoreError>((date, Vec::new()));
                     }
-                    Err(e) => return Err(e.into()),
-                };
-                let list_ms = t_list.elapsed().as_millis() as u64;
-
-                let manifest_paths: Vec<String> = resp
-                    .objects
-                    .iter()
-                    .filter(|name| name.location.filename().unwrap().ends_with("manifest.json"))
-                    .map(|name| name.location.to_string())
-                    .collect();
-                let manifest_count = manifest_paths.len();
-
-                let t_gets = std::time::Instant::now();
-                let manifests = futures::stream::iter(manifest_paths)
-                    .map(|path| {
-                        let tenant = tenant.clone();
-                        let inventory_limit = inventory_limit.clone();
-                        async move {
-                            let _permit = inventory_limit
-                                .acquire_owned()
-                                .await
-                                .expect("inventory semaphore remains open");
-                            let bytes = self
-                                .storage
-                                .get_object(&RelativePathBuf::from(path), &tenant)
-                                .await?;
-                            Ok::<Manifest, MetastoreError>(decode_manifest_blocking(bytes).await?)
-                        }
-                    })
-                    .buffer_unordered(16)
-                    .try_collect::<Vec<_>>()
-                    .await?;
-                let gets_ms = t_gets.elapsed().as_millis() as u64;
-                let total_ms = t_start.elapsed().as_millis() as u64;
-
-                if total_ms > 100 {
-                    info!(
-                        stream = %stream,
-                        tenant = ?tenant,
-                        date = %date,
-                        list_ms,
-                        gets_ms,
-                        total_ms,
-                        manifest_count,
-                        "manifest fetch per-date timing"
-                    );
+                    Ok((date, manifests))
                 }
-                Ok((date, manifests))
+            });
+
+            let results: Vec<(String, Vec<Manifest>)> =
+                futures::future::try_join_all(date_futures).await?;
+
+            let mut result_file_list: BTreeMap<String, Vec<Manifest>> = BTreeMap::new();
+            for (date, manifests) in results {
+                if !manifests.is_empty() {
+                    result_file_list.insert(date, manifests);
+                }
             }
-        });
 
-        let results: Vec<(String, Vec<Manifest>)> =
-            futures::future::try_join_all(date_futures).await?;
-
-        let mut result_file_list: BTreeMap<String, Vec<Manifest>> = BTreeMap::new();
-        for (date, manifests) in results {
-            if !manifests.is_empty() {
-                result_file_list.insert(date, manifests);
-            }
-        }
-
-        Ok(result_file_list)
+            Ok(result_file_list)
+        })
     }
 
     /// Fetch a specific `Manifest` file
@@ -1498,9 +1414,6 @@ impl Metastore for $name {
                 STREAM_ROOT_DIRECTORY,
                 schema_file,
             ]);
-            // Whether or not the write lands, what was fetched no longer
-            // tells what the object holds
-            drop(forget_fetched_schema(&self.storage, &path));
             self.storage
                 .put_object(&path, to_bytes(&merged), tenant_id)
                 .await?;
@@ -1514,14 +1427,9 @@ impl Metastore for $name {
         tenant_id: &Option<String>,
     ) -> Result<Bytes, MetastoreError> {
         let path = schema_path(stream_name, tenant_id);
-        let bytes = self.storage.get_object(&path, tenant_id).await?;
-        remember_fetched_schema(&self.storage, &path, &bytes);
-        Ok(bytes)
+        Ok(self.storage.get_object(&path, tenant_id).await?)
     }
 
-    /// Stores the schema, unless the `get_schema` this task made just before
-    /// returned the same one: a merge that added nothing to the stored schema
-    /// writes nothing, and leaves the metadata cache as it is.
     async fn put_schema(
         &self,
         obj: Schema,
@@ -1529,11 +1437,6 @@ impl Metastore for $name {
         tenant_id: &Option<String>,
     ) -> Result<(), MetastoreError> {
         let path = schema_path(stream_name, tenant_id);
-        // Taken before the write, so that a failed write, which may still
-        // have landed, is not mistaken for the stored schema later
-        if schema_is_stored(forget_fetched_schema(&self.storage, &path), &obj) {
-            return Ok(());
-        }
         let result = self
             .storage
             .put_object(&path, to_bytes(&obj), tenant_id)
@@ -1816,298 +1719,4 @@ pub(crate) fn document_scope(key: &str) -> Option<(String, &'static str)> {
         },
         super::postgres_documents::kind(relative_path::RelativePath::new(key)),
     ))
-}
-
-/// `put_schema` writes nothing when the `get_schema` of its task just before
-/// returned the schema it is given, and writes in every other case.
-#[cfg(test)]
-mod schema_write_tests {
-    use std::{collections::HashMap, path::PathBuf, sync::Arc};
-
-    use arrow_schema::{DataType, Field, Schema};
-
-    use crate::{
-        metastore::{
-            metastore_traits::Metastore, metastores::object_store_metastore::ObjectStoreMetastore,
-        },
-        storage::{
-            LocalFS, ObjectStorage,
-            object_storage::{schema_path, to_bytes},
-        },
-    };
-
-    /// A store over a directory of its own, and the file of the stream's
-    /// schema in it
-    struct Stored {
-        store: Arc<ObjectStoreMetastore>,
-        storage: Arc<LocalFS>,
-        stream: &'static str,
-        file: PathBuf,
-        // Removed with the test
-        _dir: tempfile::TempDir,
-    }
-
-    /// Bytes no write of a schema leaves in the file: the schema in another
-    /// field order and layout, as another writer could have stored it
-    fn marker(schema: &Schema) -> Vec<u8> {
-        let mut fields = schema.fields.to_vec();
-        fields.reverse();
-        serde_json::to_vec_pretty(&Schema::new_with_metadata(fields, schema.metadata.clone()))
-            .unwrap()
-    }
-
-    impl Stored {
-        fn new(stream: &'static str) -> Self {
-            crate::parseable::install_default_test_parseable();
-            let dir = tempfile::tempdir().unwrap();
-            let storage = Arc::new(LocalFS::new(dir.path().to_owned()));
-            let file = schema_path(stream, &None).to_path(dir.path());
-            // The test writes the file by itself too, to tell whether the
-            // store wrote it
-            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            Self {
-                store: Arc::new(ObjectStoreMetastore {
-                    storage: storage.clone(),
-                }),
-                storage,
-                stream,
-                file,
-                _dir: dir,
-            }
-        }
-
-        /// Fetches the schema, as a merge does first, and then marks the file
-        async fn fetch(&self, mark: &[u8]) -> Schema {
-            let fetched = self.store.get_schema(self.stream, &None).await.unwrap();
-            std::fs::write(&self.file, mark).unwrap();
-            serde_json::from_slice(&fetched).unwrap()
-        }
-
-        async fn put(&self, schema: &Schema) {
-            self.store
-                .put_schema(schema.clone(), self.stream, &None)
-                .await
-                .unwrap();
-        }
-
-        fn file(&self) -> Vec<u8> {
-            std::fs::read(&self.file).unwrap()
-        }
-
-        /// Whether a `put_schema` of `put`, right after a fetch that returned
-        /// `stored`, wrote the file
-        async fn writes(&self, stored: &Schema, put: &Schema) -> bool {
-            std::fs::write(&self.file, to_bytes(stored)).unwrap();
-            let mark = marker(stored);
-            assert_eq!(&self.fetch(&mark).await, stored);
-            self.put(put).await;
-            if self.file() == mark {
-                return false;
-            }
-            assert_eq!(self.file(), to_bytes(put));
-            true
-        }
-    }
-
-    fn schema() -> Schema {
-        Schema::new(vec![
-            Field::new("a", DataType::Int64, true),
-            Field::new("b", DataType::Utf8, true),
-            Field::new(
-                "c",
-                DataType::List(Arc::new(Field::new("item", DataType::Float64, true))),
-                true,
-            ),
-        ])
-    }
-
-    #[tokio::test]
-    async fn a_schema_just_fetched_is_not_written_again() {
-        let stored = Stored::new("schema-write-fetched");
-        let schema = schema();
-        // Nothing was fetched: the schema is written
-        stored.put(&schema).await;
-        assert_eq!(stored.file(), to_bytes(&schema));
-
-        assert!(!stored.writes(&schema, &schema).await);
-        // In another order of its fields too, which no reader tells apart
-        let mut fields = schema.fields.to_vec();
-        fields.rotate_left(1);
-        assert!(!stored.writes(&schema, &Schema::new(fields)).await);
-
-        // The fetch is relied on once. The same schema is written when
-        // nothing was fetched since.
-        let mark = marker(&schema);
-        stored.fetch(&mark).await;
-        stored.put(&schema).await;
-        assert_eq!(stored.file(), mark);
-        stored.put(&schema).await;
-        assert_eq!(stored.file(), to_bytes(&schema));
-    }
-
-    #[tokio::test]
-    async fn a_schema_that_differs_from_the_fetched_one_is_written() {
-        let stored = Stored::new("schema-write-differs");
-        let schema = schema();
-        let with = |index: usize, field: Field| {
-            let mut fields = schema.fields.to_vec();
-            fields[index] = Arc::new(field);
-            Schema::new(fields)
-        };
-        for other in [
-            // What a merge stores: a field more
-            Schema::try_merge([
-                schema.clone(),
-                Schema::new(vec![Field::new("d", DataType::Boolean, true)]),
-            ])
-            .unwrap(),
-            Schema::new(schema.fields[..2].to_vec()),
-            Schema::empty(),
-            with(0, Field::new("a", DataType::Float64, true)),
-            with(0, Field::new("a", DataType::Int64, false)),
-            with(0, Field::new("A", DataType::Int64, true)),
-            with(
-                1,
-                Field::new("b", DataType::Utf8, true)
-                    .with_metadata(HashMap::from([("k".to_owned(), "v".to_owned())])),
-            ),
-            with(
-                2,
-                Field::new(
-                    "c",
-                    DataType::List(Arc::new(Field::new("item", DataType::Float64, false))),
-                    true,
-                ),
-            ),
-            schema
-                .clone()
-                .with_metadata(HashMap::from([("k".to_owned(), "v".to_owned())])),
-        ] {
-            assert!(stored.writes(&schema, &other).await, "{other:?}");
-            assert!(stored.writes(&other, &schema).await, "{other:?}");
-            assert!(!stored.writes(&other, &other).await, "{other:?}");
-        }
-    }
-
-    #[tokio::test]
-    async fn only_the_fetch_of_the_writing_task_and_store_is_relied_on() {
-        let stored = Stored::new("schema-write-task");
-        let schema = schema();
-        stored.put(&schema).await;
-        let mark = marker(&schema);
-
-        // Fetched here, written by another task
-        stored.fetch(&mark).await;
-        let (store, written) = (stored.store.clone(), schema.clone());
-        tokio::spawn(async move {
-            store
-                .put_schema(written, "schema-write-task", &None)
-                .await
-                .unwrap()
-        })
-        .await
-        .unwrap();
-        assert_eq!(stored.file(), to_bytes(&schema));
-
-        // Fetched and written by one task, other than this one
-        let (store, file, written, marked) = (
-            stored.store.clone(),
-            stored.file.clone(),
-            schema.clone(),
-            mark.clone(),
-        );
-        tokio::spawn(async move {
-            store.get_schema("schema-write-task", &None).await.unwrap();
-            std::fs::write(file, marked).unwrap();
-            store
-                .put_schema(written, "schema-write-task", &None)
-                .await
-                .unwrap();
-        })
-        .await
-        .unwrap();
-        assert_eq!(stored.file(), mark);
-
-        // Fetched through this store, written through another one of the
-        // same directory
-        std::fs::write(&stored.file, to_bytes(&schema)).unwrap();
-        stored.fetch(&mark).await;
-        let other = ObjectStoreMetastore {
-            storage: Arc::new(LocalFS::new(stored._dir.path().to_owned())),
-        };
-        other
-            .put_schema(schema.clone(), stored.stream, &None)
-            .await
-            .unwrap();
-        assert_eq!(stored.file(), to_bytes(&schema));
-    }
-
-    /// `refresh_schema` writes the schema object by itself. What was fetched
-    /// before it is then not what the object holds.
-    #[tokio::test]
-    async fn a_refresh_that_writes_the_schema_voids_the_fetch() {
-        let stored = Stored::new("schema-write-refresh");
-        let schema = schema();
-        stored.put(&schema).await;
-        let fetched = stored.fetch(&to_bytes(&schema)).await;
-        assert_eq!(fetched, schema);
-
-        // Another node's schema has a field this one lacks
-        let node = Schema::new(vec![Field::new("on_another_node", DataType::Utf8, true)]);
-        let node_path = schema_path(stored.stream, &None)
-            .parent()
-            .unwrap()
-            .join(".ingestor.other.schema");
-        stored
-            .storage
-            .put_object(&node_path, to_bytes(&node), &None)
-            .await
-            .unwrap();
-        let refreshed = stored
-            .store
-            .refresh_schema(stored.stream, &None, ".schema")
-            .await
-            .unwrap();
-        assert!(refreshed.field_with_name("on_another_node").is_ok());
-        assert_eq!(
-            serde_json::from_slice::<Schema>(&stored.file()).unwrap(),
-            refreshed
-        );
-
-        // The schema fetched before the refresh is written, over the refresh
-        stored.put(&schema).await;
-        assert_eq!(stored.file(), to_bytes(&schema));
-    }
-
-    /// A write that is skipped changed nothing, and leaves the stream's
-    /// cached metadata in place. A write that is made drops it.
-    #[tokio::test]
-    async fn a_skipped_write_keeps_the_cached_metadata() {
-        use crate::{
-            catalog::manifest::Manifest,
-            metastore::{MetastoreError, metadata_cache::METADATA_CACHE},
-        };
-        let stored = Stored::new("schema-write-cache");
-        if !METADATA_CACHE.enabled() {
-            return;
-        }
-        let schema = schema();
-        stored.put(&schema).await;
-        let cached = || {
-            METADATA_CACHE
-                .cached_manifest(stored.stream, &None, "m")
-                .is_some()
-        };
-        METADATA_CACHE
-            .manifest(stored.stream, &None, "m", || async {
-                Ok::<_, MetastoreError>(Some(Manifest::default()))
-            })
-            .await
-            .unwrap();
-        assert!(cached());
-        assert!(!stored.writes(&schema, &schema).await);
-        assert!(cached());
-        stored.put(&schema).await;
-        assert!(!cached());
-    }
 }

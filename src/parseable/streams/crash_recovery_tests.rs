@@ -2200,3 +2200,78 @@ fn failed_part_sync_removes_unjournaled_part_and_retries_sources() {
     assert_eq!(capture_pairs(&stream), (vec![], expected_pairs(false)));
     assert_clean_residue(&stream);
 }
+
+#[test]
+fn zstd_parquet_and_compressed_staging_zero_memory_recovers_every_boundary() {
+    use crate::parseable::staging::{MemWriter, StagingMemoryBudget};
+
+    for boundary in [
+        Boundary::PartSynced,
+        Boundary::JournalInstalled,
+        Boundary::AfterPublish,
+        Boundary::SourcesRetired,
+    ] {
+        let dir = TempDir::new().unwrap();
+        let options = Arc::new(Options {
+            local_staging_path: dir.path().to_path_buf(),
+            row_group_size: 1048576,
+            parquet_compression: crate::option::Compression::Zstd,
+            ..Default::default()
+        });
+        let stream = fresh(options.clone());
+        // Force disk-only staging (0-byte memory budget) with batches above the
+        // IPC compression threshold (>= 100 rows) and Zstd Parquet output.
+        let budget = Arc::new(StagingMemoryBudget::new(0));
+        stream.writer.lock().unwrap().mem = Some(MemWriter::with_budget(budget));
+        stream.stage_schema_file(schema(false)).unwrap();
+
+        let now = DateTime::parse_from_rfc3339("2020-01-02T12:34:30.500Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let total_rows = 250i32;
+        for (key, start, end) in [("batch-a", 0, 125), ("batch-b", 125, total_rows)] {
+            let count = (end - start) as usize;
+            let columns: Vec<ArrayRef> = vec![
+                Arc::new(TimestampMillisecondArray::from(vec![
+                    now.timestamp_millis();
+                    count
+                ])),
+                Arc::new(Int32Array::from((start..end).collect::<Vec<_>>())),
+            ];
+            let batch = RecordBatch::try_new(Arc::new(schema(false)), columns).unwrap();
+            stream
+                .push(
+                    key,
+                    &batch,
+                    now.naive_utc(),
+                    &HashMap::new(),
+                    StreamType::UserDefined,
+                )
+                .unwrap();
+        }
+        // Before flush, disk-backed capture must see every acknowledged row.
+        let expected: Vec<Pair> = (0..total_rows).map(|id| (id, None)).collect();
+        let (mut staged_before_flush, parquet_before_flush) = capture_pairs(&stream);
+        staged_before_flush.sort();
+        assert_eq!(staged_before_flush, expected, "boundary={boundary:?}");
+        assert!(parquet_before_flush.is_empty());
+
+        stream.flush_with_clock(true, || now).unwrap();
+        arm_boundary(&stream, boundary);
+        let crashed = catch_unwind(AssertUnwindSafe(|| {
+            let _ = stream.prepare_parquet(false, true, &None);
+        }));
+        assert!(crashed.is_err(), "expected crash at {boundary:?}");
+        drop(stream);
+
+        // Fresh Stream restart recovers and converges cleanly over two cycles.
+        let restarted = fresh(options);
+        restarted.prepare_parquet(true, false, &None).unwrap();
+        restarted.prepare_parquet(true, false, &None).unwrap();
+        let (staged_after, mut parquet_after) = capture_pairs(&restarted);
+        parquet_after.sort();
+        assert!(staged_after.is_empty(), "boundary={boundary:?}");
+        assert_eq!(parquet_after, expected, "boundary={boundary:?}");
+        assert_clean_residue(&restarted);
+    }
+}

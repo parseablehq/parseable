@@ -748,7 +748,7 @@ async fn validate_uploaded_parquet_file(
                 "Failed to get metadata for uploaded file in stream {}: {e}",
                 stream_name
             );
-            Ok(false)
+            Err(e)
         }
     }
 }
@@ -4420,10 +4420,22 @@ mod metadata_key_decode_tests {
             }
         };
         assert!(validate(key, 5).await);
-        // A short upload, one that grew, and one that is not there at all.
+        // A short upload or one that grew fails validation with Ok(false).
         assert!(!validate(key, 6).await);
         assert!(!validate(key, 4).await);
-        assert!(!validate("logs/date=2026-01-01/hour=00/minute=00/missing.parquet", 5).await);
+        // A missing object or transient HEAD error propagates Err so callers
+        // retain staging and retry rather than deleting a potentially valid key.
+        assert!(
+            validate_uploaded_parquet_file(
+                &store,
+                "logs/date=2026-01-01/hour=00/minute=00/missing.parquet",
+                5,
+                "logs",
+                &None,
+            )
+            .await
+            .is_err()
+        );
     }
 
     #[test]

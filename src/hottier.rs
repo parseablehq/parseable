@@ -1294,8 +1294,8 @@ impl HotTierManager {
         let used = runtime.used_bytes();
         let reserved = runtime.reserved_bytes();
         if runtime.dirty {
-            persist_checkpoint(&self.stream_root(stream, tenant_id), &runtime).await?;
             let mut metadata = self.read_hot_tier_config(stream, tenant_id).await?;
+            persist_checkpoint(&self.stream_root(stream, tenant_id), &runtime).await?;
             metadata.used_size = used;
             metadata.available_size = metadata.size.saturating_sub(used.saturating_add(reserved));
             self.put_hot_tier(stream, &mut metadata, tenant_id).await?;
@@ -1375,8 +1375,7 @@ impl HotTierManager {
         }
         let quota = self.read_hot_tier_config(stream, tenant_id).await?.size;
         let concurrency = PARSEABLE.options.hot_tier_files_per_stream_concurrency as usize;
-        let budget = self.shared_disk_budget().await;
-        let Some((_, disk_budget)) = budget.as_ref() else {
+        let Some(disk_budget) = self.shared_disk_budget().await else {
             return Ok(TickStats {
                 capacity: work.len(),
                 ..TickStats::default()
@@ -1718,6 +1717,7 @@ impl HotTierManager {
         // Finish any inventory/download that started before the remote deletion.
         let _sync = state.sync.lock().await;
         let stream_root = self.stream_root(stream, tenant_id);
+        let mut prune_err: Option<HotTierError> = None;
         for date in self.fetch_hot_tier_dates(stream, tenant_id).await? {
             let key = format!("date={date}");
             if date >= retain_until || failed_deletions.contains(&key) {
@@ -1736,7 +1736,11 @@ impl HotTierManager {
             match fs::remove_dir_all(stream_root.join(&key)).await {
                 Ok(()) => {}
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err.into()),
+                Err(err) => {
+                    error!(stream = %stream, tenant = ?tenant_id, date = %key, error = %err, "Failed to prune hot-tier date directory");
+                    prune_err.get_or_insert_with(|| err.into());
+                    continue;
+                }
             }
             let mut runtime = state.runtime.lock().await;
             runtime
@@ -1746,6 +1750,9 @@ impl HotTierManager {
         }
         self.flush_state_if_dirty(stream, tenant_id, &state).await?;
         drop(admission);
+        if let Some(err) = prune_err {
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -1843,45 +1850,51 @@ impl HotTierManager {
     pub async fn is_disk_available(&self, size_to_download: u64) -> bool {
         self.shared_disk_budget()
             .await
-            .as_ref()
-            .is_some_and(|(_, budget)| budget.deficit(size_to_download) == 0)
+            .is_some_and(|budget| budget.deficit(size_to_download) == 0)
     }
 
-    // A read lease spans the download batch. Refresh exclusively between batches
-    // so a filesystem sample cannot race a reservation, commit or eviction.
-    async fn shared_disk_budget(
-        &self,
-    ) -> tokio::sync::RwLockReadGuard<'_, Option<(Instant, DiskBudget)>> {
+    // Clones the Arc-backed DiskBudget so no RwLock guard is held across download
+    // batches. Periodic refreshes update the counters in place while preserving
+    // active in-flight reservations.
+    async fn shared_disk_budget(&self) -> Option<DiskBudget> {
         let fresh = |budget: &Option<(Instant, DiskBudget)>| {
             budget
                 .as_ref()
                 .is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(30))
         };
-        let budget = self.disk_budget.read().await;
-        if fresh(&budget) {
-            return budget;
+        {
+            let budget = self.disk_budget.read().await;
+            if fresh(&budget) {
+                return budget.as_ref().map(|(_, b)| b.clone());
+            }
         }
-        drop(budget);
         let _refresh = self.disk_refresh.lock().await;
-        let budget = self.disk_budget.read().await;
-        if fresh(&budget) {
-            return budget;
+        {
+            let budget = self.disk_budget.read().await;
+            if fresh(&budget) {
+                return budget.as_ref().map(|(_, b)| b.clone());
+            }
         }
-        drop(budget);
-        let mut budget = self.disk_budget.write().await;
         let path = self.hot_tier_path;
         let usage = tokio::task::spawn_blocking(move || disk_usage_for_path(path)).await;
-        *budget = match usage {
-            Ok(Some(usage)) => Some((
-                Instant::now(),
-                DiskBudget::new(usage, PARSEABLE.options.max_disk_usage),
-            )),
+        let mut budget = self.disk_budget.write().await;
+        match usage {
+            Ok(Some(usage)) => {
+                let refreshed = if let Some((_, existing)) = budget.as_ref() {
+                    existing.refresh(usage, PARSEABLE.options.max_disk_usage);
+                    existing.clone()
+                } else {
+                    DiskBudget::new(usage, PARSEABLE.options.max_disk_usage)
+                };
+                *budget = Some((Instant::now(), refreshed.clone()));
+                Some(refreshed)
+            }
             _ => {
                 error!("Cannot measure available hot-tier disk space; postponing downloads");
+                *budget = None;
                 None
             }
-        };
-        tokio::sync::RwLockWriteGuard::downgrade(budget)
+        }
     }
 
     pub async fn get_oldest_date_time_entry(
@@ -2041,6 +2054,19 @@ impl DiskBudget {
         Self {
             state: Arc::new(StdMutex::new(state)),
         }
+    }
+
+    fn refresh(&self, usage: DiskUtil, max_disk_usage: f64) {
+        let mut state = self.state.lock().expect("disk budget lock poisoned");
+        let reserved: u64 = state
+            .reservations
+            .values()
+            .copied()
+            .fold(0u64, u64::saturating_add);
+        state.total_space = usage.total_space;
+        state.max_used_space = ((max_disk_usage * usage.total_space as f64) / 100.0) as u64;
+        state.available_space = usage.available_space.saturating_sub(reserved);
+        state.used_space = usage.used_space.saturating_add(reserved);
     }
 
     fn deficit(&self, bytes: u64) -> u64 {

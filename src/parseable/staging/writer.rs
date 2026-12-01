@@ -821,7 +821,12 @@ impl Writer {
             .append(rb, preencoded)
             .and_then(|()| if flush { writer.flush_staged() } else { Ok(()) });
         if let Err(err) = result {
+            let orphan = (writer.acknowledged() == 0).then(|| writer.path().to_path_buf());
             writer.retire_failed();
+            drop(writer);
+            if let Some(path) = orphan {
+                let _ = fs::remove_file(path);
+            }
             return Err(err);
         }
         self.disk.insert(key, writer);
@@ -3528,10 +3533,7 @@ mod tests {
             mem_mut(&mut writer).rekey_pending(&sealed.arrow, &moved);
             std::fs::rename(&sealed.arrow, &moved).unwrap();
             let after = writer.capture(&schema).unwrap();
-            assert!(Arc::ptr_eq(
-                before_index,
-                after.disk[0].indexed_batches().unwrap()
-            ));
+            assert!(before.disk[0].shares_index_with(&after.disk[0]));
             assert_eq!(sorted_ids(&writer), (0..500).collect::<Vec<_>>());
             mem_mut(&mut writer).release_pending(std::slice::from_ref(&moved));
             std::fs::remove_file(&moved).unwrap();

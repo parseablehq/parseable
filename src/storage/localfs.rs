@@ -1162,7 +1162,7 @@ impl ObjectStorage for LocalFS {
                 // A private file of a write in flight, or one a crash left
                 // behind, is no object. It may also be gone before it can be
                 // examined.
-                if is_upload_temp(&entry.path()) {
+                if is_upload_temp(&entry.path()) || is_legacy_metadata_temp(&entry.path()) {
                     continue;
                 }
                 let meta = entry.metadata()?;
@@ -1874,11 +1874,20 @@ fn replace_plain_object(path: &Path, bytes: &[u8]) -> Result<bool, ObjectStorage
     };
     let replaced = match std::fs::symlink_metadata(path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
         Ok(existing) if is_sole_name_of_regular_file(&existing) => Some(existing),
-        _ => return Ok(false),
+        Ok(_) => return Ok(false),
     };
-    let Ok(mut temp) = UploadTemp::create(parent, path) else {
-        return Ok(false);
+    let mut temp = match UploadTemp::create(parent, path) {
+        Ok(temp) => temp,
+        // Only fall back to in-place writes when the parent directory denies
+        // creating a sibling temp file for an existing writable target; never
+        // fall back on ENOSPC/I/O errors where `File::create` would truncate
+        // the previous valid manifest.
+        Err(err) if replaced.is_some() && err.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Ok(false);
+        }
+        Err(err) => return Err(err.into()),
     };
     let file = temp.file.as_mut().expect("open temp file");
     if let Some(existing) = &replaced {
@@ -1895,11 +1904,10 @@ fn replace_plain_object(path: &Path, bytes: &[u8]) -> Result<bool, ObjectStorage
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
         }
-    }
-    file.write_all(bytes)?;
-    if let Some(existing) = &replaced {
+        // Apply restrictive/existing permissions before writing payload bytes.
         file.set_permissions(existing.permissions())?;
     }
+    file.write_all(bytes)?;
     // Persist the data before it gets its public name, so that a crash
     // cannot leave the name on a file that is not all there.
     file.sync_all()?;
@@ -2020,19 +2028,14 @@ async fn sync_ancestors_of_published_object(
     .await?
 }
 
+fn is_legacy_metadata_temp(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with(".metadata-") && name.ends_with(".tmp"))
+}
+
 fn sync_upload_parent_directory(directory: &Path) -> Result<(), ObjectStorageError> {
-    match sync_directory(directory) {
-        Ok(()) => Ok(()),
-        Err(ObjectStorageError::IoError(err))
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
-            ) =>
-        {
-            Ok(())
-        }
-        Err(err) => Err(err),
-    }
+    sync_directory(directory)
 }
 
 impl From<fs_extra::error::Error> for ObjectStorageError {

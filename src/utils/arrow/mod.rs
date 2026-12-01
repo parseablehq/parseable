@@ -179,7 +179,11 @@ pub fn add_parseable_fields(
 /// growth and can leave up to twice the bytes the column holds allocated.
 /// Every request with a custom field builds one such column per field.
 fn repeated_utf8(value: &str, rows: usize) -> Result<StringArray, ArrowError> {
-    // The offsets of a `Utf8` column are 32 bits wide.
+    // The offsets of a `Utf8` column are 32 bits wide; guard both the data
+    // buffer length and the `(rows + 1) * 4` offsets buffer allocation.
+    rows.checked_add(1)
+        .and_then(|n| n.checked_mul(std::mem::size_of::<i32>()))
+        .ok_or_else(|| ArrowError::OffsetOverflowError(rows))?;
     let bytes = rows
         .checked_mul(value.len())
         .filter(|bytes| i32::try_from(*bytes).is_ok())

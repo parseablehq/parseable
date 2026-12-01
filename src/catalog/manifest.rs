@@ -1197,13 +1197,15 @@ mod codec_tests {
                     max: "z\u{7f}\u{e9}\n".to_owned(),
                 })),
             },
-            null_count: (index % 2 == 0).then_some(index as u64),
+            null_count: index.is_multiple_of(2).then_some(index as u64),
             uncompressed_size: 1024 + index as u64,
             compressed_size: 512,
-            stats_provenance: (index % 3 == 0).then_some(StatsProvenance {
+            stats_provenance: index.is_multiple_of(3).then_some(StatsProvenance {
                 complete_row_groups: true,
-                exact_min_max: index % 2 == 0,
-                timestamp_unit: (index % 6 == 0).then_some(ManifestTimeUnit::Millisecond),
+                exact_min_max: index.is_multiple_of(2),
+                timestamp_unit: index
+                    .is_multiple_of(6)
+                    .then_some(ManifestTimeUnit::Millisecond),
             }),
         };
         let files = (0..file_count)
@@ -1213,7 +1215,7 @@ mod codec_tests {
                 file_size: u64::MAX - file as u64,
                 ingestion_size: file as u64,
                 columns: (0..file % 7).map(|index| column(file, index)).collect(),
-                sort_order_id: if file % 3 == 0 {
+                sort_order_id: if file.is_multiple_of(3) {
                     vec![("ts".to_owned(), SortOrder::DescNullsLast)]
                 } else {
                     Vec::new()

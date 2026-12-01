@@ -67,9 +67,9 @@ unsafe impl Sync for MallocConf {}
 /// (anything above its 14 KiB small-class limit) with one extra page to
 /// randomise where the allocation starts within its first page. Arrow buffers,
 /// IPC messages and request bodies are mostly such allocations, so the padding
-/// was a 4 KiB tax on each of them: up to a quarter of a 16 KiB buffer. The
-/// randomisation only spreads cache-index conflicts between allocations whose
-/// first lines are hot; turning it off costs no CPU.
+/// was a 4 KiB tax on each of them: up to a quarter of a 16 KiB buffer. Note
+/// that disabling `cache_oblivious` trades away CPU-cache set randomization
+/// for lower page-rounding overhead.
 ///
 /// `dirty_decay_ms` and `narenas` are deliberately not tightened: profiling
 /// under load showed lower values trade the memory for `madvise` and arena

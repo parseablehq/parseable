@@ -780,6 +780,7 @@ impl StandardTableProvider {
         limit: Option<usize>,
     ) -> Result<(), DataFusionError> {
         ListingTableBuilder::new(self.stream.to_owned())
+            .with_parquet_options(state.default_table_options().parquet)
             .populate_via_listing_with_cache(
                 glob_storage.clone(),
                 time_filters,
@@ -2152,6 +2153,116 @@ fn split_ipc_messages_by_bytes(
     chunks
 }
 
+/// Extracts an inclusive-start, exclusive-end millisecond range `[start_ms, end_ms)`
+/// on `p_timestamp` from DataFusion filter expressions for indexed staging-batch
+/// pruning and (when `all_exact_time_only` is true) zero-decode `COUNT(*)` folding.
+fn extract_staging_timestamp_ms_range(
+    schema: &Schema,
+    filters: &[Expr],
+) -> Option<(i64, i64, bool)> {
+    let field = schema.field_with_name(DEFAULT_TIMESTAMP_KEY).ok()?;
+    if !matches!(
+        field.data_type(),
+        arrow_schema::DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, _)
+    ) {
+        return None;
+    }
+
+    let mut stack: Vec<&Expr> = filters.iter().collect();
+    let mut start_ms = i64::MIN;
+    let mut end_ms = i64::MAX;
+    let mut saw_bound = false;
+    let mut all_exact_time_only = !filters.is_empty();
+
+    while let Some(expr) = stack.pop() {
+        if let Expr::BinaryExpr(bin) = expr
+            && bin.op == Operator::And
+        {
+            stack.push(bin.right.as_ref());
+            stack.push(bin.left.as_ref());
+            continue;
+        }
+        let Some(bound) = PartialTimeFilter::try_from_expr(expr, &None) else {
+            all_exact_time_only = false;
+            continue;
+        };
+        saw_bound = true;
+        match bound {
+            PartialTimeFilter::Low(Bound::Included(t)) => {
+                let utc = t.and_utc();
+                let ms = utc.timestamp_millis();
+                if utc.timestamp_subsec_nanos().is_multiple_of(1_000_000) {
+                    start_ms = start_ms.max(ms);
+                } else {
+                    all_exact_time_only = false;
+                    start_ms = start_ms.max(ms);
+                }
+            }
+            PartialTimeFilter::Low(Bound::Excluded(t)) => {
+                let utc = t.and_utc();
+                let ms = utc.timestamp_millis();
+                if utc.timestamp_subsec_nanos().is_multiple_of(1_000_000) {
+                    if let Some(next) = ms.checked_add(1) {
+                        start_ms = start_ms.max(next);
+                    } else {
+                        // `p_timestamp > i64::MAX` matches nothing.
+                        return Some((1, 0, all_exact_time_only));
+                    }
+                } else {
+                    all_exact_time_only = false;
+                    start_ms = start_ms.max(ms);
+                }
+            }
+            PartialTimeFilter::High(Bound::Excluded(t)) => {
+                let utc = t.and_utc();
+                let ms = utc.timestamp_millis();
+                if utc.timestamp_subsec_nanos().is_multiple_of(1_000_000) {
+                    end_ms = end_ms.min(ms);
+                } else {
+                    all_exact_time_only = false;
+                    end_ms = end_ms.min(ms.saturating_add(1));
+                }
+            }
+            PartialTimeFilter::High(Bound::Included(t)) => {
+                let utc = t.and_utc();
+                let ms = utc.timestamp_millis();
+                if utc.timestamp_subsec_nanos().is_multiple_of(1_000_000) {
+                    if let Some(next) = ms.checked_add(1) {
+                        end_ms = end_ms.min(next);
+                    } else {
+                        all_exact_time_only = false;
+                    }
+                } else {
+                    all_exact_time_only = false;
+                    end_ms = end_ms.min(ms.saturating_add(1));
+                }
+            }
+            PartialTimeFilter::Eq(t) => {
+                let utc = t.and_utc();
+                let ms = utc.timestamp_millis();
+                if utc.timestamp_subsec_nanos().is_multiple_of(1_000_000) {
+                    start_ms = start_ms.max(ms);
+                    if let Some(next) = ms.checked_add(1) {
+                        end_ms = end_ms.min(next);
+                    } else {
+                        all_exact_time_only = false;
+                    }
+                } else {
+                    all_exact_time_only = false;
+                    start_ms = start_ms.max(ms);
+                    end_ms = end_ms.min(ms.saturating_add(1));
+                }
+            }
+            PartialTimeFilter::Low(Bound::Unbounded)
+            | PartialTimeFilter::High(Bound::Unbounded) => {
+                all_exact_time_only = false;
+            }
+        }
+    }
+
+    saw_bound.then_some((start_ms, end_ms, all_exact_time_only))
+}
+
 /// A scan over staging files whose rows the memory cache does not hold,
 /// pushing column projections down into Arrow IPC decoding, counting rows from
 /// validated IPC headers when no columns are needed, and splitting large files
@@ -2167,6 +2278,9 @@ async fn staging_disk_plan(
     if sources.is_empty() {
         return Ok(None);
     }
+    let time_range = extract_staging_timestamp_ms_range(&schema, filters);
+    let can_fold_counts =
+        projection.is_some_and(|p| p.is_empty()) && time_range.is_some_and(|(_, _, exact)| exact);
     let needed_proj = needed_column_projection(&schema, projection, filters)?;
     let projected_schema = needed_proj.schema;
     let disk_projection = needed_proj.remapped_projection;
@@ -2188,6 +2302,7 @@ async fn staging_disk_plan(
             reverse_rows: true,
             batch_size,
             two_phase_filter,
+            time_range: time_range.map(|(s, e, _)| (s, e)),
         }) as Arc<dyn PartitionStream>;
         let table = StreamingTable::try_new(projected_schema, vec![partition])?;
         return scan_enforcing_exact_filters(
@@ -2213,25 +2328,41 @@ async fn staging_disk_plan(
     let table_schema_for_plan = schema.clone();
     let projected_for_plan = projected_schema.clone();
     let filter_schema_for_plan = two_phase_filter.as_ref().map(|f| f.filter_schema.clone());
-    let work_units = tokio::task::spawn_blocking(move || {
+    let (work_units, folded_units) = tokio::task::spawn_blocking(move || {
         let mut units = Vec::with_capacity(sources.len());
+        let mut folded_units = Vec::new();
         for source in sources {
             if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
             }
-            let plan = match source.plan_prefix() {
-                Ok(plan) => plan,
-                Err(err) => {
-                    units.push(StagingDiskWork::Failed(format!(
-                        "Cannot read staging rows: {err}"
-                    )));
-                    continue;
+            let (plan, folded_rows) = match time_range {
+                Some((start_ms, end_ms, _)) => {
+                    match source.plan_prefix_for_time_range(start_ms, end_ms, can_fold_counts) {
+                        Ok(res) => res,
+                        Err(err) => {
+                            units.push(StagingDiskWork::Failed(format!(
+                                "Cannot read staging rows: {err}"
+                            )));
+                            continue;
+                        }
+                    }
                 }
+                None => match source.plan_prefix() {
+                    Ok(plan) => (plan, 0),
+                    Err(err) => {
+                        units.push(StagingDiskWork::Failed(format!(
+                            "Cannot read staging rows: {err}"
+                        )));
+                        continue;
+                    }
+                },
             };
-            if !plan.messages.iter().any(|m| m.rows.is_some()) {
+            let has_messages = plan.messages.iter().any(|m| m.rows.is_some());
+            if !has_messages && folded_rows == 0 {
                 continue;
             }
-            let has_rows = plan.messages.iter().any(|m| m.rows.is_some_and(|r| r > 0));
+            let has_rows =
+                folded_rows > 0 || plan.messages.iter().any(|m| m.rows.is_some_and(|r| r > 0));
             if let Err(err) = validate_file_schema_for_table(
                 &table_schema_for_plan,
                 &plan.schema,
@@ -2239,6 +2370,15 @@ async fn staging_disk_plan(
                 source.path(),
             ) {
                 units.push(StagingDiskWork::Failed(err));
+                continue;
+            }
+            if folded_rows > 0 {
+                folded_units.push(StagingDiskWork::RowCounts {
+                    source: source.clone(),
+                    total_rows: folded_rows,
+                });
+            }
+            if !has_messages {
                 continue;
             }
             let ipc_projection = match ipc_projection_for_file(&plan.schema, &projected_for_plan) {
@@ -2303,59 +2443,87 @@ async fn staging_disk_plan(
                 }
             }
         }
-        units
+        (units, folded_units)
     })
     .await
     .map_err(|err| DataFusionError::Execution(format!("Staging disk planning failed: {err}")))?;
 
-    if work_units.is_empty() {
+    if work_units.is_empty() && folded_units.is_empty() {
         return Ok(None);
     }
 
-    let num_buckets = work_units.len().min(max_partitions).max(1);
-    let mut buckets: Vec<Vec<StagingDiskWork>> = (0..num_buckets).map(|_| Vec::new()).collect();
-    if num_buckets == 1 {
-        buckets[0] = work_units;
-    } else {
-        let mut indexed: Vec<(usize, StagingDiskWork)> =
-            work_units.into_iter().enumerate().collect();
-        // Balance total bytes across partitions using largest-first bin packing.
-        indexed.sort_by(|a, b| {
-            b.1.byte_weight()
-                .cmp(&a.1.byte_weight())
-                .then_with(|| a.0.cmp(&b.0))
-        });
-        let mut loads = vec![0usize; num_buckets];
-        for (_, unit) in indexed {
-            let target = loads
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, load)| **load)
-                .map(|(idx, _)| idx)
-                .unwrap_or(0);
-            loads[target] = loads[target].saturating_add(unit.byte_weight());
-            buckets[target].push(unit);
-        }
+    let mut sub_plans: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(2);
+    if !folded_units.is_empty() {
+        // Folded batches are already certified to satisfy all time predicates
+        // and carry zero projected columns, so emit them directly without FilterExec.
+        let empty_schema = Arc::new(Schema::empty());
+        let partition = Arc::new(StagingDiskPartition {
+            table_schema: schema.clone(),
+            schema: empty_schema.clone(),
+            work: folded_units,
+            reverse_rows: false,
+            batch_size,
+            two_phase_filter: None,
+            time_range: None,
+        }) as Arc<dyn PartitionStream>;
+        let table = StreamingTable::try_new(empty_schema, vec![partition])?;
+        sub_plans.push(table.scan(state, None, &[], limit).await?);
     }
 
-    let partitions = buckets
-        .into_iter()
-        .filter(|b| !b.is_empty())
-        .map(|work| {
-            Arc::new(StagingDiskPartition {
-                table_schema: schema.clone(),
-                schema: projected_schema.clone(),
-                work,
-                reverse_rows: false,
-                batch_size,
-                two_phase_filter: two_phase_filter.clone(),
-            }) as Arc<dyn PartitionStream>
-        })
-        .collect();
-    let table = StreamingTable::try_new(projected_schema, partitions)?;
-    scan_enforcing_exact_filters(&table, state, disk_projection.as_ref(), filters, limit)
-        .await
-        .map(Some)
+    if !work_units.is_empty() {
+        let num_buckets = work_units.len().min(max_partitions).max(1);
+        let mut buckets: Vec<Vec<StagingDiskWork>> = (0..num_buckets).map(|_| Vec::new()).collect();
+        if num_buckets == 1 {
+            buckets[0] = work_units;
+        } else {
+            let mut indexed: Vec<(usize, StagingDiskWork)> =
+                work_units.into_iter().enumerate().collect();
+            // Balance total bytes across partitions using largest-first bin packing.
+            indexed.sort_by(|a, b| {
+                b.1.byte_weight()
+                    .cmp(&a.1.byte_weight())
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            let mut loads = vec![0usize; num_buckets];
+            for (_, unit) in indexed {
+                let target = loads
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, load)| **load)
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(0);
+                loads[target] = loads[target].saturating_add(unit.byte_weight());
+                buckets[target].push(unit);
+            }
+        }
+
+        let partitions = buckets
+            .into_iter()
+            .filter(|b| !b.is_empty())
+            .map(|work| {
+                Arc::new(StagingDiskPartition {
+                    table_schema: schema.clone(),
+                    schema: projected_schema.clone(),
+                    work,
+                    reverse_rows: false,
+                    batch_size,
+                    two_phase_filter: two_phase_filter.clone(),
+                    time_range: None,
+                }) as Arc<dyn PartitionStream>
+            })
+            .collect();
+        let table = StreamingTable::try_new(projected_schema, partitions)?;
+        sub_plans.push(
+            scan_enforcing_exact_filters(&table, state, disk_projection.as_ref(), filters, limit)
+                .await?,
+        );
+    }
+
+    if sub_plans.len() == 1 {
+        Ok(sub_plans.pop())
+    } else {
+        Ok(Some(UnionExec::try_new(sub_plans)?))
+    }
 }
 
 /// Emits lazy row-count-only batches (for `COUNT(*)` or all-missing nullable
@@ -2538,6 +2706,7 @@ struct StagingDiskPartition {
     reverse_rows: bool,
     batch_size: usize,
     two_phase_filter: Option<StagingTwoPhaseFilter>,
+    time_range: Option<(i64, i64)>,
 }
 
 impl PartitionStream for StagingDiskPartition {
@@ -2554,6 +2723,7 @@ impl PartitionStream for StagingDiskPartition {
         let reverse_rows = self.reverse_rows;
         let batch_size = self.batch_size;
         let two_phase_filter = self.two_phase_filter.clone();
+        let time_range = self.time_range;
         builder.spawn_blocking(move || {
             let empty_schema = Arc::new(Schema::empty());
             let mut adapter = BatchAdapter::new(schema.clone());
@@ -2566,7 +2736,13 @@ impl PartitionStream for StagingDiskPartition {
                         return Err(DataFusionError::Execution(err));
                     }
                     StagingDiskWork::LazySource(source) => {
-                        let plan = source.plan_prefix().map_err(|err| {
+                        let plan = match time_range {
+                            Some((start_ms, end_ms)) => source
+                                .plan_prefix_for_time_range(start_ms, end_ms, false)
+                                .map(|(plan, _)| plan),
+                            None => source.plan_prefix(),
+                        }
+                        .map_err(|err| {
                             DataFusionError::Execution(format!("Cannot read staging rows: {err}"))
                         })?;
                         if !plan.messages.iter().any(|m| m.rows.is_some()) {

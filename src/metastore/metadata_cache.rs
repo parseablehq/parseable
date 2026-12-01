@@ -117,21 +117,55 @@ impl CacheWeight for Option<Manifest> {
 
 impl CacheWeight for ObjectStoreFormat {
     fn cache_weight(&self) -> usize {
-        // What grows with the stream: a manifest item for each day and node,
-        // and the known fields of its log sources.
+        // Account for variable-size collections that grow with the stream:
+        // manifest list, log sources + fields, permissions, tags, and labels.
         let manifests = &self.snapshot.manifest_list;
+        let log_source_bytes = self.log_source.capacity()
+            * std::mem::size_of::<crate::event::format::LogSourceEntry>()
+            + self
+                .log_source
+                .iter()
+                .map(|entry| {
+                    let name_bytes = match &entry.log_source_format {
+                        crate::event::format::LogSource::Custom(name) => name.capacity(),
+                        _ => 0,
+                    };
+                    let fields_bytes = entry.fields.capacity() * std::mem::size_of::<String>()
+                        + entry.fields.iter().map(String::capacity).sum::<usize>();
+                    name_bytes + fields_bytes
+                })
+                .sum::<usize>();
+        let permissions_bytes = self.permissions.capacity()
+            * std::mem::size_of::<crate::storage::Permisssion>()
+            + self
+                .permissions
+                .iter()
+                .map(|perm| {
+                    perm.id.capacity()
+                        + perm.group.capacity()
+                        + perm.access.capacity() * std::mem::size_of::<String>()
+                        + perm.access.iter().map(String::capacity).sum::<usize>()
+                })
+                .sum::<usize>();
+        let labels_bytes = self.dataset_labels.capacity() * std::mem::size_of::<String>()
+            + self
+                .dataset_labels
+                .iter()
+                .map(String::capacity)
+                .sum::<usize>();
+        let tags_bytes =
+            self.dataset_tags.capacity() * std::mem::size_of::<crate::storage::DatasetTag>();
+
         std::mem::size_of::<Self>()
-            + std::mem::size_of_val(manifests.as_slice())
+            + manifests.capacity() * std::mem::size_of::<crate::storage::ManifestItem>()
             + manifests
                 .iter()
                 .map(|item| item.manifest_path.capacity())
                 .sum::<usize>()
-            + self
-                .log_source
-                .iter()
-                .flat_map(|entry| &entry.fields)
-                .map(|field| std::mem::size_of::<String>() + field.capacity())
-                .sum::<usize>()
+            + log_source_bytes
+            + permissions_bytes
+            + labels_bytes
+            + tags_bytes
     }
 }
 
@@ -495,12 +529,19 @@ impl<K: Eq + Hash + Clone, T> SlotMap<K, T> {
             return evicted;
         }
         let charged = std::mem::replace(&mut entry.bytes, bytes);
-        // Filled last, it expires last: queued behind every filled entry
+        // Order `filled` by actual fill instant so concurrent loads that finish
+        // out of order still expire and evict in true chronological order.
         entry.sequence = sequence;
         let filled = slot.cell.get().map_or(now, |(filled, _)| *filled);
         self.next_sequence += 1;
         self.bytes = self.bytes.saturating_sub(charged).saturating_add(bytes);
-        self.filled.push_back((sequence, filled, key.clone()));
+        let insert_at = self
+            .filled
+            .iter()
+            .rposition(|(_, existing, _)| *existing <= filled)
+            .map_or(0, |idx| idx + 1);
+        self.filled
+            .insert(insert_at, (sequence, filled, key.clone()));
         self.drop_expired(ttl, now, &mut evicted);
         while self.bytes > self.max_bytes {
             match self.evict_filled(Some(key)) {

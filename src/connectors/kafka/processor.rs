@@ -496,6 +496,29 @@ fn partition_chunks(
     })
 }
 
+/// Distinguishes permanent payload/schema/limit rejections (which would never
+/// succeed on retry and would wedge the shared consumer poll loop) from
+/// transient storage, metastore, or I/O failures.
+fn is_permanent_kafka_chunk_error(err: &anyhow::Error) -> bool {
+    if let Some(event_err) = err.downcast_ref::<EventError>() {
+        return matches!(
+            event_err,
+            EventError::FieldsCountLimitExceeded(..) | EventError::Staging(StagingError::Arrow(_))
+        );
+    }
+    if let Some(staging_err) = err.downcast_ref::<StagingError>() {
+        return matches!(staging_err, StagingError::Arrow(_));
+    }
+    if let Some(metastore_err) = err.downcast_ref::<crate::metastore::MetastoreError>() {
+        return matches!(
+            metastore_err,
+            crate::metastore::MetastoreError::Error { status_code, .. }
+                if status_code.is_client_error()
+        );
+    }
+    false
+}
+
 /// Process chunks concurrently, yielding commit offsets in partition input order.
 async fn process_partition_chunks<P, S>(
     processor: &P,
@@ -518,6 +541,10 @@ where
             let mut attempt = BatchAttempt { batch: Arc::new(batch), retrying: false };
             let mut delay = Duration::from_secs(1);
             while let Err(err) = processor.process(attempt.clone()).await {
+                if is_permanent_kafka_chunk_error(&err) {
+                    error!(?tp, offsets = ?tpl, %err, "Skipping Kafka chunk after permanent validation/schema error");
+                    break;
+                }
                 attempt.retrying = true;
                 warn!(?tp, offsets = ?tpl, %err, ?delay, "Kafka staging failed; retrying chunk before committing");
                 tokio::select! {

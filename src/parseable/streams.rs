@@ -175,14 +175,22 @@ impl ConversionMemoryBudget {
     fn new(bytes: u64) -> Self {
         // Use exact byte permits wherever possible. Larger budgets need
         // coarser units because acquire_many accepts at most u32::MAX.
+        let bytes = bytes.max(1);
         let max_permits = u64::from(u32::MAX).min(Semaphore::MAX_PERMITS as u64);
-        let bytes_per_permit = bytes.div_ceil(max_permits);
-        let permits = (bytes / bytes_per_permit) as u32;
+        let bytes_per_permit = bytes.div_ceil(max_permits).max(1);
+        let permits = (bytes / bytes_per_permit).max(1) as u32;
         Self {
             semaphore: Semaphore::new(permits as usize),
             permits,
             bytes_per_permit,
         }
+    }
+
+    fn is_exclusive(&self, staged_bytes: u64) -> bool {
+        let estimated = staged_bytes
+            .saturating_mul(4)
+            .max(LOG_PARALLEL_WAVE_SOFT_BYTES as u64);
+        estimated.div_ceil(self.bytes_per_permit) >= u64::from(self.permits)
     }
 
     async fn acquire(&self, staged_bytes: u64) -> SemaphorePermit<'_> {
@@ -959,14 +967,15 @@ impl<I: Iterator<Item = (usize, Result<RecordBatch, ArrowError>)>> LogRowGroupSo
         }
 
         let newly_finished = self.finisher.finish(decoded)?;
-        // Statistics see every batch whole and in source order, whatever row
-        // groups its rows end up in.
+        // Unclustered conversion feeds batches in exact file order, so
+        // approximate HLL counts remain identical to a post-write reread; drop
+        // inline stats only if retained heap exceeds the configured byte budget.
         if let Some(stats) = self.stats.as_mut() {
             for batch in &newly_finished {
                 stats.update(batch);
                 if self
                     .inline_stats_max_bytes
-                    .is_some_and(|max_bytes| stats.exceeds_inline_budget(max_bytes))
+                    .is_some_and(|max_bytes| stats.retained_bytes() > max_bytes)
                 {
                     self.stats = None;
                     break;
@@ -3078,7 +3087,7 @@ impl Stream {
             (self.options.row_group_bytes > 0).then_some(self.options.row_group_bytes);
         let mut props = WriterProperties::builder()
             .set_writer_version(WriterVersion::PARQUET_1_0)
-            .set_dictionary_page_size_limit(128 * 1024)
+            .set_dictionary_page_size_limit(256 * 1024)
             .set_max_row_group_row_count(Some(self.options.row_group_size))
             .set_max_row_group_bytes(row_group_bytes)
             .set_compression(self.options.parquet_compression.into())
@@ -3163,9 +3172,12 @@ impl Stream {
             for partition in custom_partition.split(',') {
                 if let Ok(idx) = merged_schema.index_of(partition) {
                     let column_path = ColumnPath::new(vec![partition.to_string()]);
-                    if !matches!(
+                    if matches!(
                         merged_schema.field(idx).data_type(),
-                        arrow_schema::DataType::Timestamp(_, _)
+                        arrow_schema::DataType::Utf8
+                            | arrow_schema::DataType::LargeUtf8
+                            | arrow_schema::DataType::Binary
+                            | arrow_schema::DataType::LargeBinary
                     ) {
                         props = props.set_column_encoding(column_path, Encoding::DELTA_BYTE_ARRAY);
                     }
@@ -4348,7 +4360,7 @@ impl Stream {
                     let batch = batch?;
                     if stats.as_mut().is_some_and(|acc| {
                         acc.update(&batch);
-                        acc.exceeds_inline_budget(MAX_INLINE_FIELD_STATS_BYTES)
+                        acc.retained_bytes() > MAX_INLINE_FIELD_STATS_BYTES
                     }) {
                         stats = None;
                     }
@@ -5564,17 +5576,16 @@ impl Stream {
             }
         };
         for entry in entries.flatten() {
+            // Skip `processing_*` directories because they may belong to an
+            // overlapping conversion cycle already holding its own permit.
             if entry
                 .file_name()
                 .to_str()
                 .is_some_and(|s| s.starts_with(INPROCESS_DIR_PREFIX))
             {
-                if let Ok(children) = entry.path().read_dir() {
-                    bytes += children.flatten().map(arrow_bytes).sum::<u64>();
-                }
-            } else {
-                bytes += arrow_bytes(entry);
+                continue;
             }
+            bytes += arrow_bytes(entry);
         }
         bytes
     }
@@ -5788,7 +5799,15 @@ impl Streams {
                     let mut ready: Vec<_> = ready.into_iter().map(|(tenant, stream, recovery)| {
                         (stream.pending_conversion_bytes(), tenant, stream, recovery)
                     }).collect();
-                    ready.sort_by_key(|(bytes, ..)| std::cmp::Reverse(*bytes));
+                    // Dispatch non-exclusive streams before exclusive ones so a
+                    // single giant stream does not head-of-line block parallel
+                    // conversions of smaller streams.
+                    ready.sort_by_key(|(bytes, ..)| {
+                        (
+                            CONVERSION_MEMORY_BUDGET.is_exclusive(*bytes),
+                            std::cmp::Reverse(*bytes),
+                        )
+                    });
                     (ready, failure)
                 })
                 .await
@@ -6159,7 +6178,7 @@ mod log_parquet_pipeline_tests {
             Some(&"region".to_owned()),
             false,
         );
-        assert_eq!(props.dictionary_page_size_limit(), 128 * 1024);
+        assert_eq!(props.dictionary_page_size_limit(), 256 * 1024);
         assert_eq!(props.max_row_group_row_count(), Some(262_144));
         assert_eq!(props.writer_version(), WriterVersion::PARQUET_1_0);
         assert!(!props.offset_index_disabled());

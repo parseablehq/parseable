@@ -778,6 +778,10 @@ fn ipc_decode_error(err: ArrowError) -> ArrowError {
     }
 }
 
+/// Below this IPC message size, reading the whole message in a single read and
+/// projecting in memory beats issuing multiple sparse seeks and reads.
+const SPARSE_PROJECTION_MIN_MESSAGE_BYTES: usize = 64 * 1024;
+
 /// Framing and layout are validated against the original message before
 /// reading body buffers. Nested schemas keep the full body for both phases.
 struct BatchMessage {
@@ -793,12 +797,17 @@ impl BatchMessage {
         size: usize,
         schema: &Schema,
         sparse: bool,
+        known_file_len: Option<u64>,
     ) -> Result<Self, ArrowError> {
         let raw = if sparse {
             let end = offset
                 .checked_add(size as u64)
                 .ok_or_else(|| invalid_ipc("IPC range overflow"))?;
-            if reader.seek(SeekFrom::End(0))? < end {
+            let file_len = match known_file_len {
+                Some(len) => len,
+                None => reader.seek(SeekFrom::End(0))?,
+            };
+            if file_len < end {
                 return Err(invalid_ipc("Truncated IPC record batch range").into());
             }
             read_exact_range(reader, offset, size.min(8))?
@@ -949,6 +958,8 @@ pub(crate) enum RangeBatchReader<R: Read + Seek> {
         next: usize,
         layout: Vec<Range<usize>>,
         projection: Vec<usize>,
+        file_len: u64,
+        min_sparse_bytes: usize,
     },
 }
 
@@ -978,6 +989,7 @@ impl<R: Read + Seek> RangeBatchReader<R> {
                 && columns.last().is_none_or(|&i| i < schema.fields().len())
                 && let Some(layout) = flat_buffer_layout(&schema)
             {
+                let file_len = reader.seek(SeekFrom::End(0))?;
                 return Ok(Self::Projected {
                     reader,
                     schema,
@@ -985,11 +997,24 @@ impl<R: Read + Seek> RangeBatchReader<R> {
                     next: 1,
                     layout,
                     projection: columns.clone(),
+                    file_len,
+                    min_sparse_bytes: SPARSE_PROJECTION_MIN_MESSAGE_BYTES,
                 });
             }
         }
         stream_reader_for_ranges(reader, ranges, projection, buffer_bytes)
             .map(|reader| Self::Stream(Box::new(reader)))
+    }
+
+    #[cfg(test)]
+    fn with_min_sparse_bytes(mut self, threshold: usize) -> Self {
+        if let Self::Projected {
+            min_sparse_bytes, ..
+        } = &mut self
+        {
+            *min_sparse_bytes = threshold;
+        }
+        self
     }
 }
 
@@ -1005,10 +1030,16 @@ impl<R: Read + Seek> Iterator for RangeBatchReader<R> {
                 next,
                 layout,
                 projection,
+                file_len,
+                min_sparse_bytes,
             } => {
                 let &(offset, size) = ranges.get(*next)?;
-                let batch = BatchMessage::read(reader, offset, size, schema, true)
-                    .and_then(|message| message.decode(reader, schema, Some(layout), projection));
+                let sparse = size >= *min_sparse_bytes;
+                let batch =
+                    BatchMessage::read(reader, offset, size, schema, sparse, Some(*file_len))
+                        .and_then(|message| {
+                            message.decode(reader, schema, Some(layout), projection)
+                        });
                 *next = if batch.is_ok() {
                     *next + 1
                 } else {
@@ -1616,8 +1647,10 @@ where
                     offset,
                     size,
                     &self.file_schema,
-                    self.flat_layout.is_some()
+                    size >= SPARSE_PROJECTION_MIN_MESSAGE_BYTES
+                        && self.flat_layout.is_some()
                         && self.filter_indices.len() < self.file_schema.fields().len(),
+                    None,
                 )
                 .map_err(TwoPhaseReadError::from_decode)?;
                 let filter_batch = message
@@ -4525,6 +4558,7 @@ mod tests {
                         None,
                     )
                     .unwrap()
+                    .with_min_sparse_bytes(0)
                     .collect::<Result<Vec<_>, _>>()
                     .unwrap();
                     let expected =

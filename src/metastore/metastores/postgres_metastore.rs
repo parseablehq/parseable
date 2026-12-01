@@ -133,7 +133,9 @@ impl PostgresMetastore {
             if let Some(missing) = paths.get(manifests.len()) {
                 return Err(ObjectStorageError::NoSuchKey(missing.clone()).into());
             }
-            result.insert(date.clone(), manifests);
+            if !manifests.is_empty() {
+                result.insert(date.clone(), manifests);
+            }
         }
         Ok(result)
     }
@@ -1226,9 +1228,9 @@ mod contract_tests {
                 }
                 assert_eq!(documents.manifest_batch(&paths, &None).await.unwrap().len(), 70);
                 let dates = ["date=2026-01-01".to_owned(), "date=2026-01-02".to_owned()];
-                let inventory = store.get_manifest_files_for_dates_streaming("batch", &None, &dates).await.unwrap();
+                let inventory = store.get_manifest_files_for_dates("batch", &None, &dates).await.unwrap();
                 assert_eq!(inventory[&dates[0]].len(), 70);
-                assert!(inventory[&dates[1]].is_empty());
+                assert!(!inventory.contains_key(&dates[1]));
                 let large_paths: Vec<_> = (0..3).map(|i| format!("large/date=2026-01-01/{i}.manifest.json")).collect();
                 for key in &large_paths { documents.put_object(RelativePath::new(key), Bytes::from(vec![b'x'; 5 * 1024 * 1024]), &None).await.unwrap(); }
                 // Model growth between the size lookup and the body read:

@@ -167,7 +167,7 @@ impl AcknowledgedIpcIndex {
         }
     }
 
-    pub(super) fn snapshot(&self, start: u64, end: u64) -> Option<IpcIndexSnapshot> {
+    pub(super) fn snapshot(self: &Arc<Self>, start: u64, end: u64) -> Option<IpcIndexSnapshot> {
         let start = if start == 0 { self.schema_len } else { start };
         let entries = self.batches.lock();
         let first = entries.partition_point(|entry| entry.offset < start);
@@ -177,18 +177,20 @@ impl AcknowledgedIpcIndex {
             return None;
         }
         Some(IpcIndexSnapshot {
-            schema: Arc::clone(&self.schema),
             schema_len: usize::try_from(self.schema_len).ok()?,
-            batches: Arc::from(selected),
+            index: Arc::clone(self),
+            first,
+            past,
         })
     }
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct IpcIndexSnapshot {
-    schema: Arc<Schema>,
     schema_len: usize,
-    batches: Arc<[IndexedIpcBatch]>,
+    index: Arc<AcknowledgedIpcIndex>,
+    first: usize,
+    past: usize,
 }
 
 /// The exact acknowledged prefix of one staging file, opened for reading.
@@ -255,8 +257,20 @@ impl StagingDiskSource {
     }
 
     /// Immutable acknowledged record-batch locations and statistics for this range.
-    pub fn indexed_batches(&self) -> Option<&Arc<[IndexedIpcBatch]>> {
-        self.index.as_ref().map(|index| &index.batches)
+    pub fn indexed_batches(&self) -> Option<Vec<IndexedIpcBatch>> {
+        let snap = self.index.as_ref()?;
+        let entries = snap.index.batches.lock();
+        Some(entries[snap.first..snap.past].to_vec())
+    }
+
+    #[cfg(test)]
+    pub(super) fn shares_index_with(&self, other: &Self) -> bool {
+        match (&self.index, &other.index) {
+            (Some(a), Some(b)) => {
+                Arc::ptr_eq(&a.index, &b.index) && a.first == b.first && a.past == b.past
+            }
+            _ => false,
+        }
     }
 
     /// The path the file had when it was opened. It may have been renamed or
@@ -327,10 +341,12 @@ impl StagingDiskSource {
         time: Option<std::ops::Range<i64>>,
         fold_counts: bool,
     ) -> Result<(ValidatedPrefixPlan, u64), StagingError> {
-        if let Some(index) = &self.index {
-            let mut messages = Vec::new();
+        if let Some(snap) = &self.index {
+            let entries = snap.index.batches.lock();
+            let batches = &entries[snap.first..snap.past];
+            let mut messages = Vec::with_capacity(batches.len());
             let mut folded = 0u64;
-            for batch in index.batches.iter() {
+            for batch in batches {
                 if let (Some(time), TimestampBounds::NonNull { min, max }) =
                     (&time, batch.timestamp)
                 {
@@ -358,8 +374,8 @@ impl StagingDiskSource {
             }
             return Ok((
                 ValidatedPrefixPlan {
-                    schema: Arc::clone(&index.schema),
-                    schema_range: (0, index.schema_len),
+                    schema: Arc::clone(&snap.index.schema),
+                    schema_range: (0, snap.schema_len),
                     messages,
                     has_dictionaries: false,
                 },
@@ -396,7 +412,7 @@ impl StagingDiskSource {
             ranges,
             projection,
             buffer_bytes,
-            self.index.as_ref().map(|i| i.schema.clone()),
+            self.index.as_ref().map(|i| i.index.schema.clone()),
         )
         .map_err(|err| {
             StagingError::ObjectStorage(io::Error::new(
