@@ -105,8 +105,9 @@ use datafusion::physical_plan::{
 use futures::{StreamExt, TryStreamExt};
 
 /// Largest `fetch` (LIMIT + OFFSET) the progressive TopK handles. It holds at
-/// most `fetch` rows plus one in-flight batch per running unit.
-pub(crate) const MAX_PROGRESSIVE_FETCH: usize = 10_000;
+/// most `fetch` rows plus one in-flight batch per running unit. Above 1,000 rows,
+/// stock parallel `SortExec` outperforms sequential progressive waves.
+pub(crate) const MAX_PROGRESSIVE_FETCH: usize = 1_000;
 
 /// How long unbounded units run alone before bounded units may use the spare
 /// partition budget. Fast unbounded units (memory staging) usually fill the
@@ -203,7 +204,7 @@ fn rewrite_topk(
         dynamic_filter,
         max_concurrency,
     )?;
-    if exec.units.len() < 2 || exec.bounded_units() == 0 {
+    if exec.units.len() < 2 || exec.bounded_units() == 0 || !exec.has_prunable_unit() {
         return Ok(None);
     }
     Ok(Some(Arc::new(exec)))
@@ -849,6 +850,43 @@ impl ProgressiveTopKExec {
             .iter()
             .filter(|unit| unit.bound.is_some())
             .count()
+    }
+
+    /// Returns `true` when at least one bounded unit can theoretically be
+    /// pruned by an earlier unit. When every unit is guaranteed to be scanned
+    /// (e.g. all files share identical `min`/`max` sort bounds with no
+    /// unbounded source, or `NULLS FIRST` has no NULL-free bounded unit),
+    /// progressive waves add overhead with zero pruning upside.
+    fn has_prunable_unit(&self) -> bool {
+        let mut has_unbounded = false;
+        let mut best_bound: Option<&ScalarValue> = None;
+        let mut any_earlier_nullable = false;
+        for unit in self.units.iter() {
+            match &unit.bound {
+                None => {
+                    has_unbounded = true;
+                }
+                Some(bound) => {
+                    if self.key.nulls_first && !bound.no_nulls {
+                        any_earlier_nullable = true;
+                        if best_bound.is_none() {
+                            best_bound = Some(&bound.value);
+                        }
+                        continue;
+                    }
+                    if has_unbounded
+                        || (self.key.nulls_first && any_earlier_nullable)
+                        || best_bound.is_some_and(|best| prunable(bound, best, self.key))
+                    {
+                        return true;
+                    }
+                    if best_bound.is_none() {
+                        best_bound = Some(&bound.value);
+                    }
+                }
+            }
+        }
+        false
     }
 }
 
@@ -2376,7 +2414,7 @@ mod tests {
         let ctx = context(TestTable::new(&data, Layout::default()), true);
         for sql in [
             "SELECT * FROM t ORDER BY ts DESC, id",
-            "SELECT * FROM t ORDER BY ts DESC, id LIMIT 10001",
+            "SELECT * FROM t ORDER BY ts DESC, id LIMIT 1001",
             "SELECT * FROM t ORDER BY val + 1 DESC, id LIMIT 10",
             "SELECT * FROM t ORDER BY CAST(val AS DOUBLE) DESC, id LIMIT 10",
         ] {
@@ -2384,11 +2422,41 @@ mod tests {
             assert!(!plan.contains("ProgressiveTopKExec"), "{sql}\n{plan}");
             differential(&data, Layout::default(), sql).await;
         }
-        // Any plain column of a supported type with exact statistics is eligible.
+        // When there is no unbounded live source and every Parquet file shares
+        // the exact same sort bound (e.g. `level` has min='debug', max='warn'
+        // in every file), pruning is impossible so the stock parallel SortExec
+        // must be kept.
+        let closed_layout = Layout {
+            staging: false,
+            ..Layout::default()
+        };
+        let closed_ctx = context(TestTable::new(&data, closed_layout), true);
         for sql in [
-            "SELECT * FROM t ORDER BY id ASC LIMIT 10",
+            "SELECT * FROM t ORDER BY level ASC, id LIMIT 10",
+            "SELECT * FROM t ORDER BY level DESC, id LIMIT 10",
+        ] {
+            let plan = physical_plan(&closed_ctx, sql).await;
+            assert!(!plan.contains("ProgressiveTopKExec"), "{sql}\n{plan}");
+            differential(&data, closed_layout, sql).await;
+        }
+        // Under `NULLS FIRST` (including `DESC` default), when every bounded
+        // unit may hold NULLs, no unit can be pruned even with an unbounded
+        // staging source, so the stock parallel SortExec must be kept.
+        for sql in [
             "SELECT * FROM t ORDER BY level DESC, id LIMIT 10",
             "SELECT * FROM t ORDER BY val ASC NULLS FIRST, id LIMIT 10",
+        ] {
+            let plan = physical_plan(&ctx, sql).await;
+            assert!(!plan.contains("ProgressiveTopKExec"), "{sql}\n{plan}");
+            differential(&data, Layout::default(), sql).await;
+        }
+        // Any plain column of a supported type with exact statistics and a
+        // potentially prunable unit is eligible.
+        for sql in [
+            "SELECT * FROM t ORDER BY ts DESC NULLS LAST, id LIMIT 1000",
+            "SELECT * FROM t ORDER BY id ASC LIMIT 10",
+            "SELECT * FROM t ORDER BY level DESC NULLS LAST, id LIMIT 10",
+            "SELECT * FROM t WHERE val IS NOT NULL ORDER BY val ASC NULLS FIRST, id LIMIT 10",
         ] {
             let plan = physical_plan(&ctx, sql).await;
             assert!(plan.contains("ProgressiveTopKExec"), "{sql}\n{plan}");

@@ -3587,6 +3587,7 @@ fn extract_timestamp_scalar(scalar: &ScalarValue) -> Option<(arrow_schema::TimeU
 
 enum CastRes<'a> {
     Bool(bool),
+    Float(f64),
     Int(i64),
     String(&'a str),
 }
@@ -3595,9 +3596,12 @@ fn cast_or_none(scalar: &ScalarValue) -> Option<CastRes<'_>> {
     match scalar {
         ScalarValue::Null => None,
         ScalarValue::Boolean(val) => val.map(CastRes::Bool),
-        // Never prune floats from Parquet min/max stats: Parquet omits NaN from
-        // min/max while DataFusion orders NaN > +inf.
-        ScalarValue::Float32(_) | ScalarValue::Float64(_) => None,
+        // Non-NaN floats are eligible ONLY for exact equality pruning in
+        // `satisfy_constraints`; range predicates stay unpruned because Parquet
+        // omits NaN from min/max while DataFusion orders `-NaN < -inf` and
+        // `+NaN > +inf`.
+        ScalarValue::Float32(val) => val.map(|v| CastRes::Float(v as f64)),
+        ScalarValue::Float64(val) => val.map(CastRes::Float),
         ScalarValue::Int8(val) => val.map(|val| CastRes::Int(val as i64)),
         ScalarValue::Int16(val) => val.map(|val| CastRes::Int(val as i64)),
         ScalarValue::Int32(val) => val.map(|val| CastRes::Int(val as i64)),
@@ -3633,6 +3637,20 @@ fn satisfy_constraints(value: CastRes, op: Operator, stats: &TypedStatistics) ->
     match (value, stats) {
         (CastRes::Bool(val), TypedStatistics::Bool(stats)) => {
             matches(val, stats.min, stats.max, op)
+        }
+        (CastRes::Float(val), TypedStatistics::Float(stats)) => {
+            if val.is_nan() || stats.min.is_nan() || stats.max.is_nan() || stats.min > stats.max {
+                return None;
+            }
+            // Only equality pruning is sound against Parquet float min/max:
+            // neither +NaN nor -NaN equals any non-NaN literal (and -0.0 == +0.0),
+            // whereas DataFusion evaluates `+NaN > +inf` and `-NaN < -inf` as true.
+            match op {
+                Operator::Eq | Operator::IsNotDistinctFrom => {
+                    Some(val >= stats.min && val <= stats.max)
+                }
+                _ => None,
+            }
         }
         (CastRes::Int(val), TypedStatistics::Int(stats)) => matches(val, stats.min, stats.max, op),
         (CastRes::String(val), TypedStatistics::String(stats)) => {
@@ -7861,5 +7879,67 @@ mod track_q1_tests {
             "narrowed non-nullable column with NULL must fail closed even on zero-match batch"
         );
         drop(writer);
+    }
+
+    #[test]
+    fn float_manifest_pruning_allows_exact_equality_only_and_guards_nan() {
+        use crate::catalog::column::{Column, Float64Type, StatsProvenance, TypedStatistics};
+        use crate::catalog::manifest::File;
+        use datafusion::logical_expr::{BinaryExpr, Operator};
+
+        let make_float_file = |min: f64, max: f64, complete: bool| File {
+            file_path: "f.parquet".to_string(),
+            file_size: 1024,
+            ingestion_size: 1024,
+            num_rows: 100,
+            sort_order_id: vec![],
+            columns: vec![Column {
+                name: "score".to_string(),
+                uncompressed_size: 800,
+                compressed_size: 400,
+                null_count: Some(0),
+                stats: Some(TypedStatistics::Float(Float64Type { min, max })),
+                stats_provenance: Some(StatsProvenance {
+                    complete_row_groups: complete,
+                    exact_min_max: true,
+                    timestamp_unit: None,
+                }),
+            }],
+        };
+
+        let is_not_distinct = |val: f64| {
+            Expr::BinaryExpr(BinaryExpr::new(
+                Box::new(col("score")),
+                Operator::IsNotDistinctFrom,
+                Box::new(lit(val)),
+            ))
+        };
+
+        let file = make_float_file(0.0, 100.0, true);
+        // Equality outside [min, max] prunes soundly even if NaN/-NaN is present.
+        assert!(file.can_be_pruned(&col("score").eq(lit(999.0_f64))));
+        assert!(file.can_be_pruned(&col("score").eq(lit(-1.0_f64))));
+        assert!(file.can_be_pruned(&is_not_distinct(999.0_f64)));
+        assert!(file.can_be_pruned(&col("score").eq(lit(f64::INFINITY))));
+        // Equality inside [min, max] (including -0.0 against min=0.0) must NOT prune.
+        assert!(!file.can_be_pruned(&col("score").eq(lit(50.0_f64))));
+        assert!(!file.can_be_pruned(&col("score").eq(lit(-0.0_f64))));
+        // NaN literal must NEVER prune.
+        assert!(!file.can_be_pruned(&col("score").eq(lit(f64::NAN))));
+        assert!(!file.can_be_pruned(&is_not_distinct(f64::NAN)));
+        // Range operators must NEVER prune from Parquet float min/max because
+        // DataFusion evaluates `+NaN > +inf` and `-NaN < -inf` as true.
+        assert!(!file.can_be_pruned(&col("score").lt(lit(-1.0_f64))));
+        assert!(!file.can_be_pruned(&col("score").lt_eq(lit(-1.0_f64))));
+        assert!(!file.can_be_pruned(&col("score").gt(lit(999.0_f64))));
+        assert!(!file.can_be_pruned(&col("score").gt_eq(lit(999.0_f64))));
+        // Incomplete row-group stats or NaN/inverted manifest bounds never prune.
+        assert!(
+            !make_float_file(0.0, 100.0, false).can_be_pruned(&col("score").eq(lit(999.0_f64)))
+        );
+        assert!(!make_float_file(100.0, 0.0, true).can_be_pruned(&col("score").eq(lit(999.0_f64))));
+        assert!(
+            !make_float_file(f64::NAN, 100.0, true).can_be_pruned(&col("score").eq(lit(999.0_f64)))
+        );
     }
 }
