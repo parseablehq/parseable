@@ -45,10 +45,15 @@ use datafusion::{
         BinaryExpr, Operator, TableProviderFilterPushDown, TableSource, TableType,
         physical_planning_context::PhysicalPlanningContext, utils::conjunction,
     },
-    physical_expr::create_physical_expr,
+    physical_expr::{EquivalenceProperties, create_physical_expr},
     physical_plan::{
-        ExecutionPlan, Statistics, empty::EmptyExec, filter::FilterExecBuilder,
-        stream::RecordBatchReceiverStream, streaming::PartitionStream, union::UnionExec,
+        DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties, Statistics,
+        empty::EmptyExec,
+        execution_plan::{Boundedness, EmissionType},
+        filter::FilterExecBuilder,
+        stream::RecordBatchReceiverStream,
+        streaming::PartitionStream,
+        union::UnionExec,
     },
     prelude::Expr,
     scalar::ScalarValue,
@@ -843,6 +848,30 @@ impl StandardTableProvider {
     }
 }
 
+/// Upper bound on `file_count * schema.fields().len()` for attaching full
+/// per-file `ColumnStatistics` to every `PartitionedFile` and merging dense
+/// non-time table statistics. Above this budget (e.g. 10,000 files × 400
+/// columns), `partitioned_files` skips per-file `Statistics` and only merges
+/// certified bounds for `time_column` to bound planning memory and CPU.
+const MAX_PER_FILE_COLUMN_STATS: usize = 250_000;
+
+fn merge_certified_scalar_bounds(
+    acc: (ScalarValue, ScalarValue),
+    next: (ScalarValue, ScalarValue),
+) -> Option<(ScalarValue, ScalarValue)> {
+    let (acc_min, acc_max) = acc;
+    let (next_min, next_max) = next;
+    let min = match acc_min.partial_cmp(&next_min)? {
+        std::cmp::Ordering::Greater => next_min,
+        _ => acc_min,
+    };
+    let max = match acc_max.partial_cmp(&next_max)? {
+        std::cmp::Ordering::Less => next_max,
+        _ => acc_max,
+    };
+    Some((min, max))
+}
+
 /// Groups manifest files into scan partitions and merges their statistics.
 ///
 /// The returned flag, whether the scan output is ordered by `time_column`, is always `false`: a
@@ -855,22 +884,35 @@ pub fn partitioned_files(
     manifest_files: Vec<File>,
     target_partitions: usize,
     _is_hot_tier: bool,
-    _time_column: &str,
+    time_column: &str,
 ) -> (
     Vec<Vec<PartitionedFile>>,
     datafusion::common::Statistics,
     bool,
 ) {
+    let total_files = manifest_files.len();
+    let num_fields = schema.fields().len();
+    let within_stats_budget = total_files.saturating_mul(num_fields) <= MAX_PER_FILE_COLUMN_STATS;
+    let attach_per_file_stats = total_files >= 2 && within_stats_budget;
+    let time_col_idx = schema.index_of(time_column).ok();
+
     let file_groups = balanced_file_groups(manifest_files, target_partitions);
     let mut partitioned_files = Vec::with_capacity(file_groups.len());
-    let num_fields = schema.fields().len();
-    // Per-schema-field merged min/max across ALL files:
-    //   None             => no file processed yet
-    //   Some(Some(stat)) => valid merged bounds across every file seen so far
-    //   Some(None)       => poisoned (at least one file lacked stats or mismatched)
-    let mut merged_stats: Vec<Option<Option<TypedStatistics>>> = vec![None; num_fields];
-    let mut merged_null_counts: Vec<Option<u64>> = vec![Some(0); num_fields];
-    let mut count = 0u64;
+    // Per-schema-field merged certified min/max across ALL files:
+    //   None                  => no file processed yet
+    //   Some(Some((lo, hi)))  => valid merged certified bounds across every file seen so far
+    //   Some(None)            => poisoned (at least one file lacked valid certified stats)
+    let mut merged_bounds: Vec<Option<Option<(ScalarValue, ScalarValue)>>> = vec![None; num_fields];
+    let mut merged_null_counts: Vec<Option<u64>> = if within_stats_budget {
+        vec![Some(0); num_fields]
+    } else {
+        let mut counts = vec![None; num_fields];
+        if let Some(idx) = time_col_idx {
+            counts[idx] = Some(0);
+        }
+        counts
+    };
+    let mut total_rows: Option<u64> = Some(0);
     let mut file_count = 0u64;
     for group in file_groups {
         let mut partition = Vec::with_capacity(group.len());
@@ -902,72 +944,106 @@ pub fn partitioned_files(
                 }
             }
 
-            let mut file_cols: HashMap<&str, &Column> = HashMap::with_capacity(columns.len());
-            for col in &columns {
-                file_cols.entry(col.name.as_str()).or_insert(col);
-            }
+            let mut pf = PartitionedFile::new(file_path, file_size);
 
-            let mut file_column_stats = Vec::with_capacity(num_fields);
-            for (field_idx, field) in schema.fields().iter().enumerate() {
-                let col = file_cols.get(field.name().as_str()).copied();
-                let file_null_count = col
-                    .and_then(|c| c.null_count)
-                    .and_then(|n| usize::try_from(n).ok())
-                    .map(Precision::Exact)
-                    .unwrap_or(Precision::Absent);
-                let (file_min, file_max) = col
-                    .and_then(|c| c.stats.as_ref())
-                    .and_then(|s| s.clone().min_max_as_scalar(field.data_type()))
-                    .map(|(min, max)| (Precision::Exact(min), Precision::Exact(max)))
-                    .unwrap_or((Precision::Absent, Precision::Absent));
+            if within_stats_budget {
+                let mut file_cols: HashMap<&str, &Column> = HashMap::with_capacity(columns.len());
+                for col in &columns {
+                    file_cols.entry(col.name.as_str()).or_insert(col);
+                }
 
-                file_column_stats.push(datafusion::common::ColumnStatistics {
-                    null_count: file_null_count,
-                    max_value: file_max,
-                    min_value: file_min,
-                    distinct_count: Precision::Absent,
-                    sum_value: Precision::Absent,
-                    byte_size: Precision::Absent,
-                });
+                let mut file_column_stats = if attach_per_file_stats {
+                    Vec::with_capacity(num_fields)
+                } else {
+                    Vec::new()
+                };
+                for (field_idx, field) in schema.fields().iter().enumerate() {
+                    let col = file_cols.get(field.name().as_str()).copied();
+                    // Validate each file's column independently via provenance-checked
+                    // `certified_min_max_as_scalar` before merging so invalid/uncertified/
+                    // float bounds are never published or rehabilitated.
+                    let certified_bounds =
+                        col.and_then(|c| c.certified_min_max_as_scalar(field.data_type()));
 
-                // Sound table-level merge: every file must provide compatible
-                // stats for a column to remain `Precision::Exact`.
-                let col_stats = col.and_then(|c| c.stats.as_ref());
-                merged_stats[field_idx] = match (merged_stats[field_idx].take(), col_stats) {
-                    (None, Some(s)) => Some(Some(s.clone())),
-                    (Some(Some(acc)), Some(s)) => Some(acc.update(s.clone())),
+                    if attach_per_file_stats {
+                        let file_null_count = col
+                            .and_then(|c| c.null_count)
+                            .and_then(|n| usize::try_from(n).ok())
+                            .map(Precision::Exact)
+                            .unwrap_or(Precision::Absent);
+                        let (file_min, file_max) = certified_bounds
+                            .as_ref()
+                            .map(|(min, max)| {
+                                (Precision::Exact(min.clone()), Precision::Exact(max.clone()))
+                            })
+                            .unwrap_or((Precision::Absent, Precision::Absent));
+                        file_column_stats.push(datafusion::common::ColumnStatistics {
+                            null_count: file_null_count,
+                            max_value: file_max,
+                            min_value: file_min,
+                            distinct_count: Precision::Absent,
+                            sum_value: Precision::Absent,
+                            byte_size: Precision::Absent,
+                        });
+                    }
+
+                    // Sound table-level merge: every file must provide certified
+                    // compatible bounds for a column to remain `Precision::Exact`.
+                    merged_bounds[field_idx] =
+                        match (merged_bounds[field_idx].take(), certified_bounds) {
+                            (None, Some(bounds)) => Some(Some(bounds)),
+                            (Some(Some(acc)), Some(bounds)) => {
+                                Some(merge_certified_scalar_bounds(acc, bounds))
+                            }
+                            _ => Some(None),
+                        };
+                    merged_null_counts[field_idx] = match (
+                        merged_null_counts[field_idx],
+                        col.and_then(|c| c.null_count),
+                    ) {
+                        (Some(acc), Some(n)) => acc.checked_add(n),
+                        _ => None,
+                    };
+                }
+
+                if attach_per_file_stats {
+                    // Leave `num_rows: Absent` on individual PartitionedFiles so
+                    // DataFusion never mistakes pre-filter row counts on boundary
+                    // scans, while exposing certified per-file min/max/null_count
+                    // for ProgressiveTopKExec and pruning.
+                    let file_stats = datafusion::common::Statistics {
+                        num_rows: Precision::Absent,
+                        total_byte_size: Precision::Absent,
+                        column_statistics: file_column_stats,
+                    };
+                    pf = pf.with_statistics(Arc::new(file_stats));
+                }
+            } else if let Some(idx) = time_col_idx {
+                let field = schema.field(idx);
+                let col = columns.iter().find(|c| c.name == time_column);
+                let certified_bounds =
+                    col.and_then(|c| c.certified_min_max_as_scalar(field.data_type()));
+                merged_bounds[idx] = match (merged_bounds[idx].take(), certified_bounds) {
+                    (None, Some(bounds)) => Some(Some(bounds)),
+                    (Some(Some(acc)), Some(bounds)) => {
+                        Some(merge_certified_scalar_bounds(acc, bounds))
+                    }
                     _ => Some(None),
                 };
-                merged_null_counts[field_idx] = match (
-                    merged_null_counts[field_idx],
-                    col.and_then(|c| c.null_count),
-                ) {
-                    (Some(acc), Some(n)) => acc.checked_add(n),
-                    _ => None,
-                };
+                merged_null_counts[idx] =
+                    match (merged_null_counts[idx], col.and_then(|c| c.null_count)) {
+                        (Some(acc), Some(n)) => acc.checked_add(n),
+                        _ => None,
+                    };
             }
 
-            // Leave `num_rows: Absent` on individual PartitionedFiles so
-            // DataFusion never mistakes pre-filter row counts on boundary
-            // scans, while exposing certified per-file min/max/null_count for
-            // ProgressiveTopKExec and pruning.
-            let file_stats = datafusion::common::Statistics {
-                num_rows: Precision::Absent,
-                total_byte_size: Precision::Absent,
-                column_statistics: file_column_stats,
-            };
-            let pf =
-                PartitionedFile::new(file_path, file_size).with_statistics(Arc::new(file_stats));
             partition.push(pf);
-            count += num_rows;
+            total_rows = total_rows.and_then(|acc| acc.checked_add(num_rows));
         }
         partitioned_files.push(partition);
     }
-    let statistics = schema
-        .fields()
-        .iter()
-        .enumerate()
-        .map(|(field_idx, field)| {
+    let statistics = (0..num_fields)
+        .map(|field_idx| {
             let null_count = if file_count == 0 {
                 Precision::Absent
             } else {
@@ -976,11 +1052,10 @@ pub fn partitioned_files(
                     .map(Precision::Exact)
                     .unwrap_or(Precision::Absent)
             };
-            let (min_value, max_value) = merged_stats[field_idx]
+            let (min_value, max_value) = merged_bounds[field_idx]
                 .as_ref()
-                .and_then(|stats| stats.as_ref())
-                .and_then(|stats| stats.clone().min_max_as_scalar(field.data_type()))
-                .map(|(min, max)| (Precision::Exact(min), Precision::Exact(max)))
+                .and_then(|bounds| bounds.as_ref())
+                .map(|(min, max)| (Precision::Exact(min.clone()), Precision::Exact(max.clone())))
                 .unwrap_or((Precision::Absent, Precision::Absent));
             datafusion::common::ColumnStatistics {
                 null_count,
@@ -993,8 +1068,12 @@ pub fn partitioned_files(
         })
         .collect();
 
+    let num_rows = total_rows
+        .and_then(|n| usize::try_from(n).ok())
+        .map(Precision::Exact)
+        .unwrap_or(Precision::Absent);
     let statistics = datafusion::common::Statistics {
-        num_rows: Precision::Exact(count as usize),
+        num_rows,
         total_byte_size: Precision::Absent,
         column_statistics: statistics,
     };
@@ -1040,29 +1119,54 @@ enum SharedManifestPolicy {
     Bypass,
     /// Historical scan: share every manifest through `METADATA_CACHE`.
     All,
-    /// Live-window scan: keep `.stream.json` and manifests overlapping the
-    /// staging window uncached, while sharing strictly closed historical
-    /// manifests whose `time_upper_bound < cutoff`.
+    /// Standalone (`Mode::All`) live-window scan: keep `.stream.json` and
+    /// manifests overlapping the staging window uncached, while sharing
+    /// strictly closed historical manifests whose `time_upper_bound < cutoff`.
     ClosedBefore(NaiveDateTime),
 }
 
-/// Whether `item` may be read from the process-wide metadata cache.
+/// Selects the shared manifest cache policy for a scan.
 ///
-/// Historical scans share every decoded manifest across concurrent queries.
-/// Live-window scans still bypass the shared cache for `.stream.json` and for
-/// manifests whose `time_upper_bound` overlaps the 5-minute staging window,
-/// while allowing strictly closed historical manifests
-/// (`item.time_upper_bound.naive_utc() < staging_window_cutoff`) to share
-/// `METADATA_CACHE` via `reserve_manifest_slot`.
+/// Standalone vs. distributed consistency boundary:
+/// - When `METADATA_CACHE` is disabled, always returns `Bypass`.
+/// - Pure historical scans (`shared && !include_staging`) share all manifests
+///   via `All`, bounded by `P_METADATA_CACHE_TTL_MS`.
+/// - Live-window scans (`include_staging == true` or `!shared`):
+///   - In standalone `Mode::All`, this single server process owns every
+///     metastore write and synchronously calls `METADATA_CACHE.invalidate_stream`
+///     after `put_manifest`, `put_stream_json`, `delete_manifest`,
+///     `delete_stream_partition`, and `delete_stream` (before staged files are
+///     unlinked). Strictly closed historical manifests
+///     (`item.time_upper_bound.naive_utc() < cutoff`) can therefore be shared
+///     safely via `ClosedBefore(cutoff)`.
+///   - In distributed modes (`Mode::Query`, `Mode::Prism`, `Mode::Ingest`,
+///     `Mode::Index`), separate ingest/index nodes can append late-arriving data
+///     to older manifests without invalidating this node's local
+///     `METADATA_CACHE`, so live-window scans MUST `Bypass` the shared manifest
+///     cache completely.
+fn shared_manifest_policy(
+    cache_enabled: bool,
+    shared: bool,
+    include_staging: bool,
+    mode: Mode,
+    cutoff: NaiveDateTime,
+) -> SharedManifestPolicy {
+    if !cache_enabled {
+        SharedManifestPolicy::Bypass
+    } else if shared && !include_staging {
+        SharedManifestPolicy::All
+    } else if mode == Mode::All {
+        SharedManifestPolicy::ClosedBefore(cutoff)
+    } else {
+        SharedManifestPolicy::Bypass
+    }
+}
+
+/// Whether `item` may be read from the process-wide metadata cache under
+/// `policy`.
 ///
-/// Consistency invariant: every local metastore write (`put_manifest`,
-/// `put_stream_json`, `delete_manifest`, `delete_stream_partition`,
-/// `delete_stream`) calls `METADATA_CACHE.invalidate_stream` after the write
-/// returns and before staged files are unlinked, and `reserve_manifest_slot`
-/// detaches invalidated slots so in-flight batch fetches cannot repopulate
-/// stale manifests. A late upload into an older manifest on this node is
-/// therefore immediately visible to the next query; writes from other nodes
-/// remain bounded by `P_METADATA_CACHE_TTL_MS`.
+/// See [`shared_manifest_policy`] for the standalone (`Mode::All`) versus
+/// distributed (`Mode::Query | Mode::Prism`) consistency invariants.
 fn shares_manifest(policy: SharedManifestPolicy, item: &ManifestItem) -> bool {
     if !METADATA_CACHE.enabled() {
         return false;
@@ -1428,13 +1532,13 @@ impl TableProvider for StandardTableProvider {
         }
 
         let exact_filter_plan = ExactTimeFilterPlan::new(filters, &self.time_partition);
-        let manifest_cache_policy = if !METADATA_CACHE.enabled() {
-            SharedManifestPolicy::Bypass
-        } else if shared && !include_staging {
-            SharedManifestPolicy::All
-        } else {
-            SharedManifestPolicy::ClosedBefore(staging_window_cutoff())
-        };
+        let manifest_cache_policy = shared_manifest_policy(
+            METADATA_CACHE.enabled(),
+            shared,
+            include_staging,
+            PARSEABLE.options.mode,
+            staging_window_cutoff(),
+        );
 
         let mut manifest_files = collect_from_snapshot_cached(
             &merged_snapshot,
@@ -1765,31 +1869,114 @@ struct StagingTwoPhaseFilter {
 /// used (avoids extra setup when only 1–3 columns are projected anyway).
 const STAGING_TWO_PHASE_MIN_OUTPUT_COLUMNS: usize = 4;
 
-fn is_repeatable_staging_filter(expr: &Expr) -> bool {
-    !expr
-        .exists(|node| {
-            Ok(match node {
-                Expr::ScalarFunction(function) => {
-                    function.func.signature().volatility
-                        != datafusion::logical_expr::Volatility::Immutable
-                }
-                Expr::ScalarSubquery(_)
-                | Expr::Exists(_)
-                | Expr::InSubquery(_)
-                | Expr::SetComparison(_)
-                | Expr::OuterReferenceColumn(..)
-                | Expr::ScalarVariable(..)
-                | Expr::Placeholder(_)
-                | Expr::HigherOrderFunction(_)
-                | Expr::Lambda(_)
-                | Expr::LambdaVariable(_)
-                | Expr::Unnest(_)
-                | Expr::AggregateFunction(_)
-                | Expr::WindowFunction(_) => true,
-                _ => false,
+fn is_non_throwing_comparison_type(data_type: &arrow_schema::DataType) -> bool {
+    use arrow_schema::DataType;
+    matches!(
+        data_type,
+        DataType::Boolean
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Decimal32(_, _)
+            | DataType::Decimal64(_, _)
+            | DataType::Decimal128(_, _)
+            | DataType::Decimal256(_, _)
+            | DataType::Date32
+            | DataType::Date64
+            | DataType::Time32(_)
+            | DataType::Time64(_)
+            | DataType::Timestamp(_, _)
+            | DataType::Duration(_)
+            | DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+    )
+}
+
+/// Returns `true` ONLY for provably non-throwing predicates safe to evaluate
+/// before other short-circuiting query filters during two-phase staging decode:
+/// - `And`, `Or`, `Not`
+/// - `IsNull(Column)`, `IsNotNull(Column)`
+/// - `InList` over a `Column` where every list item is a `Literal` with the
+///   exact same `DataType` as the column in `projected_schema`
+/// - `BinaryExpr` (`Eq`, `NotEq`, `Lt`, `LtEq`, `Gt`, `GtEq`,
+///   `IsDistinctFrom`, `IsNotDistinctFrom`) between a `Column` and a `Literal`
+///   of the exact same `DataType` as the column in `projected_schema`.
+///
+/// Rejects `Cast`, `TryCast`, arithmetic, `Like`/regex, and all
+/// `ScalarFunction`s so Phase 1 can never throw an error on a row that another
+/// predicate would have excluded.
+fn is_provably_non_throwing_staging_filter(expr: &Expr, projected_schema: &Schema) -> bool {
+    match expr {
+        Expr::BinaryExpr(bin) => match bin.op {
+            Operator::And | Operator::Or => {
+                is_provably_non_throwing_staging_filter(&bin.left, projected_schema)
+                    && is_provably_non_throwing_staging_filter(&bin.right, projected_schema)
+            }
+            Operator::Eq
+            | Operator::NotEq
+            | Operator::Lt
+            | Operator::LtEq
+            | Operator::Gt
+            | Operator::GtEq
+            | Operator::IsDistinctFrom
+            | Operator::IsNotDistinctFrom => {
+                let Some((column, literal)) = (match (bin.left.as_ref(), bin.right.as_ref()) {
+                    (Expr::Column(c), Expr::Literal(lit, _))
+                    | (Expr::Literal(lit, _), Expr::Column(c)) => Some((c, lit)),
+                    _ => None,
+                }) else {
+                    return false;
+                };
+                let Ok(field) = projected_schema.field_with_name(&column.name) else {
+                    return false;
+                };
+                is_non_throwing_comparison_type(field.data_type())
+                    && literal.data_type() == *field.data_type()
+            }
+            _ => false,
+        },
+        Expr::Not(inner) => is_provably_non_throwing_staging_filter(inner, projected_schema),
+        Expr::IsNull(inner) | Expr::IsNotNull(inner) => {
+            matches!(inner.as_ref(), Expr::Column(c) if projected_schema.field_with_name(&c.name).is_ok())
+        }
+        Expr::InList(in_list) => {
+            let Expr::Column(column) = in_list.expr.as_ref() else {
+                return false;
+            };
+            let Ok(field) = projected_schema.field_with_name(&column.name) else {
+                return false;
+            };
+            if !is_non_throwing_comparison_type(field.data_type()) {
+                return false;
+            }
+            in_list.list.iter().all(|item| {
+                matches!(item, Expr::Literal(lit, _) if lit.data_type() == *field.data_type())
             })
-        })
-        .unwrap_or(true)
+        }
+        _ => false,
+    }
+}
+
+fn collect_top_level_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    if let Expr::BinaryExpr(bin) = expr
+        && bin.op == Operator::And
+    {
+        collect_top_level_conjuncts(&bin.left, out);
+        collect_top_level_conjuncts(&bin.right, out);
+    } else {
+        out.push(expr);
+    }
 }
 
 fn build_staging_two_phase_filter(
@@ -1797,14 +1984,24 @@ fn build_staging_two_phase_filter(
     filters: &[Expr],
     state: &dyn Session,
 ) -> Option<StagingTwoPhaseFilter> {
-    if filters.is_empty()
-        || projected_schema.fields().len() < STAGING_TWO_PHASE_MIN_OUTPUT_COLUMNS
-        || !filters.iter().all(is_repeatable_staging_filter)
+    if filters.is_empty() || projected_schema.fields().len() < STAGING_TWO_PHASE_MIN_OUTPUT_COLUMNS
     {
         return None;
     }
+    let mut conjuncts = Vec::new();
+    for filter in filters {
+        collect_top_level_conjuncts(filter, &mut conjuncts);
+    }
+    let safe_filters: Vec<Expr> = conjuncts
+        .into_iter()
+        .filter(|expr| is_provably_non_throwing_staging_filter(expr, projected_schema))
+        .cloned()
+        .collect();
+    if safe_filters.is_empty() {
+        return None;
+    }
     let mut pred_indices = Vec::new();
-    for column in filters.iter().flat_map(Expr::column_refs) {
+    for column in safe_filters.iter().flat_map(Expr::column_refs) {
         let idx = projected_schema.index_of(&column.name).ok()?;
         pred_indices.push(idx);
     }
@@ -1814,7 +2011,7 @@ fn build_staging_two_phase_filter(
         return None;
     }
     let filter_schema = Arc::new(projected_schema.project(&pred_indices).ok()?);
-    let expr = conjunction(filters.to_vec())?;
+    let expr = conjunction(safe_filters)?;
     let df_schema = filter_schema.as_ref().clone().to_dfschema().ok()?;
     let predicate = create_physical_expr(
         &expr,
@@ -1831,8 +2028,9 @@ fn build_staging_two_phase_filter(
 
 /// Resolves sorted unique `(filter_indices, output_indices)` in `file_schema`
 /// for two-phase filter-first IPC decoding. Returns `None` if `file_schema`
-/// contains duplicate column names or if two-phase decoding would not skip any
-/// payload columns for this file.
+/// contains duplicate column names, if any projected column narrows
+/// nullability (`file_field.is_nullable() && !table_field.is_nullable()`), or
+/// if two-phase decoding would not skip any payload columns for this file.
 fn two_phase_file_indices(
     file_schema: &Schema,
     filter_schema: &Schema,
@@ -1858,6 +2056,12 @@ fn two_phase_file_indices(
     let mut output_cols = Vec::with_capacity(projected_schema.fields().len());
     for field in projected_schema.fields() {
         if let Some(&idx) = file_indices.get(field.name().as_str()) {
+            // Skipping Phase 2 on zero-match batches would hide NULL values in
+            // a nullable file column that narrows into a non-nullable table
+            // column; disable two-phase decoding so BatchAdapter fails closed.
+            if file_schema.field(idx).is_nullable() && !field.is_nullable() {
+                return None;
+            }
             output_cols.push(idx);
         }
     }
@@ -2347,6 +2551,9 @@ impl PartitionStream for StagingDiskPartition {
             let empty_schema = Arc::new(Schema::empty());
             let mut adapter = BatchAdapter::new(schema.clone());
             for unit in work {
+                if tx.is_closed() {
+                    break;
+                }
                 let keep_going = match unit {
                     StagingDiskWork::Failed(err) => {
                         return Err(DataFusionError::Execution(err));
@@ -2591,13 +2798,124 @@ fn checked_manifest_total_rows(files: &[File]) -> DataFusionResult<u64> {
     })
 }
 
-/// Lazy zero-I/O `PartitionStream` that emits `total_rows` zero-column rows in
-/// `batch_size` chunks for verified interior manifest files.
+/// Lazy zero-I/O `ExecutionPlan` that exposes `Precision::Exact(total_rows)`
+/// in `partition_statistics` (so DataFusion's `AggregateStatistics` folds pure
+/// all-interior `SELECT COUNT(*)` in O(1)) while still emitting lazy
+/// `batch_size` empty batches in `execute()` for any consumer (such as a
+/// `UnionExec` with boundary/staging branches) that pulls rows.
 #[derive(Debug)]
-struct ManifestRowCountPartition {
+struct ManifestRowCountExec {
     schema: SchemaRef,
     total_rows: u64,
     batch_size: usize,
+    properties: Arc<PlanProperties>,
+}
+
+impl ManifestRowCountExec {
+    fn new(schema: SchemaRef, total_rows: u64, batch_size: usize) -> Self {
+        let properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(schema.clone()),
+            Partitioning::UnknownPartitioning(1),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        Self {
+            schema,
+            total_rows,
+            batch_size,
+            properties,
+        }
+    }
+}
+
+impl DisplayAs for ManifestRowCountExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ManifestRowCountExec: rows={}", self.total_rows)
+    }
+}
+
+impl ExecutionPlan for ManifestRowCountExec {
+    fn name(&self) -> &str {
+        "ManifestRowCountExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(
+            &Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+        ) -> DataFusionResult<TreeNodeRecursion>,
+    ) -> DataFusionResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        if !children.is_empty() {
+            return Err(DataFusionError::Internal(
+                "ManifestRowCountExec does not accept children".to_string(),
+            ));
+        }
+        Ok(self)
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        _context: Arc<TaskContext>,
+    ) -> DataFusionResult<SendableRecordBatchStream> {
+        if partition != 0 {
+            return Err(DataFusionError::Internal(format!(
+                "ManifestRowCountExec invalid partition {partition}, expected 0"
+            )));
+        }
+        Ok(Box::pin(ManifestRowCountStream {
+            schema: self.schema.clone(),
+            remaining: self.total_rows,
+            batch_size: u64::try_from(self.batch_size.max(1)).unwrap_or(u64::MAX),
+        }))
+    }
+
+    fn partition_statistics(&self, partition: Option<usize>) -> DataFusionResult<Arc<Statistics>> {
+        self.compute_statistics(partition)
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        _input_stats: &[Arc<Statistics>],
+        args: &datafusion::physical_plan::statistics::StatisticsArgs,
+    ) -> DataFusionResult<Arc<Statistics>> {
+        self.compute_statistics(args.partition())
+    }
+}
+
+impl ManifestRowCountExec {
+    fn compute_statistics(&self, partition: Option<usize>) -> DataFusionResult<Arc<Statistics>> {
+        if let Some(idx) = partition
+            && idx != 0
+        {
+            return Err(DataFusionError::Internal(format!(
+                "Invalid partition index: {idx}, the partition count is 1"
+            )));
+        }
+        let num_rows = usize::try_from(self.total_rows)
+            .map(Precision::Exact)
+            .unwrap_or(Precision::Absent);
+        Ok(Arc::new(Statistics {
+            num_rows,
+            total_byte_size: Precision::Absent,
+            column_statistics: Statistics::new_unknown(&self.schema).column_statistics,
+        }))
+    }
 }
 
 struct ManifestRowCountStream {
@@ -2631,20 +2949,6 @@ impl datafusion::execution::RecordBatchStream for ManifestRowCountStream {
     }
 }
 
-impl PartitionStream for ManifestRowCountPartition {
-    fn schema(&self) -> &SchemaRef {
-        &self.schema
-    }
-
-    fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
-        Box::pin(ManifestRowCountStream {
-            schema: self.schema.clone(),
-            remaining: self.total_rows,
-            batch_size: u64::try_from(self.batch_size.max(1)).unwrap_or(u64::MAX),
-        })
-    }
-}
-
 /// Builds a lightweight zero-I/O scan over `interior_files`' manifest row
 /// counts for empty-projection queries whose filters are all satisfied by
 /// `interior_files`.
@@ -2661,13 +2965,11 @@ async fn manifest_row_count_plan(
     }
     let empty_schema = Arc::new(table_schema.project(&[])?);
     let batch_size = usize::from(state.config_options().execution.batch_size).clamp(1, 65_536);
-    let partition = Arc::new(ManifestRowCountPartition {
-        schema: empty_schema.clone(),
+    Ok(Some(Arc::new(ManifestRowCountExec::new(
+        empty_schema,
         total_rows,
         batch_size,
-    }) as Arc<dyn PartitionStream>;
-    let table = StreamingTable::try_new(empty_schema, vec![partition])?;
-    table.scan(state, Some(&vec![]), &[], limit).await.map(Some)
+    ))))
 }
 
 fn projected_staging_mem_table(
@@ -3055,10 +3357,12 @@ impl ExactTimeFilterPlan {
     }
 }
 
-/// Returns `true` only when `file`'s manifest statistics for `time_column`
-/// prove that every row in the file is non-null and satisfies every bound in
-/// `exact_bounds`. Missing, nullable-with-unknown-null-count, non-timestamp,
-/// or inverted statistics fail closed (`false`).
+/// Returns `true` only when `file`'s certified manifest statistics for
+/// `time_column` prove that every row in the file is non-null and satisfies
+/// every bound in `exact_bounds`. Missing provenance (legacy manifests),
+/// incomplete row groups, non-exact bounds (e.g. `INT96`), missing/mismatched
+/// timestamp units, nullable-with-unknown-null-count, non-timestamp, or
+/// inverted statistics all fail closed (`false`).
 fn file_satisfies_exact_time_bounds(
     file: &File,
     schema: &SchemaRef,
@@ -3082,14 +3386,11 @@ fn file_satisfies_exact_time_bounds(
     if !provably_no_nulls {
         return false;
     }
-    let Some(TypedStatistics::Int(stats)) = &col.stats else {
+    let Some((min_val, max_val)) = col.certified_timestamp_bounds(*field_unit) else {
         return false;
     };
-    if stats.min > stats.max {
-        return false;
-    }
-    let file_min = timestamp_to_nanos_i128(stats.min, *field_unit);
-    let file_max = timestamp_to_nanos_i128(stats.max, *field_unit);
+    let file_min = timestamp_to_nanos_i128(min_val, *field_unit);
+    let file_max = timestamp_to_nanos_i128(max_val, *field_unit);
     exact_bounds.iter().all(|bound| match bound.op {
         Operator::Gt => file_min > bound.bound_nanos,
         Operator::GtEq => file_min >= bound.bound_nanos,
@@ -3220,9 +3521,32 @@ pub trait ManifestExt: ManifestFile {
             return false;
         };
 
+        if col
+            .stats_provenance
+            .is_some_and(|prov| !prov.complete_row_groups)
+        {
+            return false;
+        }
+
         let Some((op, value)) = extract_op_scalar(partial_filter) else {
             return false;
         };
+
+        // Timestamp pruning requires verified provenance (`complete_row_groups`,
+        // `exact_min_max`, and lossless `timestamp_unit` conversion) so legacy
+        // manifests, `INT96` columns, or different-unit timestamps are never
+        // falsely pruned against a mismatched unit.
+        if let Some((unit, ts_val)) = extract_timestamp_scalar(value) {
+            let Some((min, max)) = col.certified_timestamp_bounds(unit) else {
+                return false;
+            };
+            return !satisfy_constraints(
+                CastRes::Int(ts_val),
+                op,
+                &TypedStatistics::Int(crate::catalog::column::Int64Type { min, max }),
+            )
+            .unwrap_or(true);
+        }
 
         let Some(value) = cast_or_none(value) else {
             return false;
@@ -3238,10 +3562,25 @@ pub trait ManifestExt: ManifestFile {
 
 impl<T: ManifestFile> ManifestExt for T {}
 
+fn extract_timestamp_scalar(scalar: &ScalarValue) -> Option<(arrow_schema::TimeUnit, i64)> {
+    match scalar {
+        ScalarValue::TimestampSecond(Some(v), _) => Some((arrow_schema::TimeUnit::Second, *v)),
+        ScalarValue::TimestampMillisecond(Some(v), _) => {
+            Some((arrow_schema::TimeUnit::Millisecond, *v))
+        }
+        ScalarValue::TimestampMicrosecond(Some(v), _) => {
+            Some((arrow_schema::TimeUnit::Microsecond, *v))
+        }
+        ScalarValue::TimestampNanosecond(Some(v), _) => {
+            Some((arrow_schema::TimeUnit::Nanosecond, *v))
+        }
+        _ => None,
+    }
+}
+
 enum CastRes<'a> {
     Bool(bool),
     Int(i64),
-    Float(f64),
     String(&'a str),
 }
 
@@ -3249,8 +3588,9 @@ fn cast_or_none(scalar: &ScalarValue) -> Option<CastRes<'_>> {
     match scalar {
         ScalarValue::Null => None,
         ScalarValue::Boolean(val) => val.map(CastRes::Bool),
-        ScalarValue::Float32(val) => val.map(|val| CastRes::Float(val as f64)),
-        ScalarValue::Float64(val) => val.map(CastRes::Float),
+        // Never prune floats from Parquet min/max stats: Parquet omits NaN from
+        // min/max while DataFusion orders NaN > +inf.
+        ScalarValue::Float32(_) | ScalarValue::Float64(_) => None,
         ScalarValue::Int8(val) => val.map(|val| CastRes::Int(val as i64)),
         ScalarValue::Int16(val) => val.map(|val| CastRes::Int(val as i64)),
         ScalarValue::Int32(val) => val.map(|val| CastRes::Int(val as i64)),
@@ -3258,16 +3598,20 @@ fn cast_or_none(scalar: &ScalarValue) -> Option<CastRes<'_>> {
         ScalarValue::UInt8(val) => val.map(|val| CastRes::Int(val as i64)),
         ScalarValue::UInt16(val) => val.map(|val| CastRes::Int(val as i64)),
         ScalarValue::UInt32(val) => val.map(|val| CastRes::Int(val as i64)),
-        ScalarValue::UInt64(val) => val.map(|val| CastRes::Int(val as i64)),
+        ScalarValue::UInt64(val) => val
+            .and_then(|val| i64::try_from(val).ok())
+            .map(CastRes::Int),
         ScalarValue::Utf8(val) => val.as_ref().map(|val| CastRes::String(val)),
         ScalarValue::Date32(val) => val.map(|val| CastRes::Int(val as i64)),
-        ScalarValue::TimestampMillisecond(val, _) => val.map(CastRes::Int),
         _ => None,
     }
 }
 
 fn satisfy_constraints(value: CastRes, op: Operator, stats: &TypedStatistics) -> Option<bool> {
     fn matches<T: std::cmp::PartialOrd>(value: T, min: T, max: T, op: Operator) -> Option<bool> {
+        if min > max {
+            return None;
+        }
         let val = match op {
             Operator::Eq | Operator::IsNotDistinctFrom => value >= min && value <= max,
             Operator::Lt => value > min,
@@ -3284,9 +3628,6 @@ fn satisfy_constraints(value: CastRes, op: Operator, stats: &TypedStatistics) ->
             matches(val, stats.min, stats.max, op)
         }
         (CastRes::Int(val), TypedStatistics::Int(stats)) => matches(val, stats.min, stats.max, op),
-        (CastRes::Float(val), TypedStatistics::Float(stats)) => {
-            matches(val, stats.min, stats.max, op)
-        }
         (CastRes::String(val), TypedStatistics::String(stats)) => {
             matches(val, &stats.min, &stats.max, op)
         }
@@ -3601,6 +3942,7 @@ mod tests {
     }
 
     fn time_sorted_file(path: &str, size: u64, min: i64, max: i64) -> File {
+        use crate::catalog::column::{ManifestTimeUnit, StatsProvenance};
         File {
             file_path: path.to_owned(),
             file_size: size,
@@ -3610,6 +3952,11 @@ mod tests {
                 null_count: Some(0),
                 uncompressed_size: 0,
                 compressed_size: 0,
+                stats_provenance: Some(StatsProvenance {
+                    complete_row_groups: true,
+                    exact_min_max: true,
+                    timestamp_unit: Some(ManifestTimeUnit::Millisecond),
+                }),
             }],
             sort_order_id: vec![("p_timestamp".to_owned(), SortOrder::DescNullsLast)],
             ..File::default()
@@ -5879,6 +6226,11 @@ mod track_q1_tests {
 
         // Interior manifest entries point to NON-EXISTENT paths: if execution
         // ever attempted to open them, the query would fail with NotFound.
+        let verified_ts = Some(crate::catalog::column::StatsProvenance {
+            complete_row_groups: true,
+            exact_min_max: true,
+            timestamp_unit: Some(crate::catalog::column::ManifestTimeUnit::Millisecond),
+        });
         let fake_interior = |name: &str, min_ms: i64, max_ms: i64, num_rows: u64| File {
             file_path: dir.path().join(name).to_string_lossy().into_owned(),
             num_rows,
@@ -5892,6 +6244,7 @@ mod track_q1_tests {
                 null_count: Some(0),
                 uncompressed_size: 0,
                 compressed_size: 0,
+                stats_provenance: verified_ts,
             }],
             ..File::default()
         };
@@ -6050,6 +6403,11 @@ mod track_q1_tests {
             ..File::default()
         };
 
+        let verified_ts = Some(crate::catalog::column::StatsProvenance {
+            complete_row_groups: true,
+            exact_min_max: true,
+            timestamp_unit: Some(crate::catalog::column::ManifestTimeUnit::Millisecond),
+        });
         let missing_col = make_file("missing_col.parquet", None);
         let missing_stats = make_file(
             "missing_stats.parquet",
@@ -6059,6 +6417,7 @@ mod track_q1_tests {
                 null_count: Some(0),
                 uncompressed_size: 0,
                 compressed_size: 0,
+                stats_provenance: verified_ts,
             }),
         );
         let has_nulls = make_file(
@@ -6069,6 +6428,7 @@ mod track_q1_tests {
                 null_count: Some(1),
                 uncompressed_size: 0,
                 compressed_size: 0,
+                stats_provenance: verified_ts,
             }),
         );
         let unknown_nulls = make_file(
@@ -6079,6 +6439,18 @@ mod track_q1_tests {
                 null_count: None,
                 uncompressed_size: 0,
                 compressed_size: 0,
+                stats_provenance: verified_ts,
+            }),
+        );
+        let legacy_no_provenance = make_file(
+            "legacy_no_provenance.parquet",
+            Some(Column {
+                name: DEFAULT_TIMESTAMP_KEY.to_owned(),
+                stats: valid_stats.clone(),
+                null_count: Some(0),
+                uncompressed_size: 0,
+                compressed_size: 0,
+                stats_provenance: None,
             }),
         );
         let inverted_stats = make_file(
@@ -6092,6 +6464,7 @@ mod track_q1_tests {
                 null_count: Some(0),
                 uncompressed_size: 0,
                 compressed_size: 0,
+                stats_provenance: verified_ts,
             }),
         );
         let string_stats = make_file(
@@ -6105,6 +6478,7 @@ mod track_q1_tests {
                 null_count: Some(0),
                 uncompressed_size: 0,
                 compressed_size: 0,
+                stats_provenance: verified_ts,
             }),
         );
         let verified_zero_nulls = make_file(
@@ -6115,6 +6489,7 @@ mod track_q1_tests {
                 null_count: Some(0),
                 uncompressed_size: 0,
                 compressed_size: 0,
+                stats_provenance: verified_ts,
             }),
         );
 
@@ -6123,6 +6498,7 @@ mod track_q1_tests {
             missing_stats,
             has_nulls,
             unknown_nulls,
+            legacy_no_provenance,
             inverted_stats,
             string_stats,
             verified_zero_nulls,
@@ -6137,10 +6513,10 @@ mod track_q1_tests {
                 .collect::<Vec<_>>(),
             vec!["verified_zero_nulls.parquet"]
         );
-        assert_eq!(boundary.len(), 6);
+        assert_eq!(boundary.len(), 7);
 
-        // On non-nullable schema: `unknown_nulls` (legacy manifest without null_count)
-        // AND `verified_zero_nulls` are interior; `has_nulls` (Some(1)) STILL stays boundary!
+        // On non-nullable schema: certified `unknown_nulls` AND `verified_zero_nulls`
+        // are interior; `legacy_no_provenance` and `has_nulls` STAY boundary!
         let (interior, boundary) = filter_plan.split_files(all, &non_null_schema);
         assert_eq!(
             interior
@@ -6149,7 +6525,7 @@ mod track_q1_tests {
                 .collect::<Vec<_>>(),
             vec!["unknown_nulls.parquet", "verified_zero_nulls.parquet"]
         );
-        assert_eq!(boundary.len(), 5);
+        assert_eq!(boundary.len(), 6);
 
         // Real Parquet file with a NULL timestamp row inside an otherwise in-range minute:
         // must stay in boundary_files and exclude the NULL row in COUNT(*).
@@ -6419,7 +6795,9 @@ mod track_q1_tests {
 
     #[test]
     fn partitioned_files_attaches_per_file_timestamp_stats_and_merges_soundly() {
-        use crate::catalog::column::{Column, Int64Type, TypedStatistics};
+        use crate::catalog::column::{
+            Column, Int64Type, ManifestTimeUnit, StatsProvenance, TypedStatistics,
+        };
         use crate::catalog::manifest::File;
         use datafusion::common::stats::Precision;
 
@@ -6431,6 +6809,16 @@ mod track_q1_tests {
             ),
             Field::new("app", DataType::Utf8, true),
         ]));
+        let verified_ts = Some(StatsProvenance {
+            complete_row_groups: true,
+            exact_min_max: true,
+            timestamp_unit: Some(ManifestTimeUnit::Millisecond),
+        });
+        let verified_plain = Some(StatsProvenance {
+            complete_row_groups: true,
+            exact_min_max: true,
+            timestamp_unit: None,
+        });
 
         let f1 = File {
             file_path: "m1.parquet".to_string(),
@@ -6446,6 +6834,7 @@ mod track_q1_tests {
                     null_count: Some(0),
                     uncompressed_size: 800,
                     compressed_size: 400,
+                    stats_provenance: verified_ts,
                 },
                 Column {
                     name: "app".to_string(),
@@ -6456,6 +6845,7 @@ mod track_q1_tests {
                     null_count: Some(0),
                     uncompressed_size: 800,
                     compressed_size: 400,
+                    stats_provenance: verified_plain,
                 },
             ],
             ..Default::default()
@@ -6474,6 +6864,7 @@ mod track_q1_tests {
                     null_count: Some(0),
                     uncompressed_size: 800,
                     compressed_size: 400,
+                    stats_provenance: verified_ts,
                 },
                 // Deliberately omit `app` stats on f2 to verify sound merging.
                 Column {
@@ -6482,6 +6873,7 @@ mod track_q1_tests {
                     null_count: None,
                     uncompressed_size: 800,
                     compressed_size: 400,
+                    stats_provenance: verified_plain,
                 },
             ],
             ..Default::default()
@@ -6684,6 +7076,783 @@ mod track_q1_tests {
             })
             .collect();
         assert_eq!(lim_ids, vec![11, 10, 9]);
+        drop(writer);
+    }
+
+    #[tokio::test]
+    async fn float_nan_stats_never_published_as_exact_and_select_preserves_nan() {
+        use arrow_array::{Float32Array, Float64Array};
+        use datafusion::common::stats::Precision;
+
+        let dir = TempDir::new().unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("f64_col", DataType::Float64, false),
+            Field::new("f32_col", DataType::Float32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Float64Array::from(vec![7.0_f64, f64::NAN])),
+                Arc::new(Float32Array::from(vec![7.0_f32, f32::NAN])),
+            ],
+        )
+        .unwrap();
+        let f1 = write_parquet(&dir.path().join("nan1.parquet"), &batch);
+        let f2 = write_parquet(&dir.path().join("nan2.parquet"), &batch);
+
+        // Verify Parquet footer really did record min == max == 7.0, null_count == 0
+        // (the exact trigger for DataFusion 55's literal substitution bug).
+        let f64_col = f1.columns.iter().find(|c| c.name == "f64_col").unwrap();
+        assert_eq!(f64_col.null_count, Some(0));
+        match f64_col.stats.as_ref().unwrap() {
+            TypedStatistics::Float(s) => {
+                assert_eq!(s.min, 7.0);
+                assert_eq!(s.max, 7.0);
+            }
+            other => panic!("expected Float stats, got {other:?}"),
+        }
+
+        // Check both 1-file and 2-file scans: neither per-file nor table stats
+        // may publish Exact min/max for Float32 or Float64.
+        for files in [vec![f1.clone()], vec![f1.clone(), f2]] {
+            let (groups, table_stats, _) = partitioned_files(
+                &schema,
+                &None,
+                files.clone(),
+                2,
+                false,
+                DEFAULT_TIMESTAMP_KEY,
+            );
+            for col_stats in &table_stats.column_statistics {
+                assert_eq!(col_stats.min_value, Precision::Absent);
+                assert_eq!(col_stats.max_value, Precision::Absent);
+            }
+            for pf in groups.iter().flatten() {
+                if let Some(pf_stats) = pf.statistics.as_ref() {
+                    for col_stats in &pf_stats.column_statistics {
+                        assert_eq!(col_stats.min_value, Precision::Absent);
+                        assert_eq!(col_stats.max_value, Precision::Absent);
+                    }
+                }
+            }
+
+            // End-to-end DataFusion scan must return [7.0, NaN], NEVER [7.0, 7.0]!
+            let ctx = SessionContext::new();
+            let plan = parquet_scan_plan_with_cache_options(
+                schema.clone(),
+                ObjectStoreUrl::local_filesystem(),
+                groups,
+                table_stats,
+                None,
+                &[],
+                None,
+                &ctx.state(),
+                1024,
+                (0, 0, false),
+            )
+            .await
+            .unwrap();
+            let batches = collect(plan, ctx.task_ctx()).await.unwrap();
+            let mut f64_vals = Vec::new();
+            let mut f32_vals = Vec::new();
+            for b in &batches {
+                let c64 = b.column(0).as_any().downcast_ref::<Float64Array>().unwrap();
+                let c32 = b.column(1).as_any().downcast_ref::<Float32Array>().unwrap();
+                f64_vals.extend(c64.values().iter().copied());
+                f32_vals.extend(c32.values().iter().copied());
+            }
+            assert_eq!(f64_vals.len(), files.len() * 2);
+            assert_eq!(f64_vals.iter().filter(|v| v.is_nan()).count(), files.len());
+            assert_eq!(f64_vals.iter().filter(|v| **v == 7.0).count(), files.len());
+            assert_eq!(f32_vals.iter().filter(|v| v.is_nan()).count(), files.len());
+            assert_eq!(f32_vals.iter().filter(|v| **v == 7.0).count(), files.len());
+        }
+    }
+
+    #[test]
+    fn legacy_uncertified_and_mismatched_timestamp_manifests_never_interior_certified_or_falsely_pruned()
+     {
+        use crate::catalog::column::{ManifestTimeUnit, StatsProvenance};
+        use datafusion::common::stats::Precision;
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            DEFAULT_TIMESTAMP_KEY,
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            false,
+        )]));
+        let filters = [
+            col(DEFAULT_TIMESTAMP_KEY).gt_eq(ts_lit(ts_ms(12, 0, 30))),
+            col(DEFAULT_TIMESTAMP_KEY).lt(ts_lit(ts_ms(12, 3, 15))),
+        ];
+        let filter_plan = ExactTimeFilterPlan::new(&filters, &None);
+
+        let make_file = |path: &str, min: i64, max: i64, prov: Option<StatsProvenance>| File {
+            file_path: path.to_owned(),
+            num_rows: 10,
+            file_size: 512,
+            columns: vec![Column {
+                name: DEFAULT_TIMESTAMP_KEY.to_owned(),
+                stats: Some(TypedStatistics::Int(Int64Type { min, max })),
+                null_count: Some(0),
+                uncompressed_size: 100,
+                compressed_size: 50,
+                stats_provenance: prov,
+            }],
+            ..File::default()
+        };
+
+        // 1. Legacy uncertified manifest (`stats_provenance == None`)
+        let legacy = make_file("legacy.parquet", ts_ms(12, 1, 0), ts_ms(12, 1, 59), None);
+        // 2. INT96 timestamp (`exact_min_max == false`, Nanosecond values)
+        let int96 = make_file(
+            "int96.parquet",
+            ts_ms(12, 1, 0) * 1_000_000,
+            ts_ms(12, 1, 59) * 1_000_000,
+            Some(StatsProvenance {
+                complete_row_groups: true,
+                exact_min_max: false,
+                timestamp_unit: Some(ManifestTimeUnit::Nanosecond),
+            }),
+        );
+        // 3. Mismatched Nanosecond unit with sub-millisecond remainder (lossy truncation)
+        let lossy_ns = make_file(
+            "lossy_ns.parquet",
+            ts_ms(12, 1, 0) * 1_000_000 + 123,
+            ts_ms(12, 1, 59) * 1_000_000 + 456,
+            Some(StatsProvenance {
+                complete_row_groups: true,
+                exact_min_max: true,
+                timestamp_unit: Some(ManifestTimeUnit::Nanosecond),
+            }),
+        );
+        // 4. Missing timestamp_unit (`timestamp_unit == None`)
+        let no_unit = make_file(
+            "no_unit.parquet",
+            ts_ms(12, 1, 0),
+            ts_ms(12, 1, 59),
+            Some(StatsProvenance {
+                complete_row_groups: true,
+                exact_min_max: true,
+                timestamp_unit: None,
+            }),
+        );
+
+        let files = vec![legacy, int96, lossy_ns, no_unit];
+
+        // NONE may be treated as interior.
+        let (interior, boundary) = filter_plan.split_files(files.clone(), &schema);
+        assert!(interior.is_empty());
+        assert_eq!(boundary.len(), 4);
+
+        // NONE may be falsely pruned by a millisecond timestamp filter (even if raw
+        // nanosecond integer values exceed the millisecond upper bound!).
+        let upper_filter = col(DEFAULT_TIMESTAMP_KEY).lt(ts_lit(ts_ms(12, 3, 15)));
+        for f in &files {
+            assert!(
+                !f.can_be_pruned(&upper_filter),
+                "{} must not be pruned without certified timestamp bounds",
+                f.file_path
+            );
+        }
+
+        // NONE may receive Exact per-file or table-level bounds in `partitioned_files`
+        // (so `ProgressiveTopKExec` will never treat them as certified bounded units).
+        let (groups, table_stats, _) =
+            partitioned_files(&schema, &None, files, 2, false, DEFAULT_TIMESTAMP_KEY);
+        assert_eq!(
+            table_stats.column_statistics[0].min_value,
+            Precision::Absent
+        );
+        assert_eq!(
+            table_stats.column_statistics[0].max_value,
+            Precision::Absent
+        );
+        for pf in groups.into_iter().flatten() {
+            let stats = pf.statistics.expect("per-file stats attached");
+            assert_eq!(stats.column_statistics[0].min_value, Precision::Absent);
+            assert_eq!(stats.column_statistics[0].max_value, Precision::Absent);
+        }
+    }
+
+    #[test]
+    fn truncated_parquet_string_stats_never_published_as_exact() {
+        use datafusion::common::stats::Precision;
+        use parquet::file::properties::WriterProperties;
+
+        let dir = TempDir::new().unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("msg", DataType::Utf8, false)]));
+        let long_a = format!("{}_a", "p".repeat(80));
+        let long_z = format!("{}_z", "p".repeat(80));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(StringArray::from(vec![
+                long_a.as_str(),
+                long_z.as_str(),
+            ]))],
+        )
+        .unwrap();
+
+        let write_trunc = |name: &str| {
+            let path = dir.path().join(name);
+            let file = fs::File::create(&path).unwrap();
+            let props = WriterProperties::builder()
+                .set_statistics_truncate_length(Some(16))
+                .build();
+            let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(props)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            create_from_parquet_file(path.to_string_lossy().into_owned(), &path).unwrap()
+        };
+        let f1 = write_trunc("t1.parquet");
+        let f2 = write_trunc("t2.parquet");
+
+        let (groups, table_stats, _) = partitioned_files(
+            &schema,
+            &None,
+            vec![f1, f2],
+            2,
+            false,
+            DEFAULT_TIMESTAMP_KEY,
+        );
+        assert_eq!(
+            table_stats.column_statistics[0].min_value,
+            Precision::Absent
+        );
+        assert_eq!(
+            table_stats.column_statistics[0].max_value,
+            Precision::Absent
+        );
+        for pf in groups.into_iter().flatten() {
+            let stats = pf.statistics.expect("per-file stats attached");
+            assert_eq!(stats.column_statistics[0].min_value, Precision::Absent);
+            assert_eq!(stats.column_statistics[0].max_value, Precision::Absent);
+        }
+    }
+
+    #[test]
+    fn distributed_modes_live_window_bypass_metadata_cache_while_standalone_shares_closed() {
+        use crate::catalog::snapshot::ManifestItem;
+        use crate::option::Mode;
+        use chrono::TimeDelta;
+
+        let cutoff = super::staging_window_cutoff();
+        let closed = ManifestItem {
+            manifest_path: "old/manifest.json".to_owned(),
+            time_lower_bound: (cutoff - TimeDelta::hours(2)).and_utc(),
+            time_upper_bound: (cutoff - TimeDelta::hours(1)).and_utc(),
+            events_ingested: 0,
+            ingestion_size: 0,
+            storage_size: 0,
+        };
+
+        // Distributed modes (Query, Prism, Ingest, Index) MUST bypass METADATA_CACHE
+        // completely for live-window scans (`include_staging == true`).
+        for mode in [Mode::Query, Mode::Prism, Mode::Ingest, Mode::Index] {
+            let policy = super::shared_manifest_policy(true, false, true, mode, cutoff);
+            assert_eq!(policy, super::SharedManifestPolicy::Bypass, "mode={mode:?}");
+            assert!(!super::shares_manifest(policy, &closed));
+
+            // Pure historical scan (`shared == true && !include_staging`) still shares All.
+            let hist_policy = super::shared_manifest_policy(true, true, false, mode, cutoff);
+            assert_eq!(hist_policy, super::SharedManifestPolicy::All);
+        }
+
+        // Standalone `Mode::All` may share strictly closed historical manifests during
+        // live-window scans because every local metastore write invalidates METADATA_CACHE.
+        let standalone_live = super::shared_manifest_policy(true, false, true, Mode::All, cutoff);
+        assert_eq!(
+            standalone_live,
+            super::SharedManifestPolicy::ClosedBefore(cutoff)
+        );
+
+        // Cache disabled always bypasses.
+        assert_eq!(
+            super::shared_manifest_policy(false, true, false, Mode::All, cutoff),
+            super::SharedManifestPolicy::Bypass
+        );
+    }
+
+    #[test]
+    fn partitioned_files_bounds_per_file_stats_budget_and_never_rehabilitates_invalid_bounds() {
+        use crate::catalog::column::{ManifestTimeUnit, StatsProvenance};
+        use datafusion::common::stats::Precision;
+
+        // 1. Invalid inverted integer bounds on File 1 + valid bracketing bounds on File 2
+        //    must NEVER be rehabilitated into valid merged table bounds, and u64 num_rows
+        //    overflow must yield Precision::Absent.
+        let small_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let verified_int = Some(StatsProvenance {
+            complete_row_groups: true,
+            exact_min_max: true,
+            timestamp_unit: None,
+        });
+        let bad_file = File {
+            file_path: "bad.parquet".to_owned(),
+            num_rows: u64::MAX,
+            file_size: 100,
+            columns: vec![Column {
+                name: "id".to_owned(),
+                stats: Some(TypedStatistics::Int(Int64Type { min: 20, max: 10 })),
+                null_count: Some(0),
+                uncompressed_size: 0,
+                compressed_size: 0,
+                stats_provenance: verified_int,
+            }],
+            ..File::default()
+        };
+        let good_file = File {
+            file_path: "good.parquet".to_owned(),
+            num_rows: 1,
+            file_size: 100,
+            columns: vec![Column {
+                name: "id".to_owned(),
+                stats: Some(TypedStatistics::Int(Int64Type { min: 1, max: 100 })),
+                null_count: Some(0),
+                uncompressed_size: 0,
+                compressed_size: 0,
+                stats_provenance: verified_int,
+            }],
+            ..File::default()
+        };
+        let (_, stats, _) = partitioned_files(
+            &small_schema,
+            &None,
+            vec![bad_file, good_file],
+            2,
+            false,
+            DEFAULT_TIMESTAMP_KEY,
+        );
+        assert_eq!(stats.num_rows, Precision::Absent);
+        assert_eq!(stats.column_statistics[0].min_value, Precision::Absent);
+        assert_eq!(stats.column_statistics[0].max_value, Precision::Absent);
+
+        // 2. Above budget (`file_count * num_fields > 250_000`): skip dense per-file
+        //    PartitionedFile::statistics and non-time column stats while keeping
+        //    `time_column` table-level certified bounds.
+        let mut fields = vec![Field::new(
+            DEFAULT_TIMESTAMP_KEY,
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            false,
+        )];
+        for i in 0..499 {
+            fields.push(Field::new(format!("c{i}"), DataType::Int64, true));
+        }
+        let wide_schema = Arc::new(Schema::new(fields)); // 500 fields
+        let verified_ts = Some(StatsProvenance {
+            complete_row_groups: true,
+            exact_min_max: true,
+            timestamp_unit: Some(ManifestTimeUnit::Millisecond),
+        });
+        // 501 files × 500 fields = 250,500 > 250,000.
+        let many_files: Vec<File> = (0..501_i64)
+            .map(|i| File {
+                file_path: format!("f{i}.parquet"),
+                num_rows: 10,
+                file_size: 128,
+                columns: vec![
+                    Column {
+                        name: DEFAULT_TIMESTAMP_KEY.to_owned(),
+                        stats: Some(TypedStatistics::Int(Int64Type {
+                            min: 1_000 + i,
+                            max: 2_000 + i,
+                        })),
+                        null_count: Some(0),
+                        uncompressed_size: 0,
+                        compressed_size: 0,
+                        stats_provenance: verified_ts,
+                    },
+                    Column {
+                        name: "c0".to_owned(),
+                        stats: Some(TypedStatistics::Int(Int64Type { min: 1, max: 2 })),
+                        null_count: Some(0),
+                        uncompressed_size: 0,
+                        compressed_size: 0,
+                        stats_provenance: verified_int,
+                    },
+                ],
+                ..File::default()
+            })
+            .collect();
+        let (groups, wide_stats, _) = partitioned_files(
+            &wide_schema,
+            &None,
+            many_files,
+            4,
+            false,
+            DEFAULT_TIMESTAMP_KEY,
+        );
+        assert_eq!(wide_stats.num_rows, Precision::Exact(5_010));
+        // Per-file stats omitted above budget.
+        assert!(groups.iter().flatten().all(|pf| pf.statistics.is_none()));
+        // Time column table-level bounds are still Exact.
+        assert_eq!(
+            wide_stats.column_statistics[0].min_value,
+            Precision::Exact(ScalarValue::TimestampMillisecond(Some(1_000), None))
+        );
+        assert_eq!(
+            wide_stats.column_statistics[0].max_value,
+            Precision::Exact(ScalarValue::TimestampMillisecond(Some(2_500), None))
+        );
+        assert_eq!(
+            wide_stats.column_statistics[0].null_count,
+            Precision::Exact(0)
+        );
+        // Non-time columns stay Absent (never fabricated as Exact(0)).
+        assert_eq!(wide_stats.column_statistics[1].min_value, Precision::Absent);
+        assert_eq!(
+            wide_stats.column_statistics[1].null_count,
+            Precision::Absent
+        );
+    }
+
+    #[tokio::test]
+    async fn manifest_row_count_exec_reports_exact_statistics_so_aggregate_statistics_folds_count()
+    {
+        use crate::catalog::column::{ManifestTimeUnit, StatsProvenance};
+        use datafusion::common::stats::Precision;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                DEFAULT_TIMESTAMP_KEY,
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("app", DataType::Utf8, false),
+        ]));
+        let verified_ts = Some(StatsProvenance {
+            complete_row_groups: true,
+            exact_min_max: true,
+            timestamp_unit: Some(ManifestTimeUnit::Millisecond),
+        });
+        let interior = vec![
+            File {
+                file_path: "/does/not/exist/a.parquet".to_owned(),
+                num_rows: 123_456,
+                file_size: 1024,
+                columns: vec![Column {
+                    name: DEFAULT_TIMESTAMP_KEY.to_owned(),
+                    stats: Some(TypedStatistics::Int(Int64Type {
+                        min: ts_ms(12, 1, 0),
+                        max: ts_ms(12, 1, 59),
+                    })),
+                    null_count: Some(0),
+                    uncompressed_size: 0,
+                    compressed_size: 0,
+                    stats_provenance: verified_ts,
+                }],
+                ..File::default()
+            },
+            File {
+                file_path: "/does/not/exist/b.parquet".to_owned(),
+                num_rows: 876_544,
+                file_size: 1024,
+                columns: vec![Column {
+                    name: DEFAULT_TIMESTAMP_KEY.to_owned(),
+                    stats: Some(TypedStatistics::Int(Int64Type {
+                        min: ts_ms(12, 2, 0),
+                        max: ts_ms(12, 2, 59),
+                    })),
+                    null_count: Some(0),
+                    uncompressed_size: 0,
+                    compressed_size: 0,
+                    stats_provenance: verified_ts,
+                }],
+                ..File::default()
+            },
+        ];
+
+        let ctx = SessionContext::new();
+        let count_exec = manifest_row_count_plan(&schema, &interior, None, &ctx.state())
+            .await
+            .unwrap()
+            .unwrap();
+        let exec_stats = datafusion::physical_plan::statistics::StatisticsContext::new()
+            .compute(
+                count_exec.as_ref(),
+                &datafusion::physical_plan::StatisticsArgs::default(),
+            )
+            .unwrap();
+        assert_eq!(exec_stats.num_rows, Precision::Exact(1_000_000));
+
+        // End-to-end all-interior SELECT COUNT(*): DataFusion's AggregateStatistics
+        // must fold the plan in O(1) via PlaceholderRowExec without ManifestRowCountExec.
+        ctx.register_table(
+            "t",
+            Arc::new(InteriorSplitTestTable {
+                schema,
+                time_partition: None,
+                manifest_files: interior,
+                staged_memory: Vec::new(),
+            }),
+        )
+        .unwrap();
+        let plan = ctx
+            .sql(
+                "SELECT count(*) AS c FROM t \
+                 WHERE p_timestamp >= '2026-11-30T12:00:30' AND p_timestamp < '2026-11-30T12:03:15'",
+            )
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let plan_text = displayable(plan.as_ref()).indent(true).to_string();
+        assert!(
+            plan_text.contains("PlaceholderRowExec"),
+            "expected AggregateStatistics to fold COUNT(*) in O(1):\n{plan_text}"
+        );
+        assert!(
+            !plan_text.contains("ManifestRowCountExec"),
+            "folded COUNT(*) should not retain ManifestRowCountExec:\n{plan_text}"
+        );
+        let batches = collect(plan, ctx.task_ctx()).await.unwrap();
+        let count = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0);
+        assert_eq!(count, 1_000_000);
+    }
+
+    #[tokio::test]
+    async fn fallible_predicates_excluded_from_staging_two_phase_filter() {
+        use super::{build_staging_two_phase_filter, staging_disk_plan};
+        use crate::OBJECT_STORE_DATA_GRANULARITY;
+        use crate::parseable::staging::{
+            StagingMemoryBudget,
+            writer::{MemWriter, Writer},
+        };
+        use crate::utils::time::TimeRange;
+        use chrono::Utc;
+        use datafusion::logical_expr::Expr as LogicalExpr;
+        use datafusion::prelude::{cast, try_cast};
+
+        let wide_schema = Arc::new(Schema::new(vec![
+            Field::new(
+                DEFAULT_TIMESTAMP_KEY,
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("id", DataType::Int64, false),
+            Field::new("x", DataType::Utf8, true),
+            Field::new("payload_a", DataType::Utf8, true),
+            Field::new("payload_b", DataType::Utf8, true),
+        ]));
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+
+        let exact_time = col(DEFAULT_TIMESTAMP_KEY).gt_eq(ts_lit(ts_ms(12, 1, 0)));
+        let cast_pred = cast(col("x"), DataType::Int32).eq(lit(5_i32));
+        let try_cast_pred = try_cast(col("x"), DataType::Int32).eq(lit(5_i32));
+        let arith_pred = (col("id") + lit(1_i64)).eq(lit(5_i64));
+        let mismatched_lit = col("id").eq(lit(5_i32)); // Int32 literal vs Int64 column
+        let or_with_cast = exact_time.clone().or(cast_pred.clone());
+
+        // 1. Fallible predicates alone or inside OR must NOT produce a two-phase filter.
+        for bad in [
+            cast_pred.clone(),
+            try_cast_pred,
+            arith_pred,
+            mismatched_lit,
+            or_with_cast,
+        ] {
+            assert!(
+                build_staging_two_phase_filter(&wide_schema, std::slice::from_ref(&bad), &state)
+                    .is_none(),
+                "fallible predicate must not enter StagingTwoPhaseFilter: {bad}"
+            );
+        }
+
+        // 2. Fallible `CAST(x AS INT) = 5` alongside an exact time bound: ONLY the
+        //    safe exact time bound may enter `StagingTwoPhaseFilter`; `x` / `CAST` must NOT!
+        let tp = build_staging_two_phase_filter(
+            &wide_schema,
+            &[exact_time.clone(), cast_pred.clone()],
+            &state,
+        )
+        .expect("safe exact time bound still eligible");
+        assert_eq!(tp.filter_schema.fields().len(), 1);
+        assert_eq!(tp.filter_schema.field(0).name(), DEFAULT_TIMESTAMP_KEY);
+        let pred_str = tp.predicate.to_string();
+        assert!(pred_str.contains(DEFAULT_TIMESTAMP_KEY), "{pred_str}");
+        assert!(
+            !pred_str.contains("CAST") && !pred_str.contains('x'),
+            "{pred_str}"
+        );
+
+        // 3. Provably non-throwing InList and IsNotNull are accepted.
+        let in_list = LogicalExpr::InList(datafusion::logical_expr::expr::InList::new(
+            Box::new(col("x")),
+            vec![lit("5"), lit("6")],
+            false,
+        ));
+        assert!(build_staging_two_phase_filter(&wide_schema, &[in_list], &state).is_some());
+        assert!(
+            build_staging_two_phase_filter(&wide_schema, &[col("x").is_not_null()], &state)
+                .is_some()
+        );
+
+        // 4. End-to-end staging disk scan with `x = "not_an_int"` outside the time window
+        //    and `x = "5"` inside: Phase 1 filters out the old batch by time without
+        //    evaluating `CAST("not_an_int" AS INT)`!
+        let dir = TempDir::new().unwrap();
+        let budget = StagingMemoryBudget::new(0);
+        let mut writer = Writer {
+            mem: Some(MemWriter::with_budget(Arc::clone(&budget))),
+            disk: Default::default(),
+        };
+        let file = "fallible.data.arrows";
+        let range = TimeRange::granularity_range(Utc::now(), OBJECT_STORE_DATA_GRANULARITY);
+        let old_batch = RecordBatch::try_new(
+            wide_schema.clone(),
+            vec![
+                Arc::new(TimestampMillisecondArray::from(vec![ts_ms(12, 0, 10)])),
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(StringArray::from(vec!["not_an_int"])),
+                Arc::new(StringArray::from(vec!["pa"])),
+                Arc::new(StringArray::from(vec!["pb"])),
+            ],
+        )
+        .unwrap();
+        let new_batch = RecordBatch::try_new(
+            wide_schema.clone(),
+            vec![
+                Arc::new(TimestampMillisecondArray::from(vec![ts_ms(12, 1, 10)])),
+                Arc::new(Int64Array::from(vec![2])),
+                Arc::new(StringArray::from(vec!["5"])),
+                Arc::new(StringArray::from(vec!["pa2"])),
+                Arc::new(StringArray::from(vec!["pb2"])),
+            ],
+        )
+        .unwrap();
+        writer
+            .push_disk_and_memory(file, "fk", &old_batch, dir.path().join(file), range.clone())
+            .unwrap();
+        writer
+            .push_disk_and_memory(file, "fk", &new_batch, dir.path().join(file), range)
+            .unwrap();
+        let capture = writer.capture(&wide_schema).unwrap();
+        let plan = staging_disk_plan(
+            wide_schema,
+            capture.disk,
+            &state,
+            None,
+            &[exact_time, cast_pred],
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let batches = collect(plan, ctx.task_ctx()).await.unwrap();
+        let got_ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(1)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(got_ids, vec![2]);
+        drop(writer);
+    }
+
+    #[tokio::test]
+    async fn narrowed_nullability_disables_two_phase_staging_decode_and_fails_closed() {
+        use super::{staging_disk_plan, two_phase_file_indices};
+        use crate::OBJECT_STORE_DATA_GRANULARITY;
+        use crate::parseable::staging::{
+            StagingMemoryBudget,
+            writer::{MemWriter, Writer},
+        };
+        use crate::utils::time::TimeRange;
+        use chrono::Utc;
+
+        let file_schema = Arc::new(Schema::new(vec![
+            Field::new(
+                DEFAULT_TIMESTAMP_KEY,
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("id", DataType::Int64, false),
+            Field::new("level", DataType::Utf8, true),
+            Field::new("payload_a", DataType::Utf8, true), // nullable in file
+            Field::new("payload_b", DataType::Utf8, true),
+        ]));
+        let narrowed_table_schema = Arc::new(Schema::new(vec![
+            Field::new(
+                DEFAULT_TIMESTAMP_KEY,
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("id", DataType::Int64, false),
+            Field::new("level", DataType::Utf8, true),
+            Field::new("payload_a", DataType::Utf8, false), // narrowed to non-nullable!
+            Field::new("payload_b", DataType::Utf8, true),
+        ]));
+        let filter_schema = Arc::new(narrowed_table_schema.project(&[2]).unwrap());
+
+        // Unit check: narrowed nullability disables two-phase decoding.
+        assert!(
+            two_phase_file_indices(&file_schema, &filter_schema, &narrowed_table_schema).is_none()
+        );
+        // Same nullability keeps two-phase decoding enabled.
+        assert!(two_phase_file_indices(&file_schema, &filter_schema, &file_schema).is_some());
+
+        // End-to-end check: a batch with 0 matching filter rows (`level = 'info'` vs
+        // filter `level = 'error'`) contains a NULL in `payload_a`. Because two-phase
+        // decoding is disabled, single-phase decode runs `BatchAdapter::adapt` and
+        // fails closed instead of silently skipping the invalid NULL!
+        let dir = TempDir::new().unwrap();
+        let budget = StagingMemoryBudget::new(0);
+        let mut writer = Writer {
+            mem: Some(MemWriter::with_budget(Arc::clone(&budget))),
+            disk: Default::default(),
+        };
+        let file = "narrow.data.arrows";
+        let range = TimeRange::granularity_range(Utc::now(), OBJECT_STORE_DATA_GRANULARITY);
+        let batch_with_null_payload = RecordBatch::try_new(
+            file_schema.clone(),
+            vec![
+                Arc::new(TimestampMillisecondArray::from(vec![ts_ms(12, 1, 10)])),
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(StringArray::from(vec!["info"])),
+                Arc::new(StringArray::from(vec![Option::<&str>::None])),
+                Arc::new(StringArray::from(vec!["pb"])),
+            ],
+        )
+        .unwrap();
+        writer
+            .push_disk_and_memory(
+                file,
+                "nk",
+                &batch_with_null_payload,
+                dir.path().join(file),
+                range,
+            )
+            .unwrap();
+        let capture = writer.capture(&file_schema).unwrap();
+
+        let ctx = SessionContext::new();
+        let plan = staging_disk_plan(
+            narrowed_table_schema,
+            capture.disk,
+            &ctx.state(),
+            None,
+            &[col("level").eq(lit("error"))],
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            collect(plan, ctx.task_ctx()).await.is_err(),
+            "narrowed non-nullable column with NULL must fail closed even on zero-match batch"
+        );
         drop(writer);
     }
 }

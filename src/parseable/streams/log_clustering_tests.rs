@@ -1621,7 +1621,9 @@ fn parallel_clustered_writer_completes_on_one_and_two_thread_pools() {
                         &props,
                         None,
                         key,
-                        Some(16),
+                        // Tracks every one of the 2,400 values of a field, so
+                        // the counts stay exact and are kept.
+                        Some(10_000),
                         2,
                     )
                     .unwrap();
@@ -1738,32 +1740,38 @@ fn clustered_conversion_collects_field_stats_inline() {
     }
 
     // Larger groups and more values: statistics still see the rows in
-    // source order, as the unclustered writer's do.
+    // source order, as the unclustered writer's do, while every value of a
+    // field is tracked.
     let many = TempDir::new().unwrap();
-    let many_files = stage_files(&many, 3, 4, 1500, Severities::Mixed);
+    let many_files = stage_files(&many, 3, 2, 1500, Severities::Mixed);
     let many_schema = merged_schema_of(&many_files);
     let stats = crate::storage::field_stats::FieldStatsAccumulator::new(
         &stream.stream_name,
         &many_schema,
-        5,
+        10_000,
     );
-    let (_, output) = parallel_clustered(
+    let (many_bytes, output) = parallel_clustered(
         &LOG_CONVERSION_THREADPOOL,
         &many_files,
         &many_schema,
         &props,
-        10_000,
+        4000,
         2,
         Some(stats),
     );
+    let inline = output.stats.unwrap().finish();
     assert_eq!(
-        output.stats.unwrap().finish(),
+        inline,
         crate::storage::field_stats::compute_field_stats_from_batches(
             &finished_batches(&many_files, &many_schema),
             &stream.stream_name,
             &many_schema,
-            5,
+            10_000,
         )
+    );
+    assert_eq!(
+        inline,
+        reread_field_stats(many_bytes, &stream.stream_name, &many_schema, 10_000)
     );
 
     // No statistics are collected when the stream does not ask for them.
@@ -1852,7 +1860,9 @@ fn wide_clustered_row_groups_fall_back_to_the_sequential_writer() {
             .set_max_row_group_row_count(Some(target))
             .build();
         let expected = sequential_clustered_bytes(&files, &schema, &props, target);
-        let stats = crate::storage::field_stats::FieldStatsAccumulator::new("wide", &schema, 5);
+        // Every value tracked, so the exact counts are kept.
+        let stats =
+            crate::storage::field_stats::FieldStatsAccumulator::new("wide", &schema, 10_000);
         let (actual, output) = parallel_clustered(
             &LOG_CONVERSION_THREADPOOL,
             &files,
@@ -1873,7 +1883,7 @@ fn wide_clustered_row_groups_fall_back_to_the_sequential_writer() {
                 &finished_batches(&files, &schema),
                 "wide",
                 &schema,
-                5,
+                10_000,
             )
         );
         let rows = row_groups_of_bytes(&dir, "wide.parquet", &actual);
@@ -1883,4 +1893,458 @@ fn wide_clustered_row_groups_fall_back_to_the_sequential_writer() {
             schema.index_of(DEFAULT_TIMESTAMP_KEY).unwrap(),
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Memory bounds: large rows, byte-limit splits and inline statistics.
+
+/// Stages two files of `batches` batches of `rows` rows each, every row with
+/// a `message` of about `message_bytes` bytes, under one schema.
+fn stage_large_rows(
+    dir: &TempDir,
+    batches: usize,
+    rows: usize,
+    message_bytes: usize,
+) -> Vec<PathBuf> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(
+            DEFAULT_TIMESTAMP_KEY,
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            true,
+        ),
+        Field::new(SEVERITY, DataType::Utf8, true),
+        Field::new("message", DataType::Utf8, true),
+    ]));
+    (0..2)
+        .map(|file| {
+            let path = dir.path().join(format!("large-{file}.data.arrows"));
+            let mut writer =
+                ArrowStreamWriter::try_new(File::create(&path).unwrap(), &schema).unwrap();
+            for batch in 0..batches {
+                let first = (batch * 2 + file) * rows;
+                let ids = first..first + rows;
+                let columns: Vec<ArrayRef> = vec![
+                    Arc::new(TimestampMillisecondArray::from_iter_values(
+                        ids.clone().map(|id| 1_760_000_000_000 + id as i64),
+                    )),
+                    Arc::new(StringArray::from_iter(ids.clone().map(severity))),
+                    Arc::new(StringArray::from_iter_values(
+                        ids.map(|id| format!("{id:08}-{}", "m".repeat(message_bytes))),
+                    )),
+                ];
+                writer
+                    .write(&RecordBatch::try_new(schema.clone(), columns).unwrap())
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+            path
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parallel_clustered_with_limits(
+    files: &[PathBuf],
+    schema: &Arc<Schema>,
+    props: &WriterProperties,
+    target_rows: usize,
+    in_flight: usize,
+    stats: Option<crate::storage::field_stats::FieldStatsAccumulator>,
+    limits: log_clustering::ClusterMemoryLimits,
+) -> (Vec<u8>, log_clustering::ClusteredParquetOutput) {
+    let (batches, finisher) = conversion_reader(files).into_log_batches(schema.clone(), None);
+    let mut out = Vec::new();
+    let output = log_clustering::write_clustered_log_parquet_on_pool_with_limits(
+        &LOG_CONVERSION_THREADPOOL,
+        &mut out,
+        batches,
+        finisher,
+        schema,
+        props,
+        target_rows,
+        severity_key(schema),
+        in_flight,
+        stats,
+        Path::new("unregistered-clustered-part"),
+        limits,
+    )
+    .unwrap();
+    (out, output)
+}
+
+/// The sequential fallback writer's output for `files` under `limits`.
+fn sequential_decoded_with_limits(
+    files: &[PathBuf],
+    schema: &Arc<Schema>,
+    props: &WriterProperties,
+    target_rows: usize,
+    stats: Option<crate::storage::field_stats::FieldStatsAccumulator>,
+    limits: log_clustering::ClusterMemoryLimits,
+) -> (Vec<u8>, log_clustering::ClusteredParquetOutput) {
+    let (batches, finisher) = conversion_reader(files).into_log_batches(schema.clone(), None);
+    let mut out = Vec::new();
+    let output = LOG_CONVERSION_THREADPOOL.install(|| {
+        log_clustering::write_clustered_decoded_sequential(
+            &mut out,
+            batches,
+            finisher,
+            schema,
+            props,
+            target_rows,
+            severity_key(schema),
+            stats,
+            limits,
+        )
+        .unwrap()
+    });
+    (out, output)
+}
+
+#[test]
+fn retained_bytes_count_each_allocation_once() {
+    // Separate allocations, as reversed and adapted batches have: the
+    // retained bytes are those `get_array_memory_size` counts.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("message", DataType::Utf8, true),
+    ]));
+    let rows = 100;
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..rows as i64)),
+            Arc::new(StringArray::from_iter_values(
+                (0..rows).map(|_| "x".repeat(2048)),
+            )),
+        ],
+    )
+    .unwrap();
+    let retained = log_batch_retained_bytes(&batch);
+    assert!(retained >= rows * 2048, "{retained}");
+    // Less only by the array structs `get_array_memory_size` adds.
+    assert!(retained <= batch.get_array_memory_size());
+    assert!(batch.get_array_memory_size() - retained < 1024);
+    // A slice keeps the whole allocation alive.
+    assert_eq!(log_batch_retained_bytes(&batch.slice(10, 5)), retained);
+
+    // A batch decoded from one IPC message shares one allocation, which
+    // `get_array_memory_size` counts once per buffer.
+    let mut ipc = Vec::new();
+    {
+        let mut writer = ArrowStreamWriter::try_new(&mut ipc, &schema).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+    }
+    let decoded = arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(ipc), None)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let decoded_retained = log_batch_retained_bytes(&decoded);
+    assert!(decoded_retained >= log_batch_data_bytes(&decoded));
+    assert!(decoded_retained <= decoded.get_array_memory_size());
+}
+
+#[test]
+fn large_rows_cut_clustered_row_groups_and_write_one_group_at_a_time() {
+    let dir = TempDir::new().unwrap();
+    // 1,600 rows of about 2 KiB: the schema floor estimates a few bytes per
+    // row, while each 1,000-row group holds about 2 MiB of strings.
+    let files = stage_large_rows(&dir, 4, 200, 2048);
+    let schema = merged_schema_of(&files);
+    let total = 1600;
+    let target = 1000;
+    assert!(target * merged_schema_adapted_row_bytes(&schema) < 64 * 1024);
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(target))
+        .build();
+    let severity_idx = schema.index_of(SEVERITY).unwrap();
+    let time_idx = schema.index_of(DEFAULT_TIMESTAMP_KEY).unwrap();
+    let default_limits = log_clustering::ClusterMemoryLimits::default();
+    let reference = sequential_clustered_bytes(&files, &schema, &props, target);
+
+    // Ordinary limits: the groups keep their rows, and the bytes are those
+    // the sequential writer always wrote.
+    for in_flight in [1, 4] {
+        let (actual, output) = parallel_clustered_with_limits(
+            &files,
+            &schema,
+            &props,
+            target,
+            in_flight,
+            None,
+            default_limits,
+        );
+        assert!(actual == reference, "in_flight {in_flight}: bytes differ");
+        assert!(!output.write_stats.serial);
+        assert_eq!(output.write_stats.row_groups, 2);
+    }
+
+    // Groups retaining more than the overlap limit are read, encoded and
+    // appended one at a time, with the same bytes.
+    let serial_limits = log_clustering::ClusterMemoryLimits {
+        overlap_max_retained_bytes: 128 * 1024,
+        ..default_limits
+    };
+    for in_flight in [1, 4] {
+        let (actual, output) = parallel_clustered_with_limits(
+            &files,
+            &schema,
+            &props,
+            target,
+            in_flight,
+            None,
+            serial_limits,
+        );
+        assert!(actual == reference, "serial, in_flight {in_flight}");
+        assert!(output.write_stats.serial);
+        assert!(!output.write_stats.sequential);
+        assert_eq!(output.write_stats.row_groups, 2);
+        assert_eq!(output.write_stats.rows, total);
+    }
+
+    // Rows stop accumulating into a group at the row-group byte cap: groups
+    // of about 128 rows, written alike by both writers.
+    let capped_limits = log_clustering::ClusterMemoryLimits {
+        row_group_max_bytes: 256 * 1024,
+        overlap_max_retained_bytes: 128 * 1024,
+        ..default_limits
+    };
+    let (expected, sequential) =
+        sequential_decoded_with_limits(&files, &schema, &props, target, None, capped_limits);
+    assert!(sequential.write_stats.sequential);
+    for in_flight in [1, 4] {
+        let (actual, output) = parallel_clustered_with_limits(
+            &files,
+            &schema,
+            &props,
+            target,
+            in_flight,
+            None,
+            capped_limits,
+        );
+        assert!(actual == expected, "capped, in_flight {in_flight}");
+        let stats = output.write_stats;
+        assert!(stats.serial);
+        assert_eq!(stats.rows, total);
+        assert_eq!(stats.row_groups, sequential.write_stats.row_groups);
+        assert!(stats.row_groups >= total / 130, "{}", stats.row_groups);
+        let groups = row_groups_of_bytes(&dir, &format!("capped-{in_flight}.parquet"), &actual);
+        assert_eq!(groups.len(), stats.row_groups);
+        for rows in &groups {
+            // About 2 KiB a row: never more rows than fit the cap, plus one.
+            assert!(rows.len() <= 256 * 1024 / 2048 + 1, "{}", rows.len());
+            assert_clustered(rows, severity_idx, time_idx);
+        }
+        // The same rows as the uncapped file, in more, smaller groups.
+        assert_eq!(
+            sorted(groups.into_iter().flatten().collect()),
+            sorted(
+                row_groups_of_bytes(&dir, "reference.parquet", &reference)
+                    .into_iter()
+                    .flatten()
+                    .collect()
+            )
+        );
+    }
+
+    // A cap only above the rows of a group changes nothing.
+    let (actual, output) = parallel_clustered_with_limits(
+        &files,
+        &schema,
+        &props,
+        target,
+        4,
+        None,
+        log_clustering::ClusterMemoryLimits {
+            row_group_max_bytes: 64 * 1024 * 1024,
+            ..default_limits
+        },
+    );
+    assert!(actual == reference);
+    assert_eq!(output.write_stats.row_groups, 2);
+}
+
+#[test]
+fn byte_limit_split_encodes_later_row_groups_once() {
+    let dir = TempDir::new().unwrap();
+    // 36,000 rows in groups of 9,000: two output batches per group, between
+    // which `ArrowWriter` checks its limits.
+    let files = stage_files(&dir, 3, 8, 1500, Severities::Mixed);
+    let schema = merged_schema_of(&files);
+    let target = 9000;
+    // Small pages, so the writer's size estimate grows as rows are written
+    // and reaches the limit inside every group.
+    let byte_limited = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(target))
+        .set_max_row_group_bytes(Some(16 * 1024))
+        .set_data_page_size_limit(1024)
+        .set_dictionary_enabled(false)
+        .build();
+    let expected = sequential_clustered_bytes(&files, &schema, &byte_limited, target);
+    let parallel = |props: &WriterProperties, in_flight: usize| {
+        parallel_clustered(
+            &LOG_CONVERSION_THREADPOOL,
+            &files,
+            &schema,
+            props,
+            target,
+            in_flight,
+            None,
+        )
+    };
+
+    let (actual, output) = parallel(&byte_limited, 1);
+    assert!(actual == expected);
+    let stats = output.write_stats;
+    assert_eq!(stats.row_groups, 4);
+    // Every group splits, but only the first is encoded twice.
+    assert_eq!(stats.split_row_groups, 4, "{stats:?}");
+    assert_eq!(stats.reencoded_row_groups, 1, "{stats:?}");
+
+    // Groups encoded together may each find the split; later waves do not.
+    let (actual, output) = parallel(&byte_limited, 2);
+    assert!(actual == expected);
+    let stats = output.write_stats;
+    assert_eq!(stats.split_row_groups, 4, "{stats:?}");
+    assert!((1..=2).contains(&stats.reencoded_row_groups), "{stats:?}");
+
+    // A row limit below the group size is known before encoding: no group
+    // is encoded twice.
+    let row_limited = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(target / 3 + 1))
+        .set_max_row_group_bytes(None)
+        .build();
+    let (actual, output) = parallel(&row_limited, 2);
+    assert!(actual == sequential_clustered_bytes(&files, &schema, &row_limited, target));
+    assert_eq!(output.write_stats.split_row_groups, 4);
+    assert_eq!(output.write_stats.reencoded_row_groups, 0);
+}
+
+#[test]
+fn inline_clustered_stats_are_dropped_when_approximate_or_over_budget() {
+    use crate::storage::field_stats::FieldStatsAccumulator;
+
+    let default_limits = log_clustering::ClusterMemoryLimits::default();
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(ROW_GROUP))
+        .build();
+
+    // 18,000 distinct ids: more than a field tracks, so its top values would
+    // depend on whether rows are counted in source or clustered order.
+    let many = TempDir::new().unwrap();
+    let many_files = stage_files(&many, 3, 4, 1500, Severities::Mixed);
+    let many_schema = merged_schema_of(&many_files);
+    let (_, output) = parallel_clustered_with_limits(
+        &many_files,
+        &many_schema,
+        &props,
+        ROW_GROUP,
+        2,
+        Some(FieldStatsAccumulator::new("approx", &many_schema, 5)),
+        default_limits,
+    );
+    assert!(output.stats.is_none());
+    let (_, output) = sequential_decoded_with_limits(
+        &many_files,
+        &many_schema,
+        &props,
+        ROW_GROUP,
+        Some(FieldStatsAccumulator::new("approx", &many_schema, 5)),
+        default_limits,
+    );
+    assert!(output.stats.is_none());
+    // The accumulator itself reports it.
+    let mut accumulator = FieldStatsAccumulator::new("approx", &many_schema, 5);
+    for batch in finished_batches(&many_files, &many_schema) {
+        accumulator.update(&batch);
+    }
+    assert!(accumulator.is_approximate());
+
+    // A conversion hands on no statistics, so the upload path rereads the
+    // file for them.
+    let stream = Stream::new(
+        Arc::new(Options {
+            local_staging_path: many.path().to_path_buf(),
+            row_group_size: ROW_GROUP,
+            log_severity_cluster_column: Some(SEVERITY.into()),
+            collect_dataset_stats: true,
+            max_field_statistics: 5,
+            ..Default::default()
+        }),
+        "approximate-stats",
+        LogStreamMetadata::default(),
+        None,
+        &None,
+    );
+    let path = many.path().join("approximate.parquet.part");
+    let artifacts = stream
+        .write_parquet_part_file(
+            &path,
+            conversion_reader(&many_files),
+            &many_schema,
+            &stream.parquet_writer_props(&many_schema, None, None, true),
+            None,
+            Some(severity_key(&many_schema)),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(artifacts.field_stats.is_none());
+    assert!(artifacts.parquet_metadata.is_some());
+
+    // 1,000 rows: exact counts, but more tracked bytes than a small budget.
+    let few = TempDir::new().unwrap();
+    let files = stage_files(&few, 2, 2, 250, Severities::Mixed);
+    let schema = merged_schema_of(&files);
+    let mut accumulator = FieldStatsAccumulator::new("budget", &schema, 5);
+    for batch in finished_batches(&files, &schema) {
+        accumulator.update(&batch);
+    }
+    assert!(!accumulator.is_approximate());
+    assert!(accumulator.retained_bytes() > 1024);
+    let small_budget = log_clustering::ClusterMemoryLimits {
+        inline_stats_max_bytes: 1024,
+        ..default_limits
+    };
+    let (_, output) = parallel_clustered_with_limits(
+        &files,
+        &schema,
+        &props,
+        ROW_GROUP,
+        2,
+        Some(FieldStatsAccumulator::new("budget", &schema, 5)),
+        small_budget,
+    );
+    assert!(output.stats.is_none());
+    let (_, output) = sequential_decoded_with_limits(
+        &files,
+        &schema,
+        &props,
+        ROW_GROUP,
+        Some(FieldStatsAccumulator::new("budget", &schema, 5)),
+        small_budget,
+    );
+    assert!(output.stats.is_none());
+
+    // Within the budget, both writers keep the exact statistics.
+    let expected = accumulator.finish();
+    let (_, output) = parallel_clustered_with_limits(
+        &files,
+        &schema,
+        &props,
+        ROW_GROUP,
+        2,
+        Some(FieldStatsAccumulator::new("budget", &schema, 5)),
+        default_limits,
+    );
+    assert_eq!(output.stats.unwrap().finish(), expected);
+    let (_, output) = sequential_decoded_with_limits(
+        &files,
+        &schema,
+        &props,
+        ROW_GROUP,
+        Some(FieldStatsAccumulator::new("budget", &schema, 5)),
+        default_limits,
+    );
+    assert_eq!(output.stats.unwrap().finish(), expected);
 }

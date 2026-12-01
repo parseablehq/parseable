@@ -468,6 +468,11 @@ struct SchemaSnapshot {
 struct LogRowGroup {
     batches: Vec<RecordBatch>,
     rows: usize,
+    /// Bytes of the allocations the finished rows keep alive, see
+    /// [`log_batch_retained_bytes`]; a batch split between row groups is
+    /// charged to each in proportion to its rows. Zero unless the source
+    /// measures them (`LogRowGroupSource::measuring_retained_bytes`).
+    retained_bytes: usize,
 }
 
 /// Bytes of Arrow data in the rows of `batch`, which is what a row group's
@@ -491,6 +496,78 @@ fn log_batch_data_bytes(batch: &RecordBatch) -> usize {
                 .unwrap_or_else(|_| column.get_array_memory_size())
         })
         .sum()
+}
+
+/// Bytes of the allocations the arrays of `batch` keep alive, each counted
+/// once: what holding the batch actually retains.
+///
+/// `RecordBatch::get_array_memory_size` counts the capacity of every buffer
+/// behind the batch, which is the retained memory of a batch whose buffers
+/// are separate allocations (as reversed and adapted batches are), but
+/// counts a shared allocation once per buffer that points into it, as every
+/// buffer of a batch decoded from one IPC message does. This sums the same
+/// capacities with each allocation counted once. Unlike
+/// [`log_batch_data_bytes`], a slice is charged for the whole allocation it
+/// keeps alive.
+fn log_batch_retained_bytes(batch: &RecordBatch) -> usize {
+    fn collect(data: &arrow::array::ArrayData, allocations: &mut Vec<(usize, usize)>) {
+        let nulls = data.nulls().map(|nulls| nulls.buffer());
+        for buffer in data.buffers().iter().chain(nulls) {
+            // Externally owned buffers report no capacity: count the bytes
+            // reachable from the start of their allocation.
+            let size = buffer
+                .capacity()
+                .max(buffer.ptr_offset().saturating_add(buffer.len()));
+            allocations.push((buffer.data_ptr().as_ptr() as usize, size));
+        }
+        for child in data.child_data() {
+            collect(child, allocations);
+        }
+    }
+    let mut allocations = Vec::new();
+    for column in batch.columns() {
+        collect(&column.to_data(), &mut allocations);
+    }
+    allocations.sort_unstable();
+    // Of the buffers into one allocation, the largest size reached counts.
+    let mut total = 0usize;
+    let mut current: Option<(usize, usize)> = None;
+    for (pointer, size) in allocations {
+        match current.as_mut() {
+            Some((current_pointer, current_size)) if *current_pointer == pointer => {
+                *current_size = (*current_size).max(size);
+            }
+            _ => {
+                if let Some((_, size)) = current {
+                    total = total.saturating_add(size);
+                }
+                current = Some((pointer, size));
+            }
+        }
+    }
+    if let Some((_, size)) = current {
+        total = total.saturating_add(size);
+    }
+    total
+}
+
+/// Estimated bytes per row a decoded `batch` contributes to a row group's
+/// byte limit: its Arrow data per row and, for a batch narrower than the
+/// `merged_columns` of the merged schema, at least the `merged_row_bytes`
+/// floor its typed null arrays take once `BatchAdapter::adapt` adds them.
+fn log_batch_bytes_per_row(
+    batch: &RecordBatch,
+    merged_columns: usize,
+    merged_row_bytes: usize,
+) -> usize {
+    let raw_bytes_per_row = log_batch_data_bytes(batch)
+        .div_ceil(batch.num_rows().max(1))
+        .max(1);
+    if batch.num_columns() < merged_columns {
+        raw_bytes_per_row.max(merged_row_bytes).max(1)
+    } else {
+        raw_bytes_per_row
+    }
 }
 
 /// Maximum estimated adapted Arrow memory for a single parallel log row group
@@ -674,6 +751,13 @@ struct LogRowGroupSource<I> {
     /// batches missing many columns budget their post-adaptation footprint.
     merged_row_bytes: usize,
     stats: Option<crate::storage::field_stats::FieldStatsAccumulator>,
+    /// When set, `stats` is dropped as soon as it exceeds this inline budget
+    /// (see `FieldStatsAccumulator::exceeds_inline_budget`), releasing its
+    /// tracked values; the file's statistics are then computed after the
+    /// write from the file itself.
+    inline_stats_max_bytes: Option<usize>,
+    /// Whether row groups report the bytes their rows retain.
+    measure_retained_bytes: bool,
     exhausted: bool,
 }
 
@@ -694,8 +778,24 @@ impl<I: Iterator<Item = (usize, Result<RecordBatch, ArrowError>)>> LogRowGroupSo
             merged_columns: 0,
             merged_row_bytes: 0,
             stats,
+            inline_stats_max_bytes: None,
+            measure_retained_bytes: false,
             exhausted: false,
         }
+    }
+
+    /// Measures the bytes the rows of every row group retain, see
+    /// [`LogRowGroup::retained_bytes`].
+    fn measuring_retained_bytes(mut self) -> Self {
+        self.measure_retained_bytes = true;
+        self
+    }
+
+    /// Drops the statistics once they exceed `max_bytes` or become
+    /// approximate, see [`Self::inline_stats_max_bytes`].
+    fn with_inline_stats_budget(mut self, max_bytes: usize) -> Self {
+        self.inline_stats_max_bytes = Some(max_bytes);
+        self
     }
 
     fn with_merged_schema(mut self, merged_columns: usize, merged_row_bytes: usize) -> Self {
@@ -742,17 +842,11 @@ impl<I: Iterator<Item = (usize, Result<RecordBatch, ArrowError>)>> LogRowGroupSo
                             break;
                         };
                         let batch = batch?;
-                        let raw_bytes_per_row = log_batch_data_bytes(&batch)
-                            .div_ceil(batch.num_rows().max(1))
-                            .max(1);
-                        // Narrow batches under a wider merged schema gain typed
-                        // null arrays during `BatchAdapter::adapt`; include that
-                        // post-adaptation floor in the per-row byte budget.
-                        let bytes_per_row = if batch.num_columns() < self.merged_columns {
-                            raw_bytes_per_row.max(self.merged_row_bytes).max(1)
-                        } else {
-                            raw_bytes_per_row
-                        };
+                        let bytes_per_row = log_batch_bytes_per_row(
+                            &batch,
+                            self.merged_columns,
+                            self.merged_row_bytes,
+                        );
                         let cursor = LogBatchCursor {
                             slot: carried + decoded.len(),
                             offset: 0,
@@ -814,6 +908,13 @@ impl<I: Iterator<Item = (usize, Result<RecordBatch, ArrowError>)>> LogRowGroupSo
         if let Some(stats) = self.stats.as_mut() {
             for batch in &newly_finished {
                 stats.update(batch);
+                if self
+                    .inline_stats_max_bytes
+                    .is_some_and(|max_bytes| stats.exceeds_inline_budget(max_bytes))
+                {
+                    self.stats = None;
+                    break;
+                }
             }
         }
         finished.extend(newly_finished);
@@ -826,19 +927,37 @@ impl<I: Iterator<Item = (usize, Result<RecordBatch, ArrowError>)>> LogRowGroupSo
                 batch.slice(piece.offset, piece.rows)
             }
         };
+        // Retained bytes of each finished batch that a row group takes rows of.
+        let mut retained = vec![None; finished.len()];
+        let measure = self.measure_retained_bytes;
+        let mut retained_of = |piece: &LogRowGroupPiece| {
+            if !measure {
+                return 0;
+            }
+            let batch = &finished[piece.slot];
+            let bytes =
+                *retained[piece.slot].get_or_insert_with(|| log_batch_retained_bytes(batch));
+            let rows = batch.num_rows().max(1);
+            ((bytes as u128 * piece.rows as u128).div_ceil(rows as u128)) as usize
+        };
+        let row_groups = plan
+            .iter()
+            .map(|pieces| LogRowGroup {
+                batches: pieces.iter().map(cut).collect(),
+                rows: pieces.iter().map(|piece| piece.rows).sum(),
+                retained_bytes: pieces
+                    .iter()
+                    .map(&mut retained_of)
+                    .fold(0, usize::saturating_add),
+            })
+            .collect();
         self.carry = cursor.map(|batch| {
             (
                 finished[batch.slot].slice(batch.offset, batch.rows),
                 batch.bytes_per_row,
             )
         });
-        Ok(plan
-            .iter()
-            .map(|pieces| LogRowGroup {
-                batches: pieces.iter().map(cut).collect(),
-                rows: pieces.iter().map(|piece| piece.rows).sum(),
-            })
-            .collect())
+        Ok(row_groups)
     }
 
     fn is_exhausted(&self) -> bool {
@@ -3992,13 +4111,19 @@ impl Stream {
             part_path,
         )?;
         let timings = output.write_stats;
+        // Statistics over the inline budget, or approximate, were dropped
+        // during the write; the upload path computes them from the file.
+        let inline_stats_dropped = collect_stats_max.is_some() && output.stats.is_none();
         debug!(
             stream_name = %self.stream_name,
             parquet_path = %part_path.display(),
             rows = timings.rows,
             row_groups = timings.row_groups,
             split_row_groups = timings.split_row_groups,
+            reencoded_row_groups = timings.reencoded_row_groups,
             sequential = timings.sequential,
+            serial = timings.serial,
+            inline_stats_dropped,
             row_group_encode_in_flight = in_flight,
             columns_per_rayon_task = timings.columns_per_task,
             conversion_threads = pool.current_num_threads(),
