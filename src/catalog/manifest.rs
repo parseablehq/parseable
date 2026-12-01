@@ -24,15 +24,22 @@ use std::{
 };
 
 use dashmap::DashMap;
-use parquet::file::{
-    metadata::{ParquetMetaData, RowGroupMetaData, SortingColumn},
-    reader::FileReader,
-    statistics::Statistics,
+use parquet::{
+    basic::{
+        ConvertedType, LogicalType, SortOrder as ParquetSortOrder, TimeUnit as ParquetTimeUnit,
+        Type as PhysicalType,
+    },
+    file::{
+        metadata::{ParquetMetaData, RowGroupMetaData, SortingColumn},
+        reader::FileReader,
+        statistics::Statistics,
+    },
+    schema::types::ColumnDescriptor,
 };
 
 use crate::metastore::metastore_traits::MetastoreObject;
 
-use super::column::Column;
+use super::column::{Column, ManifestTimeUnit, StatsProvenance, TypedStatistics};
 
 #[derive(
     Debug,
@@ -413,36 +420,165 @@ fn sort_order(
     sort_orders
 }
 
+fn extract_timestamp_unit(descr: &ColumnDescriptor) -> Option<ManifestTimeUnit> {
+    if let Some(LogicalType::Timestamp(ts)) = descr.logical_type_ref() {
+        return Some(match ts.unit {
+            ParquetTimeUnit::MILLIS => ManifestTimeUnit::Millisecond,
+            ParquetTimeUnit::MICROS => ManifestTimeUnit::Microsecond,
+            ParquetTimeUnit::NANOS => ManifestTimeUnit::Nanosecond,
+        });
+    }
+    match descr.converted_type() {
+        ConvertedType::TIMESTAMP_MILLIS => return Some(ManifestTimeUnit::Millisecond),
+        ConvertedType::TIMESTAMP_MICROS => return Some(ManifestTimeUnit::Microsecond),
+        _ => {}
+    }
+    if descr.physical_type() == PhysicalType::INT96 {
+        return Some(ManifestTimeUnit::Nanosecond);
+    }
+    None
+}
+
+struct ColumnStatsAccumulator {
+    name: String,
+    stats: Option<TypedStatistics>,
+    poisoned: bool,
+    complete_row_groups: bool,
+    exact_min_max: bool,
+    timestamp_unit: Option<ManifestTimeUnit>,
+    null_count: Option<u64>,
+    uncompressed_size: u64,
+    compressed_size: u64,
+    row_groups_seen: usize,
+}
+
 fn column_statistics(row_groups: &[RowGroupMetaData]) -> HashMap<String, Column> {
-    let mut columns: HashMap<String, Column> = HashMap::new();
+    let mut accumulators: HashMap<String, ColumnStatsAccumulator> = HashMap::new();
+    let total_row_groups = row_groups.len();
+
     for row_group in row_groups {
+        let rg_rows = u64::try_from(row_group.num_rows()).ok();
         for col in row_group.columns() {
-            let col_name = col.column_descr().path().string();
-            if let Some(entry) = columns.get_mut(&col_name) {
-                entry.compressed_size += col.compressed_size() as u64;
-                entry.uncompressed_size += col.uncompressed_size() as u64;
-                entry.null_count = entry
-                    .null_count
-                    .zip(col.statistics().and_then(Statistics::null_count_opt))
-                    .and_then(|(current, other)| current.checked_add(other));
-                if let Some(other) = col.statistics().and_then(|stats| stats.try_into().ok()) {
-                    entry.stats = entry.stats.clone().and_then(|this| this.update(other));
-                }
-            } else {
-                columns.insert(
-                    col_name.clone(),
-                    Column {
+            let descr = col.column_descr();
+            let col_name = descr.path().string();
+            let col_ts_unit = extract_timestamp_unit(descr);
+            let is_defined_order = descr.physical_type() != PhysicalType::INT96
+                && descr.sort_order() != ParquetSortOrder::UNDEFINED;
+            let col_null_count = col.statistics().and_then(Statistics::null_count_opt);
+            let uncompressed = u64::try_from(col.uncompressed_size()).unwrap_or(0);
+            let compressed = u64::try_from(col.compressed_size()).unwrap_or(0);
+
+            let entry =
+                accumulators
+                    .entry(col_name.clone())
+                    .or_insert_with(|| ColumnStatsAccumulator {
                         name: col_name,
-                        stats: col.statistics().and_then(|stats| stats.try_into().ok()),
-                        null_count: col.statistics().and_then(Statistics::null_count_opt),
-                        uncompressed_size: col.uncompressed_size() as u64,
-                        compressed_size: col.compressed_size() as u64,
-                    },
-                );
+                        stats: None,
+                        poisoned: false,
+                        complete_row_groups: true,
+                        exact_min_max: is_defined_order,
+                        timestamp_unit: col_ts_unit,
+                        null_count: Some(0),
+                        uncompressed_size: 0,
+                        compressed_size: 0,
+                        row_groups_seen: 0,
+                    });
+
+            entry.row_groups_seen += 1;
+            entry.uncompressed_size = entry.uncompressed_size.saturating_add(uncompressed);
+            entry.compressed_size = entry.compressed_size.saturating_add(compressed);
+            entry.null_count = entry
+                .null_count
+                .zip(col_null_count)
+                .and_then(|(current, other)| current.checked_add(other));
+
+            if entry.timestamp_unit != col_ts_unit {
+                entry.timestamp_unit = None;
+                entry.stats = None;
+                entry.poisoned = true;
+                entry.complete_row_groups = false;
+                entry.exact_min_max = false;
+            }
+            if !is_defined_order {
+                entry.exact_min_max = false;
+            }
+
+            let Some(rg_rows) = rg_rows else {
+                entry.stats = None;
+                entry.poisoned = true;
+                entry.complete_row_groups = false;
+                continue;
+            };
+            if rg_rows == 0 {
+                continue;
+            }
+
+            // A non-empty row group that is provably all-null contributes no
+            // non-null values and preserves row-group completeness.
+            let provably_all_null = col_null_count == Some(rg_rows);
+            if provably_all_null {
+                continue;
+            }
+
+            match col.statistics() {
+                Some(pq_stats) => match TypedStatistics::try_from(pq_stats) {
+                    Ok(typed) => {
+                        let rg_exact =
+                            is_defined_order && pq_stats.min_is_exact() && pq_stats.max_is_exact();
+                        entry.exact_min_max &= rg_exact;
+                        if !entry.poisoned {
+                            match entry.stats.take() {
+                                None => entry.stats = Some(typed),
+                                Some(existing) => match existing.update(typed) {
+                                    Some(merged) => entry.stats = Some(merged),
+                                    None => {
+                                        entry.stats = None;
+                                        entry.poisoned = true;
+                                        entry.complete_row_groups = false;
+                                    }
+                                },
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        // Non-empty, not provably all-null, yet lacks usable min/max stats.
+                        entry.stats = None;
+                        entry.poisoned = true;
+                        entry.complete_row_groups = false;
+                    }
+                },
+                None => {
+                    entry.stats = None;
+                    entry.poisoned = true;
+                    entry.complete_row_groups = false;
+                }
             }
         }
     }
-    columns
+
+    accumulators
+        .into_iter()
+        .map(|(name, mut acc)| {
+            if acc.row_groups_seen != total_row_groups {
+                acc.stats = None;
+                acc.null_count = None;
+                acc.complete_row_groups = false;
+            }
+            let col = Column {
+                name: acc.name,
+                stats: acc.stats,
+                null_count: acc.null_count,
+                uncompressed_size: acc.uncompressed_size,
+                compressed_size: acc.compressed_size,
+                stats_provenance: Some(StatsProvenance {
+                    complete_row_groups: acc.complete_row_groups,
+                    exact_min_max: acc.exact_min_max,
+                    timestamp_unit: acc.timestamp_unit,
+                }),
+            };
+            (name, col)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -463,6 +599,7 @@ mod codec_tests {
                         null_count: None,
                         uncompressed_size: 1024,
                         compressed_size: 512,
+                        stats_provenance: None,
                     })
                     .collect(),
                 sort_order_id: Vec::new(),
@@ -927,6 +1064,241 @@ mod handoff_and_batch_tests {
         assert_eq!(
             serde_json::to_value(&decoded).unwrap(),
             serde_json::to_value(&manifest).unwrap()
+        );
+    }
+
+    #[test]
+    fn multi_row_group_missing_stats_invalidates_column_and_complete_flag() {
+        use parquet::{
+            data_type::Int64Type as ParquetInt64Type,
+            file::{
+                metadata::ParquetMetaData,
+                properties::{EnabledStatistics, WriterProperties},
+                writer::SerializedFileWriter,
+            },
+            schema::parser::parse_message_type,
+        };
+
+        let write_single_rg = |vals: &[i64], stats: EnabledStatistics| -> ParquetMetaData {
+            let schema =
+                Arc::new(parse_message_type("message test { OPTIONAL INT64 val; }").unwrap());
+            let mut bytes = Vec::new();
+            let props = WriterProperties::builder()
+                .set_statistics_enabled(stats)
+                .build();
+            let mut writer =
+                SerializedFileWriter::new(&mut bytes, schema, Arc::new(props)).unwrap();
+            let mut rg = writer.next_row_group().unwrap();
+            let mut col = rg.next_column().unwrap().unwrap();
+            col.typed::<ParquetInt64Type>()
+                .write_batch(vals, Some(&[1, 1]), None)
+                .unwrap();
+            col.close().unwrap();
+            rg.close().unwrap();
+            writer.close().unwrap()
+        };
+
+        let rg1_meta = write_single_rg(&[10, 20], EnabledStatistics::Chunk);
+        let rg2_meta = write_single_rg(&[30, 40], EnabledStatistics::None);
+        assert!(rg1_meta.row_group(0).column(0).statistics().is_some());
+        assert!(rg2_meta.row_group(0).column(0).statistics().is_none());
+
+        let combined = ParquetMetaData::new(
+            rg1_meta.file_metadata().clone(),
+            vec![rg1_meta.row_group(0).clone(), rg2_meta.row_group(0).clone()],
+        );
+
+        let manifest_file =
+            create_from_parquet_metadata("test.parquet".to_owned(), 1024, &combined);
+        let col = manifest_file
+            .columns
+            .iter()
+            .find(|c| c.name == "val")
+            .unwrap();
+        assert!(col.stats.is_none(), "missing RG2 stats must poison stats");
+        let prov = col.stats_provenance.expect("provenance set");
+        assert!(!prov.complete_row_groups);
+        assert!(col.certified_min_max_as_scalar(&DataType::Int64).is_none());
+    }
+
+    #[test]
+    fn all_null_row_group_preserves_completeness_and_merges_other_row_group_stats() {
+        let schema = Arc::new(Schema::new(vec![ArrowField::new(
+            "val",
+            DataType::Int64,
+            true,
+        )]));
+        let all_null_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![None, None, None]))],
+        )
+        .unwrap();
+        let non_null_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![Some(10), Some(50), None]))],
+        )
+        .unwrap();
+
+        let file = NamedTempFile::new().unwrap();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(3))
+            .build();
+        let mut writer = ArrowWriter::try_new(file.reopen().unwrap(), schema, Some(props)).unwrap();
+        writer.write(&all_null_batch).unwrap();
+        writer.write(&non_null_batch).unwrap();
+        let metadata = writer.close().unwrap();
+        assert_eq!(metadata.num_row_groups(), 2);
+
+        let manifest_file =
+            create_from_parquet_metadata("all_null_rg.parquet".to_owned(), 512, &metadata);
+        let col = manifest_file
+            .columns
+            .iter()
+            .find(|c| c.name == "val")
+            .unwrap();
+        let prov = col.stats_provenance.expect("provenance set");
+        assert!(prov.complete_row_groups);
+        assert!(prov.exact_min_max);
+        assert_eq!(col.null_count, Some(4));
+        assert_eq!(
+            col.certified_min_max_as_scalar(&DataType::Int64),
+            Some((
+                datafusion::scalar::ScalarValue::Int64(Some(10)),
+                datafusion::scalar::ScalarValue::Int64(Some(50)),
+            ))
+        );
+    }
+
+    #[test]
+    fn truncated_parquet_string_stats_set_exact_min_max_false() {
+        let schema = Arc::new(Schema::new(vec![ArrowField::new(
+            "msg",
+            DataType::Utf8,
+            false,
+        )]));
+        let long_a = format!("{}_a", "x".repeat(80));
+        let long_z = format!("{}_z", "x".repeat(80));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(StringArray::from(vec![
+                long_a.as_str(),
+                long_z.as_str(),
+            ]))],
+        )
+        .unwrap();
+
+        let file = NamedTempFile::new().unwrap();
+        let props = WriterProperties::builder()
+            .set_statistics_truncate_length(Some(16))
+            .build();
+        let mut writer = ArrowWriter::try_new(file.reopen().unwrap(), schema, Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let metadata = writer.close().unwrap();
+
+        let manifest_file =
+            create_from_parquet_metadata("trunc.parquet".to_owned(), 512, &metadata);
+        let col = manifest_file
+            .columns
+            .iter()
+            .find(|c| c.name == "msg")
+            .unwrap();
+        let prov = col.stats_provenance.expect("provenance set");
+        assert!(prov.complete_row_groups);
+        assert!(
+            !prov.exact_min_max,
+            "truncated string stats must not be marked exact"
+        );
+        assert!(col.certified_min_max_as_scalar(&DataType::Utf8).is_none());
+    }
+
+    #[test]
+    fn parquet_timestamp_units_and_int96_provenance() {
+        use arrow_array::{
+            TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+        };
+        use arrow_schema::TimeUnit;
+        use parquet::{
+            data_type::{Int96, Int96Type},
+            file::writer::SerializedFileWriter,
+            schema::parser::parse_message_type,
+        };
+
+        let schema = Arc::new(Schema::new(vec![
+            ArrowField::new(
+                "ts_ms",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            ArrowField::new(
+                "ts_us",
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                false,
+            ),
+            ArrowField::new(
+                "ts_ns",
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+                false,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(TimestampMillisecondArray::from(vec![1_000, 2_000])),
+                Arc::new(TimestampMicrosecondArray::from(vec![1_000_000, 2_000_000])),
+                Arc::new(TimestampNanosecondArray::from(vec![
+                    1_000_000_000,
+                    2_000_000_000,
+                ])),
+            ],
+        )
+        .unwrap();
+        let file = NamedTempFile::new().unwrap();
+        let mut writer = ArrowWriter::try_new(file.reopen().unwrap(), schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        let metadata = writer.close().unwrap();
+        let mf = create_from_parquet_metadata("ts.parquet".to_owned(), 512, &metadata);
+        for (name, expected_unit) in [
+            ("ts_ms", ManifestTimeUnit::Millisecond),
+            ("ts_us", ManifestTimeUnit::Microsecond),
+            ("ts_ns", ManifestTimeUnit::Nanosecond),
+        ] {
+            let col = mf.columns.iter().find(|c| c.name == name).unwrap();
+            let prov = col.stats_provenance.unwrap();
+            assert!(prov.complete_row_groups);
+            assert!(prov.exact_min_max);
+            assert_eq!(prov.timestamp_unit, Some(expected_unit));
+        }
+
+        // INT96 physical type records Nanosecond unit and forces exact_min_max = false.
+        let int96_schema =
+            Arc::new(parse_message_type("message m { REQUIRED INT96 ts; }").unwrap());
+        let mut bytes = Vec::new();
+        let mut writer = SerializedFileWriter::new(
+            &mut bytes,
+            int96_schema,
+            Arc::new(WriterProperties::builder().build()),
+        )
+        .unwrap();
+        let mut rg = writer.next_row_group().unwrap();
+        let mut col_writer = rg.next_column().unwrap().unwrap();
+        let mut v = Int96::new();
+        v.set_data(0, 0, 2_440_588); // 1970-01-01T00:00:00Z
+        col_writer
+            .typed::<Int96Type>()
+            .write_batch(&[v], None, None)
+            .unwrap();
+        col_writer.close().unwrap();
+        rg.close().unwrap();
+        let int96_meta = writer.close().unwrap();
+        let int96_mf = create_from_parquet_metadata("int96.parquet".to_owned(), 256, &int96_meta);
+        let ts_col = int96_mf.columns.iter().find(|c| c.name == "ts").unwrap();
+        let prov = ts_col.stats_provenance.unwrap();
+        assert_eq!(prov.timestamp_unit, Some(ManifestTimeUnit::Nanosecond));
+        assert!(!prov.exact_min_max);
+        assert!(
+            ts_col
+                .certified_min_max_as_scalar(&DataType::Timestamp(TimeUnit::Millisecond, None))
+                .is_none()
         );
     }
 }

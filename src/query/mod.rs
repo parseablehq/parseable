@@ -1628,6 +1628,7 @@ mod tests {
             null_count: None,
             uncompressed_size: 0,
             compressed_size: 0,
+            stats_provenance: None,
         };
         let int_stats = |minute| {
             Some(TypedStatistics::Int(Int64Type {
