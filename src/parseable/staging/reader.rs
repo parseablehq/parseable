@@ -778,9 +778,9 @@ fn ipc_decode_error(err: ArrowError) -> ArrowError {
     }
 }
 
-/// Below this IPC message size, reading the whole message in a single read and
-/// projecting in memory beats issuing multiple sparse seeks and reads.
-const SPARSE_PROJECTION_MIN_MESSAGE_BYTES: usize = 64 * 1024;
+/// Below this IPC message size, reading the whole message in a single buffered
+/// read and projecting in memory beats issuing multiple sparse seeks and reads.
+const SPARSE_PROJECTION_MIN_MESSAGE_BYTES: usize = 256 * 1024;
 
 /// Framing and layout are validated against the original message before
 /// reading body buffers. Nested schemas keep the full body for both phases.
@@ -984,7 +984,8 @@ impl<R: Read + Seek> RangeBatchReader<R> {
                     parse_schema_message(&read_exact_range(&mut reader, offset, size)?)?
                 }
             };
-            if columns.len() < schema.fields().len()
+            if columns.len().saturating_mul(2) <= schema.fields().len()
+                && columns.len() < schema.fields().len()
                 && columns.windows(2).all(|pair| pair[0] < pair[1])
                 && columns.last().is_none_or(|&i| i < schema.fields().len())
                 && let Some(layout) = flat_buffer_layout(&schema)
@@ -1649,7 +1650,10 @@ where
                     &self.file_schema,
                     size >= SPARSE_PROJECTION_MIN_MESSAGE_BYTES
                         && self.flat_layout.is_some()
-                        && self.filter_indices.len() < self.file_schema.fields().len(),
+                        && self.filter_indices.len() < self.file_schema.fields().len()
+                        && (self.output_indices.len().saturating_mul(2)
+                            <= self.file_schema.fields().len()
+                            || self.stats.batches_skipped_zero_matches > 0),
                     None,
                 )
                 .map_err(TwoPhaseReadError::from_decode)?;

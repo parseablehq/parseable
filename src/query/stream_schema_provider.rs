@@ -2153,6 +2153,185 @@ fn split_ipc_messages_by_bytes(
     chunks
 }
 
+/// Leaf wrapper over a parallel `StreamingTable` staging-disk scan that also
+/// exposes chronologically sliced, `p_timestamp`-bounded single-partition plans
+/// to `ProgressiveTopKRule`. Non-TopK queries execute `inner` directly with zero
+/// overhead; `ORDER BY p_timestamp DESC/ASC LIMIT N` splits into bounded slices
+/// so the newest slice fills the TopK threshold and prunes older slices unopened.
+#[derive(Debug)]
+pub(crate) struct StagingDiskScanExec {
+    inner: Arc<dyn ExecutionPlan>,
+    topk_units: Vec<(Option<(i64, i64)>, Arc<dyn ExecutionPlan>)>,
+}
+
+impl StagingDiskScanExec {
+    pub(crate) fn topk_units(&self) -> &[(Option<(i64, i64)>, Arc<dyn ExecutionPlan>)] {
+        &self.topk_units
+    }
+}
+
+impl DisplayAs for StagingDiskScanExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "StagingDiskScanExec: topk_units={}",
+            self.topk_units.len()
+        )
+    }
+}
+
+impl ExecutionPlan for StagingDiskScanExec {
+    fn name(&self) -> &str {
+        "StagingDiskScanExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        self.inner.properties()
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(
+            &Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+        ) -> DataFusionResult<TreeNodeRecursion>,
+    ) -> DataFusionResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        if !children.is_empty() {
+            return Err(DataFusionError::Internal(
+                "StagingDiskScanExec does not accept children".to_string(),
+            ));
+        }
+        Ok(self)
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> DataFusionResult<SendableRecordBatchStream> {
+        self.inner.execute(partition, context)
+    }
+
+    fn partition_statistics(&self, partition: Option<usize>) -> DataFusionResult<Arc<Statistics>> {
+        self.inner.partition_statistics(partition)
+    }
+}
+
+#[derive(Debug)]
+struct BoundedStagingTable {
+    inner: StreamingTable,
+    slices: Vec<(Option<(i64, i64)>, StreamingTable)>,
+}
+
+#[async_trait::async_trait]
+impl TableProvider for BoundedStagingTable {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn schema(&self) -> SchemaRef {
+        self.inner.schema()
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::Base
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        let inner = self.inner.scan(state, projection, filters, limit).await?;
+        if limit.is_some() || self.slices.len() < 2 || !self.slices.iter().any(|(b, _)| b.is_some())
+        {
+            return Ok(inner);
+        }
+        let mut topk_units = Vec::with_capacity(self.slices.len());
+        for (bounds, slice_table) in &self.slices {
+            let plan = slice_table.scan(state, projection, filters, None).await?;
+            topk_units.push((*bounds, plan));
+        }
+        Ok(Arc::new(StagingDiskScanExec { inner, topk_units }))
+    }
+}
+
+/// Groups newest-first indexed IPC messages into contiguous chronological slices
+/// (starting with small newest slices so `ORDER BY p_timestamp DESC LIMIT N`
+/// satisfies the limit in milliseconds) and computes certified `(min_ms, max_ms)`
+/// bounds for each slice whose batches are all `TimestampBounds::NonNull`.
+fn slice_indexed_messages_for_topk(
+    messages: &[crate::parseable::staging::reader::ValidatedIpcMessage],
+    bounds: &[crate::parseable::staging::TimestampBounds],
+) -> Vec<(Option<(i64, i64)>, Vec<(u64, usize)>)> {
+    use crate::parseable::staging::TimestampBounds;
+
+    let n = messages.len();
+    if n == 0 || n != bounds.len() {
+        return Vec::new();
+    }
+    let mut slices = Vec::new();
+    let mut cursor = 0usize;
+    let initial_sizes = [16usize, 32, 64, 128];
+    for &step in &initial_sizes {
+        if cursor >= n {
+            break;
+        }
+        let end = (cursor + step).min(n);
+        slices.push(cursor..end);
+        cursor = end;
+    }
+    if cursor < n {
+        let remaining = n - cursor;
+        let tail_chunks = 12usize.min(remaining);
+        let base = remaining / tail_chunks;
+        let extra = remaining % tail_chunks;
+        for i in 0..tail_chunks {
+            let len = base + usize::from(i < extra);
+            if len > 0 {
+                slices.push(cursor..cursor + len);
+                cursor += len;
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(slices.len());
+    for range in slices {
+        let mut min_ms = i64::MAX;
+        let mut max_ms = i64::MIN;
+        let mut all_non_null = true;
+        let mut chunk = Vec::with_capacity(range.len());
+        for idx in range {
+            let msg = &messages[idx];
+            chunk.push((msg.offset, msg.size));
+            match bounds[idx] {
+                TimestampBounds::NonNull { min, max } => {
+                    min_ms = min_ms.min(min);
+                    max_ms = max_ms.max(max);
+                }
+                TimestampBounds::HasNulls | TimestampBounds::Unknown => {
+                    all_non_null = false;
+                }
+            }
+        }
+        let certified = (all_non_null && min_ms <= max_ms).then_some((min_ms, max_ms));
+        out.push((certified, chunk));
+    }
+    out
+}
+
 /// Extracts an inclusive-start, exclusive-end millisecond range `[start_ms, end_ms)`
 /// on `p_timestamp` from DataFusion filter expressions for indexed staging-batch
 /// pruning and (when `all_exact_time_only` is true) zero-decode `COUNT(*)` folding.
@@ -2328,35 +2507,26 @@ async fn staging_disk_plan(
     let table_schema_for_plan = schema.clone();
     let projected_for_plan = projected_schema.clone();
     let filter_schema_for_plan = two_phase_filter.as_ref().map(|f| f.filter_schema.clone());
-    let (work_units, folded_units) = tokio::task::spawn_blocking(move || {
+    let (work_units, folded_units, topk_work_slices) = tokio::task::spawn_blocking(move || {
         let mut units = Vec::with_capacity(sources.len());
         let mut folded_units = Vec::new();
+        let mut topk_slices: Vec<(Option<(i64, i64)>, StagingDiskWork)> = Vec::new();
+        let time_bounds = time_range.map(|(s, e, _)| (s, e));
         for source in sources {
             if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
             }
-            let (plan, folded_rows) = match time_range {
-                Some((start_ms, end_ms, _)) => {
-                    match source.plan_prefix_for_time_range(start_ms, end_ms, can_fold_counts) {
-                        Ok(res) => res,
-                        Err(err) => {
-                            units.push(StagingDiskWork::Failed(format!(
-                                "Cannot read staging rows: {err}"
-                            )));
-                            continue;
-                        }
-                    }
-                }
-                None => match source.plan_prefix() {
-                    Ok(plan) => (plan, 0),
+            let (plan, folded_rows, batch_bounds) =
+                match source.plan_prefix_with_bounds(time_bounds, can_fold_counts) {
+                    Ok(res) => res,
                     Err(err) => {
-                        units.push(StagingDiskWork::Failed(format!(
-                            "Cannot read staging rows: {err}"
-                        )));
+                        let failed =
+                            StagingDiskWork::Failed(format!("Cannot read staging rows: {err}"));
+                        units.push(failed.clone());
+                        topk_slices.push((None, failed));
                         continue;
                     }
-                },
-            };
+                };
             let has_messages = plan.messages.iter().any(|m| m.rows.is_some());
             if !has_messages && folded_rows == 0 {
                 continue;
@@ -2369,7 +2539,9 @@ async fn staging_disk_plan(
                 has_rows,
                 source.path(),
             ) {
-                units.push(StagingDiskWork::Failed(err));
+                let failed = StagingDiskWork::Failed(err);
+                units.push(failed.clone());
+                topk_slices.push((None, failed));
                 continue;
             }
             if folded_rows > 0 {
@@ -2385,10 +2557,16 @@ async fn staging_disk_plan(
                 IpcProjection::Empty => {
                     match checked_total_rows(&plan.messages, source.path()) {
                         Ok(total_rows) if total_rows > 0 => {
-                            units.push(StagingDiskWork::RowCounts { source, total_rows });
+                            let rc = StagingDiskWork::RowCounts { source, total_rows };
+                            units.push(rc.clone());
+                            topk_slices.push((None, rc));
                         }
                         Ok(_) => {}
-                        Err(err) => units.push(StagingDiskWork::Failed(err)),
+                        Err(err) => {
+                            let failed = StagingDiskWork::Failed(err);
+                            units.push(failed.clone());
+                            topk_slices.push((None, failed));
+                        }
                     }
                     continue;
                 }
@@ -2405,11 +2583,50 @@ async fn staging_disk_plan(
             };
 
             let mut messages = plan.messages;
+            let mut batch_bounds = batch_bounds;
             // Dictionary-encoded streams keep forward IPC order so dictionary
             // definitions precede the batches referencing them.
             if !plan.has_dictionaries {
                 messages.reverse();
+                if let Some(bounds) = batch_bounds.as_mut() {
+                    bounds.reverse();
+                }
             }
+
+            let make_work = |chunk: Vec<(u64, usize)>| {
+                let byte_weight: usize = chunk.iter().map(|(_, size)| *size).sum();
+                let mut ranges = Vec::with_capacity(chunk.len() + 1);
+                ranges.push(plan.schema_range);
+                ranges.extend(chunk);
+                if let Some((filter_indices, output_indices)) = two_phase_cols.as_ref() {
+                    StagingDiskWork::TwoPhaseRanges {
+                        source: source.clone(),
+                        ranges: Arc::from(ranges),
+                        filter_indices: filter_indices.clone(),
+                        output_indices: output_indices.clone(),
+                        byte_weight,
+                    }
+                } else {
+                    StagingDiskWork::Ranges {
+                        source: source.clone(),
+                        ranges: Arc::from(ranges),
+                        ipc_projection: ipc_projection.clone(),
+                        byte_weight,
+                    }
+                }
+            };
+
+            if let Some(bounds) = batch_bounds.as_deref()
+                && !plan.has_dictionaries
+            {
+                for (certified, chunk) in slice_indexed_messages_for_topk(&messages, bounds) {
+                    topk_slices.push((certified, make_work(chunk)));
+                }
+            } else {
+                let all_ranges = messages.iter().map(|m| (m.offset, m.size)).collect();
+                topk_slices.push((None, make_work(all_ranges)));
+            }
+
             let total_bytes: usize = messages.iter().map(|m| m.size).sum();
             let splits = if max_partitions <= 1
                 || plan.has_dictionaries
@@ -2421,29 +2638,10 @@ async fn staging_disk_plan(
                 max_partitions.min(messages.len())
             };
             for chunk in split_ipc_messages_by_bytes(&messages, splits) {
-                let byte_weight: usize = chunk.iter().map(|(_, size)| *size).sum();
-                let mut ranges = Vec::with_capacity(chunk.len() + 1);
-                ranges.push(plan.schema_range);
-                ranges.extend(chunk);
-                if let Some((filter_indices, output_indices)) = two_phase_cols.as_ref() {
-                    units.push(StagingDiskWork::TwoPhaseRanges {
-                        source: source.clone(),
-                        ranges: Arc::from(ranges),
-                        filter_indices: filter_indices.clone(),
-                        output_indices: output_indices.clone(),
-                        byte_weight,
-                    });
-                } else {
-                    units.push(StagingDiskWork::Ranges {
-                        source: source.clone(),
-                        ranges: Arc::from(ranges),
-                        ipc_projection: ipc_projection.clone(),
-                        byte_weight,
-                    });
-                }
+                units.push(make_work(chunk));
             }
         }
-        (units, folded_units)
+        (units, folded_units, topk_slices)
     })
     .await
     .map_err(|err| DataFusionError::Execution(format!("Staging disk planning failed: {err}")))?;
@@ -2512,11 +2710,48 @@ async fn staging_disk_plan(
                 }) as Arc<dyn PartitionStream>
             })
             .collect();
-        let table = StreamingTable::try_new(projected_schema, partitions)?;
-        sub_plans.push(
-            scan_enforcing_exact_filters(&table, state, disk_projection.as_ref(), filters, limit)
+        let inner_table = StreamingTable::try_new(projected_schema.clone(), partitions)?;
+        if topk_work_slices.len() >= 2 && topk_work_slices.iter().any(|(b, _)| b.is_some()) {
+            let mut slices = Vec::with_capacity(topk_work_slices.len());
+            for (bounds, work) in topk_work_slices {
+                let part = Arc::new(StagingDiskPartition {
+                    table_schema: schema.clone(),
+                    schema: projected_schema.clone(),
+                    work: vec![work],
+                    reverse_rows: false,
+                    batch_size,
+                    two_phase_filter: two_phase_filter.clone(),
+                    time_range: None,
+                }) as Arc<dyn PartitionStream>;
+                let slice_table = StreamingTable::try_new(projected_schema.clone(), vec![part])?;
+                slices.push((bounds, slice_table));
+            }
+            let bounded_table = BoundedStagingTable {
+                inner: inner_table,
+                slices,
+            };
+            sub_plans.push(
+                scan_enforcing_exact_filters(
+                    &bounded_table,
+                    state,
+                    disk_projection.as_ref(),
+                    filters,
+                    limit,
+                )
                 .await?,
-        );
+            );
+        } else {
+            sub_plans.push(
+                scan_enforcing_exact_filters(
+                    &inner_table,
+                    state,
+                    disk_projection.as_ref(),
+                    filters,
+                    limit,
+                )
+                .await?,
+            );
+        }
     }
 
     if sub_plans.len() == 1 {

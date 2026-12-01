@@ -320,7 +320,8 @@ impl StagingDiskSource {
     /// and complete IPC message index for parallel range reads, column
     /// projection pushdown, and zero-body-read row counting.
     pub(crate) fn plan_prefix(&self) -> Result<ValidatedPrefixPlan, StagingError> {
-        self.plan_indexed_or_scan(None, false).map(|(plan, _)| plan)
+        self.plan_indexed_or_scan(None, false)
+            .map(|(plan, _, _)| plan)
     }
 
     /// Prune against an exact `[start_ms, end_ms)` predicate on `p_timestamp`.
@@ -334,17 +335,31 @@ impl StagingDiskSource {
         fold_counts: bool,
     ) -> Result<(ValidatedPrefixPlan, u64), StagingError> {
         self.plan_indexed_or_scan(Some(start_ms..end_ms), fold_counts)
+            .map(|(plan, folded, _)| (plan, folded))
+    }
+
+    /// Plans the prefix with optional time-range pruning/count folding and
+    /// returns certified per-message `p_timestamp` bounds when the source carries
+    /// an in-memory IPC index (so `ProgressiveTopKExec` can prune older slices
+    /// of large disk-backed staging files unopened).
+    pub(crate) fn plan_prefix_with_bounds(
+        &self,
+        time: Option<(i64, i64)>,
+        fold_counts: bool,
+    ) -> Result<(ValidatedPrefixPlan, u64, Option<Vec<TimestampBounds>>), StagingError> {
+        self.plan_indexed_or_scan(time.map(|(s, e)| s..e), fold_counts)
     }
 
     fn plan_indexed_or_scan(
         &self,
         time: Option<std::ops::Range<i64>>,
         fold_counts: bool,
-    ) -> Result<(ValidatedPrefixPlan, u64), StagingError> {
+    ) -> Result<(ValidatedPrefixPlan, u64, Option<Vec<TimestampBounds>>), StagingError> {
         if let Some(snap) = &self.index {
             let entries = snap.index.batches.lock();
             let batches = &entries[snap.first..snap.past];
             let mut messages = Vec::with_capacity(batches.len());
+            let mut bounds = Vec::with_capacity(batches.len());
             let mut folded = 0u64;
             for batch in batches {
                 if let (Some(time), TimestampBounds::NonNull { min, max }) =
@@ -371,6 +386,7 @@ impl StagingDiskSource {
                     size: batch.length as usize,
                     rows: Some(batch.num_rows as usize),
                 });
+                bounds.push(batch.timestamp);
             }
             return Ok((
                 ValidatedPrefixPlan {
@@ -380,6 +396,7 @@ impl StagingDiskSource {
                     has_dictionaries: false,
                 },
                 folded,
+                Some(bounds),
             ));
         }
         self.validate_file_len()?;
@@ -388,7 +405,7 @@ impl StagingDiskSource {
             self.start,
             self.len,
         )
-        .map(|plan| (plan, 0))
+        .map(|plan| (plan, 0, None))
         .map_err(|err| {
             StagingError::ObjectStorage(io::Error::new(
                 err.kind(),

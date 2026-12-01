@@ -104,6 +104,9 @@ use datafusion::physical_plan::{
 };
 use futures::{StreamExt, TryStreamExt};
 
+use crate::event::DEFAULT_TIMESTAMP_KEY;
+use crate::query::stream_schema_provider::StagingDiskScanExec;
+
 /// Largest `fetch` (LIMIT + OFFSET) the progressive TopK handles. It holds at
 /// most `fetch` rows plus one in-flight batch per running unit. Above 1,000 rows,
 /// stock parallel `SortExec` outperforms sequential progressive waves.
@@ -384,7 +387,7 @@ fn trace_primary(source: &Arc<dyn ExecutionPlan>, mut index: usize) -> Option<Tr
     let mut node = Arc::clone(source);
     loop {
         path.push(Arc::clone(&node));
-        if node.is::<DataSourceExec>() {
+        if node.is::<DataSourceExec>() || node.is::<StagingDiskScanExec>() {
             return Some(Traced {
                 path,
                 leaf_index: index,
@@ -569,6 +572,39 @@ fn analyze_source(
         return Ok(unbounded());
     };
     let leaf = traced.path.last().expect("path ends at the scan");
+    if let Some(staging_exec) = leaf.downcast_ref::<StagingDiskScanExec>() {
+        let output_schema = leaf.schema();
+        let Some(output_field) = output_schema.fields().get(traced.leaf_index) else {
+            return Ok(unbounded());
+        };
+        if output_field.name() != DEFAULT_TIMESTAMP_KEY {
+            return Ok(unbounded());
+        }
+        let DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Millisecond, tz) =
+            output_field.data_type()
+        else {
+            return Ok(unbounded());
+        };
+        let topk_units = staging_exec.topk_units();
+        if topk_units.len() < 2 || !topk_units.iter().any(|(b, _)| b.is_some()) {
+            return Ok(unbounded());
+        }
+        let mut units = Vec::with_capacity(topk_units.len());
+        for (bounds, slice_plan) in topk_units {
+            let bound = bounds.map(|(min_ms, max_ms)| UnitBound {
+                value: ScalarValue::TimestampMillisecond(
+                    Some(if key.descending { max_ms } else { min_ms }),
+                    tz.clone(),
+                ),
+                no_nulls: true,
+            });
+            units.push(Unit {
+                plan: rebuild_path(&traced.path, Arc::clone(slice_plan))?,
+                bound,
+            });
+        }
+        return Ok(units);
+    }
     let exec = leaf
         .downcast_ref::<DataSourceExec>()
         .expect("trace ends at DataSourceExec");
