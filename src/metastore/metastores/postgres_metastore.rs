@@ -85,6 +85,60 @@ super::document_metastore::document_metastore!(
     }
 );
 
+impl PostgresMetastore {
+    /// A hot-tier inventory uses at most one pooled connection at a time.
+    /// Each manifest chunk releases its connection before decoding begins.
+    pub(crate) async fn get_manifest_files_for_dates_streaming(
+        &self,
+        stream: &str,
+        tenant: &Option<String>,
+        dates: &[String],
+    ) -> Result<BTreeMap<String, Vec<Manifest>>, MetastoreError> {
+        let mut result = BTreeMap::new();
+        for date in dates {
+            let prefix = crate::storage::object_storage::stream_data_path(stream, &[date], tenant);
+            let listing = self
+                .storage
+                .list_with_delimiter(
+                    Some(object_store::path::Path::from(prefix.as_str())),
+                    tenant,
+                )
+                .await?;
+            let paths: Vec<_> = listing
+                .objects
+                .into_iter()
+                .filter(|object| {
+                    object
+                        .location
+                        .filename()
+                        .is_some_and(|name| name.ends_with("manifest.json"))
+                })
+                .map(|object| object.location.to_string())
+                .collect();
+            let mut manifests = Vec::with_capacity(paths.len());
+            let chunks = self.storage.manifest_chunks(&paths, tenant);
+            futures::pin_mut!(chunks);
+            while let Some(rows) = chunks.try_next().await? {
+                for (path, body) in rows {
+                    // manifest_chunks omits keys deleted between listing and retrieval.
+                    // Preserve the inventory's all-or-error contract on concurrent retention.
+                    if path != paths[manifests.len()] {
+                        return Err(
+                            ObjectStorageError::NoSuchKey(paths[manifests.len()].clone()).into(),
+                        );
+                    }
+                    manifests.push(decode_manifest_blocking(body).await?);
+                }
+            }
+            if let Some(missing) = paths.get(manifests.len()) {
+                return Err(ObjectStorageError::NoSuchKey(missing.clone()).into());
+            }
+            result.insert(date.clone(), manifests);
+        }
+        Ok(result)
+    }
+}
+
 // Parse tuning as text first: whether it is meaningful depends on the parsed URL,
 // including CLI overrides of environment values. Do not inspect process argv.
 #[derive(clap::Args)]
@@ -1166,8 +1220,15 @@ mod contract_tests {
                 assert!(store.stream_exists("alias", &None).await.unwrap());
                 assert!(documents.get_object(RelativePath::new("alias/.stream/.stream.json"), &None).await.is_ok());
                 let paths: Vec<_> = (0..70).map(|i| format!("batch/date=2026-01-01/{i}.manifest.json")).collect();
-                for key in &paths { documents.put_object(RelativePath::new(key), Bytes::new(), &None).await.unwrap(); }
+                let manifest = Bytes::from(serde_json::to_vec(&Manifest::default()).unwrap());
+                for key in &paths {
+                    documents.put_object(RelativePath::new(key), manifest.clone(), &None).await.unwrap();
+                }
                 assert_eq!(documents.manifest_batch(&paths, &None).await.unwrap().len(), 70);
+                let dates = ["date=2026-01-01".to_owned(), "date=2026-01-02".to_owned()];
+                let inventory = store.get_manifest_files_for_dates_streaming("batch", &None, &dates).await.unwrap();
+                assert_eq!(inventory[&dates[0]].len(), 70);
+                assert!(inventory[&dates[1]].is_empty());
                 let large_paths: Vec<_> = (0..3).map(|i| format!("large/date=2026-01-01/{i}.manifest.json")).collect();
                 for key in &large_paths { documents.put_object(RelativePath::new(key), Bytes::from(vec![b'x'; 5 * 1024 * 1024]), &None).await.unwrap(); }
                 // Model growth between the size lookup and the body read:

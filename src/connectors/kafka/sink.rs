@@ -17,9 +17,8 @@
  */
 use crate::connectors::common::build_runtime;
 use crate::connectors::common::processor::Processor;
-use crate::connectors::kafka::ConsumerRecord;
 use crate::connectors::kafka::consumer::KafkaStreams;
-use crate::connectors::kafka::processor::StreamWorker;
+use crate::connectors::kafka::processor::{BatchAttempt, StreamWorker};
 use anyhow::Result;
 use futures_util::StreamExt;
 use rdkafka::consumer::Consumer;
@@ -59,7 +58,7 @@ impl Drop for WorkerRuntime {
 
 pub struct KafkaSinkConnector<P>
 where
-    P: Processor<Vec<ConsumerRecord>, ()>,
+    P: Processor<BatchAttempt, ()>,
 {
     streams: KafkaStreams,
     stream_processor: Arc<StreamWorker<P>>,
@@ -68,13 +67,14 @@ where
 
 impl<P> KafkaSinkConnector<P>
 where
-    P: Processor<Vec<ConsumerRecord>, ()> + Send + Sync + 'static,
+    P: Processor<BatchAttempt, ()> + Send + Sync + 'static,
 {
     pub fn new(kafka_streams: KafkaStreams, processor: P) -> Self {
         let consumer = kafka_streams.consumer();
         let stream_processor = Arc::new(StreamWorker::new(
             Arc::new(processor),
             Arc::clone(&consumer),
+            kafka_streams.shutdown_handle(),
         ));
 
         let runtime = build_runtime(
@@ -101,10 +101,9 @@ where
                         .run_drain(|partition_records| async {
                             info!("Starting task for partition: {:?}", tp);
 
-                            worker
-                                .process_partition(tp.clone(), partition_records)
-                                .await
-                                .unwrap();
+                            if let Err(err) = worker.process_partition(tp.clone(), partition_records).await {
+                                error!(?tp, %err, "Kafka partition stopped with uncommitted offsets");
+                            }
                         })
                         .await;
 

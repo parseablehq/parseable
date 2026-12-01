@@ -42,8 +42,8 @@ pub const DEFAULT_MAX_FLATTEN_BYTES_PER_REQUEST: usize = 64 * 1024 * 1024;
 // The upload default equals the number of uploads a single stream ran at once
 // before these caps existed, so one stream syncs as it did then. The stream default
 // lets a 100-stream sync wave through without queueing
-pub const DEFAULT_MAX_CONCURRENT_OBJECT_STORE_UPLOADS: usize = 100;
-pub const DEFAULT_MAX_CONCURRENT_STREAM_SYNCS: usize = 100;
+pub const DEFAULT_MAX_CONCURRENT_OBJECT_STORE_UPLOADS: usize = 32;
+pub const DEFAULT_MAX_CONCURRENT_STREAM_SYNCS: usize = 32;
 const DEFAULT_PARQUET_METADATA_CACHE_SIZE: usize = 50 * 1024 * 1024; // 50 MB
 pub const DEFAULT_PARQUET_ROW_GROUP_BYTES: usize = 128 * 1024 * 1024; // 128 MiB
 #[derive(Parser)]
@@ -502,7 +502,7 @@ pub struct Options {
     #[arg(
         long,
         env = "P_MEMORY_STAGING_MAX_BYTES",
-        help = "Maximum bytes of Arrow batches cached in memory across all streams to serve queries of staged (not yet converted) rows. Rows over the budget are read from their staging files instead. 0 disables the cache, auto/empty uses 25% of effective memory"
+        help = "Maximum bytes of Arrow batches cached in memory across all streams to serve queries of staged (not yet converted) rows. Rows over the budget are read from their staging files instead. 0 disables the cache, auto/empty uses the smaller of 10% of effective RAM and 512 MiB"
     )]
     pub memory_staging_max_bytes:
         Option<crate::parseable::staging::memory_budget::MemoryStagingBudget>,
@@ -578,7 +578,7 @@ pub struct Options {
         long,
         env = "P_LOG_SEVERITY_CLUSTER_COLUMN",
         value_parser = validation::cluster_column,
-        help = "Ordered comma-separated top-level log columns (maximum 16); first present supported column clusters each Parquet row group; unset disables clustering"
+        help = "Comma-separated clustering choices for Parquet row groups (maximum 16). The first supported choice present is used. Join columns with + for composite clustering, e.g. level+app. Unset disables clustering."
     )]
     pub log_severity_cluster_column: Option<String>,
 
@@ -602,7 +602,7 @@ pub struct Options {
     #[arg(
         long = "compression-algo",
         env = "P_PARQUET_COMPRESSION_ALGO",
-        default_value = "lz4_raw",
+        default_value = "zstd",
         value_parser = validation::compression,
         help = "Parquet compression algorithm"
     )]
@@ -878,9 +878,9 @@ pub struct Options {
     #[arg(
         long,
         env = "P_MULTIPART_MIN_SIZE",
-        default_value = "26214400",
-        value_parser = clap::value_parser!(u64).range(26214400..),
-        help = "Minimum file size for multipart uploads (25MB)"
+        default_value = "16777216",
+        value_parser = clap::value_parser!(u64).range(5_242_880..),
+        help = "Minimum file size in bytes for multipart uploads (at least 5 MiB)"
     )]
     pub min_multipart_size: u64,
 }
@@ -1075,6 +1075,35 @@ mod tests {
 
     use super::{DEFAULT_PARQUET_ROW_GROUP_BYTES, Options};
     use crate::{event::DEFAULT_TIMESTAMP_KEY, metadata::LogStreamMetadata, parseable::Stream};
+
+    #[test]
+    fn storage_resource_defaults_and_overrides() {
+        use crate::option::Compression;
+
+        let defaults = Options::try_parse_from(["parseable"]).unwrap();
+        assert_eq!(defaults.parquet_compression, Compression::Zstd);
+        assert_eq!(defaults.min_multipart_size, 16 * 1024 * 1024);
+        assert_eq!(defaults.max_concurrent_object_store_uploads, 32);
+        assert_eq!(defaults.max_concurrent_stream_syncs, 32);
+
+        let overrides = Options::try_parse_from([
+            "parseable",
+            "--compression-algo",
+            "lz4_raw",
+            "--min-multipart-size",
+            "5242880",
+            "--max-concurrent-object-store-uploads",
+            "4",
+            "--max-concurrent-stream-syncs",
+            "2",
+        ])
+        .unwrap();
+        assert_eq!(overrides.parquet_compression, Compression::Lz4Raw);
+        assert_eq!(overrides.min_multipart_size, 5 * 1024 * 1024);
+        assert_eq!(overrides.max_concurrent_object_store_uploads, 4);
+        assert_eq!(overrides.max_concurrent_stream_syncs, 2);
+        assert!(Options::try_parse_from(["parseable", "--min-multipart-size", "5242879"]).is_err());
+    }
 
     #[test]
     fn parquet_row_group_bytes_cli_defaults_and_overrides() {

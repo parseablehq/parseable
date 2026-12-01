@@ -24,13 +24,13 @@
 //! Schemas are accumulated in record order and published as one union; only
 //! conflicting records are skipped, without adding any of their fields.
 //!
-//! Offsets are committed after processing, including when records are skipped or
-//! processing fails. Storage is not atomic across the chunk: a later store error
-//! can leave earlier records stored while the rest are dropped (tracked separately).
+//! A failed chunk retries in place and holds back later offset commits. A retry
+//! can replay records staged before a storage error in the same chunk.
 
+use super::partition_stream::{PARTITION_BYTES, QueuedRecord};
 use crate::{
     LOCK_EXPECT,
-    connectors::common::processor::Processor,
+    connectors::common::{processor::Processor, shutdown::Shutdown},
     event::{
         Event, USER_AGENT_KEY,
         error::EventError,
@@ -51,10 +51,30 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, error, warn};
 
 use super::{ConsumerRecord, StreamConsumer, TopicPartition, config::BufferConfig};
+
+// Keep the byte reservation with the data. A Rayon job can outlive the async
+// worker on revocation, and must hold its permits until its records are dropped.
+struct PartitionBatch {
+    records: Vec<ConsumerRecord>,
+    _bytes: tokio::sync::OwnedSemaphorePermit,
+}
+
+#[derive(Clone)]
+pub struct BatchAttempt {
+    batch: Arc<PartitionBatch>,
+    retrying: bool,
+}
+
+impl BatchAttempt {
+    pub fn records(&self) -> &[ConsumerRecord] {
+        &self.batch.records
+    }
+}
 
 #[derive(Default, Debug, Clone)]
 pub struct ParseableSinkProcessor;
@@ -117,21 +137,20 @@ impl StreamMeta {
 /// poll/commit/recv), same reasoning as the rayon offload used for otel and
 /// prometheus remote-write ingestion.
 fn build_and_process_event(
-    records: Vec<ConsumerRecord>,
+    attempt: BatchAttempt,
     stream_name: String,
     tenant_id: Option<String>,
     meta: StreamMeta,
 ) -> anyhow::Result<()> {
-    // Offsets are committed whether or not the chunk is ingested and the
-    // producer gets no rejection signal, so the dataset field limit is not
-    // enforced here: rejecting would silently drop the whole chunk.
-    let mut events = build_events(&records, &stream_name, &tenant_id, &meta)?;
-    if meta.is_partitioned() && !events.is_empty() {
+    let mut events = build_events(attempt.records(), &stream_name, &tenant_id, &meta);
+    if !events.is_empty() && (meta.is_partitioned() || events.len() > 1 || attempt.retrying) {
         // Select schemas in source order, then stage the accepted union once.
         let stream = PARSEABLE.get_stream(&stream_name, &tenant_id)?;
         let (accepted, committed) = commit_compatible_events(&stream.metadata, events)?;
         events = accepted;
-        finish_schema_commit(&mut events, committed, || {
+        // A previous attempt may have published the schema in memory and then
+        // failed to stage it. Re-stage the accepted schema before replay.
+        finish_schema_commit(&mut events, committed || attempt.retrying, || {
             if !stream.get_static_schema_flag() {
                 stream.stage_schema_file(stream.get_schema().as_ref().clone())?;
             }
@@ -249,7 +268,7 @@ fn build_events<'a>(
     stream_name: &str,
     tenant_id: &Option<String>,
     meta: &StreamMeta,
-) -> anyhow::Result<Vec<RecordEvent<'a>>> {
+) -> Vec<RecordEvent<'a>> {
     let mut p_custom_fields = HashMap::new();
     p_custom_fields.insert(USER_AGENT_KEY.to_string(), "kafka".to_string());
 
@@ -324,23 +343,42 @@ fn build_events<'a>(
         && !json_vec.is_empty()
         && let Some(record) = records.first()
     {
-        events.push(RecordEvent {
-            event: into_event(Value::Array(json_vec), total_payload_size)?,
-            record,
-        });
+        match into_event(Value::Array(json_vec), total_payload_size) {
+            Ok(event) => events.push(RecordEvent { event, record }),
+            Err(_) => {
+                // Isolate permanently malformed input before retryable staging.
+                // Reparse on this error path to avoid cloning the normal batch.
+                for record in records {
+                    let Some(payload) = &record.payload else {
+                        continue;
+                    };
+                    let Ok(value) = serde_json::from_slice(payload) else {
+                        continue;
+                    };
+                    match into_event(Value::Array(vec![value]), payload.len() as u64) {
+                        Ok(event) => events.push(RecordEvent { event, record }),
+                        Err(err) => {
+                            let _span = record_span(record).entered();
+                            warn!(error = %err, "Skipping Kafka record that failed event conversion");
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    Ok(events)
+    events
 }
 
 #[async_trait]
-impl Processor<Vec<ConsumerRecord>, ()> for ParseableSinkProcessor {
-    async fn process(&self, records: Vec<ConsumerRecord>) -> anyhow::Result<()> {
+impl Processor<BatchAttempt, ()> for ParseableSinkProcessor {
+    async fn process(&self, attempt: BatchAttempt) -> anyhow::Result<()> {
+        let records = attempt.records();
         let len = records.len();
         debug!("Processing {len} records");
 
         // Offset-only markers and tombstones need no stream or metadata access.
-        if !chunk_needs_stream(&records) {
+        if !chunk_needs_stream(records) {
             return Ok(());
         }
 
@@ -351,7 +389,7 @@ impl Processor<Vec<ConsumerRecord>, ()> for ParseableSinkProcessor {
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         rayon::spawn(move || {
-            let res = build_and_process_event(records, stream_name, tenant_id, meta);
+            let res = build_and_process_event(attempt, stream_name, tenant_id, meta);
             let _ = tx.send(res);
         });
         rx.await??;
@@ -364,18 +402,19 @@ impl Processor<Vec<ConsumerRecord>, ()> for ParseableSinkProcessor {
 #[derive(Clone)]
 pub struct StreamWorker<P>
 where
-    P: Processor<Vec<ConsumerRecord>, ()>,
+    P: Processor<BatchAttempt, ()>,
 {
     processor: Arc<P>,
     consumer: Arc<StreamConsumer>,
     buffer_config: BufferConfig,
+    shutdown: Shutdown,
 }
 
 impl<P> StreamWorker<P>
 where
-    P: Processor<Vec<ConsumerRecord>, ()> + Send + Sync + 'static,
+    P: Processor<BatchAttempt, ()> + Send + Sync + 'static,
 {
-    pub fn new(processor: Arc<P>, consumer: Arc<StreamConsumer>) -> Self {
+    pub fn new(processor: Arc<P>, consumer: Arc<StreamConsumer>, shutdown: Shutdown) -> Self {
         let buffer_config = consumer
             .context()
             .config()
@@ -387,29 +426,31 @@ where
             processor,
             consumer,
             buffer_config,
+            shutdown,
         }
     }
 
     pub async fn process_partition(
         &self,
         tp: TopicPartition,
-        record_stream: ReceiverStream<ConsumerRecord>,
+        record_stream: ReceiverStream<QueuedRecord>,
     ) -> anyhow::Result<()> {
-        let chunked_stream = tokio_stream::StreamExt::chunks_timeout(
-            record_stream,
-            self.buffer_config.buffer_size,
-            self.buffer_config.buffer_timeout,
-        );
-
-        process_partition_chunks(self.processor.as_ref(), tp, chunked_stream, |tpl| {
-            // Synchronous commits avoid librdkafka's asynchronous commit race.
-            if let Err(e) = self.consumer.commit(tpl, CommitMode::Sync) {
-                error!(error = %e, "Failed to commit offsets for {:?}", tpl);
-            } else {
-                debug!("Committed offsets for {:?}", tpl);
-            }
-        })
-        .await;
+        let chunked_stream = partition_chunks(record_stream, &self.buffer_config);
+        process_partition_chunks(
+            self.processor.as_ref(),
+            tp,
+            &self.shutdown,
+            chunked_stream,
+            |tpl| {
+                // Synchronous commits avoid librdkafka's asynchronous commit race.
+                if let Err(e) = self.consumer.commit(tpl, CommitMode::Sync) {
+                    error!(error = %e, "Failed to commit offsets for {:?}", tpl);
+                } else {
+                    debug!("Committed offsets for {:?}", tpl);
+                }
+            },
+        )
+        .await?;
 
         self.processor.post_stream().await?;
 
@@ -425,38 +466,76 @@ fn chunk_needs_stream(records: &[ConsumerRecord]) -> bool {
     records.iter().any(|record| record.payload.is_some())
 }
 
+/// Flush by bytes as well as count and time. Otherwise a worker holding the
+/// partition's permits could wait the full batch timeout for the next record.
+fn partition_chunks(
+    receiver: ReceiverStream<QueuedRecord>,
+    config: &BufferConfig,
+) -> impl futures_util::Stream<Item = PartitionBatch> {
+    let max_records = config.buffer_size;
+    let timeout = config.buffer_timeout;
+    futures_util::stream::unfold(receiver, move |mut receiver| async move {
+        let first = receiver.next().await?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut records = vec![first.record];
+        let mut bytes = first.permit;
+        while records.len() < max_records && bytes.num_permits() < PARTITION_BYTES as usize / 4 {
+            let Ok(Some(next)) = tokio::time::timeout_at(deadline, receiver.next()).await else {
+                break;
+            };
+            records.push(next.record);
+            bytes.merge(next.permit);
+        }
+        Some((
+            PartitionBatch {
+                records,
+                _bytes: bytes,
+            },
+            receiver,
+        ))
+    })
+}
+
 /// Process chunks concurrently, yielding commit offsets in partition input order.
 async fn process_partition_chunks<P, S>(
     processor: &P,
     tp: TopicPartition,
+    shutdown: &Shutdown,
     chunks: S,
     mut commit: impl FnMut(&rdkafka::TopicPartitionList),
-) where
-    P: Processor<Vec<ConsumerRecord>, ()>,
-    S: futures_util::Stream<Item = Vec<ConsumerRecord>>,
+) -> anyhow::Result<()>
+where
+    P: Processor<BatchAttempt, ()>,
+    S: futures_util::Stream<Item = PartitionBatch>,
 {
-    let completed = chunks.map(|records| {
+    let completed = chunks.map(|batch| {
         let tp = &tp;
         async move {
-            let last_record = records.iter().max_by_key(|r| r.offset)?;
-            let tpl = last_record.offset_to_commit().unwrap();
-            let record_count = records.len();
-            if let Err(e) = processor.process(records).await {
-                // Preserve the connector's existing drop-on-processing-error policy.
-                error!(
-                    "Failed to process {} records for {:?}; offsets up to {:?} will still be committed and these records are dropped: {:?}",
-                    record_count, tp, tpl, e
-                );
+            let Some(last) = batch.records.iter().max_by_key(|r| r.offset) else {
+                return Ok::<_, anyhow::Error>(None);
+            };
+            let tpl = last.offset_to_commit()?;
+            let mut attempt = BatchAttempt { batch: Arc::new(batch), retrying: false };
+            let mut delay = Duration::from_secs(1);
+            while let Err(err) = processor.process(attempt.clone()).await {
+                attempt.retrying = true;
+                warn!(?tp, offsets = ?tpl, %err, ?delay, "Kafka staging failed; retrying chunk before committing");
+                tokio::select! {
+                    _ = shutdown.recv() => return Err(err),
+                    _ = tokio::time::sleep(delay) => {}
+                }
+                delay = (delay * 2).min(Duration::from_secs(30));
             }
-            Some(tpl)
+            Ok(Some(tpl))
         }
     }).buffered(MAX_IN_FLIGHT_CHUNKS_PER_PARTITION);
     futures_util::pin_mut!(completed);
-    while let Some(tpl) = completed.next().await {
-        if let Some(tpl) = tpl {
+    while let Some(result) = completed.next().await {
+        if let Some(tpl) = result? {
             commit(&tpl);
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -504,7 +583,7 @@ mod tests {
             schema: meta.schema.clone(),
             ..Default::default()
         });
-        let events = build_events(&records, "test", &None, &meta).unwrap();
+        let events = build_events(&records, "test", &None, &meta);
 
         assert_eq!(events.len(), 2);
         assert!(events.iter().all(|event| event.event.is_first_event));
@@ -531,8 +610,7 @@ mod tests {
     fn staging_failure_leaves_inference_flags_set() {
         let _guard = TEST_LOCK.lock().unwrap();
         let records = vec![record(r#"{"region":"west","n":1}"#)];
-        let mut events =
-            build_events(&records, "test", &None, &stream_meta(Some("region"))).unwrap();
+        let mut events = build_events(&records, "test", &None, &stream_meta(Some("region")));
         let result = finish_schema_commit(&mut events, true, || {
             Err(ArrowError::SchemaError("staging failed".to_owned()).into())
         });
@@ -578,8 +656,7 @@ mod tests {
                     ))
                 })
                 .collect();
-            let events =
-                build_events(&records, "test", &None, &stream_meta(Some("region"))).unwrap();
+            let events = build_events(&records, "test", &None, &stream_meta(Some("region")));
             let base_fields = events[0].event.rb.schema().fields().len() - 1;
             let metadata = RwLock::new(LogStreamMetadata::default());
             let (accepted, committed) = commit_compatible_events(&metadata, events).unwrap();
@@ -602,7 +679,7 @@ mod tests {
     fn static_schema_chunk_keeps_metadata_and_does_not_stage() {
         let _guard = TEST_LOCK.lock().unwrap();
         let records = vec![record(r#"{"region":"west","new_field":1}"#)];
-        let events = build_events(&records, "test", &None, &stream_meta(Some("region"))).unwrap();
+        let events = build_events(&records, "test", &None, &stream_meta(Some("region")));
         let metadata = RwLock::new(LogStreamMetadata {
             static_schema_flag: true,
             ..Default::default()
@@ -624,7 +701,7 @@ mod tests {
         ];
         let meta = stream_meta(Some("region"));
         let metadata = RwLock::new(LogStreamMetadata::default());
-        let events = build_events(&records, "test", &None, &meta).unwrap();
+        let events = build_events(&records, "test", &None, &meta);
         let (accepted, committed) = commit_compatible_events(&metadata, events).unwrap();
 
         assert!(committed);
@@ -663,7 +740,7 @@ mod tests {
             ..Default::default()
         });
         let before = metadata.read().unwrap().schema.clone();
-        let events = build_events(&records, "test", &None, &meta).unwrap();
+        let events = build_events(&records, "test", &None, &meta);
         assert_eq!(events.len(), 2);
         let (accepted, committed) = commit_compatible_events(&metadata, events).unwrap();
 
@@ -725,7 +802,7 @@ mod tests {
             .finish();
         let check = || {
             let meta = stream_meta(Some("region"));
-            let events = build_events(&records, "test", &None, &meta).unwrap();
+            let events = build_events(&records, "test", &None, &meta);
             let metadata = RwLock::new(LogStreamMetadata::default());
             let (accepted, _) = commit_compatible_events(&metadata, events).unwrap();
             assert_eq!(accepted.len(), 1);
@@ -735,8 +812,7 @@ mod tests {
                 "test",
                 &None,
                 &time_stream_meta(None, Some(1)),
-            )
-            .unwrap();
+            );
             assert!(events.is_empty());
         };
         tracing::subscriber::with_default(subscriber, check);
@@ -780,8 +856,7 @@ mod tests {
             "test",
             &tenant_id,
             &stream_meta(Some(" region , status ")),
-        )
-        .unwrap();
+        );
 
         assert_eq!(events.len(), 2);
         for (event, record_index, region, status) in [
@@ -816,7 +891,7 @@ mod tests {
             record(r#"{"region": "east", "p_timestamp": "reserved"}"#),
             record(r#"{"region": "north", "n": 2}"#),
         ];
-        let events = build_events(&records, "test", &None, &stream_meta(Some("region"))).unwrap();
+        let events = build_events(&records, "test", &None, &stream_meta(Some("region")));
 
         let regions: Vec<_> = events
             .iter()
@@ -845,7 +920,7 @@ mod tests {
             record(r#""west""#),
             record(r#"{"region": false}"#),
         ];
-        let events = build_events(&records, "test", &None, &stream_meta(Some("region"))).unwrap();
+        let events = build_events(&records, "test", &None, &stream_meta(Some("region")));
 
         assert_eq!(events.len(), 1);
         assert_eq!(
@@ -876,7 +951,7 @@ mod tests {
         let meta = time_stream_meta(None, Some(1));
         // A single-record chunk must also avoid the batch-array path.
         for chunk in [&records[..1], &records[..]] {
-            let events = build_events(chunk, "test", &None, &meta).unwrap();
+            let events = build_events(chunk, "test", &None, &meta);
             assert_eq!(events.len(), chunk.len());
             for (index, event) in events.iter().enumerate() {
                 assert_eq!(
@@ -911,8 +986,7 @@ mod tests {
             record("null"),
             timed_record(now, "east"),
         ];
-        let events =
-            build_events(&records, "test", &None, &time_stream_meta(None, Some(1))).unwrap();
+        let events = build_events(&records, "test", &None, &time_stream_meta(None, Some(1)));
         assert_eq!(events.len(), 2);
         assert!(std::ptr::eq(events[0].record, &records[0]));
         assert!(std::ptr::eq(events[1].record, &records[9]));
@@ -929,8 +1003,7 @@ mod tests {
                 timed_record(now - chrono::Duration::days(old_days), "old"),
                 timed_record(accepted, "accepted"),
             ];
-            let events =
-                build_events(&records, "test", &None, &time_stream_meta(None, limit)).unwrap();
+            let events = build_events(&records, "test", &None, &time_stream_meta(None, limit));
             assert_eq!(events.len(), 1);
             assert!(std::ptr::eq(events[0].record, &records[1]));
             assert_eq!(events[0].event.parsed_timestamp, accepted.naive_utc());
@@ -948,8 +1021,7 @@ mod tests {
             timed_record(now - chrono::Duration::hours(max_age + 1), "old"),
             timed_record(now + chrono::Duration::minutes(1), "new"),
         ];
-        let events =
-            build_events(&records, "test", &None, &time_stream_meta(None, Some(30))).unwrap();
+        let events = build_events(&records, "test", &None, &time_stream_meta(None, Some(30)));
         assert_eq!(events.len(), 2);
         assert!(std::ptr::eq(events[0].record, &records[0]));
         assert!(std::ptr::eq(events[1].record, &records[2]));
@@ -969,7 +1041,7 @@ mod tests {
             timed_record(second, "east"),
         ];
         let meta = time_stream_meta(Some("region"), Some(1));
-        let events = build_events(&records, "test", &None, &meta).unwrap();
+        let events = build_events(&records, "test", &None, &meta);
         assert_eq!(events.len(), 2);
         for (event, index, timestamp, region) in [
             (&events[0], 1, now, "west"),
@@ -993,7 +1065,7 @@ mod tests {
             record("not json"),
             record(r#"{"message": "second"}"#),
         ];
-        let events = build_events(&records, "test", &None, &stream_meta(None)).unwrap();
+        let events = build_events(&records, "test", &None, &stream_meta(None));
 
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event.rb.num_rows(), 2);
@@ -1008,6 +1080,20 @@ mod tests {
     }
 
     #[test]
+    fn invalid_non_partitioned_record_does_not_drop_or_block_its_neighbors() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let records = [
+            record(r#"{"message":"first"}"#),
+            record(r#"{"p_timestamp":"reserved"}"#),
+            record(r#"{"message":"last"}"#),
+        ];
+        let events = build_events(&records, "test", &None, &stream_meta(None));
+        assert_eq!(events.len(), 2);
+        assert!(std::ptr::eq(events[0].record, &records[0]));
+        assert!(std::ptr::eq(events[1].record, &records[2]));
+    }
+
+    #[test]
     fn empty_or_invalid_chunks_build_no_events() {
         let _guard = TEST_LOCK.lock().unwrap();
         let mut missing_payload = record("");
@@ -1015,12 +1101,8 @@ mod tests {
         let invalid_records = vec![record("not json"), missing_payload];
         for custom_partition in [None, Some("region")] {
             let meta = stream_meta(custom_partition);
-            assert!(build_events(&[], "test", &None, &meta).unwrap().is_empty());
-            assert!(
-                build_events(&invalid_records, "test", &None, &meta)
-                    .unwrap()
-                    .is_empty()
-            );
+            assert!(build_events(&[], "test", &None, &meta).is_empty());
+            assert!(build_events(&invalid_records, "test", &None, &meta).is_empty());
         }
     }
 }
@@ -1034,6 +1116,15 @@ mod offset_marker_tests {
         ConsumerRecord::new(None, None, "rejected".into(), 2, offset, Some(123), None)
     }
 
+    fn batch(records: Vec<ConsumerRecord>) -> PartitionBatch {
+        PartitionBatch {
+            records,
+            _bytes: Arc::new(tokio::sync::Semaphore::new(1))
+                .try_acquire_owned()
+                .unwrap(),
+        }
+    }
+
     fn committed_offset(tpl: &rdkafka::TopicPartitionList) -> i64 {
         assert_eq!(tpl.count(), 1);
         let entry = tpl.find_partition("rejected", 2).unwrap();
@@ -1045,6 +1136,7 @@ mod offset_marker_tests {
 
     #[tokio::test]
     async fn all_rejected_partition_commits_next_offset() {
+        let shutdown = Shutdown::default();
         let mut commits = Vec::new();
         process_partition_chunks(
             &GatedProcessor {
@@ -1052,11 +1144,61 @@ mod offset_marker_tests {
                 processed: Mutex::new(Vec::new()),
             },
             TopicPartition::new("rejected".into(), 2),
-            futures_util::stream::iter([vec![marker(10), marker(11)], vec![marker(12)]]),
+            &shutdown,
+            futures_util::stream::iter([vec![marker(10), marker(11)], vec![marker(12)]]).map(batch),
             |tpl| commits.push(committed_offset(tpl)),
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(commits, [12, 13]);
+    }
+
+    struct FailFirst(std::sync::atomic::AtomicBool);
+
+    #[async_trait]
+    impl Processor<BatchAttempt, ()> for FailFirst {
+        async fn process(&self, attempt: BatchAttempt) -> anyhow::Result<()> {
+            let records = attempt.records();
+            if records[0].offset == 10 && self.0.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                anyhow::bail!("staging unavailable");
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn retryable_error_holds_later_commits_until_recovery() {
+        let processor = FailFirst(true.into());
+        let shutdown = Shutdown::default();
+        let commits = Mutex::new(Vec::new());
+        let processing = process_partition_chunks(
+            &processor,
+            TopicPartition::new("rejected".into(), 2),
+            &shutdown,
+            futures_util::stream::iter([batch(vec![marker(10)]), batch(vec![marker(11)])]),
+            |tpl| commits.lock().unwrap().push(committed_offset(tpl)),
+        );
+        tokio::pin!(processing);
+        assert!(futures_util::poll!(&mut processing).is_pending());
+        assert!(commits.lock().unwrap().is_empty());
+        processing.await.unwrap();
+        assert_eq!(*commits.lock().unwrap(), [11, 12]);
+    }
+
+    #[tokio::test]
+    async fn shutdown_leaves_failed_and_later_offsets_uncommitted() {
+        let processor = FailFirst(true.into());
+        let shutdown = Shutdown::default();
+        shutdown.start();
+        let result = process_partition_chunks(
+            &processor,
+            TopicPartition::new("rejected".into(), 2),
+            &shutdown,
+            futures_util::stream::iter([batch(vec![marker(10)]), batch(vec![marker(11)])]),
+            |_| panic!("failed chunk or later offsets committed"),
+        )
+        .await;
+        assert!(result.is_err());
     }
 
     struct GatedProcessor {
@@ -1065,8 +1207,9 @@ mod offset_marker_tests {
     }
 
     #[async_trait]
-    impl Processor<Vec<ConsumerRecord>, ()> for GatedProcessor {
-        async fn process(&self, records: Vec<ConsumerRecord>) -> anyhow::Result<()> {
+    impl Processor<BatchAttempt, ()> for GatedProcessor {
+        async fn process(&self, attempt: BatchAttempt) -> anyhow::Result<()> {
+            let records = attempt.records();
             let release = self.release.lock().unwrap().take();
             if let Some(release) = release {
                 release.await?;
@@ -1091,10 +1234,13 @@ mod offset_marker_tests {
         let mut accepted = marker(10);
         accepted.payload = Some(br#"{"value":1}"#.to_vec());
         let commits = Mutex::new(Vec::new());
+        let shutdown = Shutdown::default();
         let processing = process_partition_chunks(
             &processor,
             TopicPartition::new("rejected".into(), 2),
-            futures_util::stream::iter([vec![accepted, marker(11)], vec![marker(12), marker(13)]]),
+            &shutdown,
+            futures_util::stream::iter([vec![accepted, marker(11)], vec![marker(12), marker(13)]])
+                .map(batch),
             |tpl| {
                 assert_eq!(*processor.processed.lock().unwrap(), [10]);
                 commits.lock().unwrap().push(committed_offset(tpl));
@@ -1104,7 +1250,7 @@ mod offset_marker_tests {
         assert!(futures_util::poll!(&mut processing).is_pending());
         assert!(commits.lock().unwrap().is_empty());
         release.send(()).unwrap();
-        processing.await;
+        processing.await.unwrap();
         assert_eq!(*commits.lock().unwrap(), [12, 14]);
     }
 
@@ -1123,8 +1269,9 @@ mod offset_marker_tests {
     }
 
     #[async_trait]
-    impl Processor<Vec<ConsumerRecord>, ()> for OverlapProcessor {
-        async fn process(&self, records: Vec<ConsumerRecord>) -> anyhow::Result<()> {
+    impl Processor<BatchAttempt, ()> for OverlapProcessor {
+        async fn process(&self, attempt: BatchAttempt) -> anyhow::Result<()> {
+            let records = attempt.records();
             let offset = records[0].offset;
             self.started.lock().unwrap().push(offset);
             if offset == 10 {
@@ -1143,10 +1290,12 @@ mod offset_marker_tests {
             started: Mutex::new(Vec::new()),
         };
         let commits = Mutex::new(Vec::new());
+        let shutdown = Shutdown::default();
         let processing = process_partition_chunks(
             &processor,
             TopicPartition::new("rejected".into(), 2),
-            futures_util::stream::iter([vec![marker(10)], vec![marker(11)]]),
+            &shutdown,
+            futures_util::stream::iter([vec![marker(10)], vec![marker(11)]]).map(batch),
             |tpl| commits.lock().unwrap().push(committed_offset(tpl)),
         );
         tokio::pin!(processing);
@@ -1154,7 +1303,7 @@ mod offset_marker_tests {
         assert_eq!(*processor.started.lock().unwrap(), [10, 11]);
         assert!(commits.lock().unwrap().is_empty());
         release.send(()).unwrap();
-        processing.await;
+        processing.await.unwrap();
         assert_eq!(*commits.lock().unwrap(), [11, 12]);
     }
 }
