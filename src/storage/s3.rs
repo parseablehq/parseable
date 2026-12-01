@@ -738,20 +738,10 @@ impl S3 {
             min_multipart_size,
             PARSEABLE.options.enable_multipart,
         ) {
-            // Read directly from the already-opened std::fs::File in one blocking call
-            // rather than chunked tokio::fs::File::read_to_end (which copies every chunk
-            // through an internal buffer across multiple blocking-pool round trips).
-            // The reported length is only a capacity hint: the body is still whatever
-            // read_to_end returns, as before.
-            let mut std_file = file.into_std().await;
-            let data = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
-                use std::io::Read;
-                let mut data = Vec::with_capacity(total_size.saturating_add(1));
-                std_file.read_to_end(&mut data)?;
-                Ok(data)
-            })
-            .await
-            .map_err(|err| ObjectStorageError::UnhandledError(Box::new(err)))??;
+            // The body is exactly the file that was measured above. One that
+            // ended early or grew while it was read fails here and is never
+            // put, as a multipart upload of it would be aborted.
+            let data = read_file_for_single_put(file, total_size).await?;
 
             // Track single PUT operation for small files (PutPayload::from(Vec<u8>) is zero-copy).
             let result = self.client.put(location, PutPayload::from(data)).await;
@@ -1458,11 +1448,62 @@ impl ObjectStorage for S3 {
     }
 }
 
+/// Reads the whole of `file` for a single PUT, failing unless that is exactly
+/// `total_size` bytes, the length the upload was planned for.
+///
+/// Shared by the object-store backends, like the part upload below: a single
+/// PUT must not store a file that ended early or grew while it was read any
+/// more than a multipart upload does.
+pub(super) async fn read_file_for_single_put(
+    file: tokio::fs::File,
+    total_size: usize,
+) -> Result<Vec<u8>, ObjectStorageError> {
+    // One blocking read of the std file, rather than a chunked read through
+    // tokio's internal buffer over several round trips to the blocking pool.
+    let mut file = file.into_std().await;
+    tokio::task::spawn_blocking(move || read_exactly(&mut file, total_size))
+        .await
+        .map_err(|err| ObjectStorageError::UnhandledError(Box::new(err)))?
+        .map_err(ObjectStorageError::from)
+}
+
+/// Reads `reader` to its end, which has to come after exactly `total_size`
+/// bytes. The read stops one byte past that, enough to tell that the source
+/// grew without buffering whatever was appended to it.
+fn read_exactly<R: std::io::Read>(reader: &mut R, total_size: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+
+    // One spare byte, so that finding the end does not grow the buffer.
+    let mut data = Vec::with_capacity(total_size.saturating_add(1));
+    reader
+        .by_ref()
+        .take((total_size as u64).saturating_add(1))
+        .read_to_end(&mut data)?;
+    match data.len().cmp(&total_size) {
+        std::cmp::Ordering::Equal => Ok(data),
+        std::cmp::Ordering::Less => Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!(
+                "file ended after {} of {total_size} bytes during single PUT upload",
+                data.len()
+            ),
+        )),
+        std::cmp::Ordering::Greater => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file grew beyond {total_size} bytes during single PUT upload"),
+        )),
+    }
+}
+
 // BEGIN multipart-part-upload helper (extracted verbatim by the standalone upload harness)
 
 /// Files smaller than the multipart threshold, or every file when multipart is
 /// disabled, are sent with a single PUT.
-fn use_single_put(total_size: usize, min_multipart_size: usize, enable_multipart: bool) -> bool {
+pub(crate) fn use_single_put(
+    total_size: usize,
+    min_multipart_size: usize,
+    enable_multipart: bool,
+) -> bool {
     total_size < min_multipart_size || !enable_multipart
 }
 
@@ -1497,7 +1538,7 @@ impl Drop for AbortOnDrop {
 /// bytes, or a read/part/complete failure aborts the upload. Read/part failures
 /// retain their original error. As before, an abort failure after a completion
 /// failure is returned instead of the completion error.
-async fn upload_file_parts<R>(
+pub(crate) async fn upload_file_parts<R>(
     reader: &mut R,
     upload: Box<dyn MultipartUpload>,
     total_size: usize,
@@ -2032,4 +2073,71 @@ mod multipart_upload_tests {
         cancel_during_abort_retries_cleanup(true).await;
     }
     // END multipart-part-upload tests
+}
+
+#[cfg(test)]
+mod single_put_read_tests {
+    use std::io::ErrorKind;
+
+    use super::{ObjectStorageError, read_exactly, read_file_for_single_put};
+
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[test]
+    fn source_of_the_expected_length_is_read_whole() {
+        let data = pattern(1000);
+        assert_eq!(
+            read_exactly(&mut data.as_slice(), data.len()).unwrap(),
+            data
+        );
+        assert!(read_exactly(&mut std::io::empty(), 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn source_that_ends_early_fails_with_unexpected_eof() {
+        let err = read_exactly(&mut pattern(9).as_slice(), 10).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+        let err = read_exactly(&mut std::io::empty(), 1).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn source_that_grew_fails_after_one_byte_too_many() {
+        let err = read_exactly(&mut pattern(11).as_slice(), 10).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        // An empty file that is not empty any more.
+        let err = read_exactly(&mut pattern(1).as_slice(), 0).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        // However much was appended, it is not buffered: a source without an
+        // end is given up on after the eleventh byte.
+        let err = read_exactly(&mut std::io::repeat(7), 10).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn file_for_a_single_put_must_have_the_length_it_was_measured_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.parquet");
+        let data = pattern(64 * 1024 + 17);
+        std::fs::write(&path, &data).unwrap();
+
+        let file = tokio::fs::File::open(&path).await.unwrap();
+        assert_eq!(
+            read_file_for_single_put(file, data.len()).await.unwrap(),
+            data
+        );
+        // The file was longer, or shorter, when the upload was planned.
+        for (measured, kind) in [
+            (data.len() + 1, ErrorKind::UnexpectedEof),
+            (data.len() - 1, ErrorKind::InvalidData),
+        ] {
+            let file = tokio::fs::File::open(&path).await.unwrap();
+            match read_file_for_single_put(file, measured).await {
+                Err(ObjectStorageError::IoError(err)) => assert_eq!(err.kind(), kind),
+                other => panic!("unexpected result {other:?}"),
+            }
+        }
+    }
 }

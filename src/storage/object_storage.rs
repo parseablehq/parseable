@@ -65,7 +65,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tracing::{Instrument, error, info, info_span, warn};
 use ulid::Ulid;
@@ -87,8 +87,9 @@ static UPLOADED_STAGED_FILES_PENDING_CLEANUP: Lazy<DashSet<PathBuf>> = Lazy::new
 ///    pass. The shutdown pass does not take it.
 /// 2. A stream-sync slot, for the upload phase of one stream's pass: its
 ///    uploads and the snapshot update that publishes them.
-/// 3. For one file: a slot of its stream, then a process-wide upload slot.
-///    Both are released when that upload ends, before the snapshot update.
+/// 3. For one file: a slot of its stream, then a process-wide upload slot,
+///    then the memory its upload buffers, see [`UploadMemoryBudget`]. All
+///    three are released when that upload ends, before the snapshot update.
 ///
 /// Field stats and the schema commit run after the stream-sync slot has been
 /// released, so `FIELD_STATS_CONCURRENCY_SEMAPHORE` is only ever awaited by a
@@ -106,6 +107,8 @@ struct SyncLimits {
     uploads: Arc<Semaphore>,
     /// The number of permits `uploads` was created with.
     max_uploads: usize,
+    /// `P_MAX_UPLOAD_MEMORY_BYTES`
+    upload_memory: UploadMemoryBudget,
 }
 
 static SYNC_LIMITS: Lazy<SyncLimits> = Lazy::new(|| {
@@ -117,6 +120,14 @@ static SYNC_LIMITS: Lazy<SyncLimits> = Lazy::new(|| {
 
 impl SyncLimits {
     fn new(max_stream_syncs: usize, max_uploads: usize) -> Self {
+        Self::with_upload_memory(max_stream_syncs, max_uploads, *MAX_UPLOAD_MEMORY_BYTES)
+    }
+
+    fn with_upload_memory(
+        max_stream_syncs: usize,
+        max_uploads: usize,
+        max_upload_memory_bytes: u64,
+    ) -> Self {
         // The command line rejects 0 and values a semaphore cannot hold. They
         // still reach here from `Options::default()`, which tests and
         // embedders build without parsing arguments; there 0 means "not set".
@@ -132,6 +143,7 @@ impl SyncLimits {
             ))),
             uploads: Arc::new(Semaphore::new(max_uploads)),
             max_uploads,
+            upload_memory: UploadMemoryBudget::new(max_upload_memory_bytes),
         }
     }
 
@@ -160,26 +172,44 @@ impl SyncLimits {
         UploadSlots {
             stream: Arc::new(Semaphore::new(self.max_uploads)),
             process: self.uploads.clone(),
+            payload: None,
         }
+    }
+
+    /// The upload slots for one stream's sync pass to a store that buffers
+    /// the files it uploads as `buffering` describes. Each upload then also
+    /// waits for that much of the upload memory budget. A store that buffers
+    /// nothing gets the plain slots.
+    fn upload_slots_for(&self, buffering: UploadBuffering) -> UploadSlots {
+        let mut slots = self.upload_slots();
+        if buffering != UploadBuffering::Unbuffered {
+            slots.payload = Some(UploadPayload {
+                budget: self.upload_memory.clone(),
+                buffering,
+            });
+        }
+        slots
     }
 }
 
-/// The two budgets a file upload runs under, see [`SyncLimits`].
+/// The budgets a file upload runs under, see [`SyncLimits`].
 #[derive(Clone)]
 struct UploadSlots {
     stream: Arc<Semaphore>,
     process: Arc<Semaphore>,
+    /// Absent for a store whose uploads buffer nothing.
+    payload: Option<UploadPayload>,
 }
 
 impl UploadSlots {
-    /// Runs the upload of a claimed file once both budgets have room for it.
+    /// Runs the upload of a claimed file once every budget has room for it.
     async fn upload<T, Fut>(self, claim: QueuedUpload, upload: impl FnOnce(PathBuf) -> Fut) -> T
     where
         Fut: std::future::Future<Output = T>,
     {
         // The stream's slot comes first: a file waiting for its own stream
         // must not occupy a place in the process-wide queue. Declared in
-        // this order, the process-wide slot is also the first to be released.
+        // this order, the process-wide slot is released before it.
         let _stream_slot = self
             .stream
             .acquire_owned()
@@ -190,7 +220,151 @@ impl UploadSlots {
             .acquire_owned()
             .await
             .expect("upload semaphore is never closed");
+        // The memory comes last, so that a file waiting for a slot holds
+        // none of it, and before the claim starts: a queued claim does not
+        // expire, however long the uploads ahead of this one take.
+        let _payload = match &self.payload {
+            Some(payload) => payload.reserve(claim.path()).await,
+            None => None,
+        };
         upload(claim.start()).await
+    }
+}
+
+/// How much of a staged file [`ObjectStorage::upload_multipart`] holds in
+/// memory while it uploads the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadBuffering {
+    /// Nothing that grows with the file: it is linked, or streamed in small
+    /// chunks, as the local filesystem store does.
+    Unbuffered,
+    /// A file below `part_size`, and every file when `multipart` is off, is
+    /// read whole for a single PUT. Any other file is sent one `part_size`
+    /// part at a time.
+    Parts { part_size: u64, multipart: bool },
+}
+
+impl UploadBuffering {
+    /// The most bytes of a `file_size`-byte file that are in memory at once.
+    fn payload_bytes(self, file_size: u64) -> u64 {
+        match self {
+            Self::Unbuffered => 0,
+            Self::Parts {
+                part_size,
+                multipart: true,
+            } => file_size.min(part_size),
+            Self::Parts {
+                multipart: false, ..
+            } => file_size,
+        }
+    }
+}
+
+/// One permit of the upload memory budget. A permit stands for a kibibyte,
+/// not a byte, so that budgets and files larger than `u32::MAX` bytes fit the
+/// 32-bit count a semaphore hands out in one request.
+const UPLOAD_MEMORY_PERMIT_BYTES: u64 = 1024;
+
+/// `P_MAX_UPLOAD_MEMORY_BYTES` when it is not set.
+const DEFAULT_MAX_UPLOAD_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
+
+const MAX_UPLOAD_MEMORY_ENV: &str = "P_MAX_UPLOAD_MEMORY_BYTES";
+
+/// Read here, not from the command line options, like `P_VERIFY_UPLOAD_HEAD`.
+static MAX_UPLOAD_MEMORY_BYTES: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+    parse_max_upload_memory_bytes(std::env::var(MAX_UPLOAD_MEMORY_ENV).ok().as_deref())
+});
+
+/// The upload memory budget in bytes. Without a value it is the default. A
+/// value that is not a positive number of bytes is reported and ignored: the
+/// server is already running when this is first read, and uploading without
+/// a bound would be the worst reading of a typo.
+fn parse_max_upload_memory_bytes(value: Option<&str>) -> u64 {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return DEFAULT_MAX_UPLOAD_MEMORY_BYTES;
+    };
+    match value.parse::<u64>() {
+        Ok(bytes) if bytes > 0 => bytes,
+        _ => {
+            warn!(
+                "Ignoring {MAX_UPLOAD_MEMORY_ENV}={value:?}: expected a positive number of bytes. Using the default of {DEFAULT_MAX_UPLOAD_MEMORY_BYTES}"
+            );
+            DEFAULT_MAX_UPLOAD_MEMORY_BYTES
+        }
+    }
+}
+
+/// Process-wide cap on the bytes of staged files that uploads hold in memory
+/// at the same time, `P_MAX_UPLOAD_MEMORY_BYTES`.
+///
+/// An object-store upload reads a small file whole and a large one a
+/// multipart part at a time. The upload slots alone therefore allow
+/// `P_MAX_CONCURRENT_OBJECT_STORE_UPLOADS` buffers of `P_MULTIPART_MIN_SIZE`
+/// bytes at once, 2.5 GiB at the defaults. Each upload reserves what it will
+/// buffer here first, and waits while the budget is spent.
+///
+/// Reservations are granted in the order they were asked for, so a large one
+/// is not overtaken for ever by small ones. One that asks for more than the
+/// whole budget, such as a large file when multipart is off, is granted all
+/// of it: that upload then runs with no other buffer beside it, which is the
+/// most this can do for a file that has to be in memory whole.
+#[derive(Clone)]
+struct UploadMemoryBudget {
+    permits: Arc<Semaphore>,
+    /// The number of permits `permits` was created with.
+    capacity: u32,
+}
+
+impl UploadMemoryBudget {
+    fn new(max_bytes: u64) -> Self {
+        // At least one permit, so that every reservation can be granted, and
+        // no more than a semaphore holds or hands out in one request.
+        let capacity = max_bytes
+            .div_ceil(UPLOAD_MEMORY_PERMIT_BYTES)
+            .clamp(1, u64::from(u32::MAX))
+            .min(Semaphore::MAX_PERMITS as u64) as u32;
+        Self {
+            permits: Arc::new(Semaphore::new(capacity as usize)),
+            capacity,
+        }
+    }
+
+    /// Waits until `bytes` of the budget are free and takes them until the
+    /// returned permit is dropped. Nothing is taken for no bytes.
+    async fn reserve(&self, bytes: u64) -> Option<OwnedSemaphorePermit> {
+        if bytes == 0 {
+            return None;
+        }
+        let permits = bytes
+            .div_ceil(UPLOAD_MEMORY_PERMIT_BYTES)
+            .min(u64::from(self.capacity)) as u32;
+        Some(
+            self.permits
+                .clone()
+                .acquire_many_owned(permits)
+                .await
+                .expect("upload memory semaphore is never closed"),
+        )
+    }
+}
+
+/// What the uploads of one sync pass reserve from the upload memory budget.
+#[derive(Clone)]
+struct UploadPayload {
+    budget: UploadMemoryBudget,
+    buffering: UploadBuffering,
+}
+
+impl UploadPayload {
+    /// Reserves what uploading `staged` will buffer. A file that cannot be
+    /// measured reserves nothing: its upload fails on that same error.
+    async fn reserve(&self, staged: &Path) -> Option<OwnedSemaphorePermit> {
+        // The staging directory is local, and one `stat` costs less than a
+        // round trip to the blocking pool.
+        let file_size = staged.metadata().ok()?.len();
+        self.budget
+            .reserve(self.buffering.payload_bytes(file_size))
+            .await
     }
 }
 
@@ -350,13 +524,25 @@ struct UploadedParquetFile {
 }
 
 static VERIFY_UPLOAD_HEAD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    parse_verify_upload_head(std::env::var("P_VERIFY_UPLOAD_HEAD").ok().as_deref())
+    let verify = parse_verify_upload_head(std::env::var("P_VERIFY_UPLOAD_HEAD").ok().as_deref());
+    if !verify {
+        warn!(
+            "P_VERIFY_UPLOAD_HEAD is off: uploaded Parquet files are published without checking the size the object store reports for them"
+        );
+    }
+    verify
 });
 
+/// Whether an uploaded Parquet file's remote size is checked before the file
+/// is published. As upstream does unconditionally, it is, unless
+/// `P_VERIFY_UPLOAD_HEAD` explicitly says otherwise: anything but a
+/// recognised "off" keeps the check.
 fn parse_verify_upload_head(value: Option<&str>) -> bool {
-    value.is_some_and(|v| {
+    !value.is_some_and(|v| {
         let trimmed = v.trim();
-        trimmed.eq_ignore_ascii_case("true") || trimmed == "1"
+        ["false", "0", "no", "off"]
+            .iter()
+            .any(|off| trimmed.eq_ignore_ascii_case(off))
     })
 }
 
@@ -383,7 +569,7 @@ async fn upload_single_parquet_file(
         .to_str()
         .expect("filename is valid string");
 
-    // Get the local file size once asynchronously for metrics, manifest, and optional HEAD check
+    // Get the local file size once asynchronously for metrics, manifest, and the HEAD check
     let local_file_size = tokio::fs::metadata(&path)
         .await
         .map_err(|e| {
@@ -410,8 +596,11 @@ async fn upload_single_parquet_file(
             )
         })?;
 
-    // Post-PUT HEAD validation is opt-in via P_VERIFY_UPLOAD_HEAD (default false),
-    // as S3/object-store PUT and multipart completion are strongly consistent and durable.
+    // Before the object is published in the manifest and its staged source is
+    // deleted, check that the store reports it with the size of the staged
+    // file, as upstream does. A truncated or failed upload is then retried
+    // from staging instead of being recorded. On by default; an operator can
+    // opt out with P_VERIFY_UPLOAD_HEAD=false.
     if should_verify_upload_head() {
         let upload_is_valid = validate_uploaded_parquet_file(
             &store,
@@ -814,6 +1003,15 @@ pub trait ObjectStorage: Debug + Send + Sync + 'static {
         path: &Path,
         tenant_id: &Option<String>,
     ) -> Result<(), ObjectStorageError>;
+    /// How [`ObjectStorage::upload_multipart`] buffers the file it uploads,
+    /// for the upload memory budget. The default is what the object stores
+    /// do: one multipart part at a time, or the whole file for a single PUT.
+    fn upload_buffering(&self) -> UploadBuffering {
+        UploadBuffering::Parts {
+            part_size: PARSEABLE.options.min_multipart_size,
+            multipart: PARSEABLE.options.enable_multipart,
+        }
+    }
     async fn put_object(
         &self,
         path: &RelativePath,
@@ -1831,7 +2029,7 @@ async fn process_parquet_files(
 ) -> Result<Vec<UploadedParquetFile>, ObjectStorageError> {
     retry_pending_staged_file_cleanup();
 
-    let upload_slots = limits.upload_slots();
+    let upload_slots = limits.upload_slots_for(object_store.upload_buffering());
     let mut join_set = JoinSet::new();
 
     // collect all parquet files to upload
@@ -3290,6 +3488,341 @@ mod sync_limit_tests {
         assert!(!staged.exists());
         assert!(!UPLOADED_STAGED_FILES_PENDING_CLEANUP.contains(&staged));
     }
+
+    const KIB: u64 = UPLOAD_MEMORY_PERMIT_BYTES;
+    const MIB: u64 = 1024 * 1024;
+
+    fn free_upload_memory(budget: &UploadMemoryBudget) -> u64 {
+        budget.permits.available_permits() as u64 * KIB
+    }
+
+    #[test]
+    fn upload_memory_defaults_to_256_mib_and_ignores_unusable_values() {
+        assert_eq!(DEFAULT_MAX_UPLOAD_MEMORY_BYTES, 256 * MIB);
+        for unset in [None, Some(""), Some("   ")] {
+            assert_eq!(
+                parse_max_upload_memory_bytes(unset),
+                DEFAULT_MAX_UPLOAD_MEMORY_BYTES
+            );
+        }
+        for unusable in ["0", "-1", "256MiB", "1.5", "lots"] {
+            assert_eq!(
+                parse_max_upload_memory_bytes(Some(unusable)),
+                DEFAULT_MAX_UPLOAD_MEMORY_BYTES,
+                "{unusable:?}"
+            );
+        }
+        assert_eq!(parse_max_upload_memory_bytes(Some("1048576")), MIB);
+        assert_eq!(
+            parse_max_upload_memory_bytes(Some(" 8589934592 ")),
+            8 * 1024 * MIB
+        );
+        // What the process gets when the variable is not set.
+        assert_eq!(
+            free_upload_memory(&UploadMemoryBudget::new(DEFAULT_MAX_UPLOAD_MEMORY_BYTES)),
+            256 * MIB
+        );
+    }
+
+    #[test]
+    fn upload_memory_budget_always_has_a_permit_and_fits_a_semaphore() {
+        assert_eq!(UploadMemoryBudget::new(0).capacity, 1);
+        assert_eq!(UploadMemoryBudget::new(1).capacity, 1);
+        assert_eq!(UploadMemoryBudget::new(KIB + 1).capacity, 2);
+        // More than `u32::MAX` bytes, which a permit per byte could not hold.
+        assert_eq!(
+            UploadMemoryBudget::new(8 * 1024 * MIB).capacity,
+            8 * 1024 * 1024
+        );
+        let largest = UploadMemoryBudget::new(u64::MAX);
+        assert!(largest.capacity as usize <= Semaphore::MAX_PERMITS);
+        assert_eq!(
+            largest.permits.available_permits(),
+            largest.capacity as usize
+        );
+    }
+
+    #[test]
+    fn an_upload_buffers_one_part_or_the_whole_file() {
+        let parts = UploadBuffering::Parts {
+            part_size: 25 * MIB,
+            multipart: true,
+        };
+        assert_eq!(parts.payload_bytes(0), 0);
+        // Below the multipart threshold the whole file is one PUT.
+        assert_eq!(parts.payload_bytes(MIB), MIB);
+        assert_eq!(parts.payload_bytes(25 * MIB), 25 * MIB);
+        // From there on it is one part at a time, whatever the file's size.
+        assert_eq!(parts.payload_bytes(10 * 1024 * MIB), 25 * MIB);
+        // With multipart off every file is one PUT.
+        let single_put = UploadBuffering::Parts {
+            part_size: 25 * MIB,
+            multipart: false,
+        };
+        assert_eq!(single_put.payload_bytes(10 * 1024 * MIB), 10 * 1024 * MIB);
+        assert_eq!(UploadBuffering::Unbuffered.payload_bytes(u64::MAX), 0);
+
+        // The local filesystem store links or streams, and buffers nothing,
+        // so its uploads are not given a payload to reserve.
+        let dir = tempfile::tempdir().unwrap();
+        let local = LocalFS::new(dir.path().to_path_buf());
+        assert_eq!(local.upload_buffering(), UploadBuffering::Unbuffered);
+        let limits = SyncLimits::with_upload_memory(1, 1, MIB);
+        assert!(
+            limits
+                .upload_slots_for(local.upload_buffering())
+                .payload
+                .is_none()
+        );
+        assert!(limits.upload_slots_for(parts).payload.is_some());
+    }
+
+    /// Without the budget a hundred uploads, each holding a 25 MiB part,
+    /// would buffer 2.5 GiB at once.
+    #[tokio::test]
+    async fn concurrent_reservations_never_exceed_the_upload_memory_budget() {
+        const UPLOADS: usize = 100;
+        const PART: u64 = 25 * MIB;
+        const BUDGET: u64 = 64 * MIB;
+
+        let budget = UploadMemoryBudget::new(BUDGET);
+        let reserved = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let peak = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut uploads = JoinSet::new();
+        for _ in 0..UPLOADS {
+            let budget = budget.clone();
+            let reserved = reserved.clone();
+            let peak = peak.clone();
+            uploads.spawn(async move {
+                let _payload = budget.reserve(PART).await;
+                let now = reserved.fetch_add(PART, Ordering::SeqCst) + PART;
+                peak.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                reserved.fetch_sub(PART, Ordering::SeqCst);
+            });
+        }
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while let Some(upload) = uploads.join_next().await {
+                upload.unwrap();
+            }
+        })
+        .await
+        .expect("every reservation is granted in its turn");
+
+        // Two parts fit the budget and a third does not.
+        assert_eq!(peak.load(Ordering::SeqCst), 2 * PART);
+        assert_eq!(free_upload_memory(&budget), BUDGET);
+    }
+
+    #[tokio::test]
+    async fn upload_memory_is_returned_on_drop_error_cancellation_and_panic() {
+        let budget = UploadMemoryBudget::new(4 * KIB);
+
+        let held = budget.reserve(3 * KIB).await;
+        assert_eq!(free_upload_memory(&budget), KIB);
+        drop(held);
+        assert_eq!(free_upload_memory(&budget), 4 * KIB);
+
+        // An upload that fails returns what it reserved.
+        let failed: Result<(), ObjectStorageError> = async {
+            let _payload = budget.reserve(4 * KIB).await;
+            Err(ObjectStorageError::Custom("upload failed".into()))
+        }
+        .await;
+        assert!(failed.is_err());
+        assert_eq!(free_upload_memory(&budget), 4 * KIB);
+
+        // So does one that is cancelled, whether it was still waiting ...
+        let held = budget.reserve(4 * KIB).await;
+        let waiting = tokio::spawn({
+            let budget = budget.clone();
+            async move {
+                let _payload = budget.reserve(2 * KIB).await;
+                std::future::pending::<()>().await
+            }
+        });
+        settle().await;
+        assert!(!waiting.is_finished());
+        waiting.abort();
+        assert!(waiting.await.unwrap_err().is_cancelled());
+        drop(held);
+        assert_eq!(free_upload_memory(&budget), 4 * KIB);
+
+        // ... or already uploading.
+        let uploading = tokio::spawn({
+            let budget = budget.clone();
+            async move {
+                let _payload = budget.reserve(2 * KIB).await;
+                std::future::pending::<()>().await
+            }
+        });
+        settle().await;
+        assert_eq!(free_upload_memory(&budget), 2 * KIB);
+        uploading.abort();
+        assert!(uploading.await.unwrap_err().is_cancelled());
+        assert_eq!(free_upload_memory(&budget), 4 * KIB);
+
+        // And one that panics.
+        let panicked = tokio::spawn({
+            let budget = budget.clone();
+            async move {
+                let _payload = budget.reserve(KIB).await;
+                fail_upload();
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(panicked.is_panic());
+        assert_eq!(free_upload_memory(&budget), 4 * KIB);
+    }
+
+    #[tokio::test]
+    async fn reservation_beyond_the_budget_takes_all_of_it_and_an_empty_one_takes_nothing() {
+        let budget = UploadMemoryBudget::new(8 * KIB);
+
+        // With multipart off a file can be larger than the whole budget. It
+        // must not be left waiting for memory that can never be free.
+        let whole = tokio::time::timeout(Duration::from_secs(30), budget.reserve(1024 * MIB))
+            .await
+            .expect("a reservation is capped at the budget");
+        assert_eq!(free_upload_memory(&budget), 0);
+        // It then runs alone: not one more byte is buffered beside it.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), budget.reserve(1))
+                .await
+                .is_err()
+        );
+        drop(whole);
+        assert_eq!(free_upload_memory(&budget), 8 * KIB);
+
+        // An empty file buffers nothing. Any other takes whole permits.
+        assert!(budget.reserve(0).await.is_none());
+        let byte = budget.reserve(1).await;
+        assert_eq!(free_upload_memory(&budget), 7 * KIB);
+        drop(byte);
+        let more = budget.reserve(KIB + 1).await;
+        assert_eq!(free_upload_memory(&budget), 6 * KIB);
+        drop(more);
+        assert_eq!(free_upload_memory(&budget), 8 * KIB);
+    }
+
+    /// Waiting for upload memory takes as long as the uploads ahead do. The
+    /// file waits with its claim still queued, which does not expire, so no
+    /// other pass can pick the file up and upload it a second time.
+    #[tokio::test]
+    async fn file_waits_for_upload_memory_with_its_claim_still_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        // Room for one 3 KiB part at a time.
+        let limits = SyncLimits::with_upload_memory(4, 4, 4 * KIB);
+        let slots = limits.upload_slots_for(UploadBuffering::Parts {
+            part_size: 3 * KIB,
+            multipart: true,
+        });
+        // An upload ends when the test lets it.
+        let finish = Arc::new(Semaphore::new(0));
+        let mut uploads = JoinSet::new();
+        let mut staged = Vec::new();
+        for name in ["first.parquet", "second.parquet"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, vec![0u8; 8 * 1024]).unwrap();
+            let claim = claim_staged_file_for_upload(path.clone()).expect("a new file");
+            let finish = finish.clone();
+            uploads.spawn(slots.clone().upload(claim, move |path| async move {
+                finish.acquire().await.unwrap().forget();
+                release(&path);
+            }));
+            staged.push(path);
+        }
+        let started = |staged: &[PathBuf]| {
+            staged
+                .iter()
+                .filter(|path| matches!(claim_on(path), Some(UploadClaim::Started(_))))
+                .count()
+        };
+        let queued = |staged: &[PathBuf]| {
+            staged
+                .iter()
+                .filter(|path| claim_on(path) == Some(UploadClaim::Queued))
+                .count()
+        };
+        settle().await;
+
+        // Both files have their upload slots. Only one has the memory, and
+        // only that one has begun: what is left of the budget, which the
+        // semaphore may already have set aside for the file that waits, is
+        // not enough for a second part.
+        assert_eq!(limits.uploads.available_permits(), 2);
+        assert!(free_upload_memory(&limits.upload_memory) < 3 * KIB);
+        assert_eq!((started(&staged), queued(&staged)), (1, 1));
+        let waiting = staged
+            .iter()
+            .find(|path| claim_on(path) == Some(UploadClaim::Queued))
+            .expect("one file is waiting")
+            .clone();
+        assert!(!is_stale_upload_claim(
+            &UploadClaim::Queued,
+            Instant::now() + 10 * STALE_UPLOAD_CLAIM_AGE
+        ));
+        assert!(claim_staged_file_for_upload(waiting).is_none());
+
+        // The first upload ends and its memory goes to the file that waited.
+        finish.add_permits(1);
+        settle().await;
+        assert_eq!((started(&staged), queued(&staged)), (1, 0));
+        assert_eq!(free_upload_memory(&limits.upload_memory), KIB);
+
+        finish.add_permits(1);
+        while let Some(upload) = uploads.join_next().await {
+            upload.unwrap();
+        }
+        assert_eq!(free_upload_memory(&limits.upload_memory), 4 * KIB);
+        assert_eq!(limits.uploads.available_permits(), 4);
+    }
+
+    /// The local filesystem store links a staged file instead of buffering
+    /// it, so its uploads go ahead with the upload memory budget spent.
+    #[tokio::test]
+    async fn local_store_uploads_do_not_wait_for_upload_memory() {
+        crate::parseable::install_default_test_parseable();
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote");
+        std::fs::create_dir_all(&remote).unwrap();
+        let object_store: Arc<dyn ObjectStorage> = Arc::new(LocalFS::new(remote.clone()));
+        let stream = staged_stream(&dir.path().join("staging"), &new_stream_name());
+        let staged: Vec<PathBuf> = (0..3)
+            .map(|minute| stage_parquet(&stream, minute))
+            .collect();
+        let stream_name = stream.stream_name.clone();
+        let upload_context = UploadContext::new(stream.clone());
+
+        let limits = SyncLimits::with_upload_memory(1, 2, KIB);
+        // The buffering uploads of other streams hold the whole budget.
+        let spent = limits.upload_memory.reserve(u64::MAX).await;
+        assert_eq!(free_upload_memory(&limits.upload_memory), 0);
+
+        let uploaded = tokio::time::timeout(
+            Duration::from_secs(60),
+            process_parquet_files(
+                &upload_context,
+                &stream_name,
+                None,
+                object_store.clone(),
+                &limits,
+            ),
+        )
+        .await
+        .expect("a linked upload needs no upload memory")
+        .unwrap();
+        // Every file passed the size check that is on by default, too.
+        assert_eq!(uploaded.len(), staged.len());
+        assert_eq!(parquet_files_under(&remote), staged.len());
+
+        drop(spent);
+        assert_eq!(free_upload_memory(&limits.upload_memory), KIB);
+        for path in &staged {
+            release(path);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3846,15 +4379,51 @@ mod metadata_key_decode_tests {
     }
 
     #[test]
-    fn verify_upload_head_defaults_false_and_parses_truthy_values() {
-        assert!(!parse_verify_upload_head(None));
-        assert!(!parse_verify_upload_head(Some("")));
-        assert!(!parse_verify_upload_head(Some("false")));
-        assert!(!parse_verify_upload_head(Some("0")));
-        assert!(!parse_verify_upload_head(Some("yes")));
-        assert!(parse_verify_upload_head(Some("true")));
-        assert!(parse_verify_upload_head(Some("TRUE")));
-        assert!(parse_verify_upload_head(Some(" 1 ")));
+    fn verify_upload_head_defaults_true_and_only_an_explicit_off_disables_it() {
+        // Unset is the upstream behaviour: every upload is checked.
+        assert!(parse_verify_upload_head(None));
+        for on in [
+            "",
+            "  ",
+            "true",
+            "TRUE",
+            " 1 ",
+            "yes",
+            "on",
+            "anything else",
+        ] {
+            assert!(parse_verify_upload_head(Some(on)), "{on:?} keeps the check");
+        }
+        for off in ["false", "FALSE", " False ", "0", " 0 ", "no", "Off"] {
+            assert!(!parse_verify_upload_head(Some(off)), "{off:?} opts out");
+        }
+    }
+
+    /// The check that is on by default again: an uploaded object is accepted
+    /// only if the store reports exactly the staged file's size.
+    #[tokio::test]
+    async fn upload_validation_accepts_only_the_staged_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn ObjectStorage> =
+            Arc::new(crate::storage::LocalFS::new(dir.path().to_owned()));
+        let key = "logs/date=2026-01-01/hour=00/minute=00/file.parquet";
+        store
+            .put_object(RelativePath::new(key), Bytes::from_static(b"12345"), &None)
+            .await
+            .unwrap();
+        let validate = |key: &'static str, expected_size: u64| {
+            let store = store.clone();
+            async move {
+                validate_uploaded_parquet_file(&store, key, expected_size, "logs", &None)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert!(validate(key, 5).await);
+        // A short upload, one that grew, and one that is not there at all.
+        assert!(!validate(key, 6).await);
+        assert!(!validate(key, 4).await);
+        assert!(!validate("logs/date=2026-01-01/hour=00/minute=00/missing.parquet", 5).await);
     }
 
     #[test]
