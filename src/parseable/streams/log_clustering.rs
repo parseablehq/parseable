@@ -707,7 +707,7 @@ pub(super) fn write_clustered_log_parquet_on_pool_with_limits<W: Write + Send>(
             stats,
         )
         .with_merged_schema(merged_columns, merged_row_bytes)
-        .with_inline_stats_budget(limits.inline_stats_max_bytes)
+        .with_inline_stats_budget(limits.inline_stats_max_bytes, true)
         .measuring_retained_bytes();
         let mut write_stats = LogClusterWriteStats {
             columns_per_task: encoder.columns_per_task,

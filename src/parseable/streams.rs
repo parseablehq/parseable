@@ -815,11 +815,12 @@ struct LogRowGroupSource<I> {
     /// batches missing many columns budget their post-adaptation footprint.
     merged_row_bytes: usize,
     stats: Option<crate::storage::field_stats::FieldStatsAccumulator>,
-    /// When set, `stats` is dropped as soon as it exceeds this inline budget
-    /// (see `FieldStatsAccumulator::exceeds_inline_budget`), releasing its
-    /// tracked values; the file's statistics are then computed after the
-    /// write from the file itself.
-    inline_stats_max_bytes: Option<usize>,
+    /// When set, `stats` is dropped as soon as it exceeds `(max_bytes, drop_on_approximate)`,
+    /// releasing its tracked values; the file's statistics are then computed after
+    /// the write from the file itself. Clustered conversion sets `drop_on_approximate = true`
+    /// because row-order changes affect approximate counts; unclustered conversion
+    /// feeds exact file order and only drops when retained bytes exceed `max_bytes`.
+    inline_stats_budget: Option<(usize, bool)>,
     /// Whether row groups report the bytes their rows retain.
     measure_retained_bytes: bool,
     exhausted: bool,
@@ -842,7 +843,7 @@ impl<I: Iterator<Item = (usize, Result<RecordBatch, ArrowError>)>> LogRowGroupSo
             merged_columns: 0,
             merged_row_bytes: 0,
             stats,
-            inline_stats_max_bytes: None,
+            inline_stats_budget: None,
             measure_retained_bytes: false,
             exhausted: false,
         }
@@ -855,10 +856,10 @@ impl<I: Iterator<Item = (usize, Result<RecordBatch, ArrowError>)>> LogRowGroupSo
         self
     }
 
-    /// Drops the statistics once they exceed `max_bytes` or become
-    /// approximate, see [`Self::inline_stats_max_bytes`].
-    fn with_inline_stats_budget(mut self, max_bytes: usize) -> Self {
-        self.inline_stats_max_bytes = Some(max_bytes);
+    /// Drops the statistics once they exceed `max_bytes` (and, when
+    /// `drop_on_approximate` is true, once they become approximate).
+    fn with_inline_stats_budget(mut self, max_bytes: usize, drop_on_approximate: bool) -> Self {
+        self.inline_stats_budget = Some((max_bytes, drop_on_approximate));
         self
     }
 
@@ -974,8 +975,14 @@ impl<I: Iterator<Item = (usize, Result<RecordBatch, ArrowError>)>> LogRowGroupSo
             for batch in &newly_finished {
                 stats.update(batch);
                 if self
-                    .inline_stats_max_bytes
-                    .is_some_and(|max_bytes| stats.retained_bytes() > max_bytes)
+                    .inline_stats_budget
+                    .is_some_and(|(max_bytes, drop_on_approximate)| {
+                        if drop_on_approximate {
+                            stats.exceeds_inline_budget(max_bytes)
+                        } else {
+                            stats.retained_bytes() > max_bytes
+                        }
+                    })
                 {
                     self.stats = None;
                     break;
@@ -4402,7 +4409,7 @@ impl Stream {
             }
             let mut source = LogRowGroupSource::new(batches, finisher, max_rows, max_bytes, stats)
                 .with_merged_schema(merged_columns, merged_row_bytes)
-                .with_inline_stats_budget(MAX_INLINE_FIELD_STATS_BYTES);
+                .with_inline_stats_budget(MAX_INLINE_FIELD_STATS_BYTES, false);
             let mut timings = LogParquetPhaseTimings::default();
             let prepare = |source: &mut LogRowGroupSource<_>,
                            timings: &mut LogParquetPhaseTimings| {
@@ -6870,7 +6877,15 @@ mod log_parquet_pipeline_tests {
         let dir = TempDir::new().unwrap();
         let files = stage_arrow_files(&dir, 1, 2, 600);
         let schema = Arc::new(reader(&files).merged_schema().unwrap());
-        // Exercise both the parallel pipeline and the wide-row sequential fallback.
+        let expected = crate::storage::field_stats::compute_field_stats_from_batches(
+            &merged_batches(&files, &schema),
+            "deferred-stats",
+            &schema,
+            5,
+        );
+        // Unclustered conversion feeds rows in exact file order, so >1024
+        // distinct values that stay under MAX_INLINE_FIELD_STATS_BYTES keep
+        // their inline stats instead of triggering a full Parquet reread.
         for row_group_size in [256, 100_000_000] {
             let staging = log_stream(
                 &dir,
@@ -6891,9 +6906,23 @@ mod log_parquet_pipeline_tests {
                 .write_parquet_part_file(&path, reader(&files), &schema, &props, None, None)
                 .unwrap()
                 .unwrap();
-            assert!(artifacts.field_stats.is_none());
+            let (max_stats, stats) = artifacts.field_stats.expect("inline stats retained");
+            assert_eq!(max_stats, 5);
+            assert_eq!(stats, expected);
             assert_eq!(read_parquet(&path).num_rows(), 1200);
         }
+
+        // Dropping still triggers when retained heap exceeds the byte budget.
+        let (batches, finisher) = reader(&files).into_log_batches(schema.clone(), None);
+        let stats = Some(crate::storage::field_stats::FieldStatsAccumulator::new(
+            "deferred-stats",
+            &schema,
+            5,
+        ));
+        let mut source = LogRowGroupSource::new(batches, finisher, 256, None, stats)
+            .with_inline_stats_budget(1, false);
+        while !source.next_row_groups(1).unwrap().is_empty() {}
+        assert!(source.stats.is_none());
     }
 
     #[test]

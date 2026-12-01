@@ -2265,13 +2265,19 @@ fn zstd_parquet_and_compressed_staging_zero_memory_recovers_every_boundary() {
         drop(stream);
 
         // Fresh Stream restart recovers and converges cleanly over two cycles.
-        let restarted = fresh(options);
-        restarted.prepare_parquet(true, false, &None).unwrap();
-        restarted.prepare_parquet(true, false, &None).unwrap();
-        let (staged_after, mut parquet_after) = capture_pairs(&restarted);
-        parquet_after.sort();
-        assert!(staged_after.is_empty(), "boundary={boundary:?}");
-        assert_eq!(parquet_after, expected, "boundary={boundary:?}");
-        assert_clean_residue(&restarted);
+        for _ in 0..2 {
+            let restarted = fresh(options.clone());
+            restarted
+                .prepare_startup_sync(None)
+                .unwrap()
+                .execute()
+                .unwrap();
+            restarted.prepare_parquet(false, true, &None).unwrap();
+            let (staged_after, mut parquet_after) = capture_pairs(&restarted);
+            parquet_after.sort();
+            assert!(staged_after.is_empty(), "boundary={boundary:?}");
+            assert_eq!(parquet_after, expected, "boundary={boundary:?}");
+            assert_clean_residue(&restarted);
+        }
     }
 }

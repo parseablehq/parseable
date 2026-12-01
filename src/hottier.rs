@@ -2362,6 +2362,8 @@ mod tests {
                 .is_err()
         );
         assert!(state.runtime.lock().await.dirty);
+        assert!(!root.join("logs").exists());
+        tokio::fs::create_dir_all(root.join("logs")).await.unwrap();
         tokio::fs::write(
             root.join("logs").join(super::STREAM_HOT_TIER_FILENAME),
             serde_json::to_vec(&super::StreamHotTier::default()).unwrap(),
