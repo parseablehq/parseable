@@ -43,8 +43,9 @@ use arrow_schema::{ArrowError, Schema};
 use super::{
     StagingError,
     reader::{
-        MessageRangeReader, TwoPhaseFilteredReader, ValidatedPrefixPlan, exact_prefix_reader,
-        plan_exact_prefix, stream_reader_for_ranges, two_phase_filtered_reader,
+        DEFAULT_ADAPTIVE_FALLBACK_CONSECUTIVE_MATCHES, MessageRangeReader, TwoPhaseFilteredReader,
+        ValidatedPrefixPlan, exact_prefix_reader, plan_exact_prefix, stream_reader_for_ranges,
+        two_phase_filtered_reader,
     },
 };
 use crate::utils::arrow::batch_adapter::BatchAdapter;
@@ -255,8 +256,10 @@ impl StagingDiskSource {
     ///
     /// For each message, decodes only `filter_indices`, evaluates `eval_filter`
     /// on that narrow batch, and decodes `output_indices \ filter_indices` only
-    /// when at least one row matches.
-    #[allow(dead_code)] // Wired into StagingDiskPartition during Q4 integration.
+    /// when at least one row matches. Defaults to adaptive fallback to
+    /// single-phase streaming [`StreamReader`] after
+    /// [`DEFAULT_ADAPTIVE_FALLBACK_CONSECUTIVE_MATCHES`] consecutive matching
+    /// batches with zero skipped batches.
     pub(crate) fn two_phase_filtered_reader<F, E>(
         &self,
         ranges: Arc<[(u64, usize)]>,
@@ -275,6 +278,7 @@ impl StagingDiskSource {
             output_indices,
             eval_filter,
         )
+        .map(|reader| reader.with_adaptive_fallback(DEFAULT_ADAPTIVE_FALLBACK_CONSECUTIVE_MATCHES))
         .map_err(|err| {
             StagingError::ObjectStorage(io::Error::new(
                 err.kind(),
@@ -357,7 +361,14 @@ impl StagingCapture {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs::OpenOptions, io, sync::Arc};
+    use std::{
+        fs::OpenOptions,
+        io,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
 
     use arrow_array::{
         BinaryArray, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
@@ -372,7 +383,10 @@ mod tests {
     use temp_dir::TempDir;
 
     use super::StagingDiskSource;
-    use crate::parseable::staging::{StagingError, reader::TwoPhaseReadError};
+    use crate::parseable::staging::{
+        StagingError,
+        reader::{TwoPhaseFallbackReason, TwoPhaseReadError, TwoPhaseStep},
+    };
 
     fn test_schema() -> Arc<Schema> {
         Arc::new(Schema::new(vec![
@@ -689,5 +703,102 @@ mod tests {
             failing_reader.next().unwrap().unwrap_err(),
             TwoPhaseReadError::Arrow(_)
         ));
+    }
+
+    #[test]
+    fn disk_source_two_phase_defaults_to_adaptive_fallback_and_supports_cancellation() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("adaptive_cancel.arrows");
+        let schema = test_schema();
+        let batches: Vec<_> = (0..6).map(|b| make_batch(&schema, b * 25, 25)).collect();
+        let (bytes, _) = write_lz4_stream(&schema, &batches);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let source = StagingDiskSource::open_first(&[&path], 0, bytes.len() as u64).unwrap();
+        let plan = source.plan_prefix().unwrap();
+        let mut ranges = Vec::with_capacity(plan.messages.len() + 1);
+        ranges.push(plan.schema_range);
+        ranges.extend(plan.messages.iter().map(|m| (m.offset, m.size)));
+        let ranges: Arc<[(u64, usize)]> = Arc::from(ranges);
+
+        let eval_matching = |fb: &RecordBatch| {
+            let ids = fb.column(0).as_primitive::<Int64Type>();
+            BooleanArray::from_iter(ids.values().iter().map(|&id| Some(id % 2 == 0)))
+        };
+        let expected = single_phase_disk_reference(
+            &source,
+            Arc::clone(&ranges),
+            &[0, 1, 2, 3, 4],
+            &[0],
+            eval_matching,
+        );
+
+        // Default adaptive fallback (4 consecutive matches) via explicit `next_step()`.
+        let mut step_reader = source
+            .two_phase_filtered_reader(Arc::clone(&ranges), vec![0], vec![0, 1, 2, 3, 4], |fb| {
+                Ok::<_, io::Error>(eval_matching(fb))
+            })
+            .unwrap();
+        let mut combined = Vec::new();
+        for _ in 0..4 {
+            match step_reader.next_step().unwrap() {
+                TwoPhaseStep::Batch(batch) => combined.push(batch),
+                other => panic!("expected batch, got {other:?}"),
+            }
+        }
+        let resume_idx = match step_reader.next_step().unwrap() {
+            TwoPhaseStep::FallbackToSinglePhase {
+                resume_range_index,
+                reason,
+            } => {
+                assert_eq!(resume_range_index, 5);
+                assert_eq!(
+                    reason,
+                    TwoPhaseFallbackReason::AdaptiveConsecutiveMatches {
+                        consecutive_matches: 4,
+                    }
+                );
+                resume_range_index
+            }
+            other => panic!("expected adaptive fallback, got {other:?}"),
+        };
+        let remaining = step_reader.remaining_ranges_with_schema(resume_idx);
+        let stream = source
+            .reader_for_ranges(remaining, None, 64 * 1024)
+            .unwrap();
+        for batch in stream {
+            let batch = batch.unwrap();
+            let filter_batch = batch.project(&[0]).unwrap();
+            let mask = eval_matching(&filter_batch);
+            if mask.true_count() > 0 {
+                combined.push(filter_record_batch(&batch, &mask).unwrap());
+            }
+        }
+        assert_eq!(combined, expected);
+
+        // Seamless `Iterator` fallback via StagingDiskSource defaults.
+        let mut iter_reader = source
+            .two_phase_filtered_reader(Arc::clone(&ranges), vec![0], vec![0, 1, 2, 3, 4], |fb| {
+                Ok::<_, io::Error>(eval_matching(fb))
+            })
+            .unwrap();
+        let iter_actual: Vec<_> = (&mut iter_reader).collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(iter_actual, expected);
+        assert!(iter_reader.stats().fell_back_to_single_phase);
+        assert_eq!(iter_reader.stats().phase2_decodes, 4);
+
+        // Cancellation stops zero-match disk scan after 1 message instead of all 6.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_in_cb = Arc::clone(&cancelled);
+        let mut cancel_reader = source
+            .two_phase_filtered_reader(ranges, vec![0], vec![0, 1, 2, 3, 4], move |fb| {
+                cancelled_in_cb.store(true, Ordering::Relaxed);
+                Ok::<_, io::Error>(BooleanArray::from(vec![false; fb.num_rows()]))
+            })
+            .unwrap()
+            .with_cancel_flag(cancelled);
+        assert!(cancel_reader.next().is_none());
+        assert_eq!(cancel_reader.stats().messages_scanned, 1);
+        assert_eq!(cancel_reader.stats().phase2_decodes, 0);
     }
 }
