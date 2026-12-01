@@ -26,11 +26,13 @@
 use std::collections::BTreeMap;
 
 use arrow::util::display::{ArrayFormatter, FormatOptions};
+use arrow_array::builder::{ListBuilder, StringBuilder};
 use arrow_array::{
     Array, BooleanArray, DictionaryArray, Float64Array, Int32Array, Int64Array, StringArray,
     TimestampMillisecondArray, types::Int32Type,
 };
-use arrow_schema::{DataType, Field, TimeUnit};
+use arrow_ipc::writer::StreamWriter as ArrowStreamWriter;
+use arrow_schema::{DataType, Field, Fields, TimeUnit};
 use chrono::NaiveDate;
 use clap::Parser;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -1215,4 +1217,670 @@ fn chunked_writer_matches_single_batch_write_bytes() {
         row_groups(&actual_path).iter().map(Vec::len).collect_vec(),
         vec![TARGET, BIG_ROWS - TARGET]
     );
+}
+
+// ---------------------------------------------------------------------------
+// Parallel clustered writer: the conversion path writes the bytes of the
+// sequential clustered writer, on the conversion pool.
+// ---------------------------------------------------------------------------
+
+/// Staged severities: unordered with NULLs, or one value, which leaves the
+/// reverse reader's newest-first rows already in cluster order.
+#[derive(Clone, Copy)]
+enum Severities {
+    Mixed,
+    Constant,
+}
+
+/// A staged log schema with scalar, struct and list columns, so Arrow fields
+/// and Parquet leaves do not line up one to one. Odd files have no `message`,
+/// so their batches are adapted to the merged schema.
+fn staged_schema(with_message: bool) -> Arc<Schema> {
+    let mut fields = vec![
+        Field::new(
+            DEFAULT_TIMESTAMP_KEY,
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            true,
+        ),
+        Field::new("id", DataType::Int64, false),
+        Field::new(SEVERITY, DataType::Utf8, true),
+    ];
+    if with_message {
+        fields.push(Field::new("message", DataType::Utf8, true));
+    }
+    fields.push(Field::new(
+        "attrs",
+        DataType::Struct(Fields::from(vec![
+            Field::new("code", DataType::Int32, true),
+            Field::new("label", DataType::Utf8, true),
+        ])),
+        true,
+    ));
+    fields.push(Field::new(
+        "tags",
+        DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true))),
+        true,
+    ));
+    Arc::new(Schema::new(fields))
+}
+
+fn staged_batch(
+    schema: &Arc<Schema>,
+    first: usize,
+    rows: usize,
+    severities: Severities,
+) -> RecordBatch {
+    let ids = || first..first + rows;
+    let mut tags = ListBuilder::new(StringBuilder::new());
+    for id in ids() {
+        if id % 9 == 0 {
+            tags.append_null();
+            continue;
+        }
+        for tag in 0..id % 3 {
+            tags.values().append_value(format!("tag-{}-{tag}", id % 50));
+        }
+        tags.append(true);
+    }
+    let mut columns: Vec<ArrayRef> = vec![
+        Arc::new(TimestampMillisecondArray::from_iter_values(
+            ids().map(|id| 1_760_000_000_000 + id as i64),
+        )),
+        Arc::new(Int64Array::from_iter_values(ids().map(|id| id as i64))),
+        Arc::new(StringArray::from_iter(ids().map(|id| match severities {
+            Severities::Mixed => severity(id),
+            Severities::Constant => Some("INFO"),
+        }))),
+    ];
+    if schema.index_of("message").is_ok() {
+        columns.push(Arc::new(StringArray::from_iter(ids().map(|id| {
+            (id % 11 != 0).then(|| format!("message {} {}", id % 23, "x".repeat(id % 7)))
+        }))));
+    }
+    let DataType::Struct(attr_fields) = schema.field_with_name("attrs").unwrap().data_type() else {
+        unreachable!()
+    };
+    columns.push(Arc::new(arrow_array::StructArray::new(
+        attr_fields.clone(),
+        vec![
+            Arc::new(Int32Array::from_iter(
+                ids().map(|id| (id % 4 != 0).then_some((id % 300) as i32)),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                ids().map(|id| format!("label-{}", id % 17)),
+            )),
+        ],
+        None,
+    )));
+    columns.push(Arc::new(tags.finish()));
+    RecordBatch::try_new(schema.clone(), columns).unwrap()
+}
+
+/// Stages `files` Arrow files of `batches` batches of `rows` rows, time
+/// increasing within a file and no timestamp shared, as ingestion stages them.
+fn stage_files(
+    dir: &TempDir,
+    files: usize,
+    batches: usize,
+    rows: usize,
+    severities: Severities,
+) -> Vec<PathBuf> {
+    (0..files)
+        .map(|file| {
+            let schema = staged_schema(file % 2 == 0);
+            let path = dir.path().join(format!("{file}.data.arrows"));
+            let mut writer =
+                ArrowStreamWriter::try_new(File::create(&path).unwrap(), &schema).unwrap();
+            for batch in 0..batches {
+                let first = (batch * files + file) * rows;
+                writer
+                    .write(&staged_batch(&schema, first, rows, severities))
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+            path
+        })
+        .collect()
+}
+
+fn conversion_reader(files: &[PathBuf]) -> ConversionRecordReader {
+    ConversionRecordReader::for_stream(files, false)
+}
+
+fn merged_schema_of(files: &[PathBuf]) -> Arc<Schema> {
+    Arc::new(conversion_reader(files).merged_schema().unwrap())
+}
+
+/// The finished batches the conversion of `files` writes, in order.
+fn finished_batches(files: &[PathBuf], schema: &Arc<Schema>) -> Vec<RecordBatch> {
+    conversion_reader(files)
+        .merged_iter(schema.clone(), None)
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn severity_key(schema: &Schema) -> LogClusterKey {
+    resolve_cluster_key(Some(SEVERITY), true, schema, None).unwrap()
+}
+
+/// The previous, sequential clustered writer's bytes for `files`.
+fn sequential_clustered_bytes(
+    files: &[PathBuf],
+    schema: &Arc<Schema>,
+    props: &WriterProperties,
+    target_rows: usize,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    log_clustering::write_clustered_log_parquet(
+        &mut out,
+        conversion_reader(files).merged_iter(schema.clone(), None),
+        schema,
+        props,
+        target_rows,
+        severity_key(schema),
+    )
+    .unwrap();
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parallel_clustered(
+    pool: &rayon::ThreadPool,
+    files: &[PathBuf],
+    schema: &Arc<Schema>,
+    props: &WriterProperties,
+    target_rows: usize,
+    in_flight: usize,
+    stats: Option<crate::storage::field_stats::FieldStatsAccumulator>,
+) -> (Vec<u8>, log_clustering::ClusteredParquetOutput) {
+    let (batches, finisher) = conversion_reader(files).into_log_batches(schema.clone(), None);
+    let mut out = Vec::new();
+    let output = log_clustering::write_clustered_log_parquet_on_pool(
+        pool,
+        &mut out,
+        batches,
+        finisher,
+        schema,
+        props,
+        target_rows,
+        severity_key(schema),
+        in_flight,
+        stats,
+        Path::new("unregistered-clustered-part"),
+    )
+    .unwrap();
+    (out, output)
+}
+
+/// Field statistics as the post-write fallback computes them: the written
+/// file read back in its physical (clustered) order.
+fn reread_field_stats(
+    bytes: Vec<u8>,
+    stream_name: &str,
+    schema: &Schema,
+    max_field_statistics: usize,
+) -> Vec<crate::storage::field_stats::FieldStat> {
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes))
+        .unwrap()
+        .with_batch_size(32 * 1024)
+        .build()
+        .unwrap();
+    let mut accumulator = crate::storage::field_stats::FieldStatsAccumulator::new(
+        stream_name,
+        schema,
+        max_field_statistics,
+    );
+    for batch in reader {
+        accumulator.update(&batch.unwrap());
+    }
+    accumulator.finish()
+}
+
+fn row_groups_of_bytes(dir: &TempDir, name: &str, bytes: &[u8]) -> Vec<Vec<Row>> {
+    let path = dir.path().join(name);
+    std::fs::write(&path, bytes).unwrap();
+    row_groups(&path)
+}
+
+#[test]
+fn parallel_clustered_writer_matches_sequential_bytes() {
+    let dir = TempDir::new().unwrap();
+    // 18,000 rows: groups of 10,000 hold two 8,192-row gathers, and groups
+    // past 1,024 rows encode their columns in parallel.
+    let files = stage_files(&dir, 3, 4, 1500, Severities::Mixed);
+    let schema = merged_schema_of(&files);
+    let total = 18_000;
+    let severity_idx = schema.index_of(SEVERITY).unwrap();
+    let time_idx = schema.index_of(DEFAULT_TIMESTAMP_KEY).unwrap();
+    let pool = &*LOG_CONVERSION_THREADPOOL;
+
+    for target in [97usize, 1000, 10_000, 50_000] {
+        let stream = Stream::new(
+            Arc::new(Options {
+                local_staging_path: dir.path().to_path_buf(),
+                row_group_size: target,
+                log_severity_cluster_column: Some(SEVERITY.into()),
+                parquet_bloom_filter_columns: vec![SEVERITY.into()],
+                ..Default::default()
+            }),
+            "parallel-clustering",
+            LogStreamMetadata::default(),
+            None,
+            &None,
+        );
+        let production = stream.parquet_writer_props(&schema, None, None, true);
+        // A byte limit that `ArrowWriter` reaches inside clustered groups,
+        // and a row limit below the clustering target: both split groups.
+        let byte_limited = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(target))
+            .set_max_row_group_bytes(Some(24 * 1024))
+            .build();
+        let row_limited = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(target / 3 + 1))
+            .set_max_row_group_bytes(None)
+            .build();
+        let cases = [
+            ("production", &production, vec![1usize, 2, 4]),
+            ("byte-limited", &byte_limited, vec![2]),
+            ("row-limited", &row_limited, vec![2]),
+        ];
+        for (name, props, in_flights) in cases {
+            let expected = sequential_clustered_bytes(&files, &schema, props, target);
+            for in_flight in in_flights {
+                let (actual, output) =
+                    parallel_clustered(pool, &files, &schema, props, target, in_flight, None);
+                assert!(
+                    actual == expected,
+                    "{name}, target {target}, in_flight {in_flight}: bytes differ"
+                );
+                let stats = output.write_stats;
+                assert_eq!(stats.rows, total);
+                assert_eq!(stats.row_groups, total.div_ceil(target));
+                assert!(!stats.sequential);
+                assert_eq!(
+                    output.metadata.file_metadata().num_rows() as usize,
+                    total,
+                    "{name}"
+                );
+                // Groups the writer's limits split are those encoded again.
+                assert_eq!(
+                    stats.split_row_groups > 0,
+                    output.metadata.num_row_groups() > stats.row_groups,
+                    "{name}, target {target}"
+                );
+                match name {
+                    "production" => assert_eq!(stats.split_row_groups, 0),
+                    _ if target >= 10_000 => {
+                        assert!(stats.split_row_groups > 0, "{name}, target {target}")
+                    }
+                    _ => {}
+                }
+            }
+            if name == "production" {
+                let (actual, output) =
+                    parallel_clustered(pool, &files, &schema, props, target, 2, None);
+                assert!(
+                    output
+                        .metadata
+                        .row_groups()
+                        .iter()
+                        .all(|group| group.sorting_columns().is_none())
+                );
+                let groups =
+                    row_groups_of_bytes(&dir, &format!("parallel-{target}.parquet"), &actual);
+                assert_eq!(
+                    groups.iter().map(Vec::len).collect_vec(),
+                    (0..total.div_ceil(target))
+                        .map(|group| target.min(total - group * target))
+                        .collect_vec()
+                );
+                for rows in &groups {
+                    assert_clustered(rows, severity_idx, time_idx);
+                }
+            }
+        }
+    }
+
+    // Rows already in cluster order are written as the buffered slices.
+    let ordered_dir = TempDir::new().unwrap();
+    let ordered = stage_files(&ordered_dir, 2, 3, 1700, Severities::Constant);
+    let schema = merged_schema_of(&ordered);
+    for target in [500usize, 4096, 20_000] {
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(target))
+            .build();
+        let expected = sequential_clustered_bytes(&ordered, &schema, &props, target);
+        let (actual, output) = parallel_clustered(pool, &ordered, &schema, &props, target, 2, None);
+        assert!(actual == expected, "ordered input, target {target}");
+        assert_eq!(output.write_stats.rows, 10_200);
+    }
+
+    // The zero row-group target is rejected as by the sequential writer.
+    let (batches, finisher) = conversion_reader(&ordered).into_log_batches(schema.clone(), None);
+    let error = log_clustering::write_clustered_log_parquet_on_pool(
+        pool,
+        &mut Vec::new(),
+        batches,
+        finisher,
+        &schema,
+        &WriterProperties::builder().build(),
+        0,
+        severity_key(&schema),
+        2,
+        None,
+        Path::new("unregistered-clustered-part"),
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&error, StagingError::Parquet(inner) if inner.to_string().contains("greater than zero")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn parallel_clustered_writer_completes_on_one_and_two_thread_pools() {
+    let dir = TempDir::new().unwrap();
+    let files = stage_files(&dir, 2, 4, 300, Severities::Mixed);
+    let schema = merged_schema_of(&files);
+    let key = severity_key(&schema);
+    // Row groups of 128 rows: many waves, so reading, encoding and appending
+    // overlap in every conversion.
+    let stream = stream_with(
+        &dir,
+        Some(SEVERITY),
+        LogStreamMetadata::default(),
+        "small-pool",
+    );
+    let props = stream.parquet_writer_props(&schema, None, None, true);
+    let expected = sequential_clustered_bytes(&files, &schema, &props, ROW_GROUP);
+
+    for threads in [1usize, 2] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        let outputs = (0..6)
+            .map(|index| {
+                dir.path()
+                    .join(format!("pool-{threads}-{index}.parquet.part"))
+            })
+            .collect_vec();
+        // Every thread of the pool converts a stream; none may wait on work
+        // that only a busy thread could run.
+        pool.install(|| {
+            outputs.par_iter().for_each(|path| {
+                let mut file = File::create(path).unwrap();
+                let artifacts = stream
+                    .write_clustered_log_parquet_part_file_on_pool(
+                        &pool,
+                        path,
+                        &mut file,
+                        conversion_reader(&files),
+                        &schema,
+                        &props,
+                        None,
+                        key,
+                        Some(16),
+                        2,
+                    )
+                    .unwrap();
+                assert!(artifacts.field_stats.is_some());
+            });
+        });
+        for path in &outputs {
+            assert!(
+                std::fs::read(path).unwrap() == expected,
+                "a {threads}-thread pool wrote different bytes"
+            );
+        }
+    }
+}
+
+#[test]
+fn clustered_conversion_collects_field_stats_inline() {
+    let dir = TempDir::new().unwrap();
+    // At most 1,000 values per field: below the tracked-value limit, so
+    // statistics do not depend on the order rows are counted in.
+    let files = stage_files(&dir, 2, 2, 250, Severities::Mixed);
+    let schema = merged_schema_of(&files);
+    let key = severity_key(&schema);
+    let stream = Stream::new(
+        Arc::new(Options {
+            local_staging_path: dir.path().to_path_buf(),
+            row_group_size: ROW_GROUP,
+            log_severity_cluster_column: Some(SEVERITY.into()),
+            collect_dataset_stats: true,
+            max_field_statistics: 5,
+            ..Default::default()
+        }),
+        "clustered-stats",
+        LogStreamMetadata::default(),
+        None,
+        &None,
+    );
+    let props = stream.parquet_writer_props(&schema, None, None, true);
+    let path = dir.path().join("stats.parquet.part");
+    let threads = LOG_PIPELINE_THREADS
+        .lock()
+        .unwrap()
+        .insert(path.clone(), Vec::new());
+    assert!(threads.is_none());
+    let artifacts = stream
+        .write_parquet_part_file(
+            &path,
+            conversion_reader(&files),
+            &schema,
+            &props,
+            None,
+            Some(key),
+        )
+        .unwrap()
+        .unwrap();
+    let threads = LOG_PIPELINE_THREADS.lock().unwrap().remove(&path).unwrap();
+    // The clustered conversion ran its pipeline on the conversion pool.
+    for stage in [
+        LogPipelineStage::Prepare,
+        LogPipelineStage::EncodeRowGroup,
+        LogPipelineStage::EncodeColumn,
+        LogPipelineStage::Append,
+    ] {
+        assert!(
+            threads.iter().any(|(recorded, _)| *recorded == stage),
+            "{stage:?}"
+        );
+    }
+    assert!(
+        threads
+            .iter()
+            .all(|(_, thread)| thread.starts_with("log-conversion-")),
+        "{threads:?}"
+    );
+
+    let bytes = std::fs::read(&path).unwrap();
+    let (max_field_statistics, stats) = artifacts.field_stats.unwrap();
+    assert_eq!(max_field_statistics, 5);
+    let source_order = crate::storage::field_stats::compute_field_stats_from_batches(
+        &finished_batches(&files, &schema),
+        &stream.stream_name,
+        &schema,
+        5,
+    );
+    assert_eq!(stats, source_order);
+    assert_eq!(
+        stats,
+        reread_field_stats(bytes.clone(), &stream.stream_name, &schema, 5)
+    );
+    assert!(
+        stats
+            .iter()
+            .any(|stat| stat.field_name == SEVERITY && stat.distinct_count >= 5)
+    );
+
+    // The footer handed on is the written file's.
+    let metadata = artifacts.parquet_metadata.unwrap();
+    let written = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes))
+        .unwrap()
+        .metadata()
+        .clone();
+    assert_eq!(metadata.num_row_groups(), written.num_row_groups());
+    assert_eq!(metadata.num_row_groups(), 1000usize.div_ceil(ROW_GROUP));
+    assert_eq!(metadata.file_metadata().num_rows(), 1000);
+    for (group, written_group) in metadata.row_groups().iter().zip(written.row_groups()) {
+        assert_eq!(group.num_rows(), written_group.num_rows());
+        assert_eq!(group.total_byte_size(), written_group.total_byte_size());
+        assert!(group.sorting_columns().is_none());
+    }
+    let severity_idx = schema.index_of(SEVERITY).unwrap();
+    let time_idx = schema.index_of(DEFAULT_TIMESTAMP_KEY).unwrap();
+    for rows in row_groups(&path) {
+        assert_clustered(&rows, severity_idx, time_idx);
+    }
+
+    // Larger groups and more values: statistics still see the rows in
+    // source order, as the unclustered writer's do.
+    let many = TempDir::new().unwrap();
+    let many_files = stage_files(&many, 3, 4, 1500, Severities::Mixed);
+    let many_schema = merged_schema_of(&many_files);
+    let stats = crate::storage::field_stats::FieldStatsAccumulator::new(
+        &stream.stream_name,
+        &many_schema,
+        5,
+    );
+    let (_, output) = parallel_clustered(
+        &LOG_CONVERSION_THREADPOOL,
+        &many_files,
+        &many_schema,
+        &props,
+        10_000,
+        2,
+        Some(stats),
+    );
+    assert_eq!(
+        output.stats.unwrap().finish(),
+        crate::storage::field_stats::compute_field_stats_from_batches(
+            &finished_batches(&many_files, &many_schema),
+            &stream.stream_name,
+            &many_schema,
+            5,
+        )
+    );
+
+    // No statistics are collected when the stream does not ask for them.
+    let quiet = stream_with(&dir, Some(SEVERITY), LogStreamMetadata::default(), "quiet");
+    let quiet_path = dir.path().join("quiet.parquet.part");
+    let artifacts = quiet
+        .write_parquet_part_file(
+            &quiet_path,
+            conversion_reader(&files),
+            &schema,
+            &props,
+            None,
+            Some(key),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(artifacts.field_stats.is_none());
+    assert!(artifacts.parquet_metadata.is_some());
+}
+
+/// Files of a wide schema and narrow files of a few of its columns, as
+/// schema churn stages them.
+fn stage_wide_files(dir: &TempDir, columns: usize) -> Vec<PathBuf> {
+    let schema_of = |columns: usize| {
+        let mut fields = vec![
+            Field::new(
+                DEFAULT_TIMESTAMP_KEY,
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                true,
+            ),
+            Field::new(SEVERITY, DataType::Utf8, true),
+        ];
+        fields.extend((0..columns).map(|c| Field::new(format!("c{c:03}"), DataType::Int64, true)));
+        Arc::new(Schema::new(fields))
+    };
+    [columns, 1]
+        .into_iter()
+        .enumerate()
+        .map(|(file, columns)| {
+            let schema = schema_of(columns);
+            let path = dir.path().join(format!("wide-{file}.data.arrows"));
+            let mut writer =
+                ArrowStreamWriter::try_new(File::create(&path).unwrap(), &schema).unwrap();
+            for batch in 0..3 {
+                let first = (batch * 2 + file) * 400;
+                let ids = first..first + 400;
+                let mut arrays: Vec<ArrayRef> = vec![
+                    Arc::new(TimestampMillisecondArray::from_iter_values(
+                        ids.clone().map(|id| 1_760_000_000_000 + id as i64),
+                    )),
+                    Arc::new(StringArray::from_iter(ids.clone().map(severity))),
+                ];
+                arrays.extend((0..columns).map(|c| {
+                    Arc::new(Int64Array::from_iter(
+                        ids.clone()
+                            .map(|id| ((id + c) % 5 != 0).then_some((id * c) as i64)),
+                    )) as ArrayRef
+                }));
+                writer
+                    .write(&RecordBatch::try_new(schema.clone(), arrays).unwrap())
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+            path
+        })
+        .collect()
+}
+
+#[test]
+fn wide_clustered_row_groups_fall_back_to_the_sequential_writer() {
+    // At the default 262,144-row target, 70 Int64 columns estimate a row
+    // group above the parallel ceiling: the sequential writer, which holds one
+    // row group at a time, writes it. 40 columns pipeline one group per wave.
+    for (columns, sequential) in [(70usize, true), (40, false)] {
+        let dir = TempDir::new().unwrap();
+        let files = stage_wide_files(&dir, columns);
+        let schema = merged_schema_of(&files);
+        let target = 262_144;
+        let estimated = target * merged_schema_adapted_row_bytes(&schema);
+        assert_eq!(
+            estimated > LOG_PARALLEL_ROW_GROUP_MAX_ADAPTED_BYTES,
+            sequential
+        );
+        assert!(estimated > LOG_PARALLEL_WAVE_SOFT_BYTES);
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(target))
+            .build();
+        let expected = sequential_clustered_bytes(&files, &schema, &props, target);
+        let stats = crate::storage::field_stats::FieldStatsAccumulator::new("wide", &schema, 5);
+        let (actual, output) = parallel_clustered(
+            &LOG_CONVERSION_THREADPOOL,
+            &files,
+            &schema,
+            &props,
+            target,
+            4,
+            Some(stats),
+        );
+        assert!(actual == expected, "{columns} columns: bytes differ");
+        assert_eq!(output.write_stats.sequential, sequential);
+        assert_eq!(output.write_stats.rows, 2400);
+        assert_eq!(output.metadata.num_row_groups(), 1);
+        // Statistics are collected inline whichever writer runs.
+        assert_eq!(
+            output.stats.unwrap().finish(),
+            crate::storage::field_stats::compute_field_stats_from_batches(
+                &finished_batches(&files, &schema),
+                "wide",
+                &schema,
+                5,
+            )
+        );
+        let rows = row_groups_of_bytes(&dir, "wide.parquet", &actual);
+        assert_clustered(
+            &rows[0],
+            schema.index_of(SEVERITY).unwrap(),
+            schema.index_of(DEFAULT_TIMESTAMP_KEY).unwrap(),
+        );
+    }
 }
