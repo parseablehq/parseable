@@ -18,6 +18,8 @@
  */
 
 use std::{
+    collections::{HashMap, VecDeque},
+    fmt,
     fs::File,
     io::{self, BufReader, Read, Seek, SeekFrom},
     path::PathBuf,
@@ -28,9 +30,18 @@ use std::{
 #[cfg(test)]
 use std::io::Take;
 
-use arrow_array::{RecordBatch, TimestampMillisecondArray};
-use arrow_ipc::{MessageHeader, reader::StreamReader, root_as_message};
-use arrow_schema::{ArrowError, Schema};
+use arrow::buffer::{Buffer, MutableBuffer};
+use arrow_array::{
+    ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, TimestampMillisecondArray,
+};
+use arrow_ipc::{
+    MessageHeader, MetadataVersion,
+    convert::fb_to_schema,
+    reader::{StreamReader, read_record_batch},
+    root_as_message,
+};
+use arrow_schema::{ArrowError, DataType, Field, Schema, UnionMode};
+use arrow_select::filter::filter_record_batch;
 use byteorder::{LittleEndian, ReadBytesExt};
 use itertools::kmerge_by;
 use tracing::{error, info_span};
@@ -706,6 +717,765 @@ pub(crate) fn stream_reader_for_ranges<R: Read + Seek>(
             format!("Invalid arrow stream: {e}"),
         )
     })
+}
+
+/// Arrow IPC streaming continuation marker (`0xFFFFFFFF`).
+const IPC_CONTINUATION_MARKER: [u8; 4] = [0xFF; 4];
+
+/// Maximum byte length of a single IPC schema message (8-byte prefix + bounded
+/// metadata + up to 7 bytes of alignment padding).
+const MAX_IPC_SCHEMA_MESSAGE_BYTES: usize = 8 + MAX_IPC_METADATA_BYTES + 7;
+
+/// Error returned while iterating a [`TwoPhaseFilteredReader`].
+#[derive(Debug)]
+#[allow(dead_code)] // Wired into StagingDiskPartition during Q4 integration.
+pub(crate) enum TwoPhaseReadError<E> {
+    /// Physical I/O, short-read truncation, or IPC message framing error.
+    Io(io::Error),
+    /// Arrow IPC decode, schema/layout validation, or row-filtering error.
+    Arrow(ArrowError),
+    /// Error returned by the caller's predicate callback.
+    Filter(E),
+}
+
+impl<E: fmt::Display> fmt::Display for TwoPhaseReadError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "{err}"),
+            Self::Arrow(err) => write!(f, "{err}"),
+            Self::Filter(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for TwoPhaseReadError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            Self::Arrow(err) => Some(err),
+            Self::Filter(err) => Some(err),
+        }
+    }
+}
+
+/// Per-reader execution statistics for [`TwoPhaseFilteredReader`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Wired into StagingDiskPartition during Q4 integration.
+pub(crate) struct TwoPhaseReadStats {
+    pub(crate) messages_scanned: usize,
+    pub(crate) batches_skipped_empty: usize,
+    pub(crate) batches_skipped_zero_matches: usize,
+    pub(crate) batches_all_matched: usize,
+    pub(crate) batches_partially_matched: usize,
+    pub(crate) phase2_decodes: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColumnSource {
+    Filter(usize),
+    Extra(usize),
+}
+
+/// Two-phase filter-first Arrow IPC batch reader over pre-validated
+/// non-dictionary `RecordBatch` message ranges.
+///
+/// `ranges[0]` must be the IPC `Schema` message and `ranges[1..]` must be
+/// `RecordBatch` messages (in any order — forward, reversed, or partitioned).
+/// For each message, the raw bytes are read once into a single bounded buffer:
+/// 1. Phase 1 decodes only `filter_indices` and calls `eval_filter`.
+/// 2. If zero rows match, the buffer is dropped immediately with zero
+///    decompression of the remaining output columns.
+/// 3. If all rows match, only `extra_indices = output_indices \ filter_indices`
+///    are decoded and stitched in `output_indices` order without copying rows.
+/// 4. If a strict subset of rows match, only `extra_indices` are decoded,
+///    columns are stitched in `output_indices` order, and
+///    `arrow_select::filter::filter_record_batch` is applied.
+#[allow(dead_code)] // Wired into StagingDiskPartition during Q4 integration.
+pub(crate) struct TwoPhaseFilteredReader<R, F> {
+    reader: R,
+    ranges: Arc<[(u64, usize)]>,
+    next_range_idx: usize,
+    file_schema: Arc<Schema>,
+    filter_schema: Arc<Schema>,
+    output_schema: Arc<Schema>,
+    filter_indices: Vec<usize>,
+    extra_indices: Vec<usize>,
+    stitch_plan: Vec<ColumnSource>,
+    empty_dictionaries: HashMap<i64, ArrayRef>,
+    eval_filter: F,
+    failed: bool,
+    stats: TwoPhaseReadStats,
+}
+
+impl<R: fmt::Debug, F> fmt::Debug for TwoPhaseFilteredReader<R, F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TwoPhaseFilteredReader")
+            .field("reader", &self.reader)
+            .field("range_count", &self.ranges.len())
+            .field("next_range_idx", &self.next_range_idx)
+            .field("file_schema", &self.file_schema)
+            .field("output_schema", &self.output_schema)
+            .field("filter_indices", &self.filter_indices)
+            .field("extra_indices", &self.extra_indices)
+            .field("failed", &self.failed)
+            .field("stats", &self.stats)
+            .finish()
+    }
+}
+
+#[allow(dead_code)] // Wired into StagingDiskPartition during Q4 integration.
+impl<R, F> TwoPhaseFilteredReader<R, F> {
+    /// Returns the full file schema parsed once from `ranges[0]`.
+    pub(crate) fn file_schema(&self) -> Arc<Schema> {
+        Arc::clone(&self.file_schema)
+    }
+
+    /// Returns the projected schema passed to `eval_filter`.
+    pub(crate) fn filter_schema(&self) -> Arc<Schema> {
+        Arc::clone(&self.filter_schema)
+    }
+
+    /// Returns the projected schema of yielded output batches.
+    pub(crate) fn output_schema(&self) -> Arc<Schema> {
+        Arc::clone(&self.output_schema)
+    }
+
+    /// Returns per-reader execution statistics.
+    pub(crate) fn stats(&self) -> TwoPhaseReadStats {
+        self.stats
+    }
+}
+
+#[allow(dead_code)] // Wired into StagingDiskPartition during Q4 integration.
+impl<R, F, E> TwoPhaseFilteredReader<R, F>
+where
+    R: Read + Seek,
+    F: FnMut(&RecordBatch) -> Result<BooleanArray, E>,
+{
+    /// Opens a two-phase filter-first IPC reader, parsing the schema message
+    /// once from `ranges[0]` and validating `filter_indices` and
+    /// `output_indices`.
+    pub(crate) fn try_new(
+        mut reader: R,
+        ranges: Arc<[(u64, usize)]>,
+        filter_indices: Vec<usize>,
+        output_indices: Vec<usize>,
+        eval_filter: F,
+    ) -> Result<Self, io::Error> {
+        let Some(&(schema_offset, schema_size)) = ranges.first() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Arrow IPC ranges missing schema message",
+            ));
+        };
+        if schema_size > MAX_IPC_SCHEMA_MESSAGE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Arrow IPC schema message length {schema_size} exceeds maximum"),
+            ));
+        }
+
+        let schema_buf = read_exact_range(&mut reader, schema_offset, schema_size)?;
+        let file_schema = parse_schema_message(schema_buf.as_slice())?;
+        let num_fields = file_schema.fields().len();
+
+        if filter_indices.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Two-phase IPC reader requires at least one filter column index",
+            ));
+        }
+        validate_sorted_unique_indices(&filter_indices, num_fields, "filter_indices")?;
+        validate_sorted_unique_indices(&output_indices, num_fields, "output_indices")?;
+
+        let filter_schema = Arc::new(file_schema.project(&filter_indices).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Invalid filter_indices projection: {err}"),
+            )
+        })?);
+        let output_schema = Arc::new(file_schema.project(&output_indices).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Invalid output_indices projection: {err}"),
+            )
+        })?);
+        let (extra_indices, stitch_plan) = build_stitch_plan(&filter_indices, &output_indices);
+
+        Ok(Self {
+            reader,
+            ranges,
+            next_range_idx: 1,
+            file_schema,
+            filter_schema,
+            output_schema,
+            filter_indices,
+            extra_indices,
+            stitch_plan,
+            empty_dictionaries: HashMap::new(),
+            eval_filter,
+            failed: false,
+            stats: TwoPhaseReadStats::default(),
+        })
+    }
+
+    fn next_batch(&mut self) -> Result<Option<RecordBatch>, TwoPhaseReadError<E>> {
+        while let Some(&(offset, size)) = self.ranges.get(self.next_range_idx) {
+            self.next_range_idx += 1;
+            self.stats.messages_scanned += 1;
+
+            let (combined, mask, true_count, num_rows) = {
+                let raw_buf = read_exact_range(&mut self.reader, offset, size)
+                    .map_err(TwoPhaseReadError::Io)?;
+                let (meta_start, meta_len) =
+                    parse_ipc_message_prefix(raw_buf.as_slice()).map_err(TwoPhaseReadError::Io)?;
+                let meta_end = meta_start + meta_len;
+                let message =
+                    root_as_message(&raw_buf.as_slice()[meta_start..meta_end]).map_err(|err| {
+                        TwoPhaseReadError::Arrow(ArrowError::ParseError(format!(
+                            "Unable to get root as message: {err:?}"
+                        )))
+                    })?;
+                if message.header_type() != MessageHeader::RecordBatch {
+                    return Err(TwoPhaseReadError::Arrow(ArrowError::IpcError(format!(
+                        "Expected RecordBatch IPC message in two-phase reader, got {:?}",
+                        message.header_type()
+                    ))));
+                }
+                let rb_msg = message.header_as_record_batch().ok_or_else(|| {
+                    TwoPhaseReadError::Arrow(ArrowError::IpcError(
+                        "Unable to read IPC message as record batch".to_string(),
+                    ))
+                })?;
+                let body_len = usize::try_from(message.bodyLength()).map_err(|_| {
+                    TwoPhaseReadError::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Invalid Arrow IPC body length",
+                    ))
+                })?;
+                let body_end = meta_end.checked_add(body_len).ok_or_else(|| {
+                    TwoPhaseReadError::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Arrow IPC message body length overflow",
+                    ))
+                })?;
+                if body_end > raw_buf.len() || raw_buf.len() - body_end > 7 {
+                    return Err(TwoPhaseReadError::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "Arrow IPC message body boundary {body_end} does not match declared range length {}",
+                            raw_buf.len()
+                        ),
+                    )));
+                }
+                let version = message.version();
+                validate_record_batch_layout(&self.file_schema, rb_msg, version)
+                    .map_err(TwoPhaseReadError::Arrow)?;
+
+                let body_buf = raw_buf.slice_with_length(meta_end, body_len);
+
+                // Phase 1: decompress and decode ONLY the narrow filter columns.
+                let filter_batch = read_record_batch(
+                    &body_buf,
+                    rb_msg,
+                    Arc::clone(&self.file_schema),
+                    &self.empty_dictionaries,
+                    Some(&self.filter_indices),
+                    &version,
+                )
+                .map_err(TwoPhaseReadError::Arrow)?;
+
+                let num_rows = filter_batch.num_rows();
+                if num_rows == 0 {
+                    self.stats.batches_skipped_empty += 1;
+                    continue;
+                }
+
+                let mask = (self.eval_filter)(&filter_batch).map_err(TwoPhaseReadError::Filter)?;
+                if mask.len() != num_rows {
+                    return Err(TwoPhaseReadError::Arrow(ArrowError::InvalidArgumentError(
+                        format!(
+                            "Filter mask length {} does not match batch row count {num_rows}",
+                            mask.len()
+                        ),
+                    )));
+                }
+
+                let true_count = mask.true_count();
+                if true_count == 0 {
+                    self.stats.batches_skipped_zero_matches += 1;
+                    // `body_buf` and `raw_buf` drop here with zero decompression
+                    // of the remaining payload columns.
+                    continue;
+                }
+
+                if self.stitch_plan.is_empty() {
+                    if true_count == num_rows {
+                        self.stats.batches_all_matched += 1;
+                    } else {
+                        self.stats.batches_partially_matched += 1;
+                    }
+                    let options = RecordBatchOptions::new().with_row_count(Some(true_count));
+                    let batch = RecordBatch::try_new_with_options(
+                        Arc::clone(&self.output_schema),
+                        Vec::new(),
+                        &options,
+                    )
+                    .map_err(TwoPhaseReadError::Arrow)?;
+                    return Ok(Some(batch));
+                }
+
+                // Phase 2: decompress and decode ONLY `extra_indices`.
+                let extra_batch = if self.extra_indices.is_empty() {
+                    None
+                } else {
+                    self.stats.phase2_decodes += 1;
+                    Some(
+                        read_record_batch(
+                            &body_buf,
+                            rb_msg,
+                            Arc::clone(&self.file_schema),
+                            &self.empty_dictionaries,
+                            Some(&self.extra_indices),
+                            &version,
+                        )
+                        .map_err(TwoPhaseReadError::Arrow)?,
+                    )
+                };
+
+                let mut columns = Vec::with_capacity(self.stitch_plan.len());
+                for source in &self.stitch_plan {
+                    match *source {
+                        ColumnSource::Filter(idx) => {
+                            columns.push(Arc::clone(filter_batch.column(idx)));
+                        }
+                        ColumnSource::Extra(idx) => {
+                            columns.push(Arc::clone(
+                                extra_batch
+                                    .as_ref()
+                                    .expect(
+                                        "extra_batch decoded whenever stitch_plan references Extra",
+                                    )
+                                    .column(idx),
+                            ));
+                        }
+                    }
+                }
+
+                let combined = RecordBatch::try_new_with_options(
+                    Arc::clone(&self.output_schema),
+                    columns,
+                    &RecordBatchOptions::new().with_row_count(Some(num_rows)),
+                )
+                .map_err(TwoPhaseReadError::Arrow)?;
+
+                (combined, mask, true_count, num_rows)
+            };
+
+            if true_count == num_rows {
+                self.stats.batches_all_matched += 1;
+                return Ok(Some(combined));
+            }
+
+            self.stats.batches_partially_matched += 1;
+            let filtered =
+                filter_record_batch(&combined, &mask).map_err(TwoPhaseReadError::Arrow)?;
+            return Ok(Some(filtered));
+        }
+
+        Ok(None)
+    }
+}
+
+impl<R, F, E> Iterator for TwoPhaseFilteredReader<R, F>
+where
+    R: Read + Seek,
+    F: FnMut(&RecordBatch) -> Result<BooleanArray, E>,
+{
+    type Item = Result<RecordBatch, TwoPhaseReadError<E>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        match self.next_batch() {
+            Ok(Some(batch)) => Some(Ok(batch)),
+            Ok(None) => None,
+            Err(err) => {
+                self.failed = true;
+                Some(Err(err))
+            }
+        }
+    }
+}
+
+/// Builds a two-phase filter-first Arrow IPC reader over pre-validated
+/// non-dictionary message ranges (`ranges[0]` = schema, `ranges[1..]` = record
+/// batches).
+#[allow(dead_code)] // Wired into StagingDiskPartition during Q4 integration.
+pub(crate) fn two_phase_filtered_reader<R, F, E>(
+    reader: R,
+    ranges: Arc<[(u64, usize)]>,
+    filter_indices: Vec<usize>,
+    output_indices: Vec<usize>,
+    eval_filter: F,
+) -> Result<TwoPhaseFilteredReader<R, F>, io::Error>
+where
+    R: Read + Seek,
+    F: FnMut(&RecordBatch) -> Result<BooleanArray, E>,
+{
+    TwoPhaseFilteredReader::try_new(reader, ranges, filter_indices, output_indices, eval_filter)
+}
+
+/// Reads an exact `[offset, offset + size)` byte range into a single aligned
+/// Arrow `Buffer`. Any physical short read fails closed with
+/// `io::ErrorKind::InvalidData` (never silent EOF).
+fn read_exact_range<R: Read + Seek>(
+    reader: &mut R,
+    offset: u64,
+    size: usize,
+) -> io::Result<Buffer> {
+    reader.seek(SeekFrom::Start(offset))?;
+    let mut buf = MutableBuffer::from_len_zeroed(size);
+    let slice = buf.as_slice_mut();
+    let mut read_total = 0;
+    while read_total < size {
+        match reader.read(&mut slice[read_total..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Arrow IPC message ended before its declared boundary",
+                ));
+            }
+            Ok(n) => read_total += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(Buffer::from(buf))
+}
+
+/// Parses the length prefix of one framed Arrow IPC message, handling both the
+/// standard `0xFFFFFFFF` continuation marker and the legacy 4-byte prefix
+/// identically to `arrow_ipc::reader::StreamReader`.
+fn parse_ipc_message_prefix(bytes: &[u8]) -> io::Result<(usize, usize)> {
+    if bytes.len() < 4 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Arrow IPC message shorter than 4-byte length prefix",
+        ));
+    }
+
+    let (meta_start, raw_len) = if bytes[..4] == IPC_CONTINUATION_MARKER {
+        if bytes.len() < 8 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Arrow IPC message truncated after continuation marker",
+            ));
+        }
+        (8usize, i32::from_le_bytes(bytes[4..8].try_into().unwrap()))
+    } else {
+        (4usize, i32::from_le_bytes(bytes[..4].try_into().unwrap()))
+    };
+
+    if raw_len <= 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid Arrow IPC metadata length: {raw_len}"),
+        ));
+    }
+    let meta_len = raw_len as usize;
+    if meta_len > MAX_IPC_METADATA_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Arrow IPC metadata length {meta_len} exceeds maximum"),
+        ));
+    }
+    let meta_end = meta_start.checked_add(meta_len).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Arrow IPC metadata length overflow",
+        )
+    })?;
+    if meta_end > bytes.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Arrow IPC metadata boundary {meta_end} exceeds declared message range length {}",
+                bytes.len()
+            ),
+        ));
+    }
+
+    Ok((meta_start, meta_len))
+}
+
+/// Parses a single framed IPC `Schema` message from raw bytes.
+fn parse_schema_message(raw: &[u8]) -> io::Result<Arc<Schema>> {
+    let (meta_start, meta_len) = parse_ipc_message_prefix(raw)?;
+    let meta_end = meta_start + meta_len;
+    let message = root_as_message(&raw[meta_start..meta_end]).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid Arrow IPC schema message: {err}"),
+        )
+    })?;
+    if message.header_type() != MessageHeader::Schema {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Expected Arrow IPC Schema message at ranges[0], got {:?}",
+                message.header_type()
+            ),
+        ));
+    }
+    let body_len = usize::try_from(message.bodyLength()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid Arrow IPC schema body length",
+        )
+    })?;
+    let body_end = meta_end.checked_add(body_len).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Arrow IPC schema message length overflow",
+        )
+    })?;
+    if body_end > raw.len() || raw.len() - body_end > 7 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Arrow IPC schema boundary {body_end} does not match declared range length {}",
+                raw.len()
+            ),
+        ));
+    }
+    let ipc_schema = message.header_as_schema().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Failed to parse Arrow IPC schema header",
+        )
+    })?;
+    if ipc_schema.fields().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Arrow IPC schema header missing fields vector",
+        ));
+    }
+    if !ipc_schema.endianness().equals_to_target_endianness() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Arrow IPC schema endianness does not match target platform",
+        ));
+    }
+    Ok(Arc::new(fb_to_schema(ipc_schema)))
+}
+
+fn validate_sorted_unique_indices(
+    indices: &[usize],
+    num_fields: usize,
+    label: &str,
+) -> io::Result<()> {
+    for (pos, &idx) in indices.iter().enumerate() {
+        if idx >= num_fields {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{label}[{pos}] = {idx} out of bounds for schema with {num_fields} fields"),
+            ));
+        }
+        if pos > 0 && indices[pos - 1] >= idx {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{label} must be strictly sorted and unique"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Computes `extra_indices = output_indices \ filter_indices` and the ordered
+/// stitch plan mapping each output column to either Phase 1 (`Filter`) or
+/// Phase 2 (`Extra`). Both input slices must be strictly sorted.
+fn build_stitch_plan(
+    filter_indices: &[usize],
+    output_indices: &[usize],
+) -> (Vec<usize>, Vec<ColumnSource>) {
+    let mut extra_indices = Vec::with_capacity(output_indices.len());
+    let mut stitch_plan = Vec::with_capacity(output_indices.len());
+    let mut filter_pos = 0usize;
+
+    for &out_col in output_indices {
+        while filter_pos < filter_indices.len() && filter_indices[filter_pos] < out_col {
+            filter_pos += 1;
+        }
+        if filter_pos < filter_indices.len() && filter_indices[filter_pos] == out_col {
+            stitch_plan.push(ColumnSource::Filter(filter_pos));
+        } else {
+            let extra_pos = extra_indices.len();
+            extra_indices.push(out_col);
+            stitch_plan.push(ColumnSource::Extra(extra_pos));
+        }
+    }
+
+    (extra_indices, stitch_plan)
+}
+
+/// Pre-validates a FlatBuffer `RecordBatch` header's field-node, buffer, and
+/// variadic buffer counts against `schema` so corrupt IPC headers fail closed
+/// with `ArrowError::IpcError` rather than panicking inside `arrow_ipc`'s
+/// `skip_field` path.
+fn validate_record_batch_layout(
+    schema: &Schema,
+    rb: arrow_ipc::RecordBatch<'_>,
+    version: MetadataVersion,
+) -> Result<(), ArrowError> {
+    if usize::try_from(rb.length()).is_err() {
+        return Err(ArrowError::IpcError(
+            "Invalid negative Arrow IPC record batch row count".to_string(),
+        ));
+    }
+    let nodes = rb.nodes().ok_or_else(|| {
+        ArrowError::IpcError("Unable to get field nodes from IPC RecordBatch".to_string())
+    })?;
+    let buffers = rb.buffers().ok_or_else(|| {
+        ArrowError::IpcError("Unable to get buffers from IPC RecordBatch".to_string())
+    })?;
+    let mut variadic_counts: VecDeque<i64> =
+        rb.variadicBufferCounts().into_iter().flatten().collect();
+
+    let mut required_nodes = 0usize;
+    let mut required_buffers = 0usize;
+    for field in schema.fields() {
+        count_field_layout(
+            field,
+            version,
+            &mut variadic_counts,
+            &mut required_nodes,
+            &mut required_buffers,
+        )?;
+    }
+    if !variadic_counts.is_empty() {
+        return Err(ArrowError::IpcError(
+            "Unexpected extra variadicBufferCounts entries in IPC RecordBatch".to_string(),
+        ));
+    }
+    if nodes.len() < required_nodes {
+        return Err(ArrowError::IpcError(format!(
+            "IPC RecordBatch has {} field nodes, expected at least {required_nodes}",
+            nodes.len()
+        )));
+    }
+    if buffers.len() < required_buffers {
+        return Err(ArrowError::IpcError(format!(
+            "IPC RecordBatch has {} buffers, expected at least {required_buffers}",
+            buffers.len()
+        )));
+    }
+    Ok(())
+}
+
+fn count_field_layout(
+    field: &Field,
+    version: MetadataVersion,
+    variadic_counts: &mut VecDeque<i64>,
+    nodes: &mut usize,
+    buffers: &mut usize,
+) -> Result<(), ArrowError> {
+    let add = |dst: &mut usize, delta: usize| -> Result<(), ArrowError> {
+        *dst = dst
+            .checked_add(delta)
+            .ok_or_else(|| ArrowError::IpcError("IPC RecordBatch layout count overflow".into()))?;
+        Ok(())
+    };
+
+    add(nodes, 1)?;
+    match field.data_type() {
+        DataType::Utf8 | DataType::Binary | DataType::LargeBinary | DataType::LargeUtf8 => {
+            add(buffers, 3)?;
+        }
+        DataType::Utf8View | DataType::BinaryView => {
+            let count = variadic_counts.pop_front().ok_or_else(|| {
+                ArrowError::IpcError(format!(
+                    "Missing variadic count for {} column",
+                    field.data_type()
+                ))
+            })?;
+            let count = usize::try_from(count).map_err(|_| {
+                ArrowError::IpcError(format!(
+                    "Invalid negative variadic count {count} for {} column",
+                    field.data_type()
+                ))
+            })?;
+            add(buffers, 2)?;
+            add(buffers, count)?;
+        }
+        DataType::FixedSizeBinary(_) | DataType::Dictionary(_, _) => {
+            add(buffers, 2)?;
+        }
+        DataType::List(list_field)
+        | DataType::LargeList(list_field)
+        | DataType::Map(list_field, _) => {
+            add(buffers, 2)?;
+            count_field_layout(list_field, version, variadic_counts, nodes, buffers)?;
+        }
+        DataType::ListView(list_field) | DataType::LargeListView(list_field) => {
+            add(buffers, 3)?;
+            count_field_layout(list_field, version, variadic_counts, nodes, buffers)?;
+        }
+        DataType::FixedSizeList(list_field, _) => {
+            add(buffers, 1)?;
+            count_field_layout(list_field, version, variadic_counts, nodes, buffers)?;
+        }
+        DataType::Struct(struct_fields) => {
+            add(buffers, 1)?;
+            for struct_field in struct_fields {
+                count_field_layout(struct_field, version, variadic_counts, nodes, buffers)?;
+            }
+        }
+        DataType::RunEndEncoded(run_ends_field, values_field) => {
+            count_field_layout(run_ends_field, version, variadic_counts, nodes, buffers)?;
+            count_field_layout(values_field, version, variadic_counts, nodes, buffers)?;
+        }
+        DataType::Union(fields, mode) => {
+            if version < MetadataVersion::V5 {
+                add(buffers, 1)?;
+            }
+            add(buffers, 1)?;
+            if matches!(mode, UnionMode::Dense) {
+                add(buffers, 1)?;
+            }
+            for (_, child_field) in fields.iter() {
+                count_field_layout(child_field, version, variadic_counts, nodes, buffers)?;
+            }
+        }
+        DataType::Null => {}
+        DataType::Boolean
+        | DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64
+        | DataType::Float16
+        | DataType::Float32
+        | DataType::Float64
+        | DataType::Timestamp(_, _)
+        | DataType::Date32
+        | DataType::Date64
+        | DataType::Time32(_)
+        | DataType::Time64(_)
+        | DataType::Duration(_)
+        | DataType::Interval(_)
+        | DataType::Decimal32(_, _)
+        | DataType::Decimal64(_, _)
+        | DataType::Decimal128(_, _)
+        | DataType::Decimal256(_, _) => {
+            add(buffers, 2)?;
+        }
+    }
+    Ok(())
 }
 
 /// Builds an Arrow stream reader over exactly the IPC messages of
@@ -1865,5 +2635,944 @@ mod tests {
             .collect();
         assert_eq!(ids, vec![2, 1]);
         Ok(())
+    }
+
+    mod two_phase_tests {
+        use std::collections::HashMap;
+        use std::io::{self, Cursor};
+        use std::sync::Arc;
+
+        use arrow_array::{
+            ArrayRef, BinaryArray, BooleanArray, Float64Array, Int64Array, LargeStringArray,
+            ListArray, RecordBatch, StringArray, StructArray, TimestampMillisecondArray,
+            builder::{Int32Builder, ListBuilder},
+            cast::AsArray,
+            types::Int64Type,
+        };
+        use arrow_ipc::{
+            CompressionType, MetadataVersion, root_as_message,
+            writer::{IpcWriteOptions, StreamWriter},
+        };
+        use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
+        use arrow_select::filter::filter_record_batch;
+
+        use super::super::{
+            MESSAGE_READ_BUFFER_BYTES, TwoPhaseReadError, plan_exact_prefix,
+            stream_reader_for_ranges, two_phase_filtered_reader,
+        };
+
+        fn wide_schema_with_metadata() -> Arc<Schema> {
+            let mut schema_meta = HashMap::new();
+            schema_meta.insert("stream".to_string(), "wide_test".to_string());
+
+            let mut level_meta = HashMap::new();
+            level_meta.insert("indexed".to_string(), "true".to_string());
+
+            let struct_fields = Fields::from(vec![
+                Field::new("k", DataType::Utf8, true),
+                Field::new("v", DataType::Int64, true),
+            ]);
+
+            Arc::new(Schema::new_with_metadata(
+                vec![
+                    Field::new(
+                        "ts",
+                        DataType::Timestamp(TimeUnit::Millisecond, None),
+                        false,
+                    ),
+                    Field::new("id", DataType::Int64, false),
+                    Field::new("level", DataType::Utf8, true).with_metadata(level_meta),
+                    Field::new("score", DataType::Float64, true),
+                    Field::new("flag", DataType::Boolean, true),
+                    Field::new("payload_bin", DataType::Binary, true),
+                    Field::new("payload_large", DataType::LargeUtf8, true),
+                    Field::new(
+                        "tags",
+                        DataType::List(Arc::new(Field::new("item", DataType::Int32, true))),
+                        true,
+                    ),
+                    Field::new("meta", DataType::Struct(struct_fields), true),
+                ],
+                schema_meta,
+            ))
+        }
+
+        fn make_wide_batch(schema: &Arc<Schema>, start_id: i64, rows: usize) -> RecordBatch {
+            let ts = TimestampMillisecondArray::from_iter_values(
+                (0..rows).map(|i| 1_700_000_000_000 + start_id + i as i64),
+            );
+            let id = Int64Array::from_iter_values((0..rows).map(|i| start_id + i as i64));
+            let level =
+                StringArray::from_iter((0..rows).map(|i| match (start_id as usize + i) % 5 {
+                    0 => Some("error"),
+                    1 => Some("warn"),
+                    2 => Some("info"),
+                    3 => Some("debug"),
+                    _ => None,
+                }));
+            let score = Float64Array::from_iter(
+                (0..rows).map(|i| (i % 7 != 0).then_some((start_id as f64) + (i as f64) * 0.25)),
+            );
+            let flag = BooleanArray::from_iter((0..rows).map(|i| match i % 3 {
+                0 => Some(true),
+                1 => Some(false),
+                _ => None,
+            }));
+            let payload_bin = BinaryArray::from_iter((0..rows).map(|i| {
+                Some(format!("binary-payload-{start_id}-{i}-{}", "x".repeat(64)).into_bytes())
+            }));
+            let payload_large = LargeStringArray::from_iter((0..rows).map(|i| {
+                (i % 11 != 0).then(|| format!("large-payload-{start_id}-{i}-{}", "y".repeat(80)))
+            }));
+
+            let mut list_builder = ListBuilder::new(Int32Builder::new());
+            for i in 0..rows {
+                if i % 4 == 0 {
+                    list_builder.append_null();
+                } else {
+                    list_builder
+                        .values()
+                        .append_value((start_id + i as i64) as i32);
+                    list_builder.values().append_value(i as i32);
+                    list_builder.append(true);
+                }
+            }
+            let tags: ListArray = list_builder.finish();
+
+            let struct_fields = match schema.field(8).data_type() {
+                DataType::Struct(fields) => fields.clone(),
+                other => panic!("expected struct, got {other:?}"),
+            };
+            let meta_k: ArrayRef = Arc::new(StringArray::from_iter(
+                (0..rows).map(|i| Some(format!("key-{}", i % 9))),
+            ));
+            let meta_v: ArrayRef = Arc::new(Int64Array::from_iter(
+                (0..rows).map(|i| (i % 5 != 0).then_some(start_id + i as i64)),
+            ));
+            let meta = StructArray::try_new(struct_fields, vec![meta_k, meta_v], None).unwrap();
+
+            RecordBatch::try_new(
+                Arc::clone(schema),
+                vec![
+                    Arc::new(ts),
+                    Arc::new(id),
+                    Arc::new(level),
+                    Arc::new(score),
+                    Arc::new(flag),
+                    Arc::new(payload_bin),
+                    Arc::new(payload_large),
+                    Arc::new(tags),
+                    Arc::new(meta),
+                ],
+            )
+            .unwrap()
+        }
+
+        fn write_ipc_with_options(
+            schema: &Arc<Schema>,
+            batches: &[RecordBatch],
+            options: IpcWriteOptions,
+        ) -> Vec<u8> {
+            let mut writer =
+                StreamWriter::try_new_with_options(Vec::new(), schema, options).unwrap();
+            for batch in batches {
+                writer.write(batch).unwrap();
+            }
+            // Match Parseable staging files (no EOS required, exact complete prefix).
+            writer.get_ref().clone()
+        }
+
+        fn single_phase_reference(
+            bytes: &[u8],
+            ranges: Arc<[(u64, usize)]>,
+            output_indices: &[usize],
+            filter_positions_in_output: &[usize],
+            mut eval: impl FnMut(&RecordBatch) -> BooleanArray,
+        ) -> Vec<RecordBatch> {
+            let reader = stream_reader_for_ranges(
+                Cursor::new(bytes),
+                ranges,
+                Some(output_indices.to_vec()),
+                MESSAGE_READ_BUFFER_BYTES,
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            for batch in reader {
+                let batch = batch.unwrap();
+                if batch.num_rows() == 0 {
+                    continue;
+                }
+                let filter_batch = batch.project(filter_positions_in_output).unwrap();
+                let mask = eval(&filter_batch);
+                if mask.true_count() == 0 {
+                    continue;
+                }
+                let filtered = filter_record_batch(&batch, &mask).unwrap();
+                out.push(filtered);
+            }
+            out
+        }
+
+        fn build_ranges(bytes: &[u8], reverse: bool) -> Arc<[(u64, usize)]> {
+            let mut plan = plan_exact_prefix(Cursor::new(bytes), 0, bytes.len() as u64).unwrap();
+            assert!(!plan.has_dictionaries);
+            if reverse {
+                plan.messages.reverse();
+            }
+            let mut ranges = Vec::with_capacity(plan.messages.len() + 1);
+            ranges.push(plan.schema_range);
+            ranges.extend(plan.messages.into_iter().map(|m| (m.offset, m.size)));
+            Arc::from(ranges)
+        }
+
+        #[test]
+        fn two_phase_matches_single_phase_across_selectivities_and_compressions() {
+            let schema = wide_schema_with_metadata();
+            let batches = vec![
+                make_wide_batch(&schema, 0, 100),
+                make_wide_batch(&schema, 100, 0), // zero-row batch in the middle
+                make_wide_batch(&schema, 100, 100),
+                make_wide_batch(&schema, 200, 100),
+            ];
+
+            let filter_indices = vec![1usize, 2usize]; // id, level
+            let output_indices: Vec<usize> = (0..schema.fields().len()).collect();
+            let filter_positions_in_output = vec![1usize, 2usize];
+
+            let options_list = [
+                IpcWriteOptions::default(),
+                IpcWriteOptions::default()
+                    .try_with_compression(Some(CompressionType::LZ4_FRAME))
+                    .unwrap(),
+                IpcWriteOptions::default()
+                    .try_with_compression(Some(CompressionType::ZSTD))
+                    .unwrap(),
+            ];
+
+            for options in options_list {
+                let bytes = write_ipc_with_options(&schema, &batches, options);
+                for reverse in [false, true] {
+                    let ranges = build_ranges(&bytes, reverse);
+
+                    // 1. 0% match (all-false)
+                    {
+                        let eval =
+                            |fb: &RecordBatch| BooleanArray::from(vec![false; fb.num_rows()]);
+                        let expected = single_phase_reference(
+                            &bytes,
+                            Arc::clone(&ranges),
+                            &output_indices,
+                            &filter_positions_in_output,
+                            eval,
+                        );
+                        let mut reader = two_phase_filtered_reader(
+                            Cursor::new(bytes.as_slice()),
+                            Arc::clone(&ranges),
+                            filter_indices.clone(),
+                            output_indices.clone(),
+                            |fb| Ok::<_, io::Error>(eval(fb)),
+                        )
+                        .unwrap();
+                        let actual: Vec<_> = (&mut reader).collect::<Result<Vec<_>, _>>().unwrap();
+                        assert!(actual.is_empty());
+                        assert_eq!(actual, expected);
+                        assert_eq!(reader.stats().phase2_decodes, 0);
+                        assert_eq!(reader.stats().batches_skipped_empty, 1);
+                        assert_eq!(reader.stats().batches_skipped_zero_matches, 3);
+                    }
+
+                    // 2. 1% match (1 row per 100-row batch)
+                    {
+                        let eval = |fb: &RecordBatch| {
+                            let ids = fb.column(0).as_primitive::<Int64Type>();
+                            BooleanArray::from_iter(
+                                ids.values().iter().map(|&v| Some(v % 100 == 42)),
+                            )
+                        };
+                        let expected = single_phase_reference(
+                            &bytes,
+                            Arc::clone(&ranges),
+                            &output_indices,
+                            &filter_positions_in_output,
+                            eval,
+                        );
+                        let mut reader = two_phase_filtered_reader(
+                            Cursor::new(bytes.as_slice()),
+                            Arc::clone(&ranges),
+                            filter_indices.clone(),
+                            output_indices.clone(),
+                            |fb| Ok::<_, io::Error>(eval(fb)),
+                        )
+                        .unwrap();
+                        let actual: Vec<_> = (&mut reader).collect::<Result<Vec<_>, _>>().unwrap();
+                        assert_eq!(actual.len(), 3);
+                        assert_eq!(actual.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+                        assert_eq!(actual, expected);
+                        assert_eq!(reader.stats().phase2_decodes, 3);
+                        assert_eq!(reader.stats().batches_partially_matched, 3);
+                    }
+
+                    // 3. 50% match
+                    {
+                        let eval = |fb: &RecordBatch| {
+                            let ids = fb.column(0).as_primitive::<Int64Type>();
+                            BooleanArray::from_iter(ids.values().iter().map(|&v| Some(v % 2 == 0)))
+                        };
+                        let expected = single_phase_reference(
+                            &bytes,
+                            Arc::clone(&ranges),
+                            &output_indices,
+                            &filter_positions_in_output,
+                            eval,
+                        );
+                        let actual: Vec<_> = two_phase_filtered_reader(
+                            Cursor::new(bytes.as_slice()),
+                            Arc::clone(&ranges),
+                            filter_indices.clone(),
+                            output_indices.clone(),
+                            |fb| Ok::<_, io::Error>(eval(fb)),
+                        )
+                        .unwrap()
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap();
+                        assert_eq!(actual.iter().map(RecordBatch::num_rows).sum::<usize>(), 150);
+                        assert_eq!(actual, expected);
+                    }
+
+                    // 4. 100% match (all-true fast path without filter_record_batch copy)
+                    {
+                        let eval = |fb: &RecordBatch| BooleanArray::from(vec![true; fb.num_rows()]);
+                        let expected = single_phase_reference(
+                            &bytes,
+                            Arc::clone(&ranges),
+                            &output_indices,
+                            &filter_positions_in_output,
+                            eval,
+                        );
+                        let mut reader = two_phase_filtered_reader(
+                            Cursor::new(bytes.as_slice()),
+                            Arc::clone(&ranges),
+                            filter_indices.clone(),
+                            output_indices.clone(),
+                            |fb| Ok::<_, io::Error>(eval(fb)),
+                        )
+                        .unwrap();
+                        let actual: Vec<_> = (&mut reader).collect::<Result<Vec<_>, _>>().unwrap();
+                        assert_eq!(actual, expected);
+                        assert_eq!(reader.stats().batches_all_matched, 3);
+                        assert_eq!(reader.stats().batches_partially_matched, 0);
+                        assert_eq!(reader.stats().phase2_decodes, 3);
+                        assert_eq!(reader.output_schema(), schema);
+                    }
+
+                    // 5. All-null predicate mask
+                    {
+                        let eval = |fb: &RecordBatch| BooleanArray::from(vec![None; fb.num_rows()]);
+                        let expected = single_phase_reference(
+                            &bytes,
+                            Arc::clone(&ranges),
+                            &output_indices,
+                            &filter_positions_in_output,
+                            eval,
+                        );
+                        let mut reader = two_phase_filtered_reader(
+                            Cursor::new(bytes.as_slice()),
+                            Arc::clone(&ranges),
+                            filter_indices.clone(),
+                            output_indices.clone(),
+                            |fb| Ok::<_, io::Error>(eval(fb)),
+                        )
+                        .unwrap();
+                        let actual: Vec<_> = (&mut reader).collect::<Result<Vec<_>, _>>().unwrap();
+                        assert!(actual.is_empty());
+                        assert_eq!(actual, expected);
+                        assert_eq!(reader.stats().phase2_decodes, 0);
+                        assert_eq!(reader.stats().batches_skipped_zero_matches, 3);
+                    }
+
+                    // 6. Mixed null + true + false predicate (including null level values)
+                    {
+                        let eval = |fb: &RecordBatch| {
+                            let levels = fb.column(1).as_string::<i32>();
+                            BooleanArray::from_iter(
+                                levels.iter().map(|opt| opt.map(|v| v == "error")),
+                            )
+                        };
+                        let expected = single_phase_reference(
+                            &bytes,
+                            Arc::clone(&ranges),
+                            &output_indices,
+                            &filter_positions_in_output,
+                            eval,
+                        );
+                        let actual: Vec<_> = two_phase_filtered_reader(
+                            Cursor::new(bytes.as_slice()),
+                            Arc::clone(&ranges),
+                            filter_indices.clone(),
+                            output_indices.clone(),
+                            |fb| Ok::<_, io::Error>(eval(fb)),
+                        )
+                        .unwrap()
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap();
+                        assert_eq!(actual, expected);
+                    }
+
+                    // 7. Mixed per-batch selectivity: batch 0 = 0%, batch 1 = 100%, batch 2 = 10%
+                    {
+                        let eval = |fb: &RecordBatch| {
+                            let ids = fb.column(0).as_primitive::<Int64Type>();
+                            BooleanArray::from_iter(ids.values().iter().map(|&v| {
+                                if v < 100 {
+                                    Some(false)
+                                } else if v < 200 {
+                                    Some(true)
+                                } else {
+                                    (v % 10 == 0).then_some(true)
+                                }
+                            }))
+                        };
+                        let expected = single_phase_reference(
+                            &bytes,
+                            Arc::clone(&ranges),
+                            &output_indices,
+                            &filter_positions_in_output,
+                            eval,
+                        );
+                        let mut reader = two_phase_filtered_reader(
+                            Cursor::new(bytes.as_slice()),
+                            Arc::clone(&ranges),
+                            filter_indices.clone(),
+                            output_indices.clone(),
+                            |fb| Ok::<_, io::Error>(eval(fb)),
+                        )
+                        .unwrap();
+                        let actual: Vec<_> = (&mut reader).collect::<Result<Vec<_>, _>>().unwrap();
+                        assert_eq!(actual, expected);
+                        assert_eq!(reader.stats().batches_skipped_empty, 1);
+                        assert_eq!(reader.stats().batches_skipped_zero_matches, 1);
+                        assert_eq!(reader.stats().batches_all_matched, 1);
+                        assert_eq!(reader.stats().batches_partially_matched, 1);
+                        assert_eq!(reader.stats().phase2_decodes, 2);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn two_phase_skips_non_filter_column_decompression_on_zero_matches() {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("payload_a", DataType::Utf8, false),
+                Field::new("payload_b", DataType::Binary, false),
+            ]));
+            let rows = 64usize;
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(0..rows as i64)),
+                    Arc::new(StringArray::from_iter_values(
+                        (0..rows).map(|i| format!("payload-a-{i}-{}", "A".repeat(128))),
+                    )),
+                    Arc::new(BinaryArray::from_iter_values((0..rows).map(|i| {
+                        format!("payload-b-{i}-{}", "B".repeat(128)).into_bytes()
+                    }))),
+                ],
+            )
+            .unwrap();
+
+            let options = IpcWriteOptions::default()
+                .try_with_compression(Some(CompressionType::LZ4_FRAME))
+                .unwrap();
+            let mut bytes = write_ipc_with_options(&schema, &[batch], options);
+            let ranges = build_ranges(&bytes, false);
+
+            // Locate the compressed values buffer of `payload_a` (buffer index 4:
+            // col 0 has buffers [0, 1]; col 1 Utf8 has buffers [2 (nulls), 3 (offsets), 4 (values)])
+            // and corrupt its LZ4 frame bytes in place.
+            let (rb_offset, rb_size) = ranges[1];
+            let rb_slice = &bytes[rb_offset as usize..(rb_offset as usize + rb_size)];
+            let meta_len = i32::from_le_bytes(rb_slice[4..8].try_into().unwrap()) as usize;
+            let message = root_as_message(&rb_slice[8..8 + meta_len]).unwrap();
+            let rb_msg = message.header_as_record_batch().unwrap();
+            let payload_buf = rb_msg.buffers().unwrap().get(4);
+            assert!(payload_buf.length() > 16);
+            let corrupt_start = rb_offset as usize + 8 + meta_len + payload_buf.offset() as usize;
+            let corrupt_end = corrupt_start + payload_buf.length() as usize;
+            for byte in &mut bytes[corrupt_start + 8..corrupt_end] {
+                *byte ^= 0xFF;
+            }
+
+            // 0 matching rows: Phase 1 decodes only column 0 (`id`), drops the
+            // buffer, and never touches or LZ4-decompresses corrupted column 1.
+            let mut zero_match_reader = two_phase_filtered_reader(
+                Cursor::new(bytes.as_slice()),
+                Arc::clone(&ranges),
+                vec![0],
+                vec![0, 1, 2],
+                |fb| Ok::<_, io::Error>(BooleanArray::from(vec![false; fb.num_rows()])),
+            )
+            .unwrap();
+            let zero_results: Vec<_> = (&mut zero_match_reader)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert!(zero_results.is_empty());
+            assert_eq!(zero_match_reader.stats().messages_scanned, 1);
+            assert_eq!(zero_match_reader.stats().batches_skipped_zero_matches, 1);
+            assert_eq!(zero_match_reader.stats().phase2_decodes, 0);
+
+            // 1 matching row on the exact same corrupted bytes: Phase 2 must
+            // attempt to LZ4-decompress column 1 and fail closed!
+            let mut match_reader = two_phase_filtered_reader(
+                Cursor::new(bytes.as_slice()),
+                ranges,
+                vec![0],
+                vec![0, 1, 2],
+                |fb| {
+                    let mut mask = vec![false; fb.num_rows()];
+                    mask[0] = true;
+                    Ok::<_, io::Error>(BooleanArray::from(mask))
+                },
+            )
+            .unwrap();
+            let err = match_reader.next().unwrap().unwrap_err();
+            assert!(
+                matches!(err, TwoPhaseReadError::Arrow(_)),
+                "expected Arrow decompression error, got {err:?}"
+            );
+            assert!(match_reader.next().is_none());
+        }
+
+        #[test]
+        fn two_phase_interleaved_equal_disjoint_and_empty_output_projections() {
+            let schema = wide_schema_with_metadata();
+            let batches = vec![make_wide_batch(&schema, 10, 40)];
+            let options = IpcWriteOptions::default()
+                .try_with_compression(Some(CompressionType::LZ4_FRAME))
+                .unwrap();
+            let bytes = write_ipc_with_options(&schema, &batches, options);
+            let ranges = build_ranges(&bytes, false);
+
+            // Interleaved non-contiguous filter and output indices
+            let filter_indices = vec![1, 4]; // id, flag
+            let output_indices = vec![0, 1, 3, 4, 7];
+            let eval = |fb: &RecordBatch| {
+                let ids = fb.column(0).as_primitive::<Int64Type>();
+                let flags = fb.column(1).as_boolean();
+                BooleanArray::from_iter(
+                    ids.values()
+                        .iter()
+                        .zip(flags.iter())
+                        .map(|(&id, flag)| Some(id % 2 == 0 && flag == Some(true))),
+                )
+            };
+            let expected = single_phase_reference(
+                &bytes,
+                Arc::clone(&ranges),
+                &output_indices,
+                &[1, 3], // positions of cols 1 and 4 within output_indices
+                eval,
+            );
+            let actual: Vec<_> = two_phase_filtered_reader(
+                Cursor::new(bytes.as_slice()),
+                Arc::clone(&ranges),
+                filter_indices.clone(),
+                output_indices,
+                |fb| Ok::<_, io::Error>(eval(fb)),
+            )
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+            assert_eq!(actual, expected);
+
+            // output_indices == filter_indices -> Phase 2 is skipped completely
+            let mut equal_reader = two_phase_filtered_reader(
+                Cursor::new(bytes.as_slice()),
+                Arc::clone(&ranges),
+                filter_indices.clone(),
+                filter_indices.clone(),
+                |fb| Ok::<_, io::Error>(eval(fb)),
+            )
+            .unwrap();
+            let equal_actual: Vec<_> = (&mut equal_reader).collect::<Result<Vec<_>, _>>().unwrap();
+            let equal_expected =
+                single_phase_reference(&bytes, Arc::clone(&ranges), &filter_indices, &[0, 1], eval);
+            assert_eq!(equal_actual, equal_expected);
+            assert_eq!(equal_reader.stats().phase2_decodes, 0);
+
+            // Disjoint output_indices (filter column omitted from output)
+            let disjoint_actual: Vec<_> = two_phase_filtered_reader(
+                Cursor::new(bytes.as_slice()),
+                Arc::clone(&ranges),
+                vec![1],
+                vec![0, 3],
+                |fb| {
+                    let ids = fb.column(0).as_primitive::<Int64Type>();
+                    Ok::<_, io::Error>(BooleanArray::from_iter(
+                        ids.values().iter().map(|&id| Some(id >= 30)),
+                    ))
+                },
+            )
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+            assert_eq!(disjoint_actual.len(), 1);
+            assert_eq!(disjoint_actual[0].num_columns(), 2);
+            assert_eq!(disjoint_actual[0].num_rows(), 20);
+            assert_eq!(
+                disjoint_actual[0].schema(),
+                Arc::new(schema.project(&[0, 3]).unwrap())
+            );
+
+            // Empty output_indices (e.g., filtered COUNT(*)): 0 columns, exact row count
+            let mut empty_out_reader = two_phase_filtered_reader(
+                Cursor::new(bytes.as_slice()),
+                ranges,
+                vec![1],
+                vec![],
+                |fb| {
+                    let ids = fb.column(0).as_primitive::<Int64Type>();
+                    Ok::<_, io::Error>(BooleanArray::from_iter(
+                        ids.values().iter().map(|&id| Some(id < 25)),
+                    ))
+                },
+            )
+            .unwrap();
+            let empty_out_batches: Vec<_> = (&mut empty_out_reader)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(empty_out_batches.len(), 1);
+            assert_eq!(empty_out_batches[0].num_columns(), 0);
+            assert_eq!(empty_out_batches[0].num_rows(), 15);
+            assert_eq!(empty_out_reader.stats().phase2_decodes, 0);
+        }
+
+        #[test]
+        fn two_phase_supports_legacy_ipc_format() {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("name", DataType::Utf8, true),
+                Field::new("val", DataType::Float64, true),
+            ]));
+            let batch1 = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+                    Arc::new(StringArray::from(vec![
+                        Some("a"),
+                        None,
+                        Some("c"),
+                        Some("d"),
+                    ])),
+                    Arc::new(Float64Array::from(vec![
+                        Some(1.0),
+                        Some(2.0),
+                        None,
+                        Some(4.0),
+                    ])),
+                ],
+            )
+            .unwrap();
+            let batch2 = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(vec![5, 6, 7])),
+                    Arc::new(StringArray::from(vec![Some("e"), Some("f"), Some("g")])),
+                    Arc::new(Float64Array::from(vec![Some(5.0), Some(6.0), Some(7.0)])),
+                ],
+            )
+            .unwrap();
+
+            let legacy_options = IpcWriteOptions::try_new(8, true, MetadataVersion::V4).unwrap();
+            let bytes = write_ipc_with_options(&schema, &[batch1, batch2], legacy_options);
+            assert_ne!(&bytes[..4], &[0xFF, 0xFF, 0xFF, 0xFF]);
+
+            // Walk legacy 4-byte length-prefixed messages to build ranges.
+            let mut offset = 0usize;
+            let mut ranges = Vec::new();
+            while offset < bytes.len() {
+                let meta_len =
+                    i32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+                let msg = root_as_message(&bytes[offset + 4..offset + 4 + meta_len]).unwrap();
+                let body_len = msg.bodyLength() as usize;
+                let size = 4 + meta_len + body_len;
+                ranges.push((offset as u64, size));
+                offset += size;
+            }
+            assert_eq!(ranges.len(), 3);
+            let ranges: Arc<[(u64, usize)]> = Arc::from(ranges);
+
+            let eval = |fb: &RecordBatch| {
+                let ids = fb.column(0).as_primitive::<Int64Type>();
+                BooleanArray::from_iter(ids.values().iter().map(|&id| Some(id % 2 == 1)))
+            };
+            let expected =
+                single_phase_reference(&bytes, Arc::clone(&ranges), &[0, 1, 2], &[0], eval);
+            let actual: Vec<_> = two_phase_filtered_reader(
+                Cursor::new(bytes.as_slice()),
+                ranges,
+                vec![0],
+                vec![0, 1, 2],
+                |fb| Ok::<_, io::Error>(eval(fb)),
+            )
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+            assert_eq!(actual, expected);
+        }
+
+        #[test]
+        fn two_phase_handles_zero_row_batches_and_schema_only_ranges() {
+            let schema = wide_schema_with_metadata();
+            let batches = vec![
+                make_wide_batch(&schema, 0, 0),
+                make_wide_batch(&schema, 0, 0),
+            ];
+            let bytes = write_ipc_with_options(&schema, &batches, IpcWriteOptions::default());
+            let ranges = build_ranges(&bytes, false);
+
+            // Schema-only ranges (no record batches)
+            let schema_only: Arc<[(u64, usize)]> = Arc::from(vec![ranges[0]]);
+            let mut empty_reader = two_phase_filtered_reader(
+                Cursor::new(bytes.as_slice()),
+                schema_only,
+                vec![0],
+                vec![0, 1],
+                |_| -> Result<BooleanArray, io::Error> {
+                    panic!("eval_filter must not be called with zero record batches")
+                },
+            )
+            .unwrap();
+            assert!(empty_reader.next().is_none());
+            assert_eq!(empty_reader.stats().messages_scanned, 0);
+
+            // Stream containing only 0-row batches
+            let mut zero_rows_reader = two_phase_filtered_reader(
+                Cursor::new(bytes.as_slice()),
+                ranges,
+                vec![1],
+                vec![0, 1, 2],
+                |_| -> Result<BooleanArray, io::Error> {
+                    panic!("eval_filter must not be called on 0-row batches")
+                },
+            )
+            .unwrap();
+            assert!(zero_rows_reader.next().is_none());
+            assert_eq!(zero_rows_reader.stats().messages_scanned, 2);
+            assert_eq!(zero_rows_reader.stats().batches_skipped_empty, 2);
+            assert_eq!(zero_rows_reader.stats().phase2_decodes, 0);
+        }
+
+        #[test]
+        fn two_phase_fails_closed_on_short_reads_corrupt_bytes_and_bad_args() {
+            let schema = wide_schema_with_metadata();
+            let batches = vec![
+                make_wide_batch(&schema, 0, 10),
+                make_wide_batch(&schema, 10, 10),
+            ];
+            let bytes = write_ipc_with_options(&schema, &batches, IpcWriteOptions::default());
+            let ranges = build_ranges(&bytes, false);
+
+            // 1. Short read inside promised record batch range -> Io(InvalidData), never silent EOF
+            let truncated = &bytes[..bytes.len() - 5];
+            let mut reader = two_phase_filtered_reader(
+                Cursor::new(truncated),
+                Arc::clone(&ranges),
+                vec![1],
+                vec![0, 1, 2],
+                |fb| Ok::<_, io::Error>(BooleanArray::from(vec![true; fb.num_rows()])),
+            )
+            .unwrap();
+            assert!(reader.next().unwrap().is_ok()); // batch 0 intact
+            let err = reader.next().unwrap().unwrap_err(); // batch 1 truncated
+            match err {
+                TwoPhaseReadError::Io(io_err) => {
+                    assert_eq!(io_err.kind(), io::ErrorKind::InvalidData);
+                }
+                other => panic!("expected Io(InvalidData), got {other:?}"),
+            }
+            // Fused after error
+            assert!(reader.next().is_none());
+
+            // 2. Short read inside schema range -> InvalidData at try_new
+            let truncated_schema = &bytes[..ranges[0].1 / 2];
+            let err = two_phase_filtered_reader(
+                Cursor::new(truncated_schema),
+                Arc::clone(&ranges),
+                vec![1],
+                vec![0, 1],
+                |fb| Ok::<_, io::Error>(BooleanArray::from(vec![true; fb.num_rows()])),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+            // 3. Corrupt record batch message bytes -> fails closed
+            let mut corrupt_rb = bytes.clone();
+            let (rb_off, rb_size) = ranges[1];
+            for b in &mut corrupt_rb[rb_off as usize + 8..rb_off as usize + 32.min(rb_size)] {
+                *b ^= 0xAA;
+            }
+            let mut corrupt_reader = two_phase_filtered_reader(
+                Cursor::new(corrupt_rb.as_slice()),
+                Arc::clone(&ranges),
+                vec![1],
+                vec![0, 1, 2],
+                |fb| Ok::<_, io::Error>(BooleanArray::from(vec![true; fb.num_rows()])),
+            )
+            .unwrap();
+            assert!(corrupt_reader.next().unwrap().is_err());
+            assert!(corrupt_reader.next().is_none());
+
+            // 4. Schema message placed where RecordBatch is expected -> fails closed
+            let wrong_header_ranges: Arc<[(u64, usize)]> = Arc::from(vec![ranges[0], ranges[0]]);
+            let mut wrong_header_reader = two_phase_filtered_reader(
+                Cursor::new(bytes.as_slice()),
+                wrong_header_ranges,
+                vec![1],
+                vec![0, 1],
+                |fb| Ok::<_, io::Error>(BooleanArray::from(vec![true; fb.num_rows()])),
+            )
+            .unwrap();
+            assert!(matches!(
+                wrong_header_reader.next().unwrap().unwrap_err(),
+                TwoPhaseReadError::Arrow(_)
+            ));
+
+            // 5. Merged range with >7 trailing bytes -> fails closed with Io(InvalidData)
+            let merged_ranges: Arc<[(u64, usize)]> =
+                Arc::from(vec![ranges[0], (ranges[1].0, ranges[1].1 + ranges[2].1)]);
+            let mut merged_reader = two_phase_filtered_reader(
+                Cursor::new(bytes.as_slice()),
+                merged_ranges,
+                vec![1],
+                vec![0, 1],
+                |fb| Ok::<_, io::Error>(BooleanArray::from(vec![true; fb.num_rows()])),
+            )
+            .unwrap();
+            assert!(matches!(
+                merged_reader.next().unwrap().unwrap_err(),
+                TwoPhaseReadError::Io(ref e) if e.kind() == io::ErrorKind::InvalidData
+            ));
+
+            // 6. Mismatched mask length -> Arrow error
+            let mut bad_mask_reader = two_phase_filtered_reader(
+                Cursor::new(bytes.as_slice()),
+                Arc::clone(&ranges),
+                vec![1],
+                vec![0, 1, 2],
+                |_| Ok::<_, io::Error>(BooleanArray::from(vec![true, false])),
+            )
+            .unwrap();
+            assert!(matches!(
+                bad_mask_reader.next().unwrap().unwrap_err(),
+                TwoPhaseReadError::Arrow(_)
+            ));
+            assert_eq!(bad_mask_reader.stats().phase2_decodes, 0);
+
+            // 7. Predicate error propagates as Filter(E) without Phase 2 decode
+            let mut filter_err_reader = two_phase_filtered_reader(
+                Cursor::new(bytes.as_slice()),
+                Arc::clone(&ranges),
+                vec![1],
+                vec![0, 1, 2],
+                |_| Err::<BooleanArray, _>("predicate boom"),
+            )
+            .unwrap();
+            match filter_err_reader.next().unwrap().unwrap_err() {
+                TwoPhaseReadError::Filter(msg) => assert_eq!(msg, "predicate boom"),
+                other => panic!("expected Filter error, got {other:?}"),
+            }
+            assert_eq!(filter_err_reader.stats().phase2_decodes, 0);
+            assert!(filter_err_reader.next().is_none());
+
+            // 8. Invalid arguments rejected at open time
+            let dummy = |fb: &RecordBatch| {
+                Ok::<_, io::Error>(BooleanArray::from(vec![true; fb.num_rows()]))
+            };
+            assert_eq!(
+                two_phase_filtered_reader(
+                    Cursor::new(bytes.as_slice()),
+                    Arc::from(vec![]),
+                    vec![0],
+                    vec![0],
+                    dummy
+                )
+                .unwrap_err()
+                .kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(
+                two_phase_filtered_reader(
+                    Cursor::new(bytes.as_slice()),
+                    Arc::clone(&ranges),
+                    vec![],
+                    vec![0],
+                    dummy
+                )
+                .unwrap_err()
+                .kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                two_phase_filtered_reader(
+                    Cursor::new(bytes.as_slice()),
+                    Arc::clone(&ranges),
+                    vec![2, 1],
+                    vec![0, 1, 2],
+                    dummy
+                )
+                .unwrap_err()
+                .kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                two_phase_filtered_reader(
+                    Cursor::new(bytes.as_slice()),
+                    Arc::clone(&ranges),
+                    vec![1, 1],
+                    vec![0, 1, 2],
+                    dummy
+                )
+                .unwrap_err()
+                .kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                two_phase_filtered_reader(
+                    Cursor::new(bytes.as_slice()),
+                    Arc::clone(&ranges),
+                    vec![99],
+                    vec![0, 1],
+                    dummy
+                )
+                .unwrap_err()
+                .kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                two_phase_filtered_reader(
+                    Cursor::new(bytes.as_slice()),
+                    Arc::clone(&ranges),
+                    vec![0],
+                    vec![2, 0],
+                    dummy
+                )
+                .unwrap_err()
+                .kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                two_phase_filtered_reader(
+                    Cursor::new(bytes.as_slice()),
+                    ranges,
+                    vec![0],
+                    vec![0, 99],
+                    dummy
+                )
+                .unwrap_err()
+                .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
     }
 }

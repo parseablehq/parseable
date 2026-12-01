@@ -3871,23 +3871,17 @@ impl Stream {
                 collect_stats.then_some(max_field_statistics),
             )?
         } else if let Some(key) = cluster_key {
-            let stats = log_clustering::write_clustered_log_parquet(
+            self.write_clustered_log_parquet_part_file(
+                part_path,
                 &mut part_file,
-                record_reader.merged_iter(schema.clone(), time_partition.cloned()),
+                record_reader,
                 schema,
                 props,
-                self.options.row_group_size,
+                time_partition,
                 key,
-            )?;
-            debug!(
-                stream_name = %self.stream_name,
-                parquet_path = %part_path.display(),
-                rows = stats.rows,
-                row_groups = stats.row_groups,
-                cluster_ms = stats.cluster_duration.as_secs_f64() * 1000.0,
-                "Clustered log Arrow-to-Parquet conversion"
-            );
-            WrittenParquetArtifacts::default()
+                collect_stats.then_some(max_field_statistics),
+                *LOG_ROW_GROUP_ENCODE_IN_FLIGHT,
+            )?
         } else {
             self.write_log_parquet_part_file(
                 part_path,
@@ -3921,6 +3915,108 @@ impl Stream {
         }
         trace!("Parquet file successfully constructed");
         Ok(Some(artifacts))
+    }
+
+    /// Writes a log conversion group with every row group clustered by `key`,
+    /// on the conversion pool: row groups are read, clustered and encoded as
+    /// a pipeline, as the unclustered log writer does, with the bytes of the
+    /// sequential clustered writer. Field statistics are collected from the
+    /// rows as they are read, so the file need not be read back for them.
+    #[allow(clippy::too_many_arguments)]
+    fn write_clustered_log_parquet_part_file(
+        &self,
+        part_path: &Path,
+        part_file: &mut (impl Write + Send),
+        record_reader: ConversionRecordReader,
+        schema: &Arc<Schema>,
+        props: &WriterProperties,
+        time_partition: Option<&String>,
+        key: LogClusterKey,
+        collect_stats_max: Option<usize>,
+        in_flight: usize,
+    ) -> Result<WrittenParquetArtifacts, StagingError> {
+        self.write_clustered_log_parquet_part_file_on_pool(
+            &LOG_CONVERSION_THREADPOOL,
+            part_path,
+            part_file,
+            record_reader,
+            schema,
+            props,
+            time_partition,
+            key,
+            collect_stats_max,
+            in_flight,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_clustered_log_parquet_part_file_on_pool(
+        &self,
+        pool: &rayon::ThreadPool,
+        part_path: &Path,
+        part_file: &mut (impl Write + Send),
+        record_reader: ConversionRecordReader,
+        schema: &Arc<Schema>,
+        props: &WriterProperties,
+        time_partition: Option<&String>,
+        key: LogClusterKey,
+        collect_stats_max: Option<usize>,
+        in_flight: usize,
+    ) -> Result<WrittenParquetArtifacts, StagingError> {
+        let conversion_started = Instant::now();
+        let stats = collect_stats_max.map(|max_stats| {
+            crate::storage::field_stats::FieldStatsAccumulator::new(
+                &self.stream_name,
+                schema.as_ref(),
+                max_stats,
+            )
+        });
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let (batches, mut finisher) =
+            record_reader.into_log_batches(schema.clone(), time_partition.cloned());
+        #[cfg(test)]
+        {
+            finisher.part_path = Some(part_path.to_path_buf());
+        }
+        let output = log_clustering::write_clustered_log_parquet_on_pool(
+            pool,
+            part_file,
+            batches,
+            finisher,
+            schema,
+            props,
+            self.options.row_group_size,
+            key,
+            in_flight,
+            stats,
+            part_path,
+        )?;
+        let timings = output.write_stats;
+        debug!(
+            stream_name = %self.stream_name,
+            parquet_path = %part_path.display(),
+            rows = timings.rows,
+            row_groups = timings.row_groups,
+            split_row_groups = timings.split_row_groups,
+            sequential = timings.sequential,
+            row_group_encode_in_flight = in_flight,
+            columns_per_rayon_task = timings.columns_per_task,
+            conversion_threads = pool.current_num_threads(),
+            total_ms = conversion_started.elapsed().as_secs_f64() * 1000.0,
+            cluster_ms = timings.cluster_duration.as_secs_f64() * 1000.0,
+            prepare_ms = timings.prepare_duration.as_secs_f64() * 1000.0,
+            encode_ms = timings.encode_duration.as_secs_f64() * 1000.0,
+            append_ms = timings.append_duration.as_secs_f64() * 1000.0,
+            close_ms = timings.close_duration.as_secs_f64() * 1000.0,
+            "Clustered log Arrow-to-Parquet conversion"
+        );
+        Ok(WrittenParquetArtifacts {
+            parquet_metadata: Some(Arc::new(output.metadata)),
+            field_stats: output
+                .stats
+                .zip(collect_stats_max)
+                .map(|(stats, max_stats)| (max_stats, stats.finish())),
+        })
     }
 
     /// Writes a log conversion group with its row groups prepared, encoded

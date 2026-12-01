@@ -19,6 +19,7 @@
 mod filter_optimizer;
 mod latest_n;
 mod listing_table_builder;
+mod ordered_topk;
 pub mod read_only;
 pub mod stream_schema_provider;
 
@@ -480,7 +481,8 @@ impl Query {
         let mut builder = SessionStateBuilder::new()
             .with_default_features()
             .with_config(config)
-            .with_runtime_env(runtime);
+            .with_runtime_env(runtime)
+            .with_physical_optimizer_rule(Arc::new(ordered_topk::ProgressiveTopKRule));
 
         // Append any additional physical optimizer rules (e.g., enterprise partial agg pushdown)
         if let Ok(rules) = ADDITIONAL_PHYSICAL_OPTIMIZER_RULES.read() {
