@@ -22,7 +22,7 @@ use std::{collections::HashMap, sync::Arc};
 use arrow::compute::{CastOptions, cast_with_options, take};
 use arrow_array::{
     Array, ArrayRef, RecordBatch, RecordBatchOptions, StringArray, TimestampMillisecondArray,
-    UInt32Array, UInt64Array,
+    UInt32Array, UInt64Array, builder::StringBuilder,
 };
 use arrow_schema::{ArrowError, DataType, Field, Schema, TimeUnit};
 use chrono::{DateTime, Utc};
@@ -153,9 +153,7 @@ pub fn add_parseable_fields(
             // The usual case: the stream has no such field, or has it as text.
             None => (
                 Field::new(key, DataType::Utf8, true),
-                Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
-                    value, row_count,
-                ))) as ArrayRef,
+                Arc::new(repeated_utf8(value, row_count)?) as ArrayRef,
             ),
             Some(existing) => match custom_field_value_as(value, existing.data_type(), row_count) {
                 Some(column) => (Field::new(key, existing.data_type().clone(), true), column),
@@ -171,6 +169,24 @@ pub fn add_parseable_fields(
     // Create the new schema and batch
     let new_schema = Arc::new(Schema::new(fields));
     RecordBatch::try_new(new_schema, columns)
+}
+
+/// A text column of `rows` copies of `value`, none of them null.
+///
+/// Both buffers are allocated once, at their final size. Collecting an
+/// iterator of the repeated value instead starts the value buffer empty and
+/// doubles it as it fills, which moves the bytes written so far at every
+/// growth and can leave up to twice the bytes the column holds allocated.
+/// Every request with a custom field builds one such column per field.
+fn repeated_utf8(value: &str, rows: usize) -> Result<StringArray, ArrowError> {
+    // The offsets of a `Utf8` column are 32 bits wide.
+    let bytes = rows
+        .checked_mul(value.len())
+        .filter(|bytes| i32::try_from(*bytes).is_ok())
+        .ok_or_else(|| ArrowError::OffsetOverflowError(rows.saturating_mul(value.len())))?;
+    let mut builder = StringBuilder::with_capacity(rows, bytes);
+    builder.append_value_n(value, rows);
+    Ok(builder.finish())
 }
 
 /// Counts, per stream, the custom fields `add_parseable_fields` left out of
@@ -282,6 +298,33 @@ fn reverse_with(
     .unwrap()
 }
 
+/// Returns the rows of `rb` at the positions `rows`, in the order given.
+///
+/// Every position must be a row of `rb`. A batch without columns keeps one
+/// row for each position.
+pub fn take_rows(rb: &RecordBatch, rows: &[usize]) -> Result<RecordBatch, ArrowError> {
+    // 32-bit indices where the batch allows them, as in `reverse`.
+    let indices: ArrayRef = if u32::try_from(rb.num_rows()).is_ok() {
+        Arc::new(UInt32Array::from_iter_values(
+            rows.iter().map(|row| *row as u32),
+        ))
+    } else {
+        Arc::new(UInt64Array::from_iter_values(
+            rows.iter().map(|row| *row as u64),
+        ))
+    };
+    let columns = rb
+        .columns()
+        .iter()
+        .map(|column| take(column, indices.as_ref(), None))
+        .collect::<Result<Vec<_>, _>>()?;
+    RecordBatch::try_new_with_options(
+        rb.schema(),
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(rows.len())),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -299,6 +342,116 @@ mod tests {
         let rb = add_parseable_fields(rb, Utc::now(), &custom, &HashMap::new()).unwrap();
         assert_eq!(rb.num_columns(), 2);
         assert!(Arc::ptr_eq(&rb.schema().fields()[1], &field));
+    }
+
+    /// The column of a custom field is the one collecting the repeated value
+    /// built, in buffers of exactly the size it holds, allocated once.
+    #[test]
+    fn repeated_header_column_is_allocated_once_at_its_exact_size() {
+        const OFFSET: usize = std::mem::size_of::<i32>();
+        for (value, rows) in [
+            ("production-eu-west-1", 20_000),
+            ("x", 4096),
+            ("ünïcödé", 1000),
+            ("", 1000),
+            ("only", 1),
+            ("none", 0),
+        ] {
+            let collected = StringArray::from_iter_values(std::iter::repeat_n(value, rows));
+            let (column, allocated) =
+                crate::test_alloc::measure(|| repeated_utf8(value, rows).unwrap());
+
+            // The same `Utf8` column: type, offsets, bytes, and no validity.
+            assert_eq!(column, collected, "{value:?} x {rows}");
+            assert_eq!(column.data_type(), &DataType::Utf8);
+            assert_eq!(column.len(), rows);
+            assert_eq!(column.value_offsets(), collected.value_offsets());
+            assert_eq!(column.value_data(), collected.value_data());
+            assert!(column.nulls().is_none());
+            assert_eq!(column.null_count(), 0);
+
+            // Neither buffer has room it does not use.
+            let bytes = rows * value.len();
+            assert_eq!(column.values().len(), bytes);
+            assert_eq!(column.values().capacity(), bytes, "{value:?} x {rows}");
+            assert_eq!(
+                column.offsets().inner().inner().capacity(),
+                (rows + 1) * OFFSET
+            );
+            // And nothing was allocated on the way but those two buffers and
+            // the array around them: no buffer grew.
+            let exact = bytes + (rows + 1) * OFFSET;
+            assert!(
+                allocated.peak <= exact + 1024,
+                "{value:?} x {rows}: {allocated:?}"
+            );
+            assert!(allocated.retained >= exact as isize);
+        }
+
+        // Growing the value buffer by doubling holds the old and the new
+        // buffer at once, and ends with room the column does not use.
+        let (value, rows) = ("production-eu-west-1", 20_000);
+        let (collected, grown) = crate::test_alloc::measure(|| {
+            StringArray::from_iter_values(std::iter::repeat_n(value, rows))
+        });
+        assert!(collected.values().capacity() > rows * value.len());
+        assert!(grown.peak > rows * value.len() + (rows + 1) * OFFSET + 1024);
+    }
+
+    #[test]
+    fn repeated_header_column_too_long_for_its_offsets_is_an_error() {
+        let value = "0123456789abcdef";
+        let rows = i32::MAX as usize / value.len() + 1;
+        assert!(matches!(
+            repeated_utf8(value, rows),
+            Err(ArrowError::OffsetOverflowError(_))
+        ));
+        assert!(matches!(
+            repeated_utf8(value, usize::MAX),
+            Err(ArrowError::OffsetOverflowError(_))
+        ));
+    }
+
+    #[test]
+    fn custom_field_column_repeats_its_value_for_every_row() {
+        let rows = 300;
+        let rb = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            vec![Arc::new(arrow_array::Int64Array::from_iter_values(
+                0..rows as i64,
+            ))],
+        )
+        .unwrap();
+        let custom = HashMap::from([
+            ("p_src_ip".to_string(), "10.0.0.7".to_string()),
+            ("environment".to_string(), "production".to_string()),
+        ]);
+        let rb = add_parseable_fields(rb, Utc::now(), &custom, &HashMap::new()).unwrap();
+        assert_eq!(rb.num_rows(), rows);
+        // The timestamp, the body, then the custom fields in name order.
+        let names = rb
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [DEFAULT_TIMESTAMP_KEY, "id", "environment", "p_src_ip"]
+        );
+        for (index, value) in [(2, "production"), (3, "10.0.0.7")] {
+            let field = rb.schema().field(index).clone();
+            assert_eq!(field.data_type(), &DataType::Utf8);
+            assert!(field.is_nullable());
+            let column = rb
+                .column(index)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            assert_eq!(column.null_count(), 0);
+            assert!(column.iter().all(|row| row == Some(value)));
+            assert_eq!(column.values().capacity(), rows * value.len());
+        }
     }
 
     #[test]
@@ -389,6 +542,37 @@ mod tests {
         // A slice is reversed within its own bounds.
         let sliced = reverse_fixture(1000, 6).slice(100, 300);
         assert_eq!(reverse(&sliced), reverse_reference(&sliced));
+    }
+
+    #[test]
+    fn take_rows_returns_the_rows_in_the_order_given() {
+        let batch = reverse_fixture(1000, 6);
+        // Descending and sparse, as a newest-first scan of matching rows asks.
+        let rows = [999, 998, 700, 12, 3, 0];
+        let taken = take_rows(&batch, &rows).unwrap();
+        assert_eq!(taken.schema(), batch.schema());
+        assert_eq!(taken.num_rows(), rows.len());
+        for (position, row) in rows.iter().enumerate() {
+            assert_eq!(taken.slice(position, 1), batch.slice(*row, 1), "{row}");
+        }
+        // Every row, last first, is the reversed batch.
+        let all = (0..batch.num_rows()).rev().collect::<Vec<_>>();
+        assert_eq!(take_rows(&batch, &all).unwrap(), reverse(&batch));
+        // Positions are those of the slice, not of the batch it is cut from.
+        let sliced = batch.slice(100, 50);
+        assert_eq!(
+            take_rows(&sliced, &[49, 0]).unwrap(),
+            take_rows(&batch, &[149, 100]).unwrap()
+        );
+        assert_eq!(take_rows(&batch, &[]).unwrap().num_rows(), 0);
+
+        let no_columns = RecordBatch::try_new_with_options(
+            Arc::new(Schema::empty()),
+            vec![],
+            &RecordBatchOptions::new().with_row_count(Some(5)),
+        )
+        .unwrap();
+        assert_eq!(take_rows(&no_columns, &[4, 1]).unwrap().num_rows(), 2);
     }
 
     #[test]

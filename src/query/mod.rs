@@ -31,7 +31,7 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::SchemaProvider;
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::error::DataFusionError;
-use datafusion::execution::disk_manager::DiskManager;
+use datafusion::execution::disk_manager::{DiskManager, DiskManagerMode};
 use datafusion::execution::{
     RecordBatchStream, SendableRecordBatchStream, SessionState, SessionStateBuilder,
 };
@@ -54,6 +54,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::ops::Bound;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -307,6 +308,201 @@ pub(crate) fn resolve_query_memory_pool(
     }
 }
 
+/// Environment variable setting how many bytes of decoded filter columns each
+/// Parquet reader may cache.
+const PARQUET_PREDICATE_CACHE_SIZE_ENV: &str = "P_PARQUET_PREDICATE_CACHE_SIZE";
+/// What a Parquet reader may cache when nothing is configured and the query
+/// memory pool is large enough for it.
+const DEFAULT_PARQUET_PREDICATE_CACHE_SIZE: usize = 64 * 1024 * 1024;
+/// The least the default is lowered to for a small pool or many partitions.
+const MIN_PARQUET_PREDICATE_CACHE_SIZE: usize = 8 * 1024 * 1024;
+
+/// Resolves how many bytes each Parquet reader may hold of the columns it
+/// decoded to evaluate pushed-down filters. A reader keeps them until the
+/// matching rows are output, so that it does not decode those columns twice.
+///
+/// DataFusion does not charge this cache to the query memory pool, and each
+/// scan partition has a reader of its own, so up to `target_partitions` of them
+/// hold it at once. By default a reader gets 64 MiB, or less where the readers
+/// of one query could together hold more than a quarter of the pool, but never
+/// less than 8 MiB. A reader whose cache is full decodes the rest of its filter
+/// columns again when it outputs them: a smaller cache costs time, never rows.
+///
+/// A configured size (`P_PARQUET_PREDICATE_CACHE_SIZE`, in bytes) is used as it
+/// is. `0` turns the cache off; a size above the default accepts the memory
+/// that takes outside the pool.
+pub(crate) fn resolve_parquet_predicate_cache_size(
+    configured: Option<usize>,
+    query_pool_bytes: usize,
+    target_partitions: usize,
+) -> usize {
+    if let Some(size) = configured {
+        return size;
+    }
+    let pool_share = query_pool_bytes / target_partitions.max(1).saturating_mul(4);
+    DEFAULT_PARQUET_PREDICATE_CACHE_SIZE
+        .min(pool_share)
+        .max(MIN_PARQUET_PREDICATE_CACHE_SIZE)
+}
+
+/// Reads a size in bytes as `P_PARQUET_PREDICATE_CACHE_SIZE` holds it. `None`
+/// when the variable is not set or empty. A value that is not a number of
+/// bytes is reported and ignored, rather than failing the first query.
+fn parse_parquet_predicate_cache_size(value: Option<&str>) -> Option<usize> {
+    let value = value?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    match value.parse() {
+        Ok(size) => Some(size),
+        Err(error) => {
+            tracing::warn!(
+                %value,
+                %error,
+                "Ignoring {PARQUET_PREDICATE_CACHE_SIZE_ENV}: expected a number of bytes"
+            );
+            None
+        }
+    }
+}
+
+/// Directory, in the staging directory, that queries spill into. A stream or
+/// tenant directory cannot have this name: neither may start with a dot.
+const QUERY_SPILL_DIR_NAME: &str = ".query_spill";
+/// Locked by the process that spills into the directory for as long as it runs.
+const QUERY_SPILL_OWNER_LOCK: &str = ".owner.lock";
+/// Prefix of the directory a DataFusion disk manager keeps its spill files in.
+const DATAFUSION_SPILL_DIR_PREFIX: &str = "datafusion-";
+/// Environment variable naming a directory to keep the query spill directory
+/// in, instead of the staging directory.
+const QUERY_SPILL_DIR_ENV: &str = "P_QUERY_SPILL_DIR";
+
+/// The directory this process spills query state into, with the lock that
+/// tells other processes it is in use.
+#[derive(Debug)]
+struct QuerySpillDir {
+    path: PathBuf,
+    // Unlocked by the operating system when the process ends, however it ends.
+    _owner: std::fs::File,
+}
+
+impl QuerySpillDir {
+    /// Claims `<base>/.query_spill`, creating it if it does not exist, and
+    /// removes the spill directories a process that did not exit cleanly left
+    /// in it. Spill files mean nothing once their query is gone, and they are
+    /// not small.
+    ///
+    /// Fails when the directory cannot be created or locked, or belongs to
+    /// another running process. Only the owner removes anything.
+    fn claim(base: &Path) -> std::io::Result<Self> {
+        let path = base.join(QUERY_SPILL_DIR_NAME);
+        std::fs::create_dir_all(&path)?;
+        let owner = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.join(QUERY_SPILL_OWNER_LOCK))?;
+        match owner.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "another running process spills into this directory",
+                ));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+        remove_abandoned_spill_dirs(&path);
+        Ok(Self {
+            path,
+            _owner: owner,
+        })
+    }
+}
+
+/// Removes the directories DataFusion disk managers created in `spill_dir`.
+/// Called by the owner of `spill_dir` before it creates any of its own, so
+/// that whatever is there was abandoned. Nothing else is touched.
+fn remove_abandoned_spill_dirs(spill_dir: &Path) {
+    let entries = match std::fs::read_dir(spill_dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::warn!(path = %spill_dir.display(), %error, "Cannot list the query spill directory");
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        // `file_type` does not follow links: a link to a directory is kept.
+        let abandoned = entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(DATAFUSION_SPILL_DIR_PREFIX)
+            && entry.file_type().is_ok_and(|file_type| file_type.is_dir());
+        if !abandoned {
+            continue;
+        }
+        let path = entry.path();
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => {
+                tracing::info!(path = %path.display(), "Removed abandoned query spill files")
+            }
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "Cannot remove abandoned query spill files")
+            }
+        }
+    }
+}
+
+static QUERY_SPILL_DIR: OnceCell<Option<QuerySpillDir>> = OnceCell::new();
+
+/// Where the queries of this process spill, claimed on first use: a directory
+/// of its own in the staging directory (or in `P_QUERY_SPILL_DIR`). `None`
+/// when that directory cannot be used, for instance because the staging
+/// directory cannot be written or another process holds it.
+fn query_spill_dir() -> Option<&'static Path> {
+    QUERY_SPILL_DIR
+        .get_or_init(|| {
+            let base = std::env::var_os(QUERY_SPILL_DIR_ENV)
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PARSEABLE.options.local_staging_path.clone());
+            match QuerySpillDir::claim(&base) {
+                Ok(spill_dir) => Some(spill_dir),
+                Err(error) => {
+                    tracing::warn!(
+                        path = %base.display(),
+                        %error,
+                        "Cannot use the query spill directory; queries spill into the temporary directory of the operating system"
+                    );
+                    None
+                }
+            }
+        })
+        .as_ref()
+        .map(|spill_dir| spill_dir.path.as_path())
+}
+
+/// A disk manager whose spill files are created in `spill_dir`. `None` when
+/// there is no such directory or it cannot be used: the caller then leaves
+/// spill files to the temporary directory of the operating system.
+fn query_disk_manager(spill_dir: Option<&Path>) -> Option<Arc<DiskManager>> {
+    let spill_dir = spill_dir?;
+    let builder = DiskManager::builder()
+        .with_mode(DiskManagerMode::Directories(vec![spill_dir.to_path_buf()]));
+    match builder.build() {
+        Ok(disk_manager) => Some(Arc::new(disk_manager)),
+        Err(error) => {
+            tracing::warn!(
+                path = %spill_dir.display(),
+                %error,
+                "Cannot spill queries into the query spill directory; they spill into the temporary directory of the operating system"
+            );
+            None
+        }
+    }
+}
+
 /// This function executes a query on the dedicated runtime, ensuring that the query is not isolated to a single thread/CPU
 /// at a time and has access to the entire thread pool, enabling better concurrent processing, and thus quicker results.
 pub async fn execute(query: Query, is_streaming: bool, tenant_id: &Option<String>) -> QueryResult {
@@ -401,16 +597,29 @@ impl Query {
     }
 
     pub fn create_session_state(storage: Arc<dyn ObjectStorageProvider>) -> SessionState {
-        let runtime_config = storage
+        let mut runtime_config = storage
             .get_datafusion_runtime()
-            .with_disk_manager_builder(DiskManager::builder())
             .with_metadata_cache_limit(PARSEABLE.options.parquet_metadata_cache_size);
+        // Spill next to staging, which is on a disk. The temporary directory
+        // of the operating system is often memory (a `tmpfs` in containers),
+        // where spilling a query that ran out of memory frees none.
+        match query_disk_manager(query_spill_dir()) {
+            Some(disk_manager) => {
+                runtime_config.disk_manager_builder = None;
+                runtime_config.disk_manager = Some(disk_manager);
+            }
+            None => {
+                runtime_config = runtime_config.with_disk_manager_builder(DiskManager::builder());
+            }
+        }
 
         let (pool_size, fraction) = resolve_query_memory_pool(
             PARSEABLE.options.query_memory_pool_size,
             PARSEABLE.options.mode,
             crate::handlers::http::resource_check::effective_memory_limit_bytes(),
         );
+        // As `with_memory_limit` sizes the pool.
+        let query_pool_bytes = (pool_size as f64 * fraction) as usize;
 
         let runtime_config = runtime_config.with_memory_limit(pool_size, fraction);
         let runtime = Arc::new(runtime_config.build().unwrap());
@@ -466,7 +675,15 @@ impl Query {
             .options_mut()
             .execution
             .parquet
-            .max_predicate_cache_size = Some(1024 * 1024 * 1024);
+            .max_predicate_cache_size = Some(resolve_parquet_predicate_cache_size(
+            parse_parquet_predicate_cache_size(
+                std::env::var(PARQUET_PREDICATE_CACHE_SIZE_ENV)
+                    .ok()
+                    .as_deref(),
+            ),
+            query_pool_bytes,
+            PARSEABLE.options.target_partitions as usize,
+        ));
 
         //adding this config as it improves query performance as explained here -
         // https://github.com/apache/datafusion/pull/13101
@@ -2516,6 +2733,225 @@ mod memory_pool_tests {
             resolve_query_memory_pool(Some(explicit), Mode::Query, limit),
             (explicit, 1.0)
         );
+    }
+}
+
+#[cfg(test)]
+mod predicate_cache_tests {
+    use super::{
+        DEFAULT_PARQUET_PREDICATE_CACHE_SIZE, MIN_PARQUET_PREDICATE_CACHE_SIZE,
+        parse_parquet_predicate_cache_size, resolve_parquet_predicate_cache_size,
+    };
+
+    const MIB: usize = 1024 * 1024;
+    const GIB: usize = 1024 * MIB;
+
+    #[test]
+    fn default_is_64_mib_and_all_readers_stay_within_a_quarter_of_the_pool() {
+        assert_eq!(DEFAULT_PARQUET_PREDICATE_CACHE_SIZE, 64 * MIB);
+        assert_eq!(MIN_PARQUET_PREDICATE_CACHE_SIZE, 8 * MIB);
+
+        // A pool with room for it: the default, however large the pool.
+        for (pool, partitions) in [(64 * GIB, 32), (8 * GIB, 16), (4 * GIB, 16), (GIB, 1)] {
+            assert_eq!(
+                resolve_parquet_predicate_cache_size(None, pool, partitions),
+                64 * MIB,
+                "{pool} / {partitions}"
+            );
+        }
+        // Where the readers of one query would together exceed a quarter of
+        // the pool, each gets its share of that quarter.
+        assert_eq!(
+            resolve_parquet_predicate_cache_size(None, 4 * GIB, 32),
+            32 * MIB
+        );
+        assert_eq!(
+            resolve_parquet_predicate_cache_size(None, 2 * GIB, 16),
+            32 * MIB
+        );
+        for (pool, partitions) in [(4 * GIB, 32), (2 * GIB, 16), (8 * GIB, 64), (3 * GIB, 24)] {
+            let size = resolve_parquet_predicate_cache_size(None, pool, partitions);
+            assert!(size >= MIN_PARQUET_PREDICATE_CACHE_SIZE);
+            assert!(size * partitions <= pool / 4, "{pool} / {partitions}");
+        }
+        // But a reader is never left with less than 8 MiB.
+        for (pool, partitions) in [(GIB, 64), (512 * MIB, 32), (0, 8), (GIB, usize::MAX)] {
+            assert_eq!(
+                resolve_parquet_predicate_cache_size(None, pool, partitions),
+                8 * MIB,
+                "{pool} / {partitions}"
+            );
+        }
+        // No partition count divides by zero.
+        assert_eq!(
+            resolve_parquet_predicate_cache_size(None, 64 * GIB, 0),
+            64 * MIB
+        );
+    }
+
+    #[test]
+    fn configured_size_is_used_as_it_is() {
+        // The former fixed size, the cache turned off, and a size below the
+        // least the default would be lowered to.
+        for configured in [GIB, 0, MIB, 64 * MIB] {
+            for (pool, partitions) in [(64 * GIB, 32), (512 * MIB, 64)] {
+                assert_eq!(
+                    resolve_parquet_predicate_cache_size(Some(configured), pool, partitions),
+                    configured
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn size_is_read_as_a_number_of_bytes() {
+        assert_eq!(parse_parquet_predicate_cache_size(None), None);
+        assert_eq!(parse_parquet_predicate_cache_size(Some("")), None);
+        assert_eq!(parse_parquet_predicate_cache_size(Some("  ")), None);
+        assert_eq!(
+            parse_parquet_predicate_cache_size(Some("134217728")),
+            Some(128 * MIB)
+        );
+        assert_eq!(parse_parquet_predicate_cache_size(Some(" 0\n")), Some(0));
+        // Not a number of bytes: the default applies.
+        for invalid in ["64MiB", "-1", "1e6", "0x10", "many"] {
+            assert_eq!(
+                parse_parquet_predicate_cache_size(Some(invalid)),
+                None,
+                "{invalid}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod query_spill_tests {
+    use std::{fs, path::Path};
+
+    use super::{
+        DATAFUSION_SPILL_DIR_PREFIX, QUERY_SPILL_DIR_NAME, QUERY_SPILL_OWNER_LOCK, QuerySpillDir,
+        query_disk_manager,
+    };
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn spill_files_are_created_in_the_claimed_directory() {
+        let staging = tempfile::tempdir().unwrap();
+        let claimed = QuerySpillDir::claim(staging.path()).unwrap();
+        assert_eq!(claimed.path, staging.path().join(QUERY_SPILL_DIR_NAME));
+        // A name no stream or tenant directory in staging can have.
+        assert!(QUERY_SPILL_DIR_NAME.starts_with('.'));
+        assert_eq!(names(staging.path()), [QUERY_SPILL_DIR_NAME]);
+
+        let disk_manager = query_disk_manager(Some(claimed.path.as_path())).unwrap();
+        assert!(disk_manager.tmp_files_enabled());
+        let temp_dirs = disk_manager.temp_dir_paths();
+        assert_eq!(temp_dirs.len(), 1);
+        assert_eq!(temp_dirs[0].parent(), Some(claimed.path.as_path()));
+        let spill = disk_manager.create_tmp_file("a test").unwrap();
+        let spill_path = spill.path().expect("a local spill file").to_path_buf();
+        assert!(spill_path.starts_with(&temp_dirs[0]), "{spill_path:?}");
+        assert!(spill_path.exists());
+
+        // The files go with the file, the directory with the disk manager.
+        drop(spill);
+        assert!(!spill_path.exists());
+        drop(disk_manager);
+        assert_eq!(names(&claimed.path), [QUERY_SPILL_OWNER_LOCK]);
+    }
+
+    #[test]
+    fn claim_removes_abandoned_spill_directories_and_nothing_else() {
+        let staging = tempfile::tempdir().unwrap();
+        let spill_dir = staging.path().join(QUERY_SPILL_DIR_NAME);
+        let abandoned = spill_dir.join(format!("{DATAFUSION_SPILL_DIR_PREFIX}Ab3xYz"));
+        fs::create_dir_all(abandoned.join("nested")).unwrap();
+        fs::write(abandoned.join(".tmpQ1w2E3"), [0u8; 4096]).unwrap();
+        fs::write(abandoned.join("nested/.tmpR4t5Y6"), b"spilled").unwrap();
+        // Not the name of a spill directory, or not a directory.
+        fs::create_dir(spill_dir.join("keep")).unwrap();
+        fs::write(spill_dir.join("keep/file"), b"kept").unwrap();
+        fs::write(
+            spill_dir.join(format!("{DATAFUSION_SPILL_DIR_PREFIX}file")),
+            b"kept",
+        )
+        .unwrap();
+        // Neither is anything beside the spill directory.
+        let stream = staging.path().join("stream");
+        fs::create_dir(&stream).unwrap();
+        fs::write(stream.join("minute.data.arrows"), b"staged").unwrap();
+        fs::create_dir(
+            staging
+                .path()
+                .join(format!("{DATAFUSION_SPILL_DIR_PREFIX}stream")),
+        )
+        .unwrap();
+
+        let claimed = QuerySpillDir::claim(staging.path()).unwrap();
+        assert_eq!(
+            names(&spill_dir),
+            [
+                QUERY_SPILL_OWNER_LOCK.to_owned(),
+                format!("{DATAFUSION_SPILL_DIR_PREFIX}file"),
+                "keep".to_owned(),
+            ]
+        );
+        assert_eq!(fs::read(spill_dir.join("keep/file")).unwrap(), b"kept");
+        assert_eq!(
+            names(staging.path()),
+            [
+                QUERY_SPILL_DIR_NAME.to_owned(),
+                format!("{DATAFUSION_SPILL_DIR_PREFIX}stream"),
+                "stream".to_owned(),
+            ]
+        );
+        assert_eq!(
+            fs::read(stream.join("minute.data.arrows")).unwrap(),
+            b"staged"
+        );
+        drop(claimed);
+    }
+
+    #[test]
+    fn directory_of_a_running_owner_is_neither_claimed_nor_cleaned() {
+        let staging = tempfile::tempdir().unwrap();
+        let owner = QuerySpillDir::claim(staging.path()).unwrap();
+        let disk_manager = query_disk_manager(Some(owner.path.as_path())).unwrap();
+        let in_use = disk_manager.temp_dir_paths().remove(0);
+        fs::write(in_use.join(".tmpInUse"), b"spilling").unwrap();
+
+        // The lock is held through another handle, as another process holds it.
+        let error = QuerySpillDir::claim(staging.path()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(fs::read(in_use.join(".tmpInUse")).unwrap(), b"spilling");
+
+        // Once the owner is gone, the next process claims and cleans it.
+        std::mem::forget(disk_manager);
+        drop(owner);
+        let next = QuerySpillDir::claim(staging.path()).unwrap();
+        assert!(!in_use.exists());
+        assert_eq!(names(&next.path), [QUERY_SPILL_OWNER_LOCK]);
+    }
+
+    #[test]
+    fn unusable_directory_leaves_spilling_to_the_default() {
+        assert!(query_disk_manager(None).is_none());
+
+        let staging = tempfile::tempdir().unwrap();
+        let file = staging.path().join("not-a-directory");
+        fs::write(&file, b"").unwrap();
+        // Neither can be created below a file.
+        assert!(QuerySpillDir::claim(&file).is_err());
+        let below = file.join("spill");
+        assert!(query_disk_manager(Some(below.as_path())).is_none());
     }
 }
 
