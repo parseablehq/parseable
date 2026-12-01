@@ -21,7 +21,7 @@
 //! When `P_LOG_SEVERITY_CLUSTER_COLUMN` is set, the log conversion path
 //! buffers exactly one row group of rows (the same rows the unclustered
 //! writer would have placed in that row group), computes a stable order by
-//! `(cluster column ASC NULLS LAST, time column DESC NULLS LAST)` and writes
+//! `(cluster columns ASC NULLS LAST, time column DESC NULLS LAST)` and writes
 //! the rows in that order, gathered in small batches from the buffer. Row-group membership, and therefore row-group time ranges,
 //! are unchanged; only the order of rows inside each row group differs.
 //! Pages of a selective severity value then become contiguous, which lets
@@ -138,9 +138,9 @@ impl Default for ClusterMemoryLimits {
 }
 
 /// Column positions in the merged conversion schema used to cluster one file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct LogClusterKey {
-    pub(super) cluster_idx: usize,
+    pub(super) cluster_indices: Vec<usize>,
     pub(super) time_idx: Option<usize>,
 }
 
@@ -178,9 +178,12 @@ pub(super) fn stream_is_applicable(
 
 /// Types whose physical order is cheap to compute and meaningful for
 /// equality predicates: strings (including dictionary/view encodings)
-/// and integers such as OTel `severity_number`.
-fn is_supported_cluster_type(data_type: &DataType) -> bool {
+/// and integers such as OTel `severity_number`, plus Booleans in composite keys.
+fn is_supported_cluster_type(data_type: &DataType, composite: bool) -> bool {
     match data_type {
+        // Legacy single-column candidates skip Booleans, including when a
+        // later fallback is present.
+        DataType::Boolean => composite,
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => true,
         DataType::Int8
         | DataType::Int16
@@ -200,55 +203,53 @@ fn is_supported_cluster_type(data_type: &DataType) -> bool {
     }
 }
 
-/// Selects the first present, supported candidate in one output's merged schema.
-/// Startup validation supplies a normalized comma-separated list.
+/// Commas separate fallback candidates. A candidate joined with `+` requires
+/// every component in this output's merged schema, in the configured order.
 pub(super) fn resolve_cluster_key(
     configured_column: Option<&str>,
     applicable: bool,
     merged_schema: &Schema,
     time_partition: Option<&str>,
 ) -> Result<LogClusterKey, LogClusterSkip> {
-    let Some(column) = configured_column else {
-        return Err(LogClusterSkip::Disabled);
-    };
+    let column = configured_column.ok_or(LogClusterSkip::Disabled)?;
     if !applicable {
         return Err(LogClusterSkip::NotApplicable);
     }
     let mut skipped = LogClusterSkip::MissingColumn;
-    let mut selected = None;
-    for candidate in column.split(',') {
-        let Ok(index) = merged_schema.index_of(candidate) else {
-            continue;
-        };
-        let data_type = merged_schema.field(index).data_type();
-        if !is_supported_cluster_type(data_type) {
-            tracing::warn!(
-                column = candidate,
-                %data_type,
-                "Log severity clustering candidate skipped: unsupported column type"
-            );
-            skipped = LogClusterSkip::UnsupportedType(data_type.clone());
-            continue;
+    'candidates: for candidate in column.split(',') {
+        let composite = candidate.contains('+');
+        let mut cluster_indices = Vec::new();
+        for name in candidate.split('+') {
+            let Ok(index) = merged_schema.index_of(name) else {
+                continue 'candidates;
+            };
+            let data_type = merged_schema.field(index).data_type();
+            if !is_supported_cluster_type(data_type, composite) {
+                tracing::warn!(
+                    column = name,
+                    %data_type,
+                    "Log severity clustering candidate skipped: unsupported column type"
+                );
+                skipped = LogClusterSkip::UnsupportedType(data_type.clone());
+                continue 'candidates;
+            }
+            cluster_indices.push(index);
         }
-        selected = Some(index);
-        break;
-    }
-    let cluster_idx = selected.ok_or(skipped)?;
-    let time_field = time_partition.unwrap_or(DEFAULT_TIMESTAMP_KEY);
-    let time_idx = merged_schema
-        .index_of(time_field)
-        .ok()
-        .filter(|idx| *idx != cluster_idx)
-        .filter(|idx| {
-            matches!(
-                merged_schema.field(*idx).data_type(),
-                DataType::Timestamp(_, _)
-            )
+        let time_idx = merged_schema
+            .index_of(time_partition.unwrap_or(DEFAULT_TIMESTAMP_KEY))
+            .ok()
+            .filter(|&idx| {
+                matches!(
+                    merged_schema.field(idx).data_type(),
+                    DataType::Timestamp(_, _)
+                )
+            });
+        return Ok(LogClusterKey {
+            cluster_indices,
+            time_idx,
         });
-    Ok(LogClusterKey {
-        cluster_idx,
-        time_idx,
-    })
+    }
+    Err(skipped)
 }
 
 /// Rows per reordered batch handed to the Parquet writer. A multiple of the
@@ -256,13 +257,13 @@ pub(super) fn resolve_cluster_key(
 /// the whole reordered row group at once.
 pub(super) const CLUSTER_OUTPUT_BATCH_ROWS: usize = 8192;
 
-/// Stable row permutation for `(cluster ASC NULLS LAST, time DESC NULLS LAST)`
-/// over the concatenation of `buffer`. Only the (at most two) key columns are
-/// concatenated. Returns `None` when the rows are already in that order.
+/// Stable row permutation for the cluster columns ascending, then time descending,
+/// with nulls last throughout. Only the key columns are concatenated. Returns
+/// `None` when the rows are already in that order.
 fn cluster_indices(
     buffer: &[RecordBatch],
     rows_len: usize,
-    key: LogClusterKey,
+    key: &LogClusterKey,
 ) -> Result<Option<Vec<u32>>, ArrowError> {
     if rows_len < 2 {
         return Ok(None);
@@ -279,24 +280,24 @@ fn cluster_indices(
         let parts: Vec<&dyn Array> = buffer.iter().map(|b| b.column(idx).as_ref()).collect();
         concat(&parts)
     };
-    let mut arrays: Vec<ArrayRef> = vec![key_column(key.cluster_idx)?];
-    let mut fields = vec![SortField::new_with_options(
-        arrays[0].data_type().clone(),
-        SortOptions {
-            descending: false,
-            nulls_first: false,
-        },
-    )];
-    if let Some(time_idx) = key.time_idx {
-        let time = key_column(time_idx)?;
+    let mut arrays =
+        Vec::with_capacity(key.cluster_indices.len() + usize::from(key.time_idx.is_some()));
+    let mut fields = Vec::with_capacity(arrays.capacity());
+    for (idx, descending) in key
+        .cluster_indices
+        .iter()
+        .map(|&idx| (idx, false))
+        .chain(key.time_idx.map(|idx| (idx, true)))
+    {
+        let array = key_column(idx)?;
         fields.push(SortField::new_with_options(
-            time.data_type().clone(),
+            array.data_type().clone(),
             SortOptions {
-                descending: true,
+                descending,
                 nulls_first: false,
             },
         ));
-        arrays.push(time);
+        arrays.push(array);
     }
     let converter = RowConverter::new(fields)?;
     let rows = converter.convert_columns(&arrays)?;
@@ -324,7 +325,7 @@ fn cluster_indices(
 /// Returns the time spent ordering and gathering rows (excluding `emit`).
 pub(super) fn cluster_row_group_into(
     buffer: Vec<RecordBatch>,
-    key: LogClusterKey,
+    key: &LogClusterKey,
     output_rows: usize,
     mut emit: impl FnMut(RecordBatch) -> Result<(), StagingError>,
 ) -> Result<Duration, StagingError> {
@@ -379,7 +380,7 @@ pub(super) fn cluster_row_group_into(
 pub(super) fn cluster_row_group(
     schema: &Arc<Schema>,
     buffer: Vec<RecordBatch>,
-    key: LogClusterKey,
+    key: &LogClusterKey,
 ) -> Result<RecordBatch, StagingError> {
     let mut out = Vec::new();
     cluster_row_group_into(buffer, key, CLUSTER_OUTPUT_BATCH_ROWS, |batch| {
@@ -437,7 +438,7 @@ pub(super) fn write_clustered_log_parquet<W: Write + Send>(
     schema: &Arc<Schema>,
     props: &WriterProperties,
     target_rows: usize,
-    key: LogClusterKey,
+    key: &LogClusterKey,
 ) -> Result<LogClusterWriteStats, StagingError> {
     // Finished batches have every column of the merged schema.
     let records = records.map(|record| {
@@ -470,7 +471,7 @@ fn write_clustered_log_parquet_sequential<W: Write + Send>(
     props: &WriterProperties,
     target_rows: usize,
     max_bytes: usize,
-    key: LogClusterKey,
+    key: &LogClusterKey,
 ) -> Result<(ParquetMetaData, LogClusterWriteStats), StagingError> {
     if target_rows == 0 {
         return Err(zero_target_error());
@@ -601,7 +602,7 @@ pub(super) fn write_clustered_log_parquet_on_pool<W: Write + Send>(
     schema: &Arc<Schema>,
     props: &WriterProperties,
     target_rows: usize,
-    key: LogClusterKey,
+    key: &LogClusterKey,
     in_flight: usize,
     stats: Option<FieldStatsAccumulator>,
     part_path: &std::path::Path,
@@ -632,7 +633,7 @@ pub(super) fn write_clustered_log_parquet_on_pool_with_limits<W: Write + Send>(
     schema: &Arc<Schema>,
     props: &WriterProperties,
     target_rows: usize,
-    key: LogClusterKey,
+    key: &LogClusterKey,
     in_flight: usize,
     stats: Option<FieldStatsAccumulator>,
     part_path: &std::path::Path,
@@ -828,7 +829,7 @@ pub(super) fn write_clustered_decoded_sequential<W: Write + Send>(
     schema: &Arc<Schema>,
     props: &WriterProperties,
     target_rows: usize,
-    key: LogClusterKey,
+    key: &LogClusterKey,
     stats: Option<FieldStatsAccumulator>,
     limits: ClusterMemoryLimits,
 ) -> Result<ClusteredParquetOutput, StagingError> {
@@ -942,7 +943,7 @@ impl ClusteredRowGroupPlan {
     fn new(
         mut buffer: Vec<RecordBatch>,
         rows: usize,
-        key: LogClusterKey,
+        key: &LogClusterKey,
     ) -> Result<Self, StagingError> {
         buffer.retain(|batch| batch.num_rows() > 0);
         let Some(indices) = cluster_indices(&buffer, rows, key)? else {
@@ -1032,7 +1033,7 @@ struct ClusteredRowGroupEncoder<'a> {
     /// Parquet leaf columns under each Arrow field, in field order.
     leaves_per_field: &'a [usize],
     columns_per_task: usize,
-    key: LogClusterKey,
+    key: &'a LogClusterKey,
     /// The writer's limits, which `ArrowWriter` applies to every batch.
     max_rows: Option<usize>,
     max_bytes: Option<usize>,
@@ -1367,5 +1368,126 @@ impl SplitRowGroupWriter<'_> {
                 .collect::<Result<_, _>>()?,
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod composite_tests {
+    use super::*;
+    use arrow_array::{
+        BooleanArray, Int32Array, StringArray, TimestampMillisecondArray, UInt32Array,
+    };
+    use arrow_schema::{Field, TimeUnit};
+
+    #[test]
+    fn composite_order_is_stable_across_batches_and_preserves_every_row() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("level", DataType::Utf8, true),
+            Field::new("app", DataType::Utf8, true),
+            Field::new(
+                DEFAULT_TIMESTAMP_KEY,
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                true,
+            ),
+            Field::new("id", DataType::Int32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![
+                    Some("info"),
+                    Some("error"),
+                    Some("error"),
+                    Some("error"),
+                    Some("error"),
+                    Some("error"),
+                    None,
+                    Some("error"),
+                    Some("info"),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("a"),
+                    Some("b"),
+                    Some("a"),
+                    Some("a"),
+                    Some("a"),
+                    None,
+                    Some("a"),
+                    Some("a"),
+                    Some("a"),
+                ])),
+                Arc::new(TimestampMillisecondArray::from(vec![
+                    Some(4),
+                    Some(99),
+                    Some(2),
+                    Some(9),
+                    Some(9),
+                    Some(10),
+                    Some(50),
+                    None,
+                    Some(7),
+                ])),
+                Arc::new(Int32Array::from_iter_values(0..9)),
+            ],
+        )
+        .unwrap();
+        let key = resolve_cluster_key(Some("level+app"), true, &schema, None).unwrap();
+        let actual =
+            cluster_row_group(&schema, vec![batch.slice(0, 4), batch.slice(4, 5)], &key).unwrap();
+        // Includes null primary, secondary and time keys and an exact tie
+        // spanning the two input batches (ids 3 and 4).
+        let order = UInt32Array::from(vec![3, 4, 2, 7, 1, 5, 8, 0, 6]);
+        let expected: Vec<_> = batch
+            .columns()
+            .iter()
+            .map(|c| arrow::compute::take(c, &order, None).unwrap())
+            .collect();
+        assert_eq!(
+            actual,
+            RecordBatch::try_new(schema.clone(), expected).unwrap()
+        );
+
+        assert_eq!(
+            resolve_cluster_key(Some("level+absent,app"), true, &schema, None)
+                .unwrap()
+                .cluster_indices,
+            vec![1]
+        );
+        assert_eq!(
+            resolve_cluster_key(Some("level,app"), true, &schema, None)
+                .unwrap()
+                .cluster_indices,
+            vec![0]
+        );
+        assert_eq!(
+            resolve_cluster_key(Some("level+absent"), true, &schema, None),
+            Err(LogClusterSkip::MissingColumn)
+        );
+    }
+
+    #[test]
+    fn boolean_and_integer_composite_keys_sort_nulls_last() {
+        let batch = RecordBatch::try_from_iter(vec![
+            (
+                "flag",
+                Arc::new(BooleanArray::from(vec![
+                    Some(true),
+                    None,
+                    Some(false),
+                    Some(false),
+                ])) as ArrayRef,
+            ),
+            (
+                "priority",
+                Arc::new(Int32Array::from(vec![Some(1), Some(-1), None, Some(8)])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let key =
+            resolve_cluster_key(Some("flag+priority"), true, batch.schema_ref(), None).unwrap();
+        assert_eq!(
+            cluster_indices(&[batch], 4, &key).unwrap(),
+            Some(vec![3, 2, 0, 1])
+        );
     }
 }

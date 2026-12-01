@@ -74,9 +74,16 @@ pub enum Compression {
     Lzo,
     Brotli,
     Lz4,
-    #[default]
     Lz4Raw,
+    #[default]
     Zstd,
+}
+
+fn parquet_zstd_level(value: Option<&str>) -> ZstdLevel {
+    let level = value
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .unwrap_or(1);
+    ZstdLevel::try_new(level.clamp(1, 22)).expect("clamped Zstd level is valid")
 }
 
 impl From<Compression> for parquet::basic::Compression {
@@ -89,7 +96,9 @@ impl From<Compression> for parquet::basic::Compression {
             Compression::Brotli => parquet::basic::Compression::BROTLI(BrotliLevel::default()),
             Compression::Lz4 => parquet::basic::Compression::LZ4,
             Compression::Lz4Raw => parquet::basic::Compression::LZ4_RAW,
-            Compression::Zstd => parquet::basic::Compression::ZSTD(ZstdLevel::default()),
+            Compression::Zstd => parquet::basic::Compression::ZSTD(parquet_zstd_level(
+                std::env::var("P_PARQUET_ZSTD_LEVEL").ok().as_deref(),
+            )),
         }
     }
 }
@@ -167,24 +176,37 @@ pub mod validation {
     pub fn cluster_column(s: &str) -> Result<String, String> {
         // Bound startup configuration and per-output schema lookups.
         const MAX_CANDIDATES: usize = 16;
-        let mut columns = Vec::new();
-        for column in s.split(',').map(str::trim) {
-            if column.is_empty() {
-                return Err("P_LOG_SEVERITY_CLUSTER_COLUMN cannot contain empty entries; unset it to disable clustering".to_string());
+        let mut candidates = Vec::new();
+        for candidate in s.split(',') {
+            let mut columns = Vec::new();
+            for column in candidate.split('+').map(str::trim) {
+                if column.is_empty() {
+                    return Err("P_LOG_SEVERITY_CLUSTER_COLUMN cannot contain empty entries; unset it to disable clustering".to_string());
+                }
+                if columns.contains(&column) {
+                    return Err(format!("Duplicate column in clustering key: {column}"));
+                }
+                if columns.len() == MAX_CANDIDATES {
+                    return Err(format!(
+                        "A clustering key accepts at most {MAX_CANDIDATES} columns"
+                    ));
+                }
+                columns.push(column);
             }
-            if columns.contains(&column) {
+            let candidate = columns.join("+");
+            if candidates.contains(&candidate) {
                 return Err(format!(
-                    "P_LOG_SEVERITY_CLUSTER_COLUMN contains duplicate column: {column}"
+                    "P_LOG_SEVERITY_CLUSTER_COLUMN contains duplicate candidate: {candidate}"
                 ));
             }
-            if columns.len() == MAX_CANDIDATES {
+            if candidates.len() == MAX_CANDIDATES {
                 return Err(format!(
                     "P_LOG_SEVERITY_CLUSTER_COLUMN accepts at most {MAX_CANDIDATES} candidates"
                 ));
             }
-            columns.push(column);
+            candidates.push(candidate);
         }
-        Ok(columns.join(","))
+        Ok(candidates.join(","))
     }
 
     pub fn compression(s: &str) -> Result<Compression, String> {
@@ -337,6 +359,36 @@ pub mod validation {
             }
         } else {
             Err("Invalid value for P_MAX_EVENT_PAYLOAD_SIZE. It should be given as integer number of bytes".to_string())
+        }
+    }
+}
+
+#[cfg(test)]
+mod parquet_option_tests {
+    use super::{parquet_zstd_level, validation};
+
+    #[test]
+    fn parses_and_clamps_parquet_zstd_levels() {
+        for (input, expected) in [
+            (None, 1),
+            (Some("invalid"), 1),
+            (Some("-4"), 1),
+            (Some(" 7 "), 7),
+            (Some("22"), 22),
+            (Some("31"), 22),
+        ] {
+            assert_eq!(parquet_zstd_level(input).compression_level(), expected);
+        }
+    }
+
+    #[test]
+    fn normalizes_composite_cluster_candidates() {
+        assert_eq!(
+            validation::cluster_column(" level + app , severity_text ").unwrap(),
+            "level+app,severity_text"
+        );
+        for invalid in ["+app", "level+", "level++app", "app+app", "a+b, a + b"] {
+            assert!(validation::cluster_column(invalid).is_err(), "{invalid}");
         }
     }
 }

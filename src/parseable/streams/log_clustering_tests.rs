@@ -403,10 +403,10 @@ fn clustering_ties_keep_writer_order() {
     )
     .unwrap();
     let key = LogClusterKey {
-        cluster_idx: 2,
+        cluster_indices: vec![2],
         time_idx: Some(0),
     };
-    let clustered = cluster_row_group(&schema, vec![batch.slice(0, 4), batch.slice(4, 2)], key)
+    let clustered = cluster_row_group(&schema, vec![batch.slice(0, 4), batch.slice(4, 2)], &key)
         .expect("cluster");
     let ids = clustered
         .column(1)
@@ -431,7 +431,7 @@ fn clustering_ties_keep_writer_order() {
         ],
     )
     .unwrap();
-    let clustered = cluster_row_group(&schema, vec![batch], key).unwrap();
+    let clustered = cluster_row_group(&schema, vec![batch], &key).unwrap();
     let ids = clustered
         .column(1)
         .as_any()
@@ -445,10 +445,10 @@ fn already_clustered_or_tiny_groups_are_returned_unchanged() {
     let schema = log_schema();
     let batch = requests(&schema, 1).remove(0);
     let key = LogClusterKey {
-        cluster_idx: 2,
+        cluster_indices: vec![2],
         time_idx: Some(0),
     };
-    let one = cluster_row_group(&schema, vec![batch.clone()], key).unwrap();
+    let one = cluster_row_group(&schema, vec![batch.clone()], &key).unwrap();
     assert_eq!(one, batch);
 }
 
@@ -494,7 +494,7 @@ fn integer_and_dictionary_columns_cluster() {
         ],
     )
     .unwrap();
-    let ids = |key| {
+    let ids = |key: &LogClusterKey| {
         let batch = cluster_row_group(&schema, vec![batch.clone()], key).unwrap();
         batch
             .column(1)
@@ -509,7 +509,7 @@ fn integer_and_dictionary_columns_cluster() {
         ("level", vec![1, 3, 4, 0, 2]),
     ] {
         let key = resolve_cluster_key(Some(column), true, &schema, None).unwrap();
-        assert_eq!(ids(key), expected, "{column}");
+        assert_eq!(ids(&key), expected, "{column}");
     }
 }
 
@@ -563,7 +563,7 @@ fn resolve_cluster_key_cases() {
         assert_eq!(
             resolve_cluster_key(Some(column), true, &schema, None),
             Ok(LogClusterKey {
-                cluster_idx: index,
+                cluster_indices: vec![index],
                 time_idx: Some(0)
             })
         );
@@ -578,7 +578,7 @@ fn resolve_cluster_key_cases() {
         assert_eq!(
             resolve_cluster_key(Some(candidates), true, &schema, None),
             Ok(LogClusterKey {
-                cluster_idx: index,
+                cluster_indices: vec![index],
                 time_idx: Some(0)
             }),
             "{candidates}"
@@ -592,7 +592,7 @@ fn resolve_cluster_key_cases() {
     assert_eq!(
         resolve_cluster_key(Some(SEVERITY), true, &schema, Some("event_time")),
         Ok(LogClusterKey {
-            cluster_idx: 1,
+            cluster_indices: vec![1],
             time_idx: Some(7)
         })
     );
@@ -601,7 +601,7 @@ fn resolve_cluster_key_cases() {
         assert_eq!(
             resolve_cluster_key(Some(SEVERITY), true, &schema, Some(time_partition)),
             Ok(LogClusterKey {
-                cluster_idx: 1,
+                cluster_indices: vec![1],
                 time_idx: None
             })
         );
@@ -1005,8 +1005,8 @@ fn zero_row_group_target_is_rejected() {
         &schema,
         &WriterProperties::builder().build(),
         0,
-        LogClusterKey {
-            cluster_idx: 2,
+        &LogClusterKey {
+            cluster_indices: vec![2],
             time_idx: Some(0),
         },
     )
@@ -1105,7 +1105,7 @@ fn reference_cluster(schema: &Arc<Schema>, slices: &[RecordBatch]) -> RecordBatc
 fn interleaved_batches_match_reference_order() {
     let schema = log_schema();
     let key = LogClusterKey {
-        cluster_idx: 2,
+        cluster_indices: vec![2],
         time_idx: Some(0),
     };
     // Uneven slices, as the row-group buffer receives them from requests.
@@ -1113,7 +1113,7 @@ fn interleaved_batches_match_reference_order() {
     let expected = reference_cluster(&schema, &slices);
     for output_rows in [1, 3, 64, 999, 1000, 8192] {
         let mut out = Vec::new();
-        log_clustering::cluster_row_group_into(slices.clone(), key, output_rows, |batch| {
+        log_clustering::cluster_row_group_into(slices.clone(), &key, output_rows, |batch| {
             out.push(batch);
             Ok(())
         })
@@ -1128,7 +1128,7 @@ fn interleaved_batches_match_reference_order() {
     let ordered = expected.clone();
     let ordered_slices = vec![ordered.slice(0, 400), ordered.slice(400, 600)];
     let mut out = Vec::new();
-    log_clustering::cluster_row_group_into(ordered_slices.clone(), key, 64, |batch| {
+    log_clustering::cluster_row_group_into(ordered_slices.clone(), &key, 64, |batch| {
         out.push(batch);
         Ok(())
     })
@@ -1177,7 +1177,7 @@ fn chunked_writer_matches_single_batch_write_bytes() {
         .set_max_row_group_row_count(Some(TARGET))
         .build();
     let key = LogClusterKey {
-        cluster_idx: 2,
+        cluster_indices: vec![2],
         time_idx: Some(0),
     };
     let dir = TempDir::new().unwrap();
@@ -1188,7 +1188,7 @@ fn chunked_writer_matches_single_batch_write_bytes() {
         &schema,
         &props,
         TARGET,
-        key,
+        &key,
     )
     .unwrap();
     assert_eq!((stats.rows, stats.row_groups), (BIG_ROWS, 2));
@@ -1377,7 +1377,7 @@ fn sequential_clustered_bytes(
         schema,
         props,
         target_rows,
-        severity_key(schema),
+        &severity_key(schema),
     )
     .unwrap();
     out
@@ -1403,7 +1403,7 @@ fn parallel_clustered(
         schema,
         props,
         target_rows,
-        severity_key(schema),
+        &severity_key(schema),
         in_flight,
         stats,
         Path::new("unregistered-clustered-part"),
@@ -1565,7 +1565,7 @@ fn parallel_clustered_writer_matches_sequential_bytes() {
         &schema,
         &WriterProperties::builder().build(),
         0,
-        severity_key(&schema),
+        &severity_key(&schema),
         2,
         None,
         Path::new("unregistered-clustered-part"),
@@ -1620,7 +1620,7 @@ fn parallel_clustered_writer_completes_on_one_and_two_thread_pools() {
                         &schema,
                         &props,
                         None,
-                        key,
+                        &key,
                         // Tracks every one of the 2,400 values of a field, so
                         // the counts stay exact and are kept.
                         Some(10_000),
@@ -1675,7 +1675,7 @@ fn clustered_conversion_collects_field_stats_inline() {
             &schema,
             &props,
             None,
-            Some(key),
+            Some(&key),
         )
         .unwrap()
         .unwrap();
@@ -1784,7 +1784,7 @@ fn clustered_conversion_collects_field_stats_inline() {
             &schema,
             &props,
             None,
-            Some(key),
+            Some(&key),
         )
         .unwrap()
         .unwrap();
@@ -1962,7 +1962,7 @@ fn parallel_clustered_with_limits(
         schema,
         props,
         target_rows,
-        severity_key(schema),
+        &severity_key(schema),
         in_flight,
         stats,
         Path::new("unregistered-clustered-part"),
@@ -1991,7 +1991,7 @@ fn sequential_decoded_with_limits(
             schema,
             props,
             target_rows,
-            severity_key(schema),
+            &severity_key(schema),
             stats,
             limits,
         )
@@ -2285,7 +2285,7 @@ fn inline_clustered_stats_are_dropped_when_approximate_or_over_budget() {
             &many_schema,
             &stream.parquet_writer_props(&many_schema, None, None, true),
             None,
-            Some(severity_key(&many_schema)),
+            Some(&severity_key(&many_schema)),
         )
         .unwrap()
         .unwrap();
