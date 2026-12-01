@@ -2203,7 +2203,7 @@ fn failed_part_sync_removes_unjournaled_part_and_retries_sources() {
 
 #[test]
 fn zstd_parquet_and_compressed_staging_zero_memory_recovers_every_boundary() {
-    use crate::parseable::staging::{MemWriter, StagingMemoryBudget};
+    use crate::parseable::staging::{StagingMemoryBudget, writer::MemWriter};
 
     for boundary in [
         Boundary::PartSynced,
