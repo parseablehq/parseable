@@ -1564,12 +1564,13 @@ where
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 #[cfg(unix)]
-                if let Ok(dst_meta) = std::fs::symlink_metadata(&to_path) {
-                    if dst_meta.file_type().is_file() && same_unix_inode(&src_fd_meta, &dst_meta) {
-                        drop(source);
-                        sync_upload_parent_directory(parent)?;
-                        return Ok(HardLinkBlockingOutcome::Linked);
-                    }
+                if let Ok(dst_meta) = std::fs::symlink_metadata(&to_path)
+                    && dst_meta.file_type().is_file()
+                    && same_unix_inode(&src_fd_meta, &dst_meta)
+                {
+                    drop(source);
+                    sync_upload_parent_directory(parent)?;
+                    return Ok(HardLinkBlockingOutcome::Linked);
                 }
                 Ok(HardLinkBlockingOutcome::UseBufferedFallback(source))
             }
