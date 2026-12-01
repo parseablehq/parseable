@@ -23,16 +23,33 @@ different columns; this is fallback selection, not a multi-column sort.
 
 ## What changes when enabled
 
-During Arrow-to-Parquet conversion of a log stream, the writer buffers exactly
-the rows of one row group (`P_PARQUET_ROW_GROUP_SIZE`, 262,144 by default). It
-stably reorders them by the cluster column ascending, then by the stream's time
-column (`p_timestamp` or its time partition) descending, with NULLs last in both
-keys. The final row group of a file may be partial and is clustered the same way.
+During Arrow-to-Parquet conversion of a log stream, the writer buffers the rows
+of one row group (`P_PARQUET_ROW_GROUP_SIZE`, 262,144 by default). It stably
+reorders them by the cluster column ascending, then by the stream's time column
+(`p_timestamp` or its time partition) descending, with NULLs last in both keys.
+The final row group of a file may be partial and is clustered the same way.
 
-- **Row groups contain the same rows as without clustering.** Their time ranges
-  are therefore unchanged and row-group time pruning is unaffected. Inside a
-  row group, rows of one severity are contiguous, so page indexes on the
-  timestamp column are less selective for queries that do not filter severity.
+A buffered row group is also capped at 128 MiB of Arrow data: rows stop
+accumulating into it once its rows reach 128 MiB (each row counted at the data
+size per row of the batch it was decoded from), and the next row group starts
+there. Only row groups of large rows are affected. At the default row-group size
+that means rows averaging more than about 512 bytes. Every other row group holds
+exactly the rows it would hold without clustering, and the parallel writer
+writes the same bytes as the sequential one.
+
+- **Row groups that are not cut short contain the same rows as without
+  clustering.** For them, time ranges and row-group time pruning are unchanged.
+  This holds only while the writer's own `P_PARQUET_ROW_GROUP_BYTES`
+  (`row_group_bytes`) limit does not split a clustered row group: that limit
+  applies after clustering, so it splits a group's clustered rows, not its
+  time-ordered rows. The resulting Parquet row groups each cover a severity
+  range across the whole group's time span. A group cut short at 128 MiB
+  covers a shorter time span than the default writer's row group, which
+  splits its rows by `row_group_bytes` (when set) at different points. In
+  both cases, row-group time pruning is weaker or different than without
+  clustering. Inside a row group, rows of one severity are contiguous, so page
+  indexes on the timestamp column are less selective for queries that do not
+  filter severity.
 - **Schema, values, timestamp units, row counts, manifest statistics** (min/max,
   `null_count`), file names, manifests, ingestion acknowledgements and every
   HTTP, OTLP, Flight and gRPC request/response format are unchanged.
@@ -40,12 +57,37 @@ keys. The final row group of a file may be partial and is clustered the same way
   manifest `sort_order_id` is empty. They contain no file-level timestamp order,
   and the query engine does not trust footer order claims for any file. Without
   clustering, the existing `p_timestamp DESC` claim is still written.
-- **Memory:** clustering holds up to one row group of decoded Arrow rows per
-  file being converted, plus one reordered batch of 8,192 rows at a time.
-  Rows are gathered from the buffered input in order; neither a concatenated
-  copy of the row group nor a full reordered copy is built. The existing
-  writer holds one row group of encoded column data. At most two conversions
-  run per stream.
+- **Memory:** parallel clustered conversion pipelines bounded waves of row groups
+  on `LOG_CONVERSION_THREADPOOL`, gathering and encoding each column independently
+  in 8,192-row chunks without building a full reordered copy of the row group.
+  The writer bounds memory with schema estimates and with the measured size of
+  the rows it reads:
+  - Row groups whose schema floor estimate is above 64 MiB drop to one group per
+    wave.
+  - Row groups whose schema estimate is above 128 MiB (e.g., wide schemas under
+    churn) fall back to the sequential writer, which holds a single row group at
+    a time.
+  - Whatever the estimate, a row group stops taking rows at 128 MiB of actual
+    Arrow data, so a group of 2 KiB string payloads holds about 65,000 rows
+    instead of 512 MiB.
+  - Once a row group's decoded rows retain more than 64 MiB of allocations
+    (measured from the buffers the rows keep alive, each counted once), the rest
+    of the file is read, clustered, encoded and appended one row group at a time,
+    with no read-ahead or overlap.
+  - When the writer's byte limit splits one clustered row group, later row
+    groups of the file go straight to the split-aware encoder instead of being
+    encoded twice.
+
+  At most two conversions run per stream.
+- **Field statistics:** dataset statistics (`P_COLLECT_DATASET_STATS`) are counted
+  inline from the rows as they are read, in source order. A clustered file's
+  rows are stored in another order, so the inline counts are kept only while
+  they are exact and small. The writer drops them, releasing their values, as
+  soon as any field sees more distinct values than it tracks (at least 1,024).
+  Past that point its top values depend on counting order. It also drops them
+  when the tracked values exceed 16 MiB for the file. The upload path then
+  computes the statistics from the written file. Cached statistics waiting for
+  upload are capped at 16 MiB per file and 64 MiB in total.
 
 ## When clustering is skipped
 

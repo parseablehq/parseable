@@ -71,7 +71,7 @@ use crate::{
         },
         traces::flatten_traces_into,
     },
-    parseable::{DEFAULT_TENANT, PARSEABLE, Stream},
+    parseable::{DEFAULT_TENANT, IngestSnapshot, PARSEABLE, Stream, StreamRef},
     storage::StreamType,
     utils::{
         get_tenant_id_from_request,
@@ -114,6 +114,93 @@ pub fn ingest_helper(
         &tenant_id,
     ) {
         error!("Ingestion failed for stream {stream_name}: {e}");
+        return Err(e);
+    }
+
+    Ok(())
+}
+
+/// Like `ingest_helper_with_stream`, preparing non-partitioned events (including
+/// schema commit and parallel IPC pre-encoding) on the caller's CPU thread so
+/// the async HTTP handler can await `Stream::push_async` without holding a Rayon
+/// worker in `PushQueue`. Returns `Ok(None)` when the path already staged
+/// synchronously (e.g. Kinesis, OTEL, or grouped custom-partitioned batches).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_json_push_with_stream(
+    stream: StreamRef,
+    tenant_id: &Option<String>,
+    log_source: &LogSource,
+    telemetry_type: TelemetryType,
+    p_custom_fields: &HashMap<String, String>,
+    json: Value,
+    time_partition: Option<String>,
+) -> Result<Option<Vec<crate::event::PreparedEventPush>>, PostError> {
+    let res = match log_source {
+        LogSource::Kinesis
+        | LogSource::OtelLogs
+        | LogSource::OtelTraces
+        | LogSource::OtelMetrics => {
+            flatten_and_push_logs_with_stream(
+                json,
+                stream.clone(),
+                log_source,
+                p_custom_fields,
+                time_partition,
+                telemetry_type,
+                tenant_id,
+            )?;
+            Ok(None)
+        }
+        _ => {
+            let snapshot = stream.ingest_snapshot();
+            verify_dataset_fields_count_value(&stream.stream_name, snapshot.schema.len())?;
+            let mut budget = FlattenBudget::new(FlattenLimits::from_config());
+            let staging = Staging::from_stream(stream.clone(), tenant_id);
+            let mut prepared = Vec::new();
+            stage_json_with_snapshot(
+                StageInto {
+                    tenant_id: staging.tenant_id,
+                    stream: &staging.stream,
+                    grouped: staging.grouped,
+                    p_timestamp: staging.p_timestamp,
+                },
+                snapshot,
+                json,
+                log_source,
+                p_custom_fields,
+                time_partition,
+                telemetry_type,
+                &mut budget,
+                StageOutput::PrepareAsync(&mut prepared),
+            )?;
+            Ok((!prepared.is_empty()).then_some(prepared))
+        }
+    };
+    res.inspect_err(|e| error!("Ingestion failed for stream {}: {e}", stream.stream_name))
+}
+
+/// Like `ingest_helper`, using an already-resolved stream handle instead of
+/// re-looking up `PARSEABLE.streams`.
+#[allow(clippy::too_many_arguments)]
+pub fn ingest_helper_with_stream(
+    stream: StreamRef,
+    tenant_id: Option<String>,
+    log_source: LogSource,
+    telemetry_type: TelemetryType,
+    p_custom_fields: HashMap<String, String>,
+    json: Value,
+    time_partition: Option<String>,
+) -> Result<(), PostError> {
+    if let Err(e) = flatten_and_push_logs_with_stream(
+        json,
+        stream.clone(),
+        &log_source,
+        &p_custom_fields,
+        time_partition,
+        telemetry_type,
+        &tenant_id,
+    ) {
+        error!("Ingestion failed for stream {}: {e}", stream.stream_name);
         return Err(e);
     }
 
@@ -573,6 +660,21 @@ fn ingest_otel_rows(
     ) -> Result<(), PostError>,
     total: impl FnOnce() -> u64,
 ) -> Result<OtelIngested, PostError> {
+    ingest_otel_rows_with_stream(signal, target, None, body_len, records, flatten, total)
+}
+
+fn ingest_otel_rows_with_stream(
+    signal: Signal,
+    target: &OtelTarget<'_>,
+    stream: Option<StreamRef>,
+    body_len: usize,
+    records: u64,
+    flatten: impl FnOnce(
+        &mut FlattenBudget,
+        &mut dyn RowSink<Error = PostError>,
+    ) -> Result<(), PostError>,
+    total: impl FnOnce() -> u64,
+) -> Result<OtelIngested, PostError> {
     if records == 0 {
         return Ok(OtelIngested::Full);
     }
@@ -582,7 +684,10 @@ fn ingest_otel_rows(
         max_event_payload_size(),
         FlattenLimits::from_config(),
     );
-    let mut staging = Staging::new(target.stream_name, target.tenant_id)?;
+    let mut staging = match stream {
+        Some(stream) => Staging::from_stream(stream, target.tenant_id),
+        None => Staging::new(target.stream_name, target.tenant_id)?,
+    };
     let (result, staged) = stage_otel_rows(limits, flatten, |rows| {
         staging.push(
             Value::Array(rows),
@@ -599,15 +704,17 @@ fn ingest_otel_rows(
 }
 
 /// `ingest_otel_rows` for a request decoded whole (OTLP JSON)
-fn ingest_otel_resources(
+fn ingest_otel_resources_with_stream(
     resources: OtelResources<'_>,
     body_len: usize,
     target: &OtelTarget<'_>,
+    stream: Option<StreamRef>,
 ) -> Result<OtelIngested, PostError> {
     let flatten_exemplars = PARSEABLE.options.otel_flatten_exemplars;
-    ingest_otel_rows(
+    ingest_otel_rows_with_stream(
         resources.signal(),
         target,
+        stream,
         body_len,
         resources.records(),
         |budget, sink| resources.flatten_into(budget, flatten_exemplars, sink),
@@ -636,11 +743,24 @@ fn ingest_otel_json(
     body_len: usize,
     target: &OtelTarget<'_>,
 ) -> Result<OtelIngested, PostError> {
+    ingest_otel_json_with_stream(json, body_len, target, None)
+}
+
+fn ingest_otel_json_with_stream(
+    json: Value,
+    body_len: usize,
+    target: &OtelTarget<'_>,
+    stream: Option<StreamRef>,
+) -> Result<OtelIngested, PostError> {
     let normalise = PARSEABLE.options.normalise_otel_payload;
     // `{}` is the JSON encoding of an empty request, which the generated types
     // refuse for the collection it leaves out; it has no rows
     let empty = |json: &Value| -> Result<bool, PostError> {
-        verify_otel_fields_count(target.stream_name, target.tenant_id)?;
+        if let Some(stream) = &stream {
+            verify_dataset_fields_count_on_stream(stream)?;
+        } else {
+            verify_otel_fields_count(target.stream_name, target.tenant_id)?;
+        }
         Ok(json.as_object().is_some_and(|fields| fields.is_empty()))
     };
     match target.log_source {
@@ -649,22 +769,29 @@ fn ingest_otel_json(
         }
         LogSource::OtelLogs => {
             let logs: LogsData = deserialize_otel_json(json, normalise)?;
-            ingest_otel_resources(OtelResources::Logs(&logs.resource_logs), body_len, target)
+            ingest_otel_resources_with_stream(
+                OtelResources::Logs(&logs.resource_logs),
+                body_len,
+                target,
+                stream,
+            )
         }
         LogSource::OtelMetrics => {
             let metrics: MetricsData = deserialize_otel_json(json, normalise)?;
-            ingest_otel_resources(
+            ingest_otel_resources_with_stream(
                 OtelResources::Metrics(&metrics.resource_metrics),
                 body_len,
                 target,
+                stream,
             )
         }
         LogSource::OtelTraces => {
             let traces: TracesData = deserialize_otel_json(json, normalise)?;
-            ingest_otel_resources(
+            ingest_otel_resources_with_stream(
                 OtelResources::Traces(&traces.resource_spans),
                 body_len,
                 target,
+                stream,
             )
         }
         other => Err(PostError::Invalid(anyhow::anyhow!(
@@ -911,24 +1038,73 @@ pub fn flatten_and_push_logs(
     telemetry_type: TelemetryType,
     tenant_id: &Option<String>,
 ) -> Result<(), PostError> {
-    if !matches!(
+    if matches!(
         log_source,
         LogSource::OtelLogs | LogSource::OtelTraces | LogSource::OtelMetrics
     ) {
-        // Verify the dataset fields count (the OTEL arms do it themselves)
-        verify_dataset_fields_count(stream_name, tenant_id)?;
+        let target = OtelTarget {
+            stream_name,
+            log_source,
+            p_custom_fields,
+            telemetry_type,
+            tenant_id,
+        };
+        // The body's length, as the expansion cap counts it, is that of the
+        // JSON text of the value
+        let body_len = json_value_byte_size(&json) as usize;
+        if let OtelIngested::Partial { message, .. } = ingest_otel_json(json, body_len, &target)? {
+            return Err(PostError::Invalid(anyhow::Error::msg(message)));
+        }
+        return Ok(());
     }
-    // Shared by every event of this request
-    let mut budget = FlattenBudget::new(FlattenLimits::from_config());
 
+    let stream = PARSEABLE.get_stream(stream_name, tenant_id)?;
+    flatten_and_push_logs_with_stream(
+        json,
+        stream,
+        log_source,
+        p_custom_fields,
+        time_partition,
+        telemetry_type,
+        tenant_id,
+    )
+}
+
+#[instrument(
+    name = "flatten_and_push_logs",
+    level = "info",
+    skip(
+        json,
+        stream,
+        log_source,
+        p_custom_fields,
+        time_partition,
+        telemetry_type,
+        tenant_id
+    ),
+    fields(stream_name = %stream.stream_name)
+)]
+#[allow(clippy::too_many_arguments)]
+pub fn flatten_and_push_logs_with_stream(
+    json: Value,
+    stream: StreamRef,
+    log_source: &LogSource,
+    p_custom_fields: &HashMap<String, String>,
+    time_partition: Option<String>,
+    telemetry_type: TelemetryType,
+    tenant_id: &Option<String>,
+) -> Result<(), PostError> {
     match log_source {
         LogSource::Kinesis => {
+            verify_dataset_fields_count_on_stream(&stream)?;
+            // Shared by every event of this request
+            let mut budget = FlattenBudget::new(FlattenLimits::from_config());
             //custom flattening required for Amazon Kinesis
             let message: Message = serde_json::from_value(json)?;
             let flattened_kinesis_data = flatten_kinesis_logs(message, &mut budget)?;
             let record = convert_to_array(flattened_kinesis_data)?;
-            push_logs(
-                stream_name,
+            push_logs_with_stream(
+                stream,
                 record,
                 log_source,
                 p_custom_fields,
@@ -941,8 +1117,9 @@ pub fn flatten_and_push_logs(
         // Only reached through `handle_otel_ingestion`, which answers partial
         // successes itself; here they fail the request
         LogSource::OtelLogs | LogSource::OtelTraces | LogSource::OtelMetrics => {
+            let stream_name = stream.stream_name.clone();
             let target = OtelTarget {
-                stream_name,
+                stream_name: &stream_name,
                 log_source,
                 p_custom_fields,
                 telemetry_type,
@@ -952,21 +1129,27 @@ pub fn flatten_and_push_logs(
             // JSON text of the value
             let body_len = json_value_byte_size(&json) as usize;
             if let OtelIngested::Partial { message, .. } =
-                ingest_otel_json(json, body_len, &target)?
+                ingest_otel_json_with_stream(json, body_len, &target, Some(stream))?
             {
                 return Err(PostError::Invalid(anyhow::Error::msg(message)));
             }
         }
-        _ => push_logs(
-            stream_name,
-            json,
-            log_source,
-            p_custom_fields,
-            time_partition,
-            telemetry_type,
-            tenant_id,
-            &mut budget,
-        )?,
+        _ => {
+            // Take the ingest snapshot once and validate the dataset field count
+            // against it before flattening, avoiding a second metadata read lock.
+            let snapshot = stream.ingest_snapshot();
+            verify_dataset_fields_count_value(&stream.stream_name, snapshot.schema.len())?;
+            let mut budget = FlattenBudget::new(FlattenLimits::from_config());
+            Staging::from_stream(stream, tenant_id).push_with_budget_and_snapshot(
+                json,
+                log_source,
+                p_custom_fields,
+                time_partition,
+                telemetry_type,
+                &mut budget,
+                snapshot,
+            )?;
+        }
     }
 
     Ok(())
@@ -1009,15 +1192,51 @@ pub fn push_logs(
     )
 }
 
+#[instrument(
+    name = "push_logs",
+    level = "info",
+    skip(
+        stream,
+        json,
+        log_source,
+        p_custom_fields,
+        time_partition,
+        telemetry_type,
+        tenant_id,
+        budget
+    ),
+    fields(stream_name = %stream.stream_name, record_count = tracing::field::Empty)
+)]
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
+pub fn push_logs_with_stream(
+    stream: StreamRef,
+    json: Value,
+    log_source: &LogSource,
+    p_custom_fields: &HashMap<String, String>,
+    time_partition: Option<String>,
+    telemetry_type: TelemetryType,
+    tenant_id: &Option<String>,
+    budget: &mut FlattenBudget,
+) -> Result<(), PostError> {
+    Staging::from_stream(stream, tenant_id).push_with_budget(
+        json,
+        log_source,
+        p_custom_fields,
+        time_partition,
+        telemetry_type,
+        budget,
+    )
+}
+
 /// The stream one request is staged into, looked up once, and what every part of
 /// the request shares: its ingestion time (`p_timestamp`) and whether it uses the
 /// grouped path. A request can be staged in several parts (chunks); each part
 /// reads the stream's current schema, so it sees the fields the parts before it
 /// added, as a later request would.
 pub struct Staging<'a> {
-    stream_name: &'a str,
     tenant_id: &'a Option<String>,
-    stream: std::sync::Arc<Stream>,
+    stream: StreamRef,
     grouped: bool,
     p_timestamp: chrono::DateTime<Utc>,
     /// Flattening budget of the parts, shared by all of them
@@ -1025,24 +1244,27 @@ pub struct Staging<'a> {
 }
 
 impl<'a> Staging<'a> {
-    pub fn new(stream_name: &'a str, tenant_id: &'a Option<String>) -> Result<Self, PostError> {
+    pub fn new(stream_name: &str, tenant_id: &'a Option<String>) -> Result<Self, PostError> {
+        let stream = PARSEABLE.get_stream(stream_name, tenant_id)?;
+        Ok(Self::from_stream(stream, tenant_id))
+    }
+
+    pub fn from_stream(stream: StreamRef, tenant_id: &'a Option<String>) -> Self {
         // Snapshot at request entry. A subscriber attaching later receives ordered
         // single-row slices from the grouped path.
         let grouped = use_partitioned_ingest_batching(
             PARSEABLE.options.partitioned_ingest_batching,
             PARSEABLE.options.mode,
             &crate::livetail::LIVETAIL,
-            stream_name,
+            &stream.stream_name,
         );
-        let stream = PARSEABLE.get_stream(stream_name, tenant_id)?;
-        Ok(Self {
-            stream_name,
+        Self {
             tenant_id,
             stream,
             grouped,
             p_timestamp: Utc::now(),
             budget: FlattenBudget::new(FlattenLimits::from_config()),
-        })
+        }
     }
 
     /// Stages one part of the request, charging its flattening to the budget
@@ -1056,7 +1278,6 @@ impl<'a> Staging<'a> {
         telemetry_type: TelemetryType,
     ) -> Result<(), PostError> {
         let Self {
-            stream_name,
             tenant_id,
             stream,
             grouped,
@@ -1065,7 +1286,6 @@ impl<'a> Staging<'a> {
         } = self;
         stage_json(
             StageInto {
-                stream_name,
                 tenant_id,
                 stream,
                 grouped: *grouped,
@@ -1091,7 +1311,6 @@ impl<'a> Staging<'a> {
     ) -> Result<(), PostError> {
         stage_json(
             StageInto {
-                stream_name: self.stream_name,
                 tenant_id: self.tenant_id,
                 stream: &self.stream,
                 grouped: self.grouped,
@@ -1105,15 +1324,48 @@ impl<'a> Staging<'a> {
             budget,
         )
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_with_budget_and_snapshot(
+        self,
+        json: Value,
+        log_source: &LogSource,
+        p_custom_fields: &HashMap<String, String>,
+        time_partition: Option<String>,
+        telemetry_type: TelemetryType,
+        budget: &mut FlattenBudget,
+        snapshot: IngestSnapshot,
+    ) -> Result<(), PostError> {
+        stage_json_with_snapshot(
+            StageInto {
+                tenant_id: self.tenant_id,
+                stream: &self.stream,
+                grouped: self.grouped,
+                p_timestamp: self.p_timestamp,
+            },
+            snapshot,
+            json,
+            log_source,
+            p_custom_fields,
+            time_partition,
+            telemetry_type,
+            budget,
+            StageOutput::Sync,
+        )
+    }
 }
 
 /// What `stage_json` takes from a `Staging`
 struct StageInto<'a> {
-    stream_name: &'a str,
     tenant_id: &'a Option<String>,
-    stream: &'a Stream,
+    stream: &'a StreamRef,
     grouped: bool,
     p_timestamp: chrono::DateTime<Utc>,
+}
+
+enum StageOutput<'a> {
+    Sync,
+    PrepareAsync(&'a mut Vec<crate::event::PreparedEventPush>),
 }
 
 /// Stages one part of a request
@@ -1126,16 +1378,41 @@ fn stage_json(
     telemetry_type: TelemetryType,
     budget: &mut FlattenBudget,
 ) -> Result<(), PostError> {
+    // One metadata read lock for everything below; the schema map is shared
+    // with other requests while it is unchanged instead of deep-cloned.
+    let snapshot = into.stream.ingest_snapshot();
+    stage_json_with_snapshot(
+        into,
+        snapshot,
+        json,
+        log_source,
+        p_custom_fields,
+        time_partition,
+        telemetry_type,
+        budget,
+        StageOutput::Sync,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_json_with_snapshot(
+    into: StageInto<'_>,
+    snapshot: IngestSnapshot,
+    json: Value,
+    log_source: &LogSource,
+    p_custom_fields: &HashMap<String, String>,
+    time_partition: Option<String>,
+    telemetry_type: TelemetryType,
+    budget: &mut FlattenBudget,
+    output: StageOutput<'_>,
+) -> Result<(), PostError> {
     let StageInto {
-        stream_name,
         tenant_id,
         stream,
         grouped,
         p_timestamp,
     } = into;
-    // One metadata read lock for everything below; the schema map is shared
-    // with other requests while it is unchanged instead of deep-cloned.
-    let snapshot = stream.ingest_snapshot();
+    let stream_name = stream.stream_name.as_str();
     let time_partition_limit = snapshot.time_partition_limit;
     let static_schema_flag = snapshot.static_schema_flag;
     let custom_partition = snapshot.custom_partition;
@@ -1202,7 +1479,15 @@ fn stage_json(
             telemetry_type,
             tenant_id: tenant_id.to_owned(),
         };
-        event.process()?;
+        match output {
+            StageOutput::Sync => event.process_on_stream(stream)?,
+            StageOutput::PrepareAsync(prepared) => {
+                prepared.push(event.prepare_for_async_push_on_stream(
+                    stream,
+                    PARSEABLE.options.dataset_fields_allowed_limit,
+                )?);
+            }
+        }
     } else if !grouped {
         // Per-record path for custom-partitioned streams
         let events: Result<Vec<_>, _> = data
@@ -1241,13 +1526,22 @@ fn stage_json(
             &schemas,
             PARSEABLE.options.dataset_fields_allowed_limit,
         )?;
-        if committed && !stream.get_static_schema_flag() {
+        if committed && !static_schema_flag {
             stream
                 .stage_schema_file(stream.get_schema().as_ref().clone())
                 .map_err(EventError::from)?;
         }
-        for event in events {
-            event.process_without_field_limit()?;
+        match output {
+            StageOutput::Sync => {
+                for event in events {
+                    event.process_without_field_limit_on_stream(stream)?;
+                }
+            }
+            StageOutput::PrepareAsync(prepared) => {
+                for event in events {
+                    prepared.push(event.prepare_for_async_push_on_stream(stream, usize::MAX)?);
+                }
+            }
         }
     } else {
         let records = data
@@ -1290,7 +1584,7 @@ fn stage_json(
             &schemas,
             PARSEABLE.options.dataset_fields_allowed_limit,
         )?;
-        if committed && !stream.get_static_schema_flag() {
+        if committed && !static_schema_flag {
             stream
                 .stage_schema_file(stream.get_schema().as_ref().clone())
                 .map_err(EventError::from)?;
@@ -1423,14 +1717,16 @@ fn verify_otel_fields_count(
     }
 }
 
-fn verify_dataset_fields_count(
+pub fn verify_dataset_fields_count_on_stream(stream: &Stream) -> Result<(), PostError> {
+    verify_dataset_fields_count_value(&stream.stream_name, stream.get_schema_len())
+}
+
+fn verify_dataset_fields_count_value(
     stream_name: &str,
-    tenant_id: &Option<String>,
+    fields_count: usize,
 ) -> Result<(), PostError> {
-    let fields_count = PARSEABLE
-        .get_stream(stream_name, tenant_id)?
-        .get_schema_len();
-    let dataset_fields_warn_threshold = 0.8 * PARSEABLE.options.dataset_fields_allowed_limit as f64;
+    let limit = PARSEABLE.options.dataset_fields_allowed_limit;
+    let dataset_fields_warn_threshold = 0.8 * limit as f64;
     // Check if the fields count exceeds the warn threshold
     if fields_count > dataset_fields_warn_threshold as usize {
         tracing::trace!(
@@ -1438,21 +1734,71 @@ fn verify_dataset_fields_count(
             stream_name,
             fields_count,
             dataset_fields_warn_threshold as usize,
-            PARSEABLE.options.dataset_fields_allowed_limit
+            limit
         );
     }
     // Check if the fields count exceeds the limit
     // Return an error if the fields count exceeds the limit
-    if fields_count > PARSEABLE.options.dataset_fields_allowed_limit {
-        let error = PostError::FieldsCountLimitExceeded(
-            stream_name.to_string(),
-            fields_count,
-            PARSEABLE.options.dataset_fields_allowed_limit,
-        );
+    if fields_count > limit {
+        let error =
+            PostError::FieldsCountLimitExceeded(stream_name.to_string(), fields_count, limit);
         tracing::error!("{}", error);
         // Return an error if the fields count exceeds the limit
         return Err(error);
     }
+    Ok(())
+}
+
+fn verify_dataset_fields_count(
+    stream_name: &str,
+    tenant_id: &Option<String>,
+) -> Result<(), PostError> {
+    let stream = PARSEABLE.get_stream(stream_name, tenant_id)?;
+    verify_dataset_fields_count_on_stream(&stream)
+}
+
+/// Validates a stream handle for ingestion under a single `metadata.read()`
+/// lock with zero `Vec<LogSourceEntry>` or `String` clones on the happy path.
+pub fn validate_stream_ref_for_ingestion(
+    stream: &Stream,
+    log_source: &LogSource,
+) -> Result<(), PostError> {
+    let metadata = stream.metadata.read().expect(crate::LOCK_EXPECT);
+
+    if metadata.deleting {
+        return Err(PostError::StreamBeingDeleted(stream.stream_name.clone()));
+    }
+
+    // Validate that the stream's log source is compatible
+    let mut has_non_metric_trace = false;
+    let mut has_otel_logs = false;
+    for entry in &metadata.log_source {
+        if entry.log_source_format != LogSource::OtelTraces
+            && entry.log_source_format != LogSource::OtelMetrics
+        {
+            has_non_metric_trace = true;
+        }
+        if entry.log_source_format == LogSource::OtelLogs {
+            has_otel_logs = true;
+        }
+    }
+
+    if !has_non_metric_trace {
+        return Err(PostError::IncorrectLogFormat(stream.stream_name.clone()));
+    }
+
+    // If stream has OtelLogs as log source, only allow OtelLogs ingestion
+    if has_otel_logs && *log_source != LogSource::OtelLogs {
+        return Err(PostError::IncorrectLogFormat(stream.stream_name.clone()));
+    }
+
+    // Check for time partition
+    if metadata.time_partition.is_some() {
+        return Err(PostError::Invalid(anyhow::anyhow!(
+            "Ingestion with time partition is not supported in Parseable OSS"
+        )));
+    }
+
     Ok(())
 }
 
@@ -1462,39 +1808,7 @@ pub fn validate_stream_for_ingestion(
     tenant_id: &Option<String>,
 ) -> Result<(), PostError> {
     let stream = PARSEABLE.get_stream(stream_name, tenant_id)?;
-
-    if stream.is_deleting() {
-        return Err(PostError::StreamBeingDeleted(stream_name.to_string()));
-    }
-
-    // Validate that the stream's log source is compatible
-    stream
-        .get_log_source()
-        .iter()
-        .find(|&stream_log_source_entry| {
-            stream_log_source_entry.log_source_format != LogSource::OtelTraces
-                && stream_log_source_entry.log_source_format != LogSource::OtelMetrics
-        })
-        .ok_or(PostError::IncorrectLogFormat(stream_name.to_string()))?;
-
-    // If stream has OtelLogs as log source, only allow OtelLogs ingestion
-    let has_otel_logs = stream
-        .get_log_source()
-        .iter()
-        .any(|entry| entry.log_source_format == LogSource::OtelLogs);
-
-    if has_otel_logs && *log_source != LogSource::OtelLogs {
-        return Err(PostError::IncorrectLogFormat(stream_name.to_string()));
-    }
-
-    // Check for time partition
-    if stream.get_time_partition().is_some() {
-        return Err(PostError::Invalid(anyhow::anyhow!(
-            "Ingestion with time partition is not supported in Parseable OSS"
-        )));
-    }
-
-    Ok(())
+    validate_stream_ref_for_ingestion(&stream, log_source)
 }
 
 #[cfg(test)]
@@ -2114,6 +2428,324 @@ mod tests {
         assert!(!custom_fields.contains_key(FORMAT_KEY));
         assert!(!custom_fields.contains_key(DEFAULT_TIMESTAMP_KEY));
         assert_eq!(custom_fields.get("team").unwrap(), "payments");
+    }
+
+    #[test]
+    fn validate_stream_ref_matches_validate_stream_for_ingestion() {
+        use crate::{
+            event::format::LogSourceEntry, metadata::LogStreamMetadata,
+            parseable::install_default_test_parseable,
+        };
+        use std::collections::HashSet;
+
+        install_default_test_parseable();
+
+        fn verdict_key(res: Result<(), PostError>) -> (&'static str, String) {
+            match res {
+                Ok(()) => ("ok", String::new()),
+                Err(PostError::StreamBeingDeleted(s)) => {
+                    ("deleting", PostError::StreamBeingDeleted(s).to_string())
+                }
+                Err(PostError::IncorrectLogFormat(s)) => (
+                    "incorrect_format",
+                    PostError::IncorrectLogFormat(s).to_string(),
+                ),
+                Err(PostError::Invalid(e)) => ("invalid", PostError::Invalid(e).to_string()),
+                Err(other) => ("other", other.to_string()),
+            }
+        }
+
+        let entry = |fmt: LogSource| LogSourceEntry::new(fmt, HashSet::new());
+        let cases: &[(&str, Vec<LogSourceEntry>, bool, Option<&str>)] = &[
+            ("json_ok", vec![entry(LogSource::Json)], false, None),
+            ("otel_logs", vec![entry(LogSource::OtelLogs)], false, None),
+            (
+                "otel_metrics",
+                vec![entry(LogSource::OtelMetrics)],
+                false,
+                None,
+            ),
+            (
+                "otel_traces",
+                vec![entry(LogSource::OtelTraces)],
+                false,
+                None,
+            ),
+            (
+                "otel_metrics_and_traces",
+                vec![entry(LogSource::OtelMetrics), entry(LogSource::OtelTraces)],
+                false,
+                None,
+            ),
+            (
+                "json_and_otel_logs",
+                vec![entry(LogSource::Json), entry(LogSource::OtelLogs)],
+                false,
+                None,
+            ),
+            ("empty_sources", vec![], false, None),
+            ("deleting_json", vec![entry(LogSource::Json)], true, None),
+            (
+                "deleting_metrics_timepart",
+                vec![entry(LogSource::OtelMetrics)],
+                true,
+                Some("ts"),
+            ),
+            (
+                "time_partition_json",
+                vec![entry(LogSource::Json)],
+                false,
+                Some("ts"),
+            ),
+            (
+                "time_partition_metrics",
+                vec![entry(LogSource::OtelMetrics)],
+                false,
+                Some("ts"),
+            ),
+            (
+                "time_partition_otel_logs",
+                vec![entry(LogSource::OtelLogs)],
+                false,
+                Some("ts"),
+            ),
+        ];
+
+        let incoming_sources = [
+            LogSource::Json,
+            LogSource::Kinesis,
+            LogSource::Custom("syslog".into()),
+            LogSource::OtelLogs,
+            LogSource::OtelMetrics,
+            LogSource::OtelTraces,
+        ];
+
+        let suffix = ulid::Ulid::new().to_string().to_lowercase();
+        for tenant in [None, Some("tenant_val".to_string())] {
+            for (label, sources, deleting, time_partition) in cases {
+                let name = format!("val_{label}_{suffix}");
+                let stream = PARSEABLE.streams.get_or_create(
+                    PARSEABLE.options.clone(),
+                    name.clone(),
+                    LogStreamMetadata {
+                        log_source: sources.clone(),
+                        deleting: *deleting,
+                        time_partition: time_partition.map(str::to_owned),
+                        ..Default::default()
+                    },
+                    None,
+                    &tenant,
+                );
+
+                for incoming in &incoming_sources {
+                    let via_ref = validate_stream_ref_for_ingestion(&stream, incoming);
+                    let via_name = validate_stream_for_ingestion(&name, incoming, &tenant);
+                    assert_eq!(
+                        verdict_key(via_ref),
+                        verdict_key(via_name),
+                        "mismatch for case={label}, tenant={tenant:?}, incoming={incoming:?}"
+                    );
+                }
+            }
+        }
+
+        // Spot-check expected error ordering explicitly:
+        // 1) StreamBeingDeleted wins over IncorrectLogFormat and time_partition
+        let deleting_stream = PARSEABLE
+            .get_stream(&format!("val_deleting_metrics_timepart_{suffix}"), &None)
+            .unwrap();
+        assert!(matches!(
+            validate_stream_ref_for_ingestion(&deleting_stream, &LogSource::Json),
+            Err(PostError::StreamBeingDeleted(_))
+        ));
+        // 2) IncorrectLogFormat wins over time_partition
+        let metrics_tp_stream = PARSEABLE
+            .get_stream(&format!("val_time_partition_metrics_{suffix}"), &None)
+            .unwrap();
+        assert!(matches!(
+            validate_stream_ref_for_ingestion(&metrics_tp_stream, &LogSource::Json),
+            Err(PostError::IncorrectLogFormat(_))
+        ));
+        // 3) OtelLogs stream rejects Json with IncorrectLogFormat, accepts OtelLogs
+        let otel_logs_stream = PARSEABLE
+            .get_stream(&format!("val_otel_logs_{suffix}"), &None)
+            .unwrap();
+        assert!(matches!(
+            validate_stream_ref_for_ingestion(&otel_logs_stream, &LogSource::Json),
+            Err(PostError::IncorrectLogFormat(_))
+        ));
+        assert!(validate_stream_ref_for_ingestion(&otel_logs_stream, &LogSource::OtelLogs).is_ok());
+        // 4) Time partition returns exact Invalid message
+        let tp_stream = PARSEABLE
+            .get_stream(&format!("val_time_partition_json_{suffix}"), &None)
+            .unwrap();
+        let err = validate_stream_ref_for_ingestion(&tp_stream, &LogSource::Json).unwrap_err();
+        assert!(matches!(err, PostError::Invalid(_)));
+        assert_eq!(
+            err.to_string(),
+            "Invalid Request: Ingestion with time partition is not supported in Parseable OSS"
+        );
+    }
+
+    #[test]
+    fn ingest_helper_with_stream_and_verify_fields_count_on_stream_match_by_name() {
+        use crate::{
+            cli::Options,
+            event::format::LogSourceEntry,
+            metadata::{LogStreamMetadata, SchemaVersion},
+            parseable::install_default_test_parseable,
+        };
+        use arrow_schema::{DataType, Field};
+        use std::{collections::HashSet, sync::Arc};
+
+        install_default_test_parseable();
+        let suffix = ulid::Ulid::new().to_string().to_lowercase();
+        let name_a = format!("helper_by_name_{suffix}");
+        let name_b = format!("helper_by_stream_{suffix}");
+        let dir_a = temp_dir::TempDir::new().unwrap();
+        let dir_b = temp_dir::TempDir::new().unwrap();
+
+        let register_stream = |name: &str, dir: &temp_dir::TempDir, metadata: LogStreamMetadata| {
+            let stream = Stream::new(
+                Arc::new(Options {
+                    local_staging_path: dir.path().to_path_buf(),
+                    ..Default::default()
+                }),
+                name,
+                metadata,
+                None,
+                &None,
+            );
+            PARSEABLE
+                .streams
+                .write()
+                .unwrap()
+                .entry(DEFAULT_TENANT.to_owned())
+                .or_default()
+                .insert(name.to_owned(), stream.clone());
+            stream
+        };
+
+        let base_meta = || LogStreamMetadata {
+            schema_version: SchemaVersion::V1,
+            log_source: vec![LogSourceEntry::new(LogSource::Json, HashSet::new())],
+            ..Default::default()
+        };
+
+        let stream_a = register_stream(&name_a, &dir_a, base_meta());
+        let stream_b = register_stream(&name_b, &dir_b, base_meta());
+        let payload = serde_json::json!([
+            {"msg": "hello", "code": 200},
+            {"msg": "world", "code": 201}
+        ]);
+        let mut custom = HashMap::new();
+        custom.insert("env".to_string(), "test".to_string());
+
+        let res_a = ingest_helper(
+            name_a.clone(),
+            None,
+            LogSource::Json,
+            TelemetryType::Logs,
+            custom.clone(),
+            payload.clone(),
+            None,
+        );
+        let res_b = ingest_helper_with_stream(
+            stream_b.clone(),
+            None,
+            LogSource::Json,
+            TelemetryType::Logs,
+            custom.clone(),
+            payload,
+            None,
+        );
+
+        match (&res_a, &res_b) {
+            (Ok(()), Ok(())) => {
+                assert_eq!(stream_a.get_schema(), stream_b.get_schema());
+                assert!(stream_b.get_schema().field_with_name("msg").is_ok());
+                assert!(stream_b.get_schema().field_with_name("env").is_ok());
+            }
+            (
+                Err(PostError::FieldsCountLimitExceeded(_, c1, l1)),
+                Err(PostError::FieldsCountLimitExceeded(_, c2, l2)),
+            ) => {
+                assert_eq!((c1, l1), (c2, l2));
+            }
+            other => panic!("ingest_helper vs ingest_helper_with_stream diverged: {other:?}"),
+        }
+
+        // `Staging::from_stream` matches `Staging::new` on identical payloads.
+        let mut staging_a = Staging::new(&name_a, &None).unwrap();
+        let mut staging_b = Staging::from_stream(stream_b.clone(), &None);
+        let stage_res_a = staging_a.push(
+            serde_json::json!([{"msg": "via_staging", "code": 202}]),
+            &LogSource::Json,
+            &custom,
+            None,
+            TelemetryType::Logs,
+        );
+        let stage_res_b = staging_b.push(
+            serde_json::json!([{"msg": "via_staging", "code": 202}]),
+            &LogSource::Json,
+            &custom,
+            None,
+            TelemetryType::Logs,
+        );
+        assert_eq!(
+            stage_res_a.is_ok(),
+            stage_res_b.is_ok(),
+            "Staging::new vs Staging::from_stream diverged: {stage_res_a:?} vs {stage_res_b:?}"
+        );
+        assert_eq!(stream_a.get_schema(), stream_b.get_schema());
+
+        // `verify_dataset_fields_count_on_stream` matches `verify_dataset_fields_count`
+        assert!(verify_dataset_fields_count_on_stream(&stream_b).is_ok());
+        let limit = PARSEABLE.options.dataset_fields_allowed_limit;
+        let over_name = format!("over_limit_{suffix}");
+        let over_dir = temp_dir::TempDir::new().unwrap();
+        let over_schema: HashMap<String, Arc<Field>> = (0..=limit)
+            .map(|i| {
+                let k = format!("f{i}");
+                (k.clone(), Arc::new(Field::new(k, DataType::Utf8, true)))
+            })
+            .collect();
+        let over_stream = register_stream(
+            &over_name,
+            &over_dir,
+            LogStreamMetadata {
+                schema: over_schema,
+                schema_version: SchemaVersion::V1,
+                log_source: vec![LogSourceEntry::new(LogSource::Json, HashSet::new())],
+                ..Default::default()
+            },
+        );
+        let err_ref = verify_dataset_fields_count_on_stream(&over_stream).unwrap_err();
+        let err_name = verify_dataset_fields_count(&over_name, &None).unwrap_err();
+        assert_eq!(err_ref.to_string(), err_name.to_string());
+        assert!(matches!(
+            err_ref,
+            PostError::FieldsCountLimitExceeded(_, count, lim) if count == limit + 1 && lim == limit
+        ));
+        // Over-limit stream also fails fast in `ingest_helper_with_stream`
+        let err_ingest = ingest_helper_with_stream(
+            over_stream,
+            None,
+            LogSource::Json,
+            TelemetryType::Logs,
+            HashMap::new(),
+            serde_json::json!({}),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_ingest,
+            PostError::FieldsCountLimitExceeded(_, count, lim) if count == limit + 1 && lim == limit
+        ));
+
+        PARSEABLE.streams.delete(&name_a, &None);
+        PARSEABLE.streams.delete(&name_b, &None);
+        PARSEABLE.streams.delete(&over_name, &None);
     }
 
     // Micro-benchmarks and equivalence proofs for the shared ingest path.

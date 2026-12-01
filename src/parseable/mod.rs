@@ -36,8 +36,8 @@ pub use staging::{
     configure_memory_staging_budget, memory_staging_budget_bytes,
     set_memory_staging_external_pressure, total_memory_staging_bytes,
 };
-use streams::StreamRef;
-pub use streams::{Stream, StreamNotFound, Streams};
+pub(crate) use streams::IngestSnapshot;
+pub use streams::{Stream, StreamNotFound, StreamRef, Streams};
 use tokio::try_join;
 use tracing::error;
 
@@ -230,6 +230,8 @@ pub(crate) fn cold_load_attempted(stream_name: &str) -> bool {
 
 /// Serializes the creation of each stream on this node, see `create_stream`.
 static STREAM_CREATIONS: Lazy<crate::utils::keyed_lock::KeyedLocks<(String, String)>> =
+    Lazy::new(Default::default);
+static STREAM_LOG_SOURCE_UPDATES: Lazy<crate::utils::keyed_lock::KeyedLocks<(String, String)>> =
     Lazy::new(Default::default);
 
 fn stream_creation_key(stream_name: &str, tenant_id: &Option<String>) -> (String, String) {
@@ -814,8 +816,39 @@ impl Parseable {
         dataset_tags: impl FnOnce() -> Result<Vec<DatasetTag>, PostError>,
         dataset_labels: Vec<String>,
     ) -> Result<bool, PostError> {
-        if self.streams.contains(stream_name, tenant_id) {
-            return Ok(true);
+        let (_, existed) = self
+            .ensure_stream_with(
+                stream_name,
+                stream_type,
+                custom_partition,
+                log_source,
+                telemetry_type,
+                tenant_id,
+                dataset_tags,
+                dataset_labels,
+            )
+            .await?;
+        Ok(existed)
+    }
+
+    /// Like `create_stream_if_not_exists_with`, returning the resident
+    /// `StreamRef` alongside whether the stream already existed (`true`) or was
+    /// created by this call (`false`), so callers do not need a follow-up
+    /// `get_stream` lookup.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ensure_stream_with(
+        &self,
+        stream_name: &str,
+        stream_type: StreamType,
+        custom_partition: Option<&String>,
+        log_source: Vec<LogSourceEntry>,
+        telemetry_type: TelemetryType,
+        tenant_id: &Option<String>,
+        dataset_tags: impl FnOnce() -> Result<Vec<DatasetTag>, PostError>,
+        dataset_labels: Vec<String>,
+    ) -> Result<(StreamRef, bool), PostError> {
+        if let Ok(stream) = self.get_stream(stream_name, tenant_id) {
+            return Ok((stream, true));
         }
 
         // validate custom partition if provided
@@ -829,8 +862,8 @@ impl Parseable {
         let _creating = STREAM_CREATIONS
             .lock(stream_creation_key(stream_name, tenant_id))
             .await;
-        if self.streams.contains(stream_name, tenant_id) {
-            return Ok(true);
+        if let Ok(stream) = self.get_stream(stream_name, tenant_id) {
+            return Ok((stream, true));
         }
 
         // For distributed deployments, if the stream not found in memory map,
@@ -841,29 +874,33 @@ impl Parseable {
                 .load_stream_from_storage(stream_name, tenant_id)
                 .await?
         {
-            return Ok(true);
+            let stream = self
+                .get_stream(stream_name, tenant_id)
+                .expect(STREAM_EXISTS);
+            return Ok((stream, true));
         }
 
         // This request creates the stream: only now are its tags asked for
         let dataset_tags = dataset_tags()?;
-        self.write_new_stream(
-            stream_name.to_string(),
-            "",
-            None,
-            custom_partition,
-            false,
-            Arc::new(Schema::empty()),
-            stream_type,
-            log_source,
-            telemetry_type,
-            tenant_id,
-            dataset_tags,
-            dataset_labels,
-            true,
-        )
-        .await?;
+        let stream = self
+            .write_new_stream(
+                stream_name.to_string(),
+                "",
+                None,
+                custom_partition,
+                false,
+                Arc::new(Schema::empty()),
+                stream_type,
+                log_source,
+                telemetry_type,
+                tenant_id,
+                dataset_tags,
+                dataset_labels,
+                true,
+            )
+            .await?;
 
-        Ok(false)
+        Ok((stream, false))
     }
 
     pub async fn add_update_log_source(
@@ -875,46 +912,88 @@ impl Parseable {
         let stream = self
             .get_stream(stream_name, tenant_id)
             .expect(STREAM_EXISTS);
-        let mut log_sources = stream.get_log_source();
-        let mut changed = false;
+        self.add_update_log_source_on_stream(&stream, log_source, tenant_id)
+            .await
+    }
 
-        // Try to find existing log source with the same format
-        if let Some(stream_log_source) = log_sources
-            .iter_mut()
-            .find(|source| source.log_source_format == log_source.log_source_format)
+    /// Updates the stream's recorded log sources and fields if `log_source`
+    /// introduces a new format or any new field, persisting only on change.
+    ///
+    /// Fast path: takes a single `stream.metadata.read()` lock and returns
+    /// `Ok(())` with zero clones and zero `HashSet` allocations when a matching
+    /// entry already exists and either `log_source.fields` is empty or every
+    /// field is already present.
+    pub async fn add_update_log_source_on_stream(
+        &self,
+        stream: &Stream,
+        log_source: LogSourceEntry,
+        tenant_id: &Option<String>,
+    ) -> Result<(), StreamError> {
+        // Fast path: check under a read lock with zero clones or allocations.
         {
-            // Use a HashSet to efficiently track only new fields
-            let existing_fields: HashSet<String> =
-                stream_log_source.fields.iter().cloned().collect();
-            let new_fields: HashSet<String> = log_source
-                .fields
+            let metadata = stream.metadata.read().expect(crate::LOCK_EXPECT);
+            if let Some(existing) = metadata
+                .log_source
                 .iter()
-                .filter(|field| !existing_fields.contains(*field))
-                .cloned()
-                .collect();
-
-            // Only update if there are new fields to add
-            if !new_fields.is_empty() {
-                stream_log_source.fields.extend(new_fields);
-                changed = true;
+                .find(|source| source.log_source_format == log_source.log_source_format)
+                && (log_source.fields.is_empty()
+                    || log_source
+                        .fields
+                        .iter()
+                        .all(|field| existing.fields.contains(field)))
+            {
+                return Ok(());
             }
-        } else {
-            // If no matching log source found, add the new one
-            log_sources.push(log_source);
-            changed = true;
         }
 
-        // Only persist to storage if we made changes
-        if changed {
-            stream.set_log_source(log_sources.clone());
+        // Slow path: serialize per-stream log_source updates so concurrent
+        // additions cannot clobber each other, persist BEFORE updating memory
+        // so failed storage writes remain retryable on the next request.
+        let _updating = STREAM_LOG_SOURCE_UPDATES
+            .lock(stream_creation_key(&stream.stream_name, tenant_id))
+            .await;
 
-            let storage = self.storage.get_object_store();
-            if let Err(err) = storage
-                .update_log_source_in_stream(stream_name, &log_sources, tenant_id)
-                .await
+        let updated_log_sources = {
+            let metadata = stream.metadata.read().expect(crate::LOCK_EXPECT);
+            if let Some(existing) = metadata
+                .log_source
+                .iter()
+                .find(|source| source.log_source_format == log_source.log_source_format)
+                && (log_source.fields.is_empty()
+                    || log_source
+                        .fields
+                        .iter()
+                        .all(|field| existing.fields.contains(field)))
             {
-                return Err(StreamError::Storage(err));
+                return Ok(());
             }
+
+            let mut candidate = metadata.log_source.clone();
+            if let Some(existing) = candidate
+                .iter_mut()
+                .find(|source| source.log_source_format == log_source.log_source_format)
+            {
+                for field in log_source.fields {
+                    existing.fields.insert(field);
+                }
+            } else {
+                candidate.push(log_source);
+            }
+            candidate
+        };
+
+        let storage = self.storage.get_object_store();
+        if let Err(err) = storage
+            .update_log_source_in_stream(&stream.stream_name, &updated_log_sources, tenant_id)
+            .await
+        {
+            return Err(StreamError::Storage(err));
+        }
+
+        // Only update in-memory metadata after storage persistence succeeded.
+        {
+            let mut metadata = stream.metadata.write().expect(crate::LOCK_EXPECT);
+            metadata.log_source = updated_log_sources;
         }
 
         Ok(())
@@ -1119,22 +1198,23 @@ impl Parseable {
         if self.streams.contains(&stream_name, tenant_id) {
             return Ok(false);
         }
-        self.write_new_stream(
-            stream_name,
-            time_partition,
-            time_partition_limit,
-            custom_partition,
-            static_schema_flag,
-            schema,
-            stream_type,
-            log_source,
-            telemetry_type,
-            tenant_id,
-            dataset_tags,
-            dataset_labels,
-            infer_timestamp,
-        )
-        .await?;
+        let _ = self
+            .write_new_stream(
+                stream_name,
+                time_partition,
+                time_partition_limit,
+                custom_partition,
+                static_schema_flag,
+                schema,
+                stream_type,
+                log_source,
+                telemetry_type,
+                tenant_id,
+                dataset_tags,
+                dataset_labels,
+                infer_timestamp,
+            )
+            .await?;
         Ok(true)
     }
 
@@ -1156,7 +1236,7 @@ impl Parseable {
         dataset_tags: Vec<DatasetTag>,
         dataset_labels: Vec<String>,
         infer_timestamp: bool,
-    ) -> Result<(), CreateStreamError> {
+    ) -> Result<StreamRef, CreateStreamError> {
         // fail to proceed if invalid stream name
         if stream_type != StreamType::Internal {
             validator::new_stream_name(&stream_name, stream_type)?;
@@ -1221,19 +1301,17 @@ impl Parseable {
                     .map(|ingestor_metadata| ingestor_metadata.get_node_id());
 
                 // Gets write privileges only for creating the stream when it doesn't already exist.
-                self.streams.get_or_create(
+                let stream = self.streams.get_or_create(
                     self.options.clone(),
                     stream_name.to_owned(),
                     metadata,
                     ingestor_id,
                     tenant_id,
                 );
+                Ok(stream)
             }
-            Err(err) => {
-                return Err(CreateStreamError::Storage { stream_name, err });
-            }
+            Err(err) => Err(CreateStreamError::Storage { stream_name, err }),
         }
-        Ok(())
     }
 
     async fn validate_and_update_custom_partition(
@@ -2132,5 +2210,256 @@ mod tests {
             let resolved = resolve_telemetry_type(&source, TelemetryType::Logs, false).unwrap();
             assert_eq!(resolved, TelemetryType::Logs);
         }
+    }
+
+    #[tokio::test]
+    async fn add_update_log_source_fast_path_skips_write_lock_and_persistence() {
+        use crate::storage::{FSConfig, LocalFS};
+
+        let dir = tempfile::tempdir().unwrap();
+        // Absent backing directory: any persistence attempt would fail or create it.
+        let root = dir.path().join("absent-storage");
+        let storage = Arc::new(LocalFS::new(root.clone()));
+        let server = Parseable::new(
+            Options::default(),
+            #[cfg(feature = "kafka")]
+            KafkaConfig::parse_from(["test"]),
+            Arc::new(FSConfig { root: root.clone() }),
+            Arc::new(ObjectStoreMetastore {
+                storage: storage.clone(),
+            }),
+            storage,
+        );
+
+        let name = new_stream_name("logsourcefast");
+        let initial_sources = vec![
+            LogSourceEntry::new(LogSource::Json, HashSet::new()),
+            LogSourceEntry::new(
+                LogSource::Custom("syslog".into()),
+                HashSet::from(["host".to_string(), "msg".to_string()]),
+            ),
+        ];
+        let stream = server.streams.get_or_create(
+            server.options.clone(),
+            name.clone(),
+            LogStreamMetadata {
+                log_source: initial_sources.clone(),
+                ..Default::default()
+            },
+            None,
+            &None,
+        );
+
+        // Hold a read lock while polling the fast path: any attempt to take a
+        // write lock would deadlock here.
+        {
+            let _read_guard = stream.metadata.read().unwrap();
+
+            // Matching format with empty fields -> immediate Ok(())
+            let fut = server.add_update_log_source_on_stream(
+                &stream,
+                LogSourceEntry::new(LogSource::Json, HashSet::new()),
+                &None,
+            );
+            tokio::pin!(fut);
+            assert!(matches!(
+                futures::poll!(fut),
+                std::task::Poll::Ready(Ok(()))
+            ));
+
+            // Matching format with a subset of existing fields -> immediate Ok(())
+            let fut = server.add_update_log_source_on_stream(
+                &stream,
+                LogSourceEntry::new(
+                    LogSource::Custom("syslog".into()),
+                    HashSet::from(["host".to_string()]),
+                ),
+                &None,
+            );
+            tokio::pin!(fut);
+            assert!(matches!(
+                futures::poll!(fut),
+                std::task::Poll::Ready(Ok(()))
+            ));
+
+            // Matching format with all existing fields -> immediate Ok(())
+            let fut = server.add_update_log_source_on_stream(
+                &stream,
+                LogSourceEntry::new(
+                    LogSource::Custom("syslog".into()),
+                    HashSet::from(["host".to_string(), "msg".to_string()]),
+                ),
+                &None,
+            );
+            tokio::pin!(fut);
+            assert!(matches!(
+                futures::poll!(fut),
+                std::task::Poll::Ready(Ok(()))
+            ));
+        }
+
+        // Also exercise the by-name wrapper on the fast path.
+        server
+            .add_update_log_source(
+                &name,
+                LogSourceEntry::new(LogSource::Json, HashSet::new()),
+                &None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(stream.get_log_source(), initial_sources);
+        assert!(
+            !root.exists(),
+            "unchanged log source must never touch storage"
+        );
+    }
+
+    #[tokio::test]
+    async fn add_update_log_source_updates_and_persists_new_format_and_fields() {
+        install_default_test_parseable();
+        let storage = PARSEABLE.storage.get_object_store();
+
+        for tenant in [None, Some("tenant1".to_string())] {
+            let name = new_stream_name("logsourcepersist");
+            let initial = vec![LogSourceEntry::new(LogSource::Json, HashSet::new())];
+            storage
+                .create_stream(
+                    &name,
+                    ObjectStoreFormat {
+                        log_source: initial.clone(),
+                        ..Default::default()
+                    },
+                    Arc::new(Schema::empty()),
+                    &tenant,
+                )
+                .await
+                .unwrap();
+            let stream = PARSEABLE.streams.get_or_create(
+                PARSEABLE.options.clone(),
+                name.clone(),
+                LogStreamMetadata {
+                    log_source: initial,
+                    ..Default::default()
+                },
+                None,
+                &tenant,
+            );
+
+            // Adding a new log source format updates memory and persists.
+            PARSEABLE
+                .add_update_log_source_on_stream(
+                    &stream,
+                    LogSourceEntry::new(
+                        LogSource::Custom("syslog".into()),
+                        HashSet::from(["host".to_string()]),
+                    ),
+                    &tenant,
+                )
+                .await
+                .unwrap();
+
+            let expected_after_format = vec![
+                LogSourceEntry::new(LogSource::Json, HashSet::new()),
+                LogSourceEntry::new(
+                    LogSource::Custom("syslog".into()),
+                    HashSet::from(["host".to_string()]),
+                ),
+            ];
+            assert_eq!(stream.get_log_source(), expected_after_format);
+            let stored: ObjectStoreFormat = serde_json::from_slice(
+                &PARSEABLE
+                    .metastore
+                    .get_stream_json(&name, false, &tenant, false)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(stored.log_source, expected_after_format);
+
+            // Adding a new field to an existing format updates memory and persists.
+            PARSEABLE
+                .add_update_log_source_on_stream(
+                    &stream,
+                    LogSourceEntry::new(
+                        LogSource::Custom("syslog".into()),
+                        HashSet::from(["host".to_string(), "severity".to_string()]),
+                    ),
+                    &tenant,
+                )
+                .await
+                .unwrap();
+
+            let expected_after_field = vec![
+                LogSourceEntry::new(LogSource::Json, HashSet::new()),
+                LogSourceEntry::new(
+                    LogSource::Custom("syslog".into()),
+                    HashSet::from(["host".to_string(), "severity".to_string()]),
+                ),
+            ];
+            assert_eq!(stream.get_log_source(), expected_after_field);
+            let stored: ObjectStoreFormat = serde_json::from_slice(
+                &PARSEABLE
+                    .metastore
+                    .get_stream_json(&name, false, &tenant, false)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(stored.log_source, expected_after_field);
+
+            // Re-sending the same fields now hits the fast path cleanly.
+            PARSEABLE
+                .add_update_log_source(
+                    &name,
+                    LogSourceEntry::new(
+                        LogSource::Custom("syslog".into()),
+                        HashSet::from(["severity".to_string()]),
+                    ),
+                    &tenant,
+                )
+                .await
+                .unwrap();
+            assert_eq!(stream.get_log_source(), expected_after_field);
+
+            PARSEABLE.streams.delete(&name, &tenant);
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_stream_with_returns_stream_ref_and_existed_flag() {
+        install_default_test_parseable();
+        let name = new_stream_name("ensurestream");
+
+        let (created_stream, existed) = PARSEABLE
+            .ensure_stream_with(
+                &name,
+                StreamType::UserDefined,
+                None,
+                vec![LogSourceEntry::new(LogSource::Json, HashSet::new())],
+                TelemetryType::Logs,
+                &None,
+                || Ok(vec![]),
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert!(!existed);
+
+        let (existing_stream, existed) = PARSEABLE
+            .ensure_stream_with(
+                &name,
+                StreamType::UserDefined,
+                None,
+                vec![LogSourceEntry::new(LogSource::Json, HashSet::new())],
+                TelemetryType::Logs,
+                &None,
+                || Err(PostError::Invalid(anyhow::anyhow!("must not be called"))),
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert!(existed);
+        assert!(Arc::ptr_eq(&created_stream, &existing_stream));
     }
 }

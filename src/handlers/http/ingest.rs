@@ -17,27 +17,35 @@
  */
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
+use actix_web::error::JsonPayloadError;
 use actix_web::http::StatusCode;
 use actix_web::web::{self, Json, Path};
 use actix_web::{
-    HttpRequest, HttpResponse,
+    HttpMessage, HttpRequest, HttpResponse,
     http::header::{ContentType, HeaderMap},
 };
 use arrow_array::RecordBatch;
+use arrow_schema::Field;
 use bytes::Bytes;
 use chrono::Utc;
 use once_cell::sync::Lazy;
 use rayon::{ThreadPool, ThreadPoolBuilder};
+use serde_json::Value;
 use tokio::sync::oneshot;
 use tracing::error;
 
 use crate::event::error::EventError;
+use crate::event::format::json::{FlatJsonBatch, try_parse_flat_json_bytes_to_recordbatch};
 use crate::event::format::known_schema::{self, KNOWN_SCHEMA_LIST};
 use crate::event::format::{self, EventFormat, LogSource, LogSourceEntry};
 use crate::event::{self, FORMAT_KEY, USER_AGENT_KEY};
+#[cfg(test)]
+use crate::handlers::http::modal::utils::ingest_utils::ingest_helper;
 use crate::handlers::http::modal::utils::ingest_utils::{
-    ingest_helper, otel_response, process_otel_content, validate_stream_for_ingestion,
+    otel_response, prepare_json_push_with_stream, process_otel_content,
+    validate_stream_ref_for_ingestion,
 };
 use crate::handlers::{
     DATASET_TAGS_KEY, DatasetTag, EXTRACT_LOG_KEY, LOG_SOURCE_KEY, STREAM_NAME_HEADER_KEY,
@@ -50,14 +58,18 @@ use crate::option::Mode;
 use crate::otel::logs::OTEL_LOG_KNOWN_FIELD_LIST;
 use crate::otel::metrics::OTEL_METRICS_KNOWN_FIELD_LIST;
 use crate::otel::traces::OTEL_TRACES_KNOWN_FIELD_LIST;
-use crate::parseable::{PARSEABLE, StreamNotFound};
+use crate::parseable::{PARSEABLE, Stream, StreamNotFound, StreamRef};
 use crate::storage::{ObjectStorageError, StreamType};
+use crate::utils::arrow::{add_parseable_fields, count_custom_fields_not_applied};
 use crate::utils::get_tenant_id_from_request;
 use crate::utils::header_parsing::{ParseHeaderError, optional_header_str};
-use crate::utils::json::{flatten::JsonFlattenError, strict::StrictValue};
+use crate::utils::json::{
+    flatten::{FlattenBudget, FlattenLimits, JsonFlattenError},
+    strict::StrictValue,
+};
 
 use super::logstream::error::{CreateStreamError, StreamError};
-use super::modal::utils::ingest_utils::{flatten_and_push_logs, get_custom_fields_from_header};
+use super::modal::utils::ingest_utils::get_custom_fields_from_header;
 use super::users::dashboards::DashboardError;
 use super::users::filters::FiltersError;
 
@@ -105,13 +117,411 @@ fn is_internal_stream(stream_name: &str, tenant_id: &Option<String>) -> bool {
         .is_ok_and(|stream| stream.get_stream_type() == StreamType::Internal)
 }
 
+/// A body no longer than this is parsed where the handler runs. Parsing it
+/// takes less than handing it to another thread and waking up for the result,
+/// so only larger bodies leave the worker.
+const INLINE_PARSE_MAX_BYTES: usize = 4 * 1024;
+
+/// The parsed body of a request to `/api/v1/ingest`
+enum IngestBody {
+    /// The JSON value, for the general path
+    Json(Value),
+    /// The record batch of its rows, built straight from the bytes
+    Flat(Box<FlatBody>),
+}
+
+struct FlatBody {
+    rb: RecordBatch,
+    origin_size: u64,
+    p_timestamp: chrono::DateTime<Utc>,
+    schema_key: String,
+    preencoded: Option<crate::parseable::staging::writer::PreEncodedBatch>,
+    /// The stream's schema the batch was built for
+    schema: Arc<HashMap<String, Arc<Field>>>,
+    /// The body, parsed again for the general path should the stream have
+    /// changed by the time the batch is staged
+    bytes: web::Bytes,
+}
+
+/// Configuration for `JsonBytes`, matching `actix_web::web::JsonConfig`'s
+/// payload limit while letting `/api/v1/ingest` parse JSON off the worker thread.
+#[derive(Clone, Copy, Debug)]
+pub struct JsonBytesConfig {
+    pub limit: usize,
+}
+
+impl Default for JsonBytesConfig {
+    fn default() -> Self {
+        Self {
+            limit: crate::handlers::http::max_event_payload_size(),
+        }
+    }
+}
+
+/// Raw JSON request body extractor that preserves Actix's exact `Json<T>`
+/// extraction precedence (`ContentType` checked before reading payload bytes,
+/// then `OverflowKnownLength` / `Overflow` / `Payload`) without deserializing
+/// JSON on the Actix worker thread.
+pub struct JsonBytes(pub web::Bytes);
+
+impl From<web::Bytes> for JsonBytes {
+    fn from(bytes: web::Bytes) -> Self {
+        Self(bytes)
+    }
+}
+
+impl actix_web::FromRequest for JsonBytes {
+    type Error = actix_web::Error;
+    type Future = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self, Self::Error>>>>;
+
+    fn from_request(req: &HttpRequest, payload: &mut actix_web::dev::Payload) -> Self::Future {
+        if !has_json_content_type(req) {
+            return Box::pin(async { Err(JsonPayloadError::ContentType.into()) });
+        }
+        let limit = req
+            .app_data::<JsonBytesConfig>()
+            .map_or_else(crate::handlers::http::max_event_payload_size, |cfg| {
+                cfg.limit
+            });
+        if let Some(len) = req
+            .headers()
+            .get(actix_web::http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<usize>().ok())
+            && len > limit
+        {
+            return Box::pin(async move {
+                Err(JsonPayloadError::OverflowKnownLength { length: len, limit }.into())
+            });
+        }
+        let mut stream = payload.take();
+        Box::pin(async move {
+            use futures_util::StreamExt;
+            let mut buf = actix_web::web::BytesMut::new();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(JsonPayloadError::Payload)?;
+                if buf.len().saturating_add(chunk.len()) > limit {
+                    return Err(JsonPayloadError::Overflow { limit }.into());
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(JsonBytes(buf.freeze()))
+        })
+    }
+}
+
+/// Whether the request has the content type the `Json` extractor asks for by
+/// default: a JSON subtype or suffix.
+fn has_json_content_type(req: &HttpRequest) -> bool {
+    matches!(
+        req.mime_type(),
+        Ok(Some(mime))
+            if mime.subtype() == actix_web::mime::JSON
+                || mime.suffix() == Some(actix_web::mime::JSON)
+    )
+}
+
+/// The stream a request with `LogSource::Json` would be staged into, when it
+/// is in memory and flat rows are not flattened further, for
+/// `parse_flat_body`. Nothing is reported from here: every problem with the
+/// request is left to the handler, which only loses the shorter path.
+fn flat_ingest_stream(req: &HttpRequest) -> Option<StreamRef> {
+    let stream_name = optional_header_str(req.headers(), STREAM_NAME_HEADER_KEY).ok()??;
+    let tenant_id = get_tenant_id_from_request(req).ok()?;
+    // As `process_non_partitioned` asks before it takes a batch as flat
+    if PARSEABLE.options.event_flatten_level < 2 {
+        return None;
+    }
+    let stream = PARSEABLE.get_stream(stream_name, &tenant_id).ok()?;
+    (stream.get_stream_type() != StreamType::Internal).then_some(stream)
+}
+
+/// The stream's schema, when a flat batch of a `LogSource::Json` request is
+/// staged into the stream as it is: the non-partitioned branch of
+/// `stage_json`, for a stream `try_parse_flat_json_bytes_to_recordbatch` takes
+/// (schema version 1, dynamic schema, already initialized) and that is within
+/// its field limit (above it the general path refuses the request).
+fn flat_staging_schema(stream: &Stream) -> Option<Arc<HashMap<String, Arc<Field>>>> {
+    let snapshot = stream.ingest_snapshot();
+    (!snapshot.schema.is_empty()
+        && snapshot.schema_version == SchemaVersion::V1
+        && !snapshot.static_schema_flag
+        && snapshot.custom_partition.is_none()
+        && stream.get_time_partition().is_none()
+        && snapshot.schema.len() <= PARSEABLE.options.dataset_fields_allowed_limit)
+        .then_some(snapshot.schema)
+}
+
+/// The batch of a body of flat rows of the stream's existing fields, with
+/// Parseable metadata columns attached and IPC bytes pre-encoded on the CPU
+/// thread so staging can await `Stream::push_async` directly without a second
+/// Rayon hop. Returns `None` for any other body or stream.
+fn parse_flat_body(
+    bytes: &web::Bytes,
+    stream: &Stream,
+    p_custom_fields: &HashMap<String, String>,
+) -> Option<FlatBody> {
+    let schema = flat_staging_schema(stream)?;
+    // The request's budget, as `flatten_and_push_logs` creates it. Nothing
+    // else of the request is charged to it on this path.
+    let mut budget = FlattenBudget::new(FlattenLimits::from_config());
+    let FlatJsonBatch { rb, origin_size } = try_parse_flat_json_bytes_to_recordbatch(
+        bytes,
+        &schema,
+        SchemaVersion::V1,
+        false,
+        &mut budget,
+    )?;
+    let p_timestamp = Utc::now();
+    // If attaching custom fields fails, fall back to the general path so error
+    // precedence (validation before staging) is preserved identically.
+    let rb = add_parseable_fields(rb, p_timestamp, p_custom_fields, &schema).ok()?;
+    let schema_key = event::get_schema_key(&rb.schema().fields);
+    let preencoded = stream.preencode_for_push(&rb, StreamType::UserDefined);
+    Some(FlatBody {
+        rb,
+        origin_size,
+        p_timestamp,
+        schema_key,
+        preencoded,
+        schema,
+        bytes: bytes.clone(),
+    })
+}
+
+/// Parses a request body as the `Json<StrictValue>` extractor did, failing
+/// with the same error. With a `flat_stream` the body is first tried as a
+/// batch of flat rows of that stream, which succeeds only for a body that is
+/// strict JSON.
+fn parse_body(
+    bytes: web::Bytes,
+    flat_stream: Option<StreamRef>,
+    p_custom_fields: &HashMap<String, String>,
+) -> Result<IngestBody, serde_json::Error> {
+    if let Some(stream) = flat_stream
+        && let Some(flat) = parse_flat_body(&bytes, &stream, p_custom_fields)
+    {
+        return Ok(IngestBody::Flat(Box::new(flat)));
+    }
+    serde_json::from_slice::<StrictValue>(&bytes).map(|json| IngestBody::Json(json.into_inner()))
+}
+
+/// `parse_body`, off the worker thread for all but small bodies
+async fn parse_body_off_worker(
+    bytes: web::Bytes,
+    flat_stream: Option<StreamRef>,
+    p_custom_fields: HashMap<String, String>,
+) -> Result<
+    (
+        Result<IngestBody, serde_json::Error>,
+        HashMap<String, String>,
+    ),
+    PostError,
+> {
+    if bytes.len() <= INLINE_PARSE_MAX_BYTES {
+        let parsed = parse_body(bytes, flat_stream, &p_custom_fields);
+        return Ok((parsed, p_custom_fields));
+    }
+    let (s, r) = oneshot::channel();
+    rayon::spawn(move || {
+        let parsed = parse_body(bytes, flat_stream, &p_custom_fields);
+        let _ = s.send((parsed, p_custom_fields));
+    });
+    r.await.map_err(|e| PostError::CustomError(e.to_string()))
+}
+
+fn flat_body_matches_schema(
+    rb: &RecordBatch,
+    built_schema: &Arc<HashMap<String, Arc<Field>>>,
+    current_schema: &Arc<HashMap<String, Arc<Field>>>,
+    p_custom_fields: &HashMap<String, String>,
+) -> bool {
+    if Arc::ptr_eq(current_schema, built_schema) {
+        return true;
+    }
+    rb.schema_ref().fields().iter().all(|field| {
+        let name = field.name();
+        match current_schema.get(name) {
+            Some(current_field) => current_field == field,
+            None => !built_schema.contains_key(name) && p_custom_fields.contains_key(name),
+        }
+    }) && p_custom_fields
+        .keys()
+        .all(|k| current_schema.get(k) == built_schema.get(k))
+}
+
+/// Runs `prepare_json_push_with_stream` on Rayon (freeing the CPU worker before
+/// entering `PushQueue`) and awaits `PreparedEventPush::push_async`.
+#[allow(clippy::too_many_arguments)]
+async fn stage_json_body_async(
+    stream: StreamRef,
+    tenant_id: Option<String>,
+    log_source: LogSource,
+    telemetry_type: TelemetryType,
+    p_custom_fields: HashMap<String, String>,
+    json: Value,
+    time_partition: Option<String>,
+) -> Result<(), PostError> {
+    let stream_for_cpu = stream.clone();
+    let (s, r) = oneshot::channel();
+    rayon::spawn(move || {
+        let res = prepare_json_push_with_stream(
+            stream_for_cpu,
+            &tenant_id,
+            &log_source,
+            telemetry_type,
+            &p_custom_fields,
+            json,
+            time_partition,
+        );
+        let _ = s.send(res);
+    });
+    if let Some(prepared_events) = r
+        .await
+        .map_err(|e| PostError::CustomError(e.to_string()))??
+    {
+        for prepared in prepared_events {
+            prepared.push_async(&stream, true).await.map_err(|e| {
+                let post_err: PostError = e.into();
+                error!(
+                    "Ingestion failed for stream {}: {post_err}",
+                    stream.stream_name
+                );
+                post_err
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Stages the pre-built, pre-encoded batch of a flat body directly via
+/// `Stream::push_async` without a second Rayon hop or blocking any Rayon
+/// worker. Should the stream no longer be the one the batch was built for, the
+/// body is re-parsed on Rayon and goes through the general path instead.
+#[allow(clippy::too_many_arguments)]
+async fn stage_flat_body_async(
+    flat: FlatBody,
+    stream: StreamRef,
+    tenant_id: Option<String>,
+    log_source: LogSource,
+    telemetry_type: TelemetryType,
+    p_custom_fields: HashMap<String, String>,
+    time_partition: Option<String>,
+) -> Result<(), PostError> {
+    let FlatBody {
+        rb,
+        origin_size,
+        p_timestamp,
+        schema_key,
+        preencoded,
+        schema,
+        bytes,
+    } = flat;
+    let still_valid = time_partition.is_none()
+        && flat_staging_schema(&stream).is_some_and(|current| {
+            flat_body_matches_schema(&rb, &schema, &current, &p_custom_fields)
+        });
+    if !still_valid {
+        let stream_for_cpu = stream.clone();
+        let (s, r) = oneshot::channel();
+        rayon::spawn(move || {
+            let res = serde_json::from_slice::<StrictValue>(&bytes)
+                .map_err(PostError::from)
+                .and_then(|json| {
+                    prepare_json_push_with_stream(
+                        stream_for_cpu,
+                        &tenant_id,
+                        &log_source,
+                        telemetry_type,
+                        &p_custom_fields,
+                        json.into_inner(),
+                        time_partition,
+                    )
+                });
+            let _ = s.send(res);
+        });
+        if let Some(prepared_events) = r
+            .await
+            .map_err(|e| PostError::CustomError(e.to_string()))??
+        {
+            for prepared in prepared_events {
+                prepared.push_async(&stream, true).await.map_err(|e| {
+                    let post_err: PostError = e.into();
+                    error!(
+                        "Ingestion failed for stream {}: {post_err}",
+                        stream.stream_name
+                    );
+                    post_err
+                })?;
+            }
+        }
+        return Ok(());
+    }
+
+    let stream_name = stream.stream_name.clone();
+    count_custom_fields_not_applied(&rb, &p_custom_fields, &stream_name, &tenant_id);
+    let event = event::Event {
+        rb,
+        stream_name: stream_name.clone(),
+        origin_format: "json",
+        origin_size,
+        is_first_event: false,
+        parsed_timestamp: p_timestamp.naive_utc(),
+        time_partition: None,
+        custom_partition_values: HashMap::new(),
+        stream_type: StreamType::UserDefined,
+        telemetry_type,
+        tenant_id,
+    };
+    let prepared = event
+        .prepare_preencoded_for_async_push_on_stream(
+            &stream,
+            PARSEABLE.options.dataset_fields_allowed_limit,
+            schema_key,
+            preencoded,
+        )
+        .map_err(PostError::from)
+        .inspect_err(|e| error!("Ingestion failed for stream {stream_name}: {e}"))?;
+    prepared
+        .push_async(&stream, true)
+        .await
+        .map_err(PostError::from)
+        .inspect_err(|e| error!("Ingestion failed for stream {stream_name}: {e}"))?;
+    Ok(())
+}
+
 // Handler for POST /api/v1/ingest
 // ingests events by extracting stream name from header
 // creates if stream does not exist
-pub async fn ingest(
-    req: HttpRequest,
-    Json(json): Json<StrictValue>,
-) -> Result<HttpResponse, PostError> {
+//
+// The body is taken as bytes and parsed off the worker thread. It used to be
+// extracted as `Json<StrictValue>`, which parsed it on the worker before the
+// handler ran; a request that extractor refused is still refused first, with
+// the response the extractor gave.
+pub async fn ingest(req: HttpRequest, body: JsonBytes) -> Result<HttpResponse, PostError> {
+    let body = body.0;
+    if !has_json_content_type(&req) {
+        return Ok(HttpResponse::from_error(JsonPayloadError::ContentType));
+    }
+    let log_source = req
+        .headers()
+        .get(LOG_SOURCE_KEY)
+        .and_then(|h| h.to_str().ok())
+        .map_or(LogSource::default(), LogSource::from);
+    // Only a plain JSON body can be built into a batch without its value:
+    // a custom source extracts fields from the value, the others reshape it.
+    let flat_stream = (log_source == LogSource::Json)
+        .then(|| flat_ingest_stream(&req))
+        .flatten();
+    let had_non_internal_flat_stream = flat_stream.is_some();
+    let p_custom_fields = get_custom_fields_from_header(&req);
+    let (parsed_body, mut p_custom_fields) =
+        parse_body_off_worker(body, flat_stream, p_custom_fields).await?;
+    let mut body = match parsed_body {
+        Ok(body) => body,
+        Err(e) => return Ok(HttpResponse::from_error(JsonPayloadError::Deserialize(e))),
+    };
+
     let Some(stream_name) = optional_header_str(req.headers(), STREAM_NAME_HEADER_KEY)? else {
         return Err(PostError::Header(ParseHeaderError::MissingStreamName));
     };
@@ -119,16 +529,11 @@ pub async fn ingest(
     let tenant_id = get_tenant_id_from_request(&req)?;
     // One stream lookup answers the internal-stream question directly; building
     // the tenant's list of internal stream names would lock every stream's
-    // metadata on every request.
-    if is_internal_stream(&stream_name, &tenant_id) {
+    // metadata on every request. When `flat_ingest_stream` already verified a
+    // non-internal stream for these exact headers, skip the redundant lookup.
+    if !had_non_internal_flat_stream && is_internal_stream(&stream_name, &tenant_id) {
         return Err(PostError::InternalStream(stream_name));
     }
-
-    let log_source = req
-        .headers()
-        .get(LOG_SOURCE_KEY)
-        .and_then(|h| h.to_str().ok())
-        .map_or(LogSource::default(), LogSource::from);
 
     let telemetry_type = req
         .headers()
@@ -152,23 +557,17 @@ pub async fn ingest(
         return Err(PostError::OtelNotSupported(stream_name));
     }
 
-    let mut p_custom_fields = get_custom_fields_from_header(&req);
-    let mut json = json.into_inner();
-
-    let fields = match &log_source {
-        LogSource::Custom(src) => KNOWN_SCHEMA_LIST.extract_from_inline_log(
-            &mut json,
-            &mut p_custom_fields,
-            src,
-            extract_log.as_deref(),
-        )?,
+    // A body of a custom source is always parsed to its value
+    let fields = match (&log_source, &mut body) {
+        (LogSource::Custom(src), IngestBody::Json(json)) => KNOWN_SCHEMA_LIST
+            .extract_from_inline_log(json, &mut p_custom_fields, src, extract_log.as_deref())?,
         _ => HashSet::new(),
     };
 
     let log_source_entry = LogSourceEntry::new(log_source.clone(), fields);
 
-    PARSEABLE
-        .create_stream_if_not_exists_with(
+    let (stream, _existed) = PARSEABLE
+        .ensure_stream_with(
             &stream_name,
             StreamType::UserDefined,
             None,
@@ -184,16 +583,15 @@ pub async fn ingest(
             e
         })?;
 
-    // if stream exists, fetch the stream log source
+    // if stream exists, validate the stream log source directly under one read lock
     // return error if the stream log source is otel traces or otel metrics
-    validate_stream_for_ingestion(&stream_name, &log_source, &tenant_id).map_err(|e| {
+    validate_stream_ref_for_ingestion(&stream, &log_source).map_err(|e| {
         error!("Ingestion failed for stream {stream_name}: {e}");
         e
     })?;
-    let stream = PARSEABLE.get_stream(&stream_name, &tenant_id)?;
 
     PARSEABLE
-        .add_update_log_source(&stream_name, log_source_entry, &tenant_id)
+        .add_update_log_source_on_stream(&stream, log_source_entry, &tenant_id)
         .await
         .map_err(|e| {
             error!("Ingestion failed for stream {stream_name}: {e}");
@@ -202,25 +600,34 @@ pub async fn ingest(
 
     let time_partition = stream.get_time_partition();
 
-    let (s, r) = oneshot::channel();
-    rayon::spawn(move || {
-        let res = ingest_helper(
-            stream_name,
-            tenant_id,
-            log_source,
-            telemetry_type,
-            p_custom_fields,
-            json,
-            time_partition,
-        );
-        let _ = s.send(res);
-    });
-
-    if let Err(e) = r.await.map_err(|e| PostError::CustomError(e.to_string()))? {
-        Err(e)
-    } else {
-        Ok(HttpResponse::Ok().finish())
+    match body {
+        IngestBody::Json(json) => {
+            stage_json_body_async(
+                stream,
+                tenant_id,
+                log_source,
+                telemetry_type,
+                p_custom_fields,
+                json,
+                time_partition,
+            )
+            .await?;
+        }
+        IngestBody::Flat(flat) => {
+            stage_flat_body_async(
+                *flat,
+                stream,
+                tenant_id,
+                log_source,
+                telemetry_type,
+                p_custom_fields,
+                time_partition,
+            )
+            .await?;
+        }
     }
+
+    Ok(HttpResponse::Ok().finish())
 }
 
 pub async fn ingest_internal_stream(
@@ -295,8 +702,8 @@ pub async fn setup_otel_stream(
     if is_internal_stream(&stream_name, &tenant_id) {
         return Err(PostError::InternalStream(stream_name));
     }
-    PARSEABLE
-        .create_stream_if_not_exists_with(
+    let (stream, _existed) = PARSEABLE
+        .ensure_stream_with(
             &stream_name,
             StreamType::UserDefined,
             None,
@@ -316,14 +723,14 @@ pub async fn setup_otel_stream(
             dataset_labels,
         )
         .await?;
-    let mut time_partition = None;
-    // Validate stream compatibility
-    if let Ok(stream) = PARSEABLE.get_stream(&stream_name, &tenant_id) {
+    // Validate stream compatibility under a single metadata read lock (no clones).
+    let time_partition = {
+        let metadata = stream.metadata.read().expect(crate::LOCK_EXPECT);
         match log_source {
             LogSource::OtelLogs => {
                 // For logs, reject if stream is metrics or traces
-                stream
-                    .get_log_source()
+                metadata
+                    .log_source
                     .iter()
                     .find(|&stream_log_source_entry| {
                         stream_log_source_entry.log_source_format != LogSource::OtelTraces
@@ -333,8 +740,8 @@ pub async fn setup_otel_stream(
             }
             LogSource::OtelMetrics | LogSource::OtelTraces => {
                 // For metrics/traces, only allow same type
-                stream
-                    .get_log_source()
+                metadata
+                    .log_source
                     .iter()
                     .find(|&stream_log_source_entry| {
                         stream_log_source_entry.log_source_format == log_source
@@ -343,12 +750,11 @@ pub async fn setup_otel_stream(
             }
             _ => {}
         }
-
-        time_partition = stream.get_time_partition();
-    }
+        metadata.time_partition.clone()
+    };
 
     PARSEABLE
-        .add_update_log_source(&stream_name, log_source_entry.clone(), &tenant_id)
+        .add_update_log_source_on_stream(&stream, log_source_entry.clone(), &tenant_id)
         .await?;
 
     Ok((stream_name, log_source, log_source_entry, time_partition))
@@ -509,23 +915,28 @@ pub async fn post_event(
 
     // if stream exists, fetch the stream log source
     // return error if the stream log source is otel traces or otel metrics or otel logs
-    if let Err(e) = validate_stream_for_ingestion(&stream_name, &log_source, &tenant_id) {
+    let stream = PARSEABLE
+        .get_stream(&stream_name, &tenant_id)
+        .map_err(|e| {
+            let post_err: PostError = e.into();
+            error!("Ingestion failed for stream {stream_name}: {post_err}");
+            post_err
+        })?;
+    if let Err(e) = validate_stream_ref_for_ingestion(&stream, &log_source) {
         error!("Ingestion failed for stream {stream_name}: {e}");
         return Err(e);
     }
 
-    if let Err(e) = flatten_and_push_logs(
-        json,
-        &stream_name,
-        &log_source,
-        &p_custom_fields,
-        None,
+    stage_json_body_async(
+        stream,
+        tenant_id,
+        log_source,
         TelemetryType::Logs,
-        &tenant_id,
-    ) {
-        error!("Ingestion failed for stream {stream_name}: {e}");
-        return Err(e);
-    }
+        p_custom_fields,
+        json,
+        None,
+    )
+    .await?;
 
     Ok(HttpResponse::Ok().finish())
 }
@@ -1291,7 +1702,10 @@ mod tests {
 mod header_error_tests {
     use actix_web::{
         ResponseError,
-        http::{StatusCode, header::HeaderValue},
+        http::{
+            StatusCode,
+            header::{CONTENT_TYPE, HeaderValue},
+        },
         test::TestRequest,
         web::Json,
     };
@@ -1308,12 +1722,22 @@ mod header_error_tests {
         Json(serde_json::from_str("{}").expect("empty object is strict JSON"))
     }
 
+    /// The body `/api/v1/ingest` takes as bytes
+    fn empty_bytes() -> web::Bytes {
+        web::Bytes::from_static(b"{}")
+    }
+
+    /// A request with the content type `/api/v1/ingest` asks for
+    fn json_request() -> TestRequest {
+        TestRequest::default().insert_header((CONTENT_TYPE, "application/json"))
+    }
+
     #[actix_web::test]
     async fn ingest_rejects_non_ascii_stream_header_with_400() {
-        let req = TestRequest::default()
+        let req = json_request()
             .insert_header((STREAM_NAME_HEADER_KEY, non_ascii()))
             .to_http_request();
-        let err = ingest(req, empty_body()).await.unwrap_err();
+        let err = ingest(req, empty_bytes().into()).await.unwrap_err();
         assert!(matches!(
             err,
             PostError::Header(ParseHeaderError::InvalidValue)
@@ -1323,8 +1747,8 @@ mod header_error_tests {
 
     #[actix_web::test]
     async fn ingest_missing_stream_header_is_still_missing() {
-        let req = TestRequest::default().to_http_request();
-        let err = ingest(req, empty_body()).await.unwrap_err();
+        let req = json_request().to_http_request();
+        let err = ingest(req, empty_bytes().into()).await.unwrap_err();
         assert!(matches!(
             err,
             PostError::Header(ParseHeaderError::MissingStreamName)
@@ -1333,11 +1757,11 @@ mod header_error_tests {
 
     #[actix_web::test]
     async fn ingest_rejects_malformed_tenant_with_400() {
-        let req = TestRequest::default()
+        let req = json_request()
             .insert_header((STREAM_NAME_HEADER_KEY, "app"))
             .insert_header((TENANT_ID, non_ascii()))
             .to_http_request();
-        let err = ingest(req, empty_body()).await.unwrap_err();
+        let err = ingest(req, empty_bytes().into()).await.unwrap_err();
         assert!(matches!(
             err,
             PostError::Header(ParseHeaderError::InvalidTenantId)
@@ -1895,9 +2319,10 @@ mod dataset_tag_tests {
     #[tokio::test]
     async fn header_named_ingest_creates_the_stream_with_the_tags_of_the_request() {
         crate::parseable::install_default_test_parseable();
-        let body = || Json(serde_json::from_str::<StrictValue>("{}").unwrap());
+        let body = || JsonBytes::from(web::Bytes::from_static(b"{}"));
         let request = |stream: &str, tags: &'static str| {
             TestRequest::default()
+                .insert_header((CONTENT_TYPE, "application/json"))
                 .insert_header((STREAM_NAME_HEADER_KEY, stream))
                 .insert_header((LOG_SOURCE_KEY, "kinesis"))
                 .insert_header((DATASET_TAGS_KEY, tags))
@@ -1933,5 +2358,509 @@ mod dataset_tag_tests {
             stream_tags(&stream).as_deref(),
             Some(&["database-observability".to_owned()][..])
         );
+    }
+}
+
+/// `/api/v1/ingest` takes its body as bytes: it refuses what the
+/// `Json<StrictValue>` extractor refused, with the same response, and stages a
+/// batch built from the bytes as the general path stages the same body.
+#[cfg(test)]
+mod ingest_body_tests {
+    use actix_web::http::header::CONTENT_TYPE;
+    use actix_web::test::TestRequest;
+    use actix_web::{FromRequest, ResponseError, body::to_bytes};
+    use arrow_schema::Schema;
+
+    use super::*;
+
+    async fn parts(response: HttpResponse) -> (StatusCode, Option<String>, Bytes) {
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .map(|value| value.to_str().unwrap().to_owned());
+        let status = response.status();
+        (
+            status,
+            content_type,
+            to_bytes(response.into_body()).await.unwrap(),
+        )
+    }
+
+    fn request(content_type: Option<&'static str>, body: &[u8]) -> TestRequest {
+        let request = TestRequest::post()
+            .app_data(web::JsonConfig::default().limit(16 * 1024 * 1024))
+            .set_payload(body.to_vec());
+        match content_type {
+            Some(content_type) => request.insert_header((CONTENT_TYPE, content_type)),
+            None => request,
+        }
+    }
+
+    #[actix_web::test]
+    async fn bodies_are_refused_as_the_json_extractor_refused_them() {
+        // Longer than a body that is parsed on the worker
+        let long = |tail: &str| {
+            let row = r#"{"message":"a row of a batch that is parsed off the worker","n":1},"#;
+            let text = format!(
+                "[{}{tail}",
+                row.repeat(INLINE_PARSE_MAX_BYTES / row.len() + 1)
+            );
+            assert!(text.len() > INLINE_PARSE_MAX_BYTES);
+            text
+        };
+        let bodies = [
+            "".to_owned(),
+            " ".to_owned(),
+            "{".to_owned(),
+            "[1,]".to_owned(),
+            "{} trailing".to_owned(),
+            "{}{}".to_owned(),
+            "\u{feff}{}".to_owned(),
+            r#"{"a":1,"a":2}"#.to_owned(),
+            r#"{"a":1,"a":2}"#.to_owned(),
+            r#"[{"a":{"b":1,"b":2}}]"#.to_owned(),
+            r#"{"a":1e400}"#.to_owned(),
+            r#"{"a":NaN}"#.to_owned(),
+            r#"{"a":Infinity}"#.to_owned(),
+            r#"{"a":"\ud800"}"#.to_owned(),
+            long(r#"{"a":1,"a":2}]"#),
+            long(r#"{"a":1}"#),
+            long(r#"{"a":1e400}]"#),
+            // Bodies the extractor took
+            "{}".to_owned(),
+            "[]".to_owned(),
+            "1".to_owned(),
+            "null".to_owned(),
+            r#" [ {"a": 1, "b": [true, null, {"c": "d"}]} ] "#.to_owned(),
+            long(r#"{"a":1}]"#),
+        ];
+        let content_types = [
+            None,
+            Some("application/json"),
+            Some("application/json; charset=utf-8"),
+            Some("APPLICATION/JSON"),
+            Some("application/vnd.api+json"),
+            Some("text/json"),
+            Some("text/plain"),
+            Some("application/x-ndjson"),
+            Some("application/octet-stream"),
+            Some("json"),
+            Some(""),
+        ];
+        let (mut refused, mut taken) = (0, 0);
+        for content_type in content_types {
+            for body in &bodies {
+                let (req, mut payload) = request(content_type, body.as_bytes()).to_http_parts();
+                let extracted = Json::<StrictValue>::from_request(&req, &mut payload).await;
+                let handled = ingest(
+                    request(content_type, body.as_bytes()).to_http_request(),
+                    JsonBytes::from(web::Bytes::from(body.clone())),
+                )
+                .await;
+                match extracted {
+                    Err(error) => {
+                        let handled = handled.expect("a refused body is answered, not an error");
+                        assert_eq!(
+                            parts(handled).await,
+                            parts(error.error_response()).await,
+                            "{content_type:?} {body}"
+                        );
+                        refused += 1;
+                    }
+                    // The handler then gets as far as the stream header, of
+                    // which the request has none
+                    Ok(_) => {
+                        assert!(
+                            matches!(
+                                handled,
+                                Err(PostError::Header(ParseHeaderError::MissingStreamName))
+                            ),
+                            "{content_type:?} {body}"
+                        );
+                        taken += 1;
+                    }
+                }
+            }
+        }
+        // Five content types are JSON, six bodies are strict JSON
+        assert_eq!(taken, 5 * 6);
+        assert_eq!(refused, content_types.len() * bodies.len() - taken);
+    }
+
+    /// `JsonBytes` enforces the exact same content-type precedence, status code,
+    /// and response body text as Actix's `Json<StrictValue>` extractor across both
+    /// valid and invalid content types and both declared and streaming limits.
+    #[actix_web::test]
+    async fn the_body_limit_refuses_what_the_json_limit_refused() {
+        const LIMIT: usize = 64;
+        for content_type in [Some("application/json"), Some("text/plain"), None] {
+            for len in [2, LIMIT - 1, LIMIT, LIMIT + 1, 4 * LIMIT] {
+                // A JSON document of that length
+                let body = format!("{:<len$}", "{}");
+                assert_eq!(body.len(), len);
+                for declared in [true, false] {
+                    let request = || {
+                        let mut request = TestRequest::post()
+                            .app_data(web::JsonConfig::default().limit(LIMIT))
+                            .app_data(JsonBytesConfig { limit: LIMIT })
+                            .set_payload(body.clone());
+                        if let Some(ct) = content_type {
+                            request = request.insert_header((CONTENT_TYPE, ct));
+                        }
+                        if declared {
+                            request.insert_header(("content-length", len.to_string()))
+                        } else {
+                            request
+                        }
+                    };
+                    let (req, mut payload) = request().to_http_parts();
+                    let json = match Json::<StrictValue>::from_request(&req, &mut payload).await {
+                        Ok(_) => Ok(()),
+                        Err(error) => Err(parts(error.error_response()).await),
+                    };
+                    let (req, mut payload) = request().to_http_parts();
+                    let bytes = match JsonBytes::from_request(&req, &mut payload).await {
+                        Ok(_) => Ok(()),
+                        Err(error) => Err(parts(error.error_response()).await),
+                    };
+                    assert_eq!(
+                        bytes, json,
+                        "content_type={content_type:?} len={len} declared={declared}"
+                    );
+                    if content_type != Some("application/json") {
+                        assert_eq!(
+                            bytes.as_ref().unwrap_err().0,
+                            StatusCode::BAD_REQUEST,
+                            "wrong content-type must return 400 even when oversized"
+                        );
+                    } else if len > LIMIT {
+                        assert_eq!(bytes.as_ref().unwrap_err().0, StatusCode::PAYLOAD_TOO_LARGE);
+                    } else {
+                        assert!(bytes.is_ok());
+                    }
+                }
+            }
+        }
+    }
+
+    /// What the extractor answered for the usual mistakes, which come before
+    /// anything the handler refuses
+    #[actix_web::test]
+    async fn refused_bodies_get_the_extractors_answer() {
+        for (content_type, body, message) in [
+            (None, "{}", "Content type error"),
+            (Some("text/plain"), "{}", "Content type error"),
+            (
+                Some("application/json"),
+                "",
+                "Json deserialize error: EOF while parsing a value",
+            ),
+            (
+                Some("application/json"),
+                r#"{"a":1,"a":2}"#,
+                "Json deserialize error: duplicate key in JSON",
+            ),
+            (
+                Some("application/json"),
+                r#"{"a":1e400}"#,
+                "Json deserialize error: number out of range",
+            ),
+        ] {
+            let response = ingest(
+                request(content_type, body.as_bytes())
+                    // Headers that are refused too, after the body
+                    .insert_header((STREAM_NAME_HEADER_KEY, "pmeta"))
+                    .insert_header((LOG_SOURCE_KEY, "otel-logs"))
+                    .to_http_request(),
+                JsonBytes::from(web::Bytes::from(body)),
+            )
+            .await
+            .unwrap();
+            let (status, content_type, text) = parts(response).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(content_type.as_deref(), Some("text/plain; charset=utf-8"));
+            let text = String::from_utf8(text.to_vec()).unwrap();
+            assert!(text.starts_with(message), "{text}");
+        }
+    }
+
+    /// A server with the options of a default deployment that staging depends
+    /// on. The one other tests install leaves them all at zero: rows are then
+    /// never taken as flat, and a stream with a field takes no second request.
+    fn deployed_parseable() -> crate::parseable::Parseable {
+        use crate::storage::object_storage::ObjectStorageProvider;
+        let root = tempfile::tempdir().expect("a temporary directory").keep();
+        let provider = Arc::new(crate::storage::FSConfig { root });
+        let storage = provider.construct_client();
+        let metastore = Arc::new(
+            crate::metastore::metastores::object_store_metastore::ObjectStoreMetastore {
+                storage: storage.clone(),
+            },
+        );
+        let limits = FlattenLimits::DEFAULT;
+        let options = crate::cli::Options {
+            // Kept, like the store, for the life of the process
+            local_staging_path: tempfile::tempdir()
+                .expect("a temporary staging directory")
+                .keep(),
+            event_flatten_level: 10,
+            dataset_fields_allowed_limit: 1000,
+            max_flatten_rows_per_event: limits.max_rows_per_event,
+            max_flatten_rows_per_request: limits.max_rows_per_request,
+            max_flatten_bytes_per_request: limits.max_bytes_per_request,
+            ..Default::default()
+        };
+        crate::parseable::Parseable::new(
+            options,
+            #[cfg(feature = "kafka")]
+            <crate::connectors::kafka::config::KafkaConfig as clap::Parser>::parse_from([
+                "contract",
+            ]),
+            provider,
+            metastore,
+            storage,
+        )
+    }
+
+    /// Whether this process is the one that runs the body of `test`, with
+    /// `deployed_parseable` as its server. Otherwise the test is run again in
+    /// such a process, alone, as the server of a process is set only once.
+    fn in_deployed_process(test: &str) -> bool {
+        const CHILD: &str = "PARSEABLE_INGEST_BODY_TESTS_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let _ = crate::parseable::CONTRACT_PARSEABLE_FACTORY.set(deployed_parseable);
+            assert_eq!(PARSEABLE.options.event_flatten_level, 10);
+            return true;
+        }
+        let name = format!("{}::{test}", module_path!().split_once("::").unwrap().1);
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{test}\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    fn new_stream_name(prefix: &str) -> String {
+        format!("{prefix}{}", ulid::Ulid::new()).to_lowercase()
+    }
+
+    fn ingest_request(stream: &str) -> HttpRequest {
+        TestRequest::post()
+            .insert_header((CONTENT_TYPE, "application/json"))
+            .insert_header((STREAM_NAME_HEADER_KEY, stream))
+            .insert_header(("x-p-team", "search"))
+            .to_http_request()
+    }
+
+    async fn post(stream: &str, body: &'static str) -> Result<HttpResponse, PostError> {
+        ingest(
+            ingest_request(stream),
+            JsonBytes::from(web::Bytes::from_static(body.as_bytes())),
+        )
+        .await
+    }
+
+    /// The general path for a body, as the handler took it before
+    fn general(stream: &str, body: &str) -> Result<(), PostError> {
+        ingest_helper(
+            stream.to_owned(),
+            None,
+            LogSource::Json,
+            TelemetryType::Logs,
+            get_custom_fields_from_header(&ingest_request(stream)),
+            serde_json::from_str::<StrictValue>(body)
+                .unwrap()
+                .into_inner(),
+            None,
+        )
+    }
+
+    fn flat(stream: &str, body: &'static str) -> Option<FlatBody> {
+        let p_custom_fields = get_custom_fields_from_header(&ingest_request(stream));
+        let stream = PARSEABLE.get_stream(stream, &None).unwrap();
+        match parse_body(
+            web::Bytes::from_static(body.as_bytes()),
+            Some(stream),
+            &p_custom_fields,
+        )
+        .unwrap()
+        {
+            IngestBody::Flat(flat) => Some(*flat),
+            IngestBody::Json(_) => None,
+        }
+    }
+
+    /// The stream's schema and staged rows, without the ingestion time. The
+    /// batches are ordered by their content, as staging keeps them by schema
+    /// in no particular order.
+    fn staged(stream: &str) -> (Arc<Schema>, Vec<RecordBatch>) {
+        let stream = PARSEABLE.get_stream(stream, &None).unwrap();
+        let schema = stream.get_schema();
+        let mut batches: Vec<RecordBatch> = stream
+            .recordbatches_cloned(&schema)
+            .unwrap()
+            .into_iter()
+            .map(|batch| {
+                let timestamp = batch
+                    .schema()
+                    .index_of(crate::event::DEFAULT_TIMESTAMP_KEY)
+                    .unwrap();
+                let mut batch = batch;
+                batch.remove_column(timestamp);
+                batch
+            })
+            .collect();
+        batches.sort_by_cached_key(|batch| format!("{batch:?}"));
+        (schema, batches)
+    }
+
+    const FIRST: &str =
+        r#"[{"msg":"first","n":1.5,"ok":true,"at":"2025-01-02T03:04:05Z","count":7}]"#;
+    const FLAT: &str = r#"[
+        {"n": 2, "msg": "second"},
+        {"ok": false, "at": "2025-01-02T03:04:06.5+05:30", "msg": "third\n", "count": -1e2},
+        {},
+        {"msg": null, "n": 18446744073709551615}
+    ]"#;
+
+    #[tokio::test]
+    async fn a_flat_body_is_staged_like_the_general_path_stages_it() {
+        if !in_deployed_process("a_flat_body_is_staged_like_the_general_path_stages_it") {
+            return;
+        }
+        let (direct, twin) = (new_stream_name("flatdirect"), new_stream_name("flattwin"));
+        for stream in [&direct, &twin] {
+            // The stream is new: there is no schema to build a batch for
+            assert!(flat_ingest_stream(&ingest_request(stream)).is_none());
+            assert_eq!(post(stream, FIRST).await.unwrap().status(), StatusCode::OK);
+        }
+        assert!(flat_ingest_stream(&ingest_request(&direct)).is_some());
+        assert!(flat(&direct, FLAT).is_some());
+        assert_eq!(post(&direct, FLAT).await.unwrap().status(), StatusCode::OK);
+        general(&twin, FLAT).unwrap();
+        let (schema, batches) = staged(&direct);
+        assert_eq!((schema, batches.clone()), staged(&twin));
+        assert_eq!(
+            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            1 + 4
+        );
+        // The custom field of the request's header is on every row
+        assert!(
+            batches
+                .iter()
+                .all(|batch| batch.column_by_name("team").is_some())
+        );
+
+        // Bodies that are not flat rows of the stream's fields take the
+        // general path, with the same outcome
+        for body in [
+            r#"{"msg":"a new field","extra":1}"#,
+            r#"{"msg":"a conflict","n":"text"}"#,
+            r#"{"msg":"nested","at":{"day":2}}"#,
+            r#"[{"msg":"an array","tags":["a","b"]}]"#,
+        ] {
+            assert!(flat(&direct, body).is_none(), "{body}");
+            assert_eq!(post(&direct, body).await.unwrap().status(), StatusCode::OK);
+            general(&twin, body).unwrap();
+            assert_eq!(staged(&direct), staged(&twin), "{body}");
+        }
+        // As do those it refuses
+        for body in [r#"{"p_timestamp":"2025-01-02T03:04:05Z"}"#, "[]", "1"] {
+            assert!(flat(&direct, body).is_none(), "{body}");
+            let handled = post(&direct, body).await.unwrap_err();
+            let expected = general(&twin, body).unwrap_err();
+            assert_eq!(handled.to_string(), expected.to_string(), "{body}");
+            assert_eq!(handled.status_code(), expected.status_code(), "{body}");
+        }
+        assert_eq!(staged(&direct), staged(&twin));
+    }
+
+    #[tokio::test]
+    async fn a_refused_body_creates_no_stream() {
+        if !in_deployed_process("a_refused_body_creates_no_stream") {
+            return;
+        }
+        let stream = new_stream_name("refusedbody");
+        let response = post(&stream, r#"[{"msg":"a","msg":"b"}]"#).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(PARSEABLE.get_stream(&stream, &None).is_err());
+        assert_eq!(
+            post(&stream, r#"[{"msg":"a"}]"#).await.unwrap().status(),
+            200
+        );
+        assert!(PARSEABLE.get_stream(&stream, &None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_batch_of_a_stream_that_changed_takes_the_general_path() {
+        if !in_deployed_process("a_batch_of_a_stream_that_changed_takes_the_general_path") {
+            return;
+        }
+        let built_for = new_stream_name("flatbuiltfor");
+        assert_eq!(
+            post(&built_for, FIRST).await.unwrap().status(),
+            StatusCode::OK
+        );
+        async fn stage(flat: FlatBody, stream: &str) -> Result<(), PostError> {
+            let stream_ref = PARSEABLE.get_stream(stream, &None)?;
+            stage_flat_body_async(
+                flat,
+                stream_ref,
+                None,
+                LogSource::Json,
+                TelemetryType::Logs,
+                get_custom_fields_from_header(&ingest_request(stream)),
+                None,
+            )
+            .await
+        }
+
+        // A stream that is gone
+        let gone = new_stream_name("flatgone");
+        let error = stage(flat(&built_for, FLAT).unwrap(), &gone)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, PostError::StreamNotFound(_)), "{error}");
+
+        // A stream whose field is of another type than the batch's column: the
+        // batch is dropped, and the body is staged as the general path does
+        const OTHER: &str = r#"[{"msg":"first","n":"text","ok":true,"count":7}]"#;
+        let (changed, twin) = (new_stream_name("flatchanged"), new_stream_name("flattwin"));
+        for stream in [&changed, &twin] {
+            assert_eq!(post(stream, OTHER).await.unwrap().status(), StatusCode::OK);
+        }
+        stage(flat(&built_for, FLAT).unwrap(), &changed)
+            .await
+            .unwrap();
+        general(&twin, FLAT).unwrap();
+        assert_eq!(staged(&changed), staged(&twin));
+        assert_ne!(staged(&changed).0, staged(&built_for).0);
+
+        // A stream that gained fields still has those of the batch
+        let grown = flat(&built_for, FLAT).unwrap();
+        assert_eq!(
+            post(&built_for, r#"{"msg":"grows","more":1}"#)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let stream = PARSEABLE.get_stream(&built_for, &None).unwrap();
+        assert!(!Arc::ptr_eq(
+            &grown.schema,
+            &stream.ingest_snapshot().schema
+        ));
+        let rows_before: usize = staged(&built_for).1.iter().map(RecordBatch::num_rows).sum();
+        stage(grown, &built_for).await.unwrap();
+        let (_, batches) = staged(&built_for);
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, rows_before + 4);
     }
 }

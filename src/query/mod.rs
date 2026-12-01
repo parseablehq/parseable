@@ -19,6 +19,7 @@
 mod filter_optimizer;
 mod latest_n;
 mod listing_table_builder;
+mod ordered_topk;
 pub mod read_only;
 pub mod stream_schema_provider;
 
@@ -480,7 +481,8 @@ impl Query {
         let mut builder = SessionStateBuilder::new()
             .with_default_features()
             .with_config(config)
-            .with_runtime_env(runtime);
+            .with_runtime_env(runtime)
+            .with_physical_optimizer_rule(Arc::new(ordered_topk::ProgressiveTopKRule));
 
         // Append any additional physical optimizer rules (e.g., enterprise partial agg pushdown)
         if let Ok(rules) = ADDITIONAL_PHYSICAL_OPTIMIZER_RULES.read() {
@@ -1626,6 +1628,7 @@ mod tests {
             null_count: None,
             uncompressed_size: 0,
             compressed_size: 0,
+            stats_provenance: None,
         };
         let int_stats = |minute| {
             Some(TypedStatistics::Int(Int64Type {
@@ -2092,9 +2095,9 @@ mod tests {
         let query = stream.query(&limited, "5m", "now").await;
         assert_eq!(row_count(&stream.run(&query).await), 1);
 
-        // An end that is not on a minute boundary is what the parser must never
-        // produce: the bound is then not exact, a filter stays above the scan
-        // and the limit does not reach it.
+        // Mid-minute time bounds on the partition column are now also handled
+        // as `Exact` (enforced on boundary/staging scans while interior files
+        // skip decoding the time column), so `LIMIT 1` reaches the scan here too.
         let unaligned = stream
             .query_over(
                 &limited,
@@ -2103,6 +2106,16 @@ mod tests {
             .await;
         assert_eq!(
             filter_and_fetch_at_scan(&stream.ctx, &unaligned),
+            (false, Some(1))
+        );
+        assert_eq!(row_count(&stream.run(&unaligned).await), 1);
+
+        // Non-partition predicates remain `Inexact`, so a `Filter` stays above
+        // the scan and `LIMIT` is not pushed into `TableScan`.
+        let filtered = format!("SELECT * FROM {} WHERE id > 0 LIMIT 1", stream.name);
+        let filtered_query = stream.query(&filtered, "5m", "now").await;
+        assert_eq!(
+            filter_and_fetch_at_scan(&stream.ctx, &filtered_query),
             (true, None)
         );
 

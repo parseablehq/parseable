@@ -83,8 +83,8 @@ use rustc_hash::FxHashMap;
 use serde::Deserialize;
 use serde::Serialize;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
-use std::fmt::Debug;
+use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::fmt::{Debug, Write as _};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -109,12 +109,44 @@ const MAX_TRACKED_DISTINCT_VALUES_PER_FIELD: usize = 10_000;
 const NULL_VALUE: &str = "NULL";
 const HLL_PRECISION_BITS: u32 = 12;
 const HLL_REGISTER_COUNT: usize = 1 << HLL_PRECISION_BITS;
+const FIELD_STATS_THREADS_VAR: &str = "FIELD_STATS_THREADS";
+
+/// Threads for `FIELD_STATS_RAYON_POOL`: a positive override, else half the
+/// CPUs clamped to 2..=8 (matching `LOG_CONVERSION_THREADPOOL`) so field-stats
+/// calculation cannot starve HTTP ingest of CPU cores.
+fn field_stats_threads(var: Option<&str>, cpus: usize) -> usize {
+    var.and_then(|var| var.trim().parse::<usize>().ok())
+        .filter(|&threads| threads > 0)
+        .unwrap_or_else(|| (cpus / 2).clamp(2, 8))
+}
+
 static FIELD_STATS_RAYON_POOL: Lazy<ThreadPool> = Lazy::new(|| {
+    let threads = field_stats_threads(
+        std::env::var(FIELD_STATS_THREADS_VAR).ok().as_deref(),
+        num_cpus::get(),
+    );
     ThreadPoolBuilder::new()
+        .num_threads(threads)
         .thread_name(|index| format!("field-stats-{index}"))
         .build()
         .expect("field stats rayon pool should initialize")
 });
+
+/// Runs parallel field-stats work on a bounded Rayon pool without cross-pool
+/// oversubscription or deadlocks:
+/// - If already executing inside a Rayon pool (e.g. `LOG_CONVERSION_THREADPOOL`
+///   during periodic Parquet conversion), run directly on the current pool so
+///   Rayon work-stealing stays within that pool's `cpus/2` budget and never
+///   blocks a conversion thread waiting on a second pool.
+/// - Otherwise (e.g. Tokio `spawn_blocking` fallback or sequential startup
+///   conversion), run on the bounded `FIELD_STATS_RAYON_POOL`.
+fn run_in_field_stats_pool<R: Send>(op: impl FnOnce() -> R + Send) -> R {
+    if rayon::current_thread_index().is_some() {
+        op()
+    } else {
+        FIELD_STATS_RAYON_POOL.install(op)
+    }
+}
 
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
 pub struct DistinctStat {
@@ -133,10 +165,47 @@ pub struct FieldStat {
 const MAX_STAGED_FIELD_STATS_CACHE_ENTRIES: usize = 512;
 const STAGED_FIELD_STATS_CACHE_TTL: Duration = Duration::from_secs(900);
 
+/// Approximate bytes of tracked distinct values an inline
+/// [`FieldStatsAccumulator`] may retain for one converted file. A conversion
+/// whose accumulator grows past it (or whose counts become approximate, see
+/// [`FieldStatsAccumulator::exceeds_inline_budget`]) drops the accumulator
+/// and leaves the statistics to the post-write reread of the Parquet file.
+/// It also bounds the size of one entry in the staged statistics cache.
+pub const MAX_INLINE_FIELD_STATS_BYTES: usize = 16 * 1024 * 1024;
+
+/// Approximate bytes all staged statistics cache entries may hold together,
+/// so statistics waiting for a lagging upload cannot pin unbounded strings.
+const MAX_STAGED_FIELD_STATS_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Approximate heap overhead of one tracked distinct value besides its text:
+/// the `String` header, its count and the hash table slot.
+const TRACKED_VALUE_OVERHEAD_BYTES: usize =
+    std::mem::size_of::<String>() + std::mem::size_of::<i64>() + 8;
+
 struct CachedFieldStats {
     max_field_statistics: usize,
     stats: Vec<FieldStat>,
+    /// Approximate heap bytes of `stats`, see [`field_stats_bytes`].
+    bytes: usize,
     inserted_at: Instant,
+}
+
+/// Approximate heap bytes retained by finished statistics.
+fn field_stats_bytes(stats: &[FieldStat]) -> usize {
+    stats
+        .iter()
+        .map(|stat| {
+            std::mem::size_of::<FieldStat>()
+                + stat.field_name.len()
+                + stat
+                    .distinct_stats
+                    .iter()
+                    .map(|distinct| {
+                        std::mem::size_of::<DistinctStat>() + distinct.distinct_value.len()
+                    })
+                    .sum::<usize>()
+        })
+        .sum()
 }
 
 static STAGED_FIELD_STATS_CACHE: LazyLock<DashMap<PathBuf, CachedFieldStats>> =
@@ -145,11 +214,26 @@ static STAGED_FIELD_STATS_CACHE: LazyLock<DashMap<PathBuf, CachedFieldStats>> =
 /// Caches precomputed per-field statistics for a newly staged Parquet file so
 /// post-upload field stats publication can consume them in memory without
 /// re-opening and re-decoding the Parquet file from disk.
+///
+/// Entries are bounded in number, age and approximate bytes: an entry larger
+/// than [`MAX_INLINE_FIELD_STATS_BYTES`] is not cached (the upload path then
+/// reads the file back), and older entries are evicted so that all entries
+/// together stay within `MAX_STAGED_FIELD_STATS_CACHE_BYTES`.
 pub fn cache_staged_field_stats(path: &Path, max_field_statistics: usize, stats: Vec<FieldStat>) {
+    let bytes = field_stats_bytes(&stats);
+    // Replacing an entry never keeps the old statistics.
+    STAGED_FIELD_STATS_CACHE.remove(path);
+    if bytes > MAX_INLINE_FIELD_STATS_BYTES {
+        debug!(
+            path = %path.display(),
+            bytes,
+            "Not caching staged field statistics over the inline byte budget"
+        );
+        return;
+    }
     let now = Instant::now();
-    if !STAGED_FIELD_STATS_CACHE.contains_key(path)
-        && STAGED_FIELD_STATS_CACHE.len() >= MAX_STAGED_FIELD_STATS_CACHE_ENTRIES
-    {
+    evict_staged_field_stats_over_bytes(MAX_STAGED_FIELD_STATS_CACHE_BYTES.saturating_sub(bytes));
+    if STAGED_FIELD_STATS_CACHE.len() >= MAX_STAGED_FIELD_STATS_CACHE_ENTRIES {
         STAGED_FIELD_STATS_CACHE.retain(|_, entry| {
             now.duration_since(entry.inserted_at) < STAGED_FIELD_STATS_CACHE_TTL
         });
@@ -175,9 +259,50 @@ pub fn cache_staged_field_stats(path: &Path, max_field_statistics: usize, stats:
         CachedFieldStats {
             max_field_statistics,
             stats,
+            bytes,
             inserted_at: now,
         },
     );
+}
+
+/// Evicts expired, then oldest, staged statistics until the entries hold at
+/// most `max_bytes` approximate bytes together.
+fn evict_staged_field_stats_over_bytes(max_bytes: usize) {
+    let total = || {
+        STAGED_FIELD_STATS_CACHE
+            .iter()
+            .map(|entry| entry.value().bytes)
+            .fold(0usize, usize::saturating_add)
+    };
+    if total() <= max_bytes {
+        return;
+    }
+    let now = Instant::now();
+    STAGED_FIELD_STATS_CACHE
+        .retain(|_, entry| now.duration_since(entry.inserted_at) < STAGED_FIELD_STATS_CACHE_TTL);
+    let mut entries: Vec<(Instant, PathBuf, usize)> = STAGED_FIELD_STATS_CACHE
+        .iter()
+        .map(|entry| {
+            (
+                entry.value().inserted_at,
+                entry.key().clone(),
+                entry.value().bytes,
+            )
+        })
+        .collect();
+    entries.sort_by_key(|(inserted_at, _, _)| *inserted_at);
+    let mut held = entries
+        .iter()
+        .map(|(_, _, bytes)| *bytes)
+        .fold(0usize, usize::saturating_add);
+    for (_, path, bytes) in entries {
+        if held <= max_bytes {
+            break;
+        }
+        if STAGED_FIELD_STATS_CACHE.remove(&path).is_some() {
+            held = held.saturating_sub(bytes);
+        }
+    }
 }
 
 /// Takes and removes cached field statistics for `path` if present, fresh, and computed
@@ -564,7 +689,6 @@ async fn collect_all_field_stats_from_parquet(
 /// Incrementally accumulates per-field statistics from Arrow `RecordBatch`es
 /// using the exact same chunked counting logic as Parquet-backed field stats.
 pub struct FieldStatsAccumulator {
-    stream_name: String,
     max_field_statistics: usize,
     field_counts: Vec<(String, FieldCountState)>,
 }
@@ -583,7 +707,6 @@ impl FieldStatsAccumulator {
             })
             .collect();
         Self {
-            stream_name: stream_name.to_string(),
             max_field_statistics,
             field_counts,
         }
@@ -593,28 +716,46 @@ impl FieldStatsAccumulator {
         if batch.num_rows() == 0 {
             return;
         }
-        let stream_name = self.stream_name.as_str();
-        let max_field_statistics = self.max_field_statistics;
-        FIELD_STATS_RAYON_POOL.install(|| {
-            self.field_counts.par_iter_mut().for_each(|(name, total)| {
-                if let Some(array) = batch.column_by_name(name) {
-                    // Retain the old candidate-merge boundaries. Larger candidate states
-                    // lose repeated tail values before they can be merged into the total.
-                    // Decode and schedule in large batches, but merge in the same order as
-                    // the former 1024-row Parquet reader, including across row groups.
-                    for offset in (0..array.len()).step_by(1024) {
-                        let chunk = array.slice(offset, (array.len() - offset).min(1024));
-                        let state = collect_array_field_counts(
-                            stream_name,
-                            chunk.as_ref(),
-                            name,
-                            max_field_statistics,
-                        );
-                        total.merge_state(state);
+        run_in_field_stats_pool(|| {
+            self.field_counts.par_iter_mut().for_each_init(
+                BatchScratch::default,
+                |scratch, (name, total)| {
+                    if let Some(array) = batch.column_by_name(name) {
+                        // Retain the old 1,024-row candidate-merge boundaries. Larger
+                        // candidate states lose repeated tail values before they can be
+                        // merged into the total. Update `total.hll` and `total.counts`
+                        // directly using reusable per-worker scratch buffers so steady-state
+                        // high-cardinality scanning performs zero per-chunk HLL/map/String
+                        // allocations.
+                        accumulate_array_chunks(total, array.as_ref(), scratch);
                     }
-                }
-            });
+                },
+            );
         });
+    }
+
+    /// Whether any field has seen more distinct values than it tracks. Its
+    /// top values are then approximate and depend on the order rows are
+    /// counted in, so they can differ from a count of the written file when
+    /// that file's rows are in another order (such as clustered files).
+    pub fn is_approximate(&self) -> bool {
+        self.field_counts.iter().any(|(_, state)| state.approximate)
+    }
+
+    /// Approximate heap bytes of the distinct values tracked by all fields.
+    pub fn retained_bytes(&self) -> usize {
+        self.field_counts
+            .iter()
+            .map(|(_, state)| state.retained_bytes)
+            .fold(0, usize::saturating_add)
+    }
+
+    /// Whether statistics collected inline, while rows are written in
+    /// another order than they are counted in, should be dropped and left to
+    /// the post-write reread: when their counts became approximate, or when
+    /// they retain more than `max_bytes` (see [`MAX_INLINE_FIELD_STATS_BYTES`]).
+    pub fn exceeds_inline_budget(&self, max_bytes: usize) -> bool {
+        self.is_approximate() || self.retained_bytes() > max_bytes
     }
 
     pub fn finish(self) -> Vec<FieldStat> {
@@ -709,6 +850,451 @@ fn collect_field_stats_with_batch_size(
     Ok(accumulator.finish())
 }
 
+/// Reusable per-worker scratch buffers for chunked field-stats accumulation.
+/// Initialized once per participating Rayon thread per `RecordBatch`, eliminating
+/// per-chunk `FieldCountState`, 4 KiB `HyperLogLog`, `FxHashMap`, and throwaway
+/// `String` allocations.
+#[derive(Default)]
+struct BatchScratch<'a> {
+    /// Borrowed string frequency map for `Utf8`/`Utf8View` 1,024-row chunks.
+    str_counts: FxHashMap<&'a str, i64>,
+    /// First-seen string order for rare order-sensitive chunks (transition or eviction).
+    str_order: Vec<&'a str>,
+    /// Native-bit dedup map (`Option<u64> -> index in native_values`) for primitive chunks.
+    native_positions: FxHashMap<Option<u64>, usize>,
+    /// Distinct `(row_index, count)` pairs in first-seen order within the current chunk.
+    native_values: Vec<(usize, i64)>,
+    /// Single reusable formatting buffer for numeric/timestamp/date/bool values.
+    format_buf: String,
+    /// Contiguous formatted-string arena + byte ranges for generic fallback and rare
+    /// order-sensitive native chunks (avoids per-value heap `String` allocations).
+    text_arena: String,
+    text_ranges: Vec<(usize, usize)>,
+}
+
+#[inline]
+fn timestamp_millis_key(v: i64) -> u64 {
+    if chrono::DateTime::from_timestamp_millis(v).is_some() {
+        v as u64
+    } else {
+        // Canonicalize all out-of-range timestamps, which all format to "INVALID_TIMESTAMP".
+        i64::MIN as u64
+    }
+}
+
+#[inline]
+fn f64_canonical_bits(v: f64) -> u64 {
+    if v.is_nan() {
+        // Canonicalize all NaN bit patterns (which all format to "NaN"), while
+        // keeping -0.0 and +0.0 distinct ("-0" vs "0").
+        f64::NAN.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+#[inline]
+fn f32_canonical_bits(v: f32) -> u64 {
+    if v.is_nan() {
+        f32::NAN.to_bits() as u64
+    } else {
+        v.to_bits() as u64
+    }
+}
+
+#[inline]
+fn format_timestamp_millis_into(buf: &mut String, timestamp: i64) {
+    if let Some(dt) = chrono::DateTime::from_timestamp_millis(timestamp) {
+        let _ = write!(buf, "{}", dt.naive_utc().format("%Y-%m-%dT%H:%M:%S%.3f"));
+    } else {
+        buf.push_str("INVALID_TIMESTAMP");
+    }
+}
+
+fn accumulate_str_chunk<'a>(
+    total: &mut FieldCountState,
+    scratch: &mut BatchScratch<'a>,
+    len: usize,
+    mut value_at: impl FnMut(usize) -> &'a str,
+) {
+    if len == 0 {
+        return;
+    }
+    scratch.str_counts.clear();
+    scratch.str_order.clear();
+    let mut max_chunk_count = 0i64;
+    for i in 0..len {
+        let value = value_at(i);
+        match scratch.str_counts.entry(value) {
+            Entry::Occupied(mut occupied) => {
+                let count = occupied.get_mut();
+                *count += 1;
+                if *count > max_chunk_count {
+                    max_chunk_count = *count;
+                }
+            }
+            Entry::Vacant(vacant) => {
+                vacant.insert(1);
+                scratch.str_order.push(value);
+                if max_chunk_count == 0 {
+                    max_chunk_count = 1;
+                }
+            }
+        }
+    }
+
+    total.total_count += len as i64;
+
+    // Order within a chunk can affect `total.counts` only when crossing
+    // `max_tracked_values` (at most once per field) or when an unseen value in
+    // this chunk repeats more than `total.min_count_hint` while `total.counts`
+    // is already full. Otherwise merging is strictly order-independent.
+    let needs_legacy_order = if total.counts.len() < total.max_tracked_values {
+        total.counts.len() + scratch.str_counts.len() > total.max_tracked_values
+    } else {
+        max_chunk_count > total.min_count_hint
+            && scratch.str_counts.iter().any(|(&value, &count)| {
+                count > total.min_count_hint && !total.counts.contains_key(value)
+            })
+    };
+
+    if needs_legacy_order {
+        let mut ordered: FxHashMap<&'a str, i64> = FxHashMap::default();
+        for &value in &scratch.str_order {
+            let count = scratch.str_counts[value];
+            ordered.insert(value, count);
+        }
+        for (value, count) in ordered {
+            total.hll.add(value);
+            total.track_value(Cow::Borrowed(value), count);
+        }
+    } else {
+        for (&value, &count) in &scratch.str_counts {
+            total.hll.add(value);
+            total.track_value(Cow::Borrowed(value), count);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate_native_chunk<A, K, F>(
+    total: &mut FieldCountState,
+    scratch: &mut BatchScratch<'_>,
+    arr: &A,
+    offset: usize,
+    chunk_len: usize,
+    has_nulls: bool,
+    mut key_at: K,
+    mut fmt_at: F,
+) where
+    A: Array,
+    K: FnMut(&A, usize) -> u64,
+    F: FnMut(&mut String, &A, usize),
+{
+    if chunk_len == 0 {
+        return;
+    }
+    scratch.native_positions.clear();
+    scratch.native_values.clear();
+    let mut max_chunk_count = 0i64;
+    for i in 0..chunk_len {
+        let row_idx = offset + i;
+        let key = if has_nulls && arr.is_null(row_idx) {
+            None
+        } else {
+            Some(key_at(arr, row_idx))
+        };
+        if let Some(&position) = scratch.native_positions.get(&key) {
+            let count = &mut scratch.native_values[position].1;
+            *count += 1;
+            if *count > max_chunk_count {
+                max_chunk_count = *count;
+            }
+        } else {
+            let position = scratch.native_values.len();
+            scratch.native_positions.insert(key, position);
+            scratch.native_values.push((row_idx, 1));
+            if max_chunk_count == 0 {
+                max_chunk_count = 1;
+            }
+        }
+    }
+
+    total.total_count += chunk_len as i64;
+
+    let format_row = |buf: &mut String, row_idx: usize, fmt_at: &mut F| {
+        if has_nulls && arr.is_null(row_idx) {
+            buf.push_str(NULL_VALUE);
+        } else {
+            fmt_at(buf, arr, row_idx);
+        }
+    };
+
+    let needs_legacy_order = if total.counts.len() < total.max_tracked_values {
+        total.counts.len() + scratch.native_values.len() > total.max_tracked_values
+    } else if max_chunk_count > total.min_count_hint {
+        let mut unseen_can_evict = false;
+        for &(row_idx, count) in &scratch.native_values {
+            if count > total.min_count_hint {
+                scratch.format_buf.clear();
+                format_row(&mut scratch.format_buf, row_idx, &mut fmt_at);
+                if !total.counts.contains_key(scratch.format_buf.as_str()) {
+                    unseen_can_evict = true;
+                    break;
+                }
+            }
+        }
+        unseen_can_evict
+    } else {
+        false
+    };
+
+    if needs_legacy_order {
+        scratch.text_arena.clear();
+        scratch.text_ranges.clear();
+        for &(row_idx, _) in &scratch.native_values {
+            let start = scratch.text_arena.len();
+            format_row(&mut scratch.text_arena, row_idx, &mut fmt_at);
+            let end = scratch.text_arena.len();
+            scratch.text_ranges.push((start, end));
+        }
+        let mut ordered: FxHashMap<&str, i64> = FxHashMap::default();
+        for (&(start, end), &(_, count)) in
+            scratch.text_ranges.iter().zip(scratch.native_values.iter())
+        {
+            *ordered.entry(&scratch.text_arena[start..end]).or_insert(0) += count;
+        }
+        for (value, count) in ordered {
+            total.hll.add(value);
+            total.track_value(Cow::Borrowed(value), count);
+        }
+    } else {
+        for &(row_idx, count) in &scratch.native_values {
+            scratch.format_buf.clear();
+            format_row(&mut scratch.format_buf, row_idx, &mut fmt_at);
+            let text = scratch.format_buf.as_str();
+            total.hll.add(text);
+            total.track_value(Cow::Borrowed(text), count);
+        }
+    }
+}
+
+fn accumulate_generic_chunk(
+    total: &mut FieldCountState,
+    scratch: &mut BatchScratch<'_>,
+    array: &dyn Array,
+    offset: usize,
+    chunk_len: usize,
+) {
+    if chunk_len == 0 {
+        return;
+    }
+    scratch.text_arena.clear();
+    scratch.text_ranges.clear();
+    for i in 0..chunk_len {
+        let start = scratch.text_arena.len();
+        format_arrow_value_into(&mut scratch.text_arena, array, offset + i);
+        let end = scratch.text_arena.len();
+        scratch.text_ranges.push((start, end));
+    }
+    let mut chunk_counts: FxHashMap<&str, i64> = FxHashMap::default();
+    for &(start, end) in &scratch.text_ranges {
+        *chunk_counts
+            .entry(&scratch.text_arena[start..end])
+            .or_insert(0) += 1;
+    }
+    total.total_count += chunk_len as i64;
+    for (value, count) in chunk_counts {
+        total.hll.add(value);
+        total.track_value(Cow::Borrowed(value), count);
+    }
+}
+
+fn accumulate_array_chunks<'a>(
+    total: &mut FieldCountState,
+    array: &'a dyn Array,
+    scratch: &mut BatchScratch<'a>,
+) {
+    let len = array.len();
+    if len == 0 {
+        return;
+    }
+
+    // Count by canonical native bits (never float equality: NaNs and signed zero matter),
+    // hashing the exact formatted bytes directly into `total.hll` and probing `total.counts`
+    // via a reusable formatting scratch buffer.
+    macro_rules! native_counts {
+        ($ty:ty, $key:expr, $fmt:expr) => {
+            if let Some(arr) = array.as_any().downcast_ref::<$ty>() {
+                let has_nulls = arr.null_count() > 0;
+                for offset in (0..len).step_by(MIN_TRACKED_DISTINCT_VALUES_PER_FIELD) {
+                    let chunk_len = (len - offset).min(MIN_TRACKED_DISTINCT_VALUES_PER_FIELD);
+                    accumulate_native_chunk(
+                        total,
+                        scratch,
+                        arr,
+                        offset,
+                        chunk_len,
+                        has_nulls,
+                        |a: &$ty, idx| ($key)(a.value(idx)),
+                        |buf: &mut String, a: &$ty, idx| ($fmt)(buf, a.value(idx)),
+                    );
+                }
+                return;
+            }
+        };
+    }
+
+    native_counts!(
+        TimestampMillisecondArray,
+        timestamp_millis_key,
+        format_timestamp_millis_into
+    );
+    native_counts!(Int64Array, |v: i64| v as u64, |buf: &mut String, v: i64| {
+        let _ = write!(buf, "{v}");
+    });
+    native_counts!(
+        arrow_array::Int32Array,
+        |v: i32| v as u64,
+        |buf: &mut String, v: i32| {
+            let _ = write!(buf, "{v}");
+        }
+    );
+    native_counts!(
+        arrow_array::Int16Array,
+        |v: i16| v as u64,
+        |buf: &mut String, v: i16| {
+            let _ = write!(buf, "{v}");
+        }
+    );
+    native_counts!(
+        arrow_array::Int8Array,
+        |v: i8| v as u64,
+        |buf: &mut String, v: i8| {
+            let _ = write!(buf, "{v}");
+        }
+    );
+    native_counts!(
+        arrow_array::UInt64Array,
+        |v: u64| v,
+        |buf: &mut String, v: u64| {
+            let _ = write!(buf, "{v}");
+        }
+    );
+    native_counts!(
+        arrow_array::UInt32Array,
+        |v: u32| v as u64,
+        |buf: &mut String, v: u32| {
+            let _ = write!(buf, "{v}");
+        }
+    );
+    native_counts!(
+        arrow_array::UInt16Array,
+        |v: u16| v as u64,
+        |buf: &mut String, v: u16| {
+            let _ = write!(buf, "{v}");
+        }
+    );
+    native_counts!(
+        arrow_array::UInt8Array,
+        |v: u8| v as u64,
+        |buf: &mut String, v: u8| {
+            let _ = write!(buf, "{v}");
+        }
+    );
+    native_counts!(
+        Float64Array,
+        f64_canonical_bits,
+        |buf: &mut String, v: f64| {
+            let _ = write!(buf, "{v}");
+        }
+    );
+    native_counts!(
+        arrow_array::Float32Array,
+        f32_canonical_bits,
+        |buf: &mut String, v: f32| {
+            let _ = write!(buf, "{v}");
+        }
+    );
+    native_counts!(
+        Date32Array,
+        |v: i32| v as u64,
+        |buf: &mut String, v: i32| {
+            let _ = write!(buf, "{v}");
+        }
+    );
+    native_counts!(
+        BooleanArray,
+        |v: bool| v as u64,
+        |buf: &mut String, v: bool| {
+            buf.push_str(if v { "true" } else { "false" });
+        }
+    );
+
+    // Fast paths for the string-like types that dominate log payloads. Values are borrowed
+    // straight out of the Arrow buffer into `scratch.str_counts`, so a heap `String` is only
+    // allocated when a value is actually inserted into `total.counts`.
+    match array.data_type() {
+        DataType::Utf8 => {
+            if let Some(arr) = array.as_any().downcast_ref::<StringArray>() {
+                let has_nulls = arr.null_count() > 0;
+                for offset in (0..len).step_by(MIN_TRACKED_DISTINCT_VALUES_PER_FIELD) {
+                    let chunk_len = (len - offset).min(MIN_TRACKED_DISTINCT_VALUES_PER_FIELD);
+                    if has_nulls {
+                        accumulate_str_chunk(total, scratch, chunk_len, |i| {
+                            let idx = offset + i;
+                            if arr.is_null(idx) {
+                                NULL_VALUE
+                            } else {
+                                arr.value(idx)
+                            }
+                        });
+                    } else {
+                        accumulate_str_chunk(total, scratch, chunk_len, |i| arr.value(offset + i));
+                    }
+                }
+                return;
+            }
+        }
+        DataType::Utf8View => {
+            if let Some(arr) = array.as_any().downcast_ref::<StringViewArray>() {
+                let has_nulls = arr.null_count() > 0;
+                for offset in (0..len).step_by(MIN_TRACKED_DISTINCT_VALUES_PER_FIELD) {
+                    let chunk_len = (len - offset).min(MIN_TRACKED_DISTINCT_VALUES_PER_FIELD);
+                    if has_nulls {
+                        accumulate_str_chunk(total, scratch, chunk_len, |i| {
+                            let idx = offset + i;
+                            if arr.is_null(idx) {
+                                NULL_VALUE
+                            } else {
+                                arr.value(idx)
+                            }
+                        });
+                    } else {
+                        accumulate_str_chunk(total, scratch, chunk_len, |i| arr.value(offset + i));
+                    }
+                }
+                return;
+            }
+        }
+        DataType::Null => {
+            for offset in (0..len).step_by(MIN_TRACKED_DISTINCT_VALUES_PER_FIELD) {
+                let chunk_len = (len - offset).min(MIN_TRACKED_DISTINCT_VALUES_PER_FIELD) as i64;
+                total.hll.add(NULL_VALUE);
+                total.total_count += chunk_len;
+                total.track_value(Cow::Borrowed(NULL_VALUE), chunk_len);
+            }
+            return;
+        }
+        _ => {}
+    }
+
+    for offset in (0..len).step_by(MIN_TRACKED_DISTINCT_VALUES_PER_FIELD) {
+        let chunk_len = (len - offset).min(MIN_TRACKED_DISTINCT_VALUES_PER_FIELD);
+        accumulate_generic_chunk(total, scratch, array, offset, chunk_len);
+    }
+}
+
 #[cfg(test)]
 fn collect_field_counts(
     stream_name: &str,
@@ -717,125 +1303,49 @@ fn collect_field_counts(
     max_field_statistics: usize,
 ) -> Option<(String, FieldCountState)> {
     let array = batch.column_by_name(field_name)?;
-    Some((
-        field_name.to_string(),
-        collect_array_field_counts(
-            stream_name,
-            array.as_ref(),
-            field_name,
-            max_field_statistics,
-        ),
-    ))
-}
-
-fn collect_array_field_counts(
-    stream_name: &str,
-    array: &dyn Array,
-    field_name: &str,
-    max_field_statistics: usize,
-) -> FieldCountState {
     let mut field_count = FieldCountState::new_for_batch(
         stream_name.to_string(),
         field_name.to_string(),
         max_field_statistics,
     );
-
-    // Count by native bits, never float equality (NaNs and signed zero matter).
-    // Hash the same formatted bytes as before, preserving every HLL register.
-    // Native counting is bounded to one logical chunk, including for wide files.
-    macro_rules! native_counts {
-        ($ty:ty, $key:expr) => {
-            if let Some(arr) = array.as_any().downcast_ref::<$ty>() {
-                if arr.len() <= MIN_TRACKED_DISTINCT_VALUES_PER_FIELD {
-                    // A logical batch fits entirely below the cap. Count native values,
-                    // then format/hash each distinct value once, in first-seen order so
-                    // the resulting string map has the legacy insertion/merge order.
-                    let mut positions: FxHashMap<Option<u64>, usize> = FxHashMap::default();
-                    let mut values: Vec<(usize, i64)> = Vec::new();
-                    let mut aggregate = true;
-                    for i in 0..arr.len() {
-                        // Unique numeric columns cannot amortize formatting. Probe only
-                        // a short prefix, then use the original single-map path.
-                        if i == 32 && values.len() >= 30 {
-                            aggregate = false;
-                            break;
-                        }
-                        let key = (!arr.is_null(i)).then(|| ($key)(arr.value(i)));
-                        if let Some(&position) = positions.get(&key) {
-                            values[position].1 += 1;
+    let mut scratch = BatchScratch::default();
+    if array.len() <= MIN_TRACKED_DISTINCT_VALUES_PER_FIELD {
+        accumulate_array_chunks(&mut field_count, array.as_ref(), &mut scratch);
+    } else {
+        match array.data_type() {
+            DataType::Utf8 => {
+                if let Some(arr) = array.as_any().downcast_ref::<StringArray>() {
+                    for row_index in 0..arr.len() {
+                        if arr.is_null(row_index) {
+                            field_count.record_value(Cow::Borrowed(NULL_VALUE));
                         } else {
-                            positions.insert(key, values.len());
-                            values.push((i, 1));
+                            field_count.record_value(Cow::Borrowed(arr.value(row_index)));
                         }
                     }
-                    if aggregate {
-                        for (i, count) in values {
-                            let text = format_arrow_value(array, i);
-                            field_count.hll.add(&text);
-                            field_count.total_count += count;
-                            field_count.track_value(Cow::Owned(text), count);
+                    return Some((field_name.to_string(), field_count));
+                }
+            }
+            DataType::Utf8View => {
+                if let Some(arr) = array.as_any().downcast_ref::<StringViewArray>() {
+                    for row_index in 0..arr.len() {
+                        if arr.is_null(row_index) {
+                            field_count.record_value(Cow::Borrowed(NULL_VALUE));
+                        } else {
+                            field_count.record_value(Cow::Borrowed(arr.value(row_index)));
                         }
-                        return field_count;
                     }
+                    return Some((field_name.to_string(), field_count));
                 }
-                for i in 0..arr.len() {
-                    field_count.record_value(Cow::Owned(format_arrow_value(array, i)));
-                }
-                return field_count;
             }
-        };
-    }
-    native_counts!(TimestampMillisecondArray, |v: i64| v as u64);
-    native_counts!(Int64Array, |v: i64| v as u64);
-    native_counts!(arrow_array::Int32Array, |v: i32| v as u64);
-    native_counts!(arrow_array::Int16Array, |v: i16| v as u64);
-    native_counts!(arrow_array::Int8Array, |v: i8| v as u64);
-    native_counts!(arrow_array::UInt64Array, |v: u64| v);
-    native_counts!(arrow_array::UInt32Array, |v: u32| v as u64);
-    native_counts!(arrow_array::UInt16Array, |v: u16| v as u64);
-    native_counts!(arrow_array::UInt8Array, |v: u8| v as u64);
-    native_counts!(Float64Array, |v: f64| v.to_bits());
-    native_counts!(arrow_array::Float32Array, |v: f32| v.to_bits() as u64);
-    native_counts!(Date32Array, |v: i32| v as u64);
-    native_counts!(BooleanArray, |v: bool| v as u64);
-
-    // Fast paths for the string-like types that dominate log payloads. These read the value as a
-    // borrowed `&str` straight out of the Arrow buffer, so a `String` is only allocated when the
-    // value is actually inserted into the tracked-values map.
-    match array.data_type() {
-        DataType::Utf8 => {
-            if let Some(arr) = array.as_any().downcast_ref::<StringArray>() {
-                for row_index in 0..arr.len() {
-                    if arr.is_null(row_index) {
-                        field_count.record_value(Cow::Borrowed(NULL_VALUE));
-                    } else {
-                        field_count.record_value(Cow::Borrowed(arr.value(row_index)));
-                    }
-                }
-                return field_count;
-            }
+            _ => {}
         }
-        DataType::Utf8View => {
-            if let Some(arr) = array.as_any().downcast_ref::<StringViewArray>() {
-                for row_index in 0..arr.len() {
-                    if arr.is_null(row_index) {
-                        field_count.record_value(Cow::Borrowed(NULL_VALUE));
-                    } else {
-                        field_count.record_value(Cow::Borrowed(arr.value(row_index)));
-                    }
-                }
-                return field_count;
-            }
+        for row_index in 0..array.len() {
+            scratch.format_buf.clear();
+            format_arrow_value_into(&mut scratch.format_buf, array.as_ref(), row_index);
+            field_count.record_value(Cow::Borrowed(scratch.format_buf.as_str()));
         }
-        _ => {}
     }
-
-    for row_index in 0..array.len() {
-        let value = format_arrow_value(array, row_index);
-        field_count.record_value(Cow::Owned(value));
-    }
-
-    field_count
+    Some((field_name.to_string(), field_count))
 }
 
 #[cfg(test)]
@@ -864,6 +1374,8 @@ struct FieldCountState {
     min_count_hint: i64,
     approximate: bool,
     log_cardinality_cap: bool,
+    /// Approximate heap bytes of the values in `counts`.
+    retained_bytes: usize,
 }
 
 impl FieldCountState {
@@ -871,6 +1383,7 @@ impl FieldCountState {
         Self::new_with_logging(stream_name, field_name, max_field_statistics, true)
     }
 
+    #[cfg(test)]
     fn new_for_batch(stream_name: String, field_name: String, max_field_statistics: usize) -> Self {
         Self::new_with_logging(stream_name, field_name, max_field_statistics, false)
     }
@@ -891,9 +1404,11 @@ impl FieldCountState {
             min_count_hint: i64::MAX,
             approximate: false,
             log_cardinality_cap,
+            retained_bytes: 0,
         }
     }
 
+    #[cfg(test)]
     fn record_value(&mut self, value: Cow<'_, str>) {
         self.hll.add(value.as_ref());
         self.total_count += 1;
@@ -909,6 +1424,7 @@ impl FieldCountState {
         }
     }
 
+    #[cfg(test)]
     fn merge_state(&mut self, state: FieldCountState) {
         self.hll.merge(&state.hll);
         self.total_count += state.total_count;
@@ -930,6 +1446,9 @@ impl FieldCountState {
 
         if self.counts.len() < self.max_tracked_values {
             self.min_count_hint = self.min_count_hint.min(count);
+            self.retained_bytes = self
+                .retained_bytes
+                .saturating_add(value.len() + TRACKED_VALUE_OVERHEAD_BYTES);
             self.counts.insert(value.into_owned(), count);
             return;
         }
@@ -949,6 +1468,10 @@ impl FieldCountState {
             self.min_count_hint = min_count;
             if count > min_count {
                 self.counts.remove(&min_value);
+                self.retained_bytes = self
+                    .retained_bytes
+                    .saturating_sub(min_value.len())
+                    .saturating_add(value.len());
                 self.counts.insert(value.into_owned(), count);
             }
         }
@@ -1034,6 +1557,7 @@ impl HyperLogLog {
         self.registers[register_index] = self.registers[register_index].max(rank);
     }
 
+    #[cfg(test)]
     fn merge(&mut self, other: &Self) {
         for (register, other_register) in self.registers.iter_mut().zip(other.registers.iter()) {
             *register = (*register).max(*other_register);
@@ -1075,10 +1599,10 @@ fn hash_field_value(value: &str) -> u64 {
     xxhash_rust::xxh3::xxh3_64(value.as_bytes())
 }
 
-macro_rules! try_downcast {
-    ($ty:ty, $arr:expr, $body:expr) => {
+macro_rules! try_downcast_into {
+    ($ty:ty, $arr:expr, $buf:expr, $body:expr) => {
         if let Some(arr) = $arr.as_any().downcast_ref::<$ty>() {
-            $body(arr)
+            $body(arr);
         } else {
             warn!(
                 "Expected {} for {:?}, but found {:?}",
@@ -1086,122 +1610,157 @@ macro_rules! try_downcast {
                 $arr.data_type(),
                 $arr.data_type()
             );
-            "UNSUPPORTED".to_string()
+            $buf.push_str("UNSUPPORTED");
         }
     };
 }
 
-/// Function to format an Arrow value at a given index into a string.
-/// Handles null values and different data types by downcasting the array to the appropriate type.
-fn format_arrow_value(array: &dyn Array, idx: usize) -> String {
+/// Appends the formatted Arrow value at `idx` into `buf` without allocating a
+/// per-row `String`.
+fn format_arrow_value_into(buf: &mut String, array: &dyn Array, idx: usize) {
     if array.is_null(idx) {
-        return "NULL".to_string();
+        buf.push_str(NULL_VALUE);
+        return;
     }
 
     match array.data_type() {
-        DataType::Utf8 => try_downcast!(StringArray, array, |arr: &StringArray| arr
-            .value(idx)
-            .to_string()),
-        DataType::Utf8View => try_downcast!(StringViewArray, array, |arr: &StringViewArray| arr
-            .value(idx)
-            .to_string()),
-        DataType::Binary => try_downcast!(BinaryArray, array, |arr: &BinaryArray| {
-            String::from_utf8_lossy(arr.value(idx)).to_string()
+        DataType::Utf8 => try_downcast_into!(StringArray, array, buf, |arr: &StringArray| {
+            buf.push_str(arr.value(idx));
         }),
-        DataType::BinaryView => try_downcast!(BinaryViewArray, array, |arr: &BinaryViewArray| {
-            String::from_utf8_lossy(arr.value(idx)).to_string()
+        DataType::Utf8View => {
+            try_downcast_into!(StringViewArray, array, buf, |arr: &StringViewArray| {
+                buf.push_str(arr.value(idx));
+            })
+        }
+        DataType::Binary => try_downcast_into!(BinaryArray, array, buf, |arr: &BinaryArray| {
+            buf.push_str(&String::from_utf8_lossy(arr.value(idx)));
         }),
-        DataType::Int64 => try_downcast!(Int64Array, array, |arr: &Int64Array| arr
-            .value(idx)
-            .to_string()),
-        DataType::Int32 => try_downcast!(
+        DataType::BinaryView => {
+            try_downcast_into!(BinaryViewArray, array, buf, |arr: &BinaryViewArray| {
+                buf.push_str(&String::from_utf8_lossy(arr.value(idx)));
+            })
+        }
+        DataType::Int64 => try_downcast_into!(Int64Array, array, buf, |arr: &Int64Array| {
+            let _ = write!(buf, "{}", arr.value(idx));
+        }),
+        DataType::Int32 => try_downcast_into!(
             arrow_array::Int32Array,
             array,
-            |arr: &arrow_array::Int32Array| arr.value(idx).to_string()
-        ),
-        DataType::Int16 => try_downcast!(
-            arrow_array::Int16Array,
-            array,
-            |arr: &arrow_array::Int16Array| arr.value(idx).to_string()
-        ),
-        DataType::Int8 => try_downcast!(
-            arrow_array::Int8Array,
-            array,
-            |arr: &arrow_array::Int8Array| arr.value(idx).to_string()
-        ),
-        DataType::UInt64 => try_downcast!(
-            arrow_array::UInt64Array,
-            array,
-            |arr: &arrow_array::UInt64Array| arr.value(idx).to_string()
-        ),
-        DataType::UInt32 => try_downcast!(
-            arrow_array::UInt32Array,
-            array,
-            |arr: &arrow_array::UInt32Array| arr.value(idx).to_string()
-        ),
-        DataType::UInt16 => try_downcast!(
-            arrow_array::UInt16Array,
-            array,
-            |arr: &arrow_array::UInt16Array| arr.value(idx).to_string()
-        ),
-        DataType::UInt8 => try_downcast!(
-            arrow_array::UInt8Array,
-            array,
-            |arr: &arrow_array::UInt8Array| arr.value(idx).to_string()
-        ),
-        DataType::Float64 => try_downcast!(Float64Array, array, |arr: &Float64Array| arr
-            .value(idx)
-            .to_string()),
-        DataType::Float32 => try_downcast!(
-            arrow_array::Float32Array,
-            array,
-            |arr: &arrow_array::Float32Array| arr.value(idx).to_string()
-        ),
-        DataType::Timestamp(TimeUnit::Millisecond, _) => try_downcast!(
-            TimestampMillisecondArray,
-            array,
-            |arr: &TimestampMillisecondArray| {
-                let timestamp = arr.value(idx);
-                chrono::DateTime::from_timestamp_millis(timestamp)
-                    .map(|dt| dt.naive_utc().format("%Y-%m-%dT%H:%M:%S%.3f").to_string())
-                    .unwrap_or_else(|| "INVALID_TIMESTAMP".to_string())
+            buf,
+            |arr: &arrow_array::Int32Array| {
+                let _ = write!(buf, "{}", arr.value(idx));
             }
         ),
-        DataType::Date32 => try_downcast!(Date32Array, array, |arr: &Date32Array| arr
-            .value(idx)
-            .to_string()),
-        DataType::Boolean => try_downcast!(BooleanArray, array, |arr: &BooleanArray| if arr
-            .value(idx)
-        {
-            "true".to_string()
-        } else {
-            "false".to_string()
+        DataType::Int16 => try_downcast_into!(
+            arrow_array::Int16Array,
+            array,
+            buf,
+            |arr: &arrow_array::Int16Array| {
+                let _ = write!(buf, "{}", arr.value(idx));
+            }
+        ),
+        DataType::Int8 => try_downcast_into!(
+            arrow_array::Int8Array,
+            array,
+            buf,
+            |arr: &arrow_array::Int8Array| {
+                let _ = write!(buf, "{}", arr.value(idx));
+            }
+        ),
+        DataType::UInt64 => try_downcast_into!(
+            arrow_array::UInt64Array,
+            array,
+            buf,
+            |arr: &arrow_array::UInt64Array| {
+                let _ = write!(buf, "{}", arr.value(idx));
+            }
+        ),
+        DataType::UInt32 => try_downcast_into!(
+            arrow_array::UInt32Array,
+            array,
+            buf,
+            |arr: &arrow_array::UInt32Array| {
+                let _ = write!(buf, "{}", arr.value(idx));
+            }
+        ),
+        DataType::UInt16 => try_downcast_into!(
+            arrow_array::UInt16Array,
+            array,
+            buf,
+            |arr: &arrow_array::UInt16Array| {
+                let _ = write!(buf, "{}", arr.value(idx));
+            }
+        ),
+        DataType::UInt8 => try_downcast_into!(
+            arrow_array::UInt8Array,
+            array,
+            buf,
+            |arr: &arrow_array::UInt8Array| {
+                let _ = write!(buf, "{}", arr.value(idx));
+            }
+        ),
+        DataType::Float64 => try_downcast_into!(Float64Array, array, buf, |arr: &Float64Array| {
+            let _ = write!(buf, "{}", arr.value(idx));
         }),
-        DataType::List(_field) => try_downcast!(
+        DataType::Float32 => try_downcast_into!(
+            arrow_array::Float32Array,
+            array,
+            buf,
+            |arr: &arrow_array::Float32Array| {
+                let _ = write!(buf, "{}", arr.value(idx));
+            }
+        ),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => try_downcast_into!(
+            TimestampMillisecondArray,
+            array,
+            buf,
+            |arr: &TimestampMillisecondArray| {
+                format_timestamp_millis_into(buf, arr.value(idx));
+            }
+        ),
+        DataType::Date32 => try_downcast_into!(Date32Array, array, buf, |arr: &Date32Array| {
+            let _ = write!(buf, "{}", arr.value(idx));
+        }),
+        DataType::Boolean => try_downcast_into!(BooleanArray, array, buf, |arr: &BooleanArray| {
+            buf.push_str(if arr.value(idx) { "true" } else { "false" });
+        }),
+        DataType::List(_field) => try_downcast_into!(
             arrow_array::ListArray,
             array,
+            buf,
             |list_array: &arrow_array::ListArray| {
                 let child_array = list_array.values();
                 let offsets = list_array.value_offsets();
                 let start = offsets[idx] as usize;
                 let end = offsets[idx + 1] as usize;
 
-                let formatted_values: Vec<String> = (start..end)
-                    .map(|i| format_arrow_value(child_array.as_ref(), i))
-                    .collect();
-
-                format!("[{}]", formatted_values.join(", "))
+                buf.push('[');
+                for i in start..end {
+                    if i > start {
+                        buf.push_str(", ");
+                    }
+                    format_arrow_value_into(buf, child_array.as_ref(), i);
+                }
+                buf.push(']');
             }
         ),
-        DataType::Null => "NULL".to_string(),
+        DataType::Null => buf.push_str(NULL_VALUE),
         _ => {
             warn!(
                 "Unsupported array type for statistics: {:?}",
                 array.data_type()
             );
-            "UNSUPPORTED".to_string()
+            buf.push_str("UNSUPPORTED");
         }
     }
+}
+
+/// Function to format an Arrow value at a given index into a string.
+#[cfg(test)]
+fn format_arrow_value(array: &dyn Array, idx: usize) -> String {
+    let mut buf = String::new();
+    format_arrow_value_into(&mut buf, array, idx);
+    buf
 }
 
 static PARQUET_DATETIME_REGEX: LazyLock<Regex> = LazyLock::new(|| {
@@ -2768,6 +3327,83 @@ mod tests {
     }
 
     #[test]
+    fn accumulator_reports_retained_bytes_and_approximate_mode() {
+        use super::{
+            FieldStatsAccumulator, MAX_INLINE_FIELD_STATS_BYTES, TRACKED_VALUE_OVERHEAD_BYTES,
+        };
+
+        let schema = Schema::new(vec![Field::new("v", DataType::Utf8, true)]);
+        let batch_of = |values: std::ops::Range<usize>| {
+            RecordBatch::try_new(
+                Arc::new(schema.clone()),
+                vec![Arc::new(StringArray::from_iter_values(
+                    values.map(|value| format!("{value:0100}")),
+                ))],
+            )
+            .unwrap()
+        };
+        let mut accumulator = FieldStatsAccumulator::new("s", &schema, 5);
+        assert_eq!(accumulator.retained_bytes(), 0);
+        assert!(!accumulator.exceeds_inline_budget(0));
+
+        // 1,000 distinct 100-byte values: exact, and counted by their bytes.
+        accumulator.update(&batch_of(0..1000));
+        let exact = 1000 * (100 + TRACKED_VALUE_OVERHEAD_BYTES);
+        assert_eq!(accumulator.retained_bytes(), exact);
+        assert!(!accumulator.is_approximate());
+        assert!(!accumulator.exceeds_inline_budget(MAX_INLINE_FIELD_STATS_BYTES));
+        assert!(accumulator.exceeds_inline_budget(exact - 1));
+        // Repeated values add no bytes.
+        accumulator.update(&batch_of(0..1000));
+        assert_eq!(accumulator.retained_bytes(), exact);
+
+        // Past the 1,024 tracked values the counts are approximate, and the
+        // tracked bytes stay bounded by the tracked-value limit.
+        accumulator.update(&batch_of(1000..5000));
+        assert!(accumulator.is_approximate());
+        assert!(accumulator.exceeds_inline_budget(MAX_INLINE_FIELD_STATS_BYTES));
+        assert_eq!(
+            accumulator.retained_bytes(),
+            1024 * (100 + TRACKED_VALUE_OVERHEAD_BYTES)
+        );
+    }
+
+    #[test]
+    fn staged_cache_skips_statistics_over_the_inline_budget() {
+        use super::{
+            MAX_INLINE_FIELD_STATS_BYTES, cache_staged_field_stats, field_stats_bytes,
+            take_staged_field_stats,
+        };
+
+        let stats_of = |value_bytes: usize| {
+            vec![FieldStat {
+                field_name: "message".to_string(),
+                count: 1,
+                distinct_count: 1,
+                distinct_stats: vec![DistinctStat {
+                    distinct_value: "m".repeat(value_bytes),
+                    count: 1,
+                }],
+            }]
+        };
+        let path = std::path::PathBuf::from(format!(
+            "/nonexistent/budget.{}.parquet",
+            uuid::Uuid::new_v4()
+        ));
+        let small = stats_of(16);
+        assert!(field_stats_bytes(&small) < 1024);
+        cache_staged_field_stats(&path, 5, small.clone());
+        assert_eq!(take_staged_field_stats(&path, 5), Some(small.clone()));
+
+        // An oversized entry is not cached, and does not keep an older one.
+        cache_staged_field_stats(&path, 5, small);
+        let large = stats_of(MAX_INLINE_FIELD_STATS_BYTES + 1);
+        assert!(field_stats_bytes(&large) > MAX_INLINE_FIELD_STATS_BYTES);
+        cache_staged_field_stats(&path, 5, large);
+        assert_eq!(take_staged_field_stats(&path, 5), None);
+    }
+
+    #[test]
     fn extract_datetime_from_parquet_path_regex_cached() {
         use super::extract_datetime_from_parquet_path_regex;
 
@@ -2789,6 +3425,631 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    fn legacy_compute_field_stats_from_batches(
+        batches: &[RecordBatch],
+        stream_name: &str,
+        schema: &Schema,
+        max_field_statistics: usize,
+    ) -> Vec<FieldStat> {
+        use super::{
+            MIN_TRACKED_DISTINCT_VALUES_PER_FIELD, legacy_collect_batch_field_counts_parallel,
+            merge_field_counts,
+        };
+
+        let field_names: Vec<String> = schema
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect();
+        let mut field_counts: HashMap<String, FieldCountState> = field_names
+            .iter()
+            .map(|field_name| {
+                (
+                    field_name.clone(),
+                    FieldCountState::new(
+                        stream_name.to_string(),
+                        field_name.clone(),
+                        max_field_statistics,
+                    ),
+                )
+            })
+            .collect();
+
+        for batch in batches {
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            for offset in (0..batch.num_rows()).step_by(MIN_TRACKED_DISTINCT_VALUES_PER_FIELD) {
+                let chunk = batch.slice(
+                    offset,
+                    (batch.num_rows() - offset).min(MIN_TRACKED_DISTINCT_VALUES_PER_FIELD),
+                );
+                let batch_field_counts = legacy_collect_batch_field_counts_parallel(
+                    stream_name,
+                    &chunk,
+                    &field_names,
+                    max_field_statistics,
+                );
+                for (field_name, batch_field_count) in batch_field_counts {
+                    merge_field_counts(&mut field_counts, &field_name, batch_field_count);
+                }
+            }
+        }
+
+        field_names
+            .into_iter()
+            .filter_map(|field_name| {
+                let state = field_counts.remove(&field_name)?;
+                if state.total_count == 0 {
+                    return None;
+                }
+                Some(FieldStat {
+                    field_name,
+                    count: state.total_count,
+                    distinct_count: state.distinct_count(),
+                    distinct_stats: state.into_distinct_stats(max_field_statistics),
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn accumulator_matches_legacy_high_cardinality_columns() {
+        use super::compute_field_stats_from_batches;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("utf8_unique", DataType::Utf8, true),
+            Field::new("utf8_view_unique", DataType::Utf8View, true),
+            Field::new("int64_unique", DataType::Int64, true),
+            Field::new("float64_unique", DataType::Float64, true),
+            Field::new(
+                "ts_unique",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                true,
+            ),
+            Field::new("utf8_sparse_nulls", DataType::Utf8, true),
+            Field::new("int64_sparse_nulls", DataType::Int64, true),
+        ]));
+
+        let make_batch = |start: usize, len: usize| -> RecordBatch {
+            let utf8_unique =
+                StringArray::from_iter_values((start..start + len).map(|i| format!("req-{i:06}")));
+            let utf8_view_unique = StringViewArray::from_iter_values(
+                (start..start + len).map(|i| format!("span-view-{i:06}-payload")),
+            );
+            let int64_unique = Int64Array::from_iter_values((start..start + len).map(|i| i as i64));
+            let float64_unique =
+                Float64Array::from_iter_values((start..start + len).map(|i| i as f64 * 0.125));
+            let ts_unique = TimestampMillisecondArray::from_iter_values(
+                (start..start + len).map(|i| 1_730_000_000_000 + i as i64),
+            );
+            let utf8_sparse_nulls = StringArray::from_iter((start..start + len).map(|i| {
+                if i % 97 == 0 {
+                    None
+                } else {
+                    Some(format!("u-{i:06}"))
+                }
+            }));
+            let int64_sparse_nulls = Int64Array::from_iter(
+                (start..start + len).map(|i| if i % 53 == 0 { None } else { Some(i as i64) }),
+            );
+
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(utf8_unique),
+                    Arc::new(utf8_view_unique),
+                    Arc::new(int64_unique),
+                    Arc::new(float64_unique),
+                    Arc::new(ts_unique),
+                    Arc::new(utf8_sparse_nulls),
+                    Arc::new(int64_sparse_nulls),
+                ],
+            )
+            .unwrap()
+        };
+
+        // 12,345 rows (>10,000) split across uneven batches that straddle 1,024-row chunks.
+        let batches = vec![
+            make_batch(0, 3_100),
+            make_batch(3_100, 4_500),
+            make_batch(7_600, 4_745),
+        ];
+
+        let actual = compute_field_stats_from_batches(&batches, "high_card", &schema, 50);
+        let expected = legacy_compute_field_stats_from_batches(&batches, "high_card", &schema, 50);
+
+        assert_eq!(actual, expected);
+        for stat in &actual {
+            assert_eq!(stat.count, 12_345, "field {}", stat.field_name);
+            assert!(
+                stat.distinct_count > 10_000,
+                "field {} HLL estimate too low: {}",
+                stat.field_name,
+                stat.distinct_count
+            );
+        }
+    }
+
+    #[test]
+    fn accumulator_matches_legacy_zipfian_and_repeated_tail_across_chunk_boundaries() {
+        use super::compute_field_stats_from_batches;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("utf8_tail_evict", DataType::Utf8, true),
+            Field::new("utf8_view_zipf", DataType::Utf8View, true),
+            Field::new("int64_tail_evict", DataType::Int64, true),
+            Field::new("float64_tail_evict", DataType::Float64, true),
+            Field::new(
+                "ts_tail_evict",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                true,
+            ),
+        ]));
+
+        // Build 5,120 rows (5 full 1,024-row chunks) plus a 333-row partial chunk:
+        // - Chunk 0 fills all 1,024 tracked slots (counts of 1, plus a couple repeated keys).
+        // - Chunks 1..5 start each 1,024-row chunk with 40 unique values (past any 32-row
+        //   prefix probe) followed by repeated tail bursts that exceed `min_count_hint` and
+        //   force evictions and lexicographical tie-breaking!
+        let total_rows = 5 * 1024 + 333;
+        let mut s_vals: Vec<Option<String>> = Vec::with_capacity(total_rows);
+        let mut sv_vals: Vec<Option<String>> = Vec::with_capacity(total_rows);
+        let mut i_vals: Vec<Option<i64>> = Vec::with_capacity(total_rows);
+        let mut f_vals: Vec<Option<f64>> = Vec::with_capacity(total_rows);
+        let mut ts_vals: Vec<Option<i64>> = Vec::with_capacity(total_rows);
+
+        for row in 0..total_rows {
+            let chunk = row / 1024;
+            let pos = row % 1024;
+
+            if chunk == 0 {
+                // Leave 12 slots open after chunk 0 (by repeating one value 13 times)
+                // so chunk 1 exercises the transition-chunk overflow path too.
+                let id = if pos < 13 { 0 } else { pos };
+                s_vals.push(Some(format!("val-{id:05}")));
+                i_vals.push(Some(id as i64));
+                f_vals.push(Some(id as f64 + 0.25));
+                ts_vals.push(Some(1_730_000_000_000 + id as i64 * 1000));
+            } else if pos < 45 {
+                // High-cardinality prefix (>32 unique items).
+                let id = chunk * 10_000 + pos;
+                s_vals.push(Some(format!("prefix-{id:06}")));
+                i_vals.push(Some(id as i64));
+                f_vals.push(Some(id as f64 + 0.5));
+                ts_vals.push(Some(1_730_100_000_000 + id as i64 * 1000));
+            } else if pos < 95 {
+                // Repeated unseen tail burst (50 occurrences -> must evict weak entries).
+                let burst_id = 900_000 + chunk;
+                s_vals.push(Some(format!("burst-{burst_id}")));
+                i_vals.push(Some(burst_id as i64));
+                f_vals.push(Some(burst_id as f64));
+                ts_vals.push(Some(1_730_200_000_000 + burst_id as i64 * 1000));
+            } else if pos < 145 {
+                // Second repeated unseen burst with identical count (50) to test tie-breaking.
+                let burst_id = 800_000 + chunk;
+                s_vals.push(Some(format!("burst-{burst_id}")));
+                i_vals.push(Some(burst_id as i64));
+                f_vals.push(Some(burst_id as f64));
+                ts_vals.push(Some(1_730_200_000_000 + burst_id as i64 * 1000));
+            } else if pos < 200 {
+                // Repeated existing values from chunk 0 (growing counts above initial hint).
+                let existing = (pos % 10) + 20;
+                s_vals.push(Some(format!("val-{existing:05}")));
+                i_vals.push(Some(existing as i64));
+                f_vals.push(Some(existing as f64 + 0.25));
+                ts_vals.push(Some(1_730_000_000_000 + existing as i64 * 1000));
+            } else {
+                // Mix of unique noise and nulls.
+                if pos % 73 == 0 {
+                    s_vals.push(None);
+                    i_vals.push(None);
+                    f_vals.push(None);
+                    ts_vals.push(None);
+                } else {
+                    let id = chunk * 10_000 + pos;
+                    s_vals.push(Some(format!("noise-{id:06}")));
+                    i_vals.push(Some(id as i64));
+                    f_vals.push(Some(id as f64 + 0.75));
+                    ts_vals.push(Some(1_730_300_000_000 + id as i64 * 1000));
+                }
+            }
+
+            // Zipfian-like distribution across 2,500 distinct values for Utf8View.
+            let zipf_bucket = if row % 5 == 0 {
+                row % 16
+            } else if row % 3 == 0 {
+                16 + (row % 200)
+            } else {
+                216 + (row % 2_300)
+            };
+            sv_vals.push(if row % 89 == 0 {
+                None
+            } else {
+                Some(format!("zipf-{zipf_bucket:04}"))
+            });
+        }
+
+        let full_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(s_vals)),
+                Arc::new(StringViewArray::from(sv_vals)),
+                Arc::new(Int64Array::from(i_vals)),
+                Arc::new(Float64Array::from(f_vals)),
+                Arc::new(TimestampMillisecondArray::from(ts_vals)),
+            ],
+        )
+        .unwrap();
+
+        // Test both single large batch and multi-batch splits that align/misalign with 1024.
+        for batches in [
+            vec![full_batch.clone()],
+            vec![
+                full_batch.slice(0, 2048),
+                full_batch.slice(2048, 1500),
+                full_batch.slice(3548, total_rows - 3548),
+            ],
+        ] {
+            let actual = compute_field_stats_from_batches(&batches, "zipf_stream", &schema, 30);
+            let expected =
+                legacy_compute_field_stats_from_batches(&batches, "zipf_stream", &schema, 30);
+            assert_eq!(actual, expected);
+
+            // Confirm repeated tail bursts actually evicted weak entries and landed in top stats.
+            let int_stat = actual
+                .iter()
+                .find(|s| s.field_name == "int64_tail_evict")
+                .unwrap();
+            assert!(
+                int_stat
+                    .distinct_stats
+                    .iter()
+                    .any(|d| d.distinct_value == "900001" && d.count == 50),
+                "expected repeated tail burst 900001 with count 50 in {:?}",
+                int_stat.distinct_stats
+            );
+        }
+    }
+
+    #[test]
+    fn accumulator_handles_nulls_nans_signed_zero_empty_batches_and_wide_schemas() {
+        use super::{FieldStatsAccumulator, compute_field_stats_from_batches};
+        use arrow_array::{Float32Array, NullArray};
+
+        // 1. NaN bit patterns, -0.0 vs +0.0, invalid timestamps, and all-null columns.
+        let edge_schema = Arc::new(Schema::new(vec![
+            Field::new("f64_edge", DataType::Float64, true),
+            Field::new("f32_edge", DataType::Float32, true),
+            Field::new(
+                "ts_edge",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                true,
+            ),
+            Field::new("all_null", DataType::Null, true),
+        ]));
+
+        // Include distinct NaN bit patterns and out-of-range timestamps, crossing 1,024 cap
+        // so canonicalization is exercised both below and above capacity.
+        let n = 2_200;
+        let f64_vals: Vec<Option<f64>> = (0..n)
+            .map(|i| match i {
+                0..=1050 => Some(i as f64 + 10.0),
+                1051..=1060 => Some(0.0),
+                1061..=1075 => Some(-0.0),
+                1076..=1085 => Some(f64::NAN),
+                1086..=1095 => Some(-f64::NAN),
+                1096..=1105 => Some(f64::from_bits(0x7ff8_0000_0000_0001)),
+                1106..=1115 => Some(f64::from_bits(0xfff8_0000_0000_0002)),
+                1116..=1120 => None,
+                _ => Some((i % 7) as f64),
+            })
+            .collect();
+        let f32_vals: Vec<Option<f32>> = (0..n)
+            .map(|i| match i {
+                0..=1050 => Some(i as f32 + 10.0),
+                1051..=1060 => Some(0.0_f32),
+                1061..=1075 => Some(-0.0_f32),
+                1076..=1085 => Some(f32::NAN),
+                1086..=1095 => Some(-f32::NAN),
+                1096..=1105 => Some(f32::from_bits(0x7fc0_0001)),
+                1106..=1110 => None,
+                _ => Some((i % 5) as f32),
+            })
+            .collect();
+        let ts_vals: Vec<Option<i64>> = (0..n)
+            .map(|i| match i {
+                0..=1050 => Some(1_730_000_000_000 + i as i64),
+                1051..=1065 => Some(i64::MIN),
+                1066..=1080 => Some(i64::MAX),
+                1081..=1090 => Some(i64::MIN + 1),
+                1091..=1100 => None,
+                _ => Some(0),
+            })
+            .collect();
+
+        let empty_edge = RecordBatch::new_empty(edge_schema.clone());
+        let edge_batch = RecordBatch::try_new(
+            edge_schema.clone(),
+            vec![
+                Arc::new(Float64Array::from(f64_vals)),
+                Arc::new(Float32Array::from(f32_vals)),
+                Arc::new(TimestampMillisecondArray::from(ts_vals)),
+                Arc::new(NullArray::new(n)),
+            ],
+        )
+        .unwrap();
+
+        let batches = vec![empty_edge.clone(), edge_batch, empty_edge.clone()];
+        let actual = compute_field_stats_from_batches(&batches, "edges", &edge_schema, 50);
+        let expected = legacy_compute_field_stats_from_batches(&batches, "edges", &edge_schema, 50);
+        assert_eq!(actual, expected);
+
+        // Verify -0 and 0 remain distinct and all NaN bit patterns aggregated into "NaN".
+        let f64_stat = actual.iter().find(|s| s.field_name == "f64_edge").unwrap();
+        assert!(
+            f64_stat
+                .distinct_stats
+                .iter()
+                .any(|d| d.distinct_value == "-0" && d.count == 15)
+        );
+        assert!(
+            f64_stat
+                .distinct_stats
+                .iter()
+                .any(|d| d.distinct_value == "NaN" && d.count == 40)
+        );
+        let ts_stat = actual.iter().find(|s| s.field_name == "ts_edge").unwrap();
+        assert!(
+            ts_stat
+                .distinct_stats
+                .iter()
+                .any(|d| d.distinct_value == "INVALID_TIMESTAMP" && d.count == 40)
+        );
+
+        // All-empty batches yield no field stats.
+        assert!(
+            compute_field_stats_from_batches(&[empty_edge], "edges", &edge_schema, 50).is_empty()
+        );
+
+        // 2. Wide schema (128 columns) with partial batches where some columns are absent.
+        let wide_fields: Vec<Field> = (0..128)
+            .map(|i| {
+                let dt = match i % 4 {
+                    0 => DataType::Utf8,
+                    1 => DataType::Utf8View,
+                    2 => DataType::Int64,
+                    _ => DataType::Float64,
+                };
+                Field::new(format!("col_{i:03}"), dt, true)
+            })
+            .collect();
+        let wide_schema = Arc::new(Schema::new(wide_fields));
+        let rows = 2_300;
+        let wide_cols: Vec<Arc<dyn Array>> = (0..128)
+            .map(|c| -> Arc<dyn Array> {
+                match c % 4 {
+                    0 => Arc::new(StringArray::from_iter_values(
+                        (0..rows).map(|r| format!("c{c}-{}", r % (10 + c * 15))),
+                    )),
+                    1 => Arc::new(StringViewArray::from_iter_values(
+                        (0..rows).map(|r| format!("v{c}-{}", r % (5 + c * 11))),
+                    )),
+                    2 => Arc::new(Int64Array::from_iter_values(
+                        (0..rows).map(|r| (r % (7 + c * 13)) as i64),
+                    )),
+                    _ => Arc::new(Float64Array::from_iter_values(
+                        (0..rows).map(|r| (r % (9 + c * 17)) as f64 * 0.5),
+                    )),
+                }
+            })
+            .collect();
+        let wide_batch = RecordBatch::try_new(wide_schema.clone(), wide_cols).unwrap();
+
+        let mut acc = FieldStatsAccumulator::new("wide", &wide_schema, 20);
+        acc.update(&wide_batch);
+        let wide_actual = acc.finish();
+        let wide_expected =
+            legacy_compute_field_stats_from_batches(&[wide_batch], "wide", &wide_schema, 20);
+        assert_eq!(wide_actual, wide_expected);
+        assert_eq!(wide_actual.len(), 128);
+    }
+
+    #[test]
+    fn field_stats_thread_pool_bounds_and_nested_pool_reuse() {
+        use super::{
+            FIELD_STATS_RAYON_POOL, FIELD_STATS_THREADS_VAR, compute_field_stats_from_batches,
+            field_stats_threads, run_in_field_stats_pool,
+        };
+        use rayon::ThreadPoolBuilder;
+        use rayon::prelude::*;
+
+        // Default `(cpus / 2).clamp(2, 8)` across core counts.
+        assert_eq!(field_stats_threads(None, 1), 2);
+        assert_eq!(field_stats_threads(None, 2), 2);
+        assert_eq!(field_stats_threads(None, 4), 2);
+        assert_eq!(field_stats_threads(None, 6), 3);
+        assert_eq!(field_stats_threads(None, 8), 4);
+        assert_eq!(field_stats_threads(None, 12), 6);
+        assert_eq!(field_stats_threads(None, 16), 8);
+        assert_eq!(field_stats_threads(None, 64), 8);
+
+        // Positive `FIELD_STATS_THREADS` overrides work; invalid/zero fall back to default.
+        assert_eq!(field_stats_threads(Some("1"), 16), 1);
+        assert_eq!(field_stats_threads(Some(" 5 "), 16), 5);
+        assert_eq!(field_stats_threads(Some("12"), 4), 12);
+        assert_eq!(field_stats_threads(Some("0"), 16), 8);
+        assert_eq!(field_stats_threads(Some("-2"), 8), 4);
+        assert_eq!(field_stats_threads(Some(""), 8), 4);
+        assert_eq!(field_stats_threads(Some("many"), 4), 2);
+
+        // Live pool matches configured bound.
+        assert_eq!(
+            FIELD_STATS_RAYON_POOL.current_num_threads(),
+            field_stats_threads(
+                std::env::var(FIELD_STATS_THREADS_VAR).ok().as_deref(),
+                num_cpus::get()
+            )
+        );
+
+        // Outside Rayon, `run_in_field_stats_pool` runs on `field-stats-*` threads.
+        let outside_names: Vec<String> = run_in_field_stats_pool(|| {
+            (0..32)
+                .into_par_iter()
+                .map(|_| std::thread::current().name().unwrap_or_default().to_owned())
+                .collect()
+        });
+        assert!(
+            outside_names
+                .iter()
+                .all(|name| name.starts_with("field-stats-")),
+            "{outside_names:?}"
+        );
+
+        // Inside a caller's bounded Rayon pool (like `LOG_CONVERSION_THREADPOOL`),
+        // `run_in_field_stats_pool` reuses that pool directly without jumping pools or deadlocking.
+        let caller_pool = ThreadPoolBuilder::new()
+            .num_threads(2)
+            .thread_name(|idx| format!("caller-pool-{idx}"))
+            .build()
+            .unwrap();
+        let nested_names: Vec<String> = caller_pool.install(|| {
+            run_in_field_stats_pool(|| {
+                (0..32)
+                    .into_par_iter()
+                    .map(|_| std::thread::current().name().unwrap_or_default().to_owned())
+                    .collect()
+            })
+        });
+        assert!(
+            nested_names
+                .iter()
+                .all(|name| name.starts_with("caller-pool-")),
+            "{nested_names:?}"
+        );
+
+        // Even inside a 1-thread Rayon pool, `FieldStatsAccumulator` completes without deadlock
+        // and matches the legacy implementation.
+        let single_thread_pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8, true),
+            Field::new("n", DataType::Int64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from_iter_values(
+                    (0..2_500).map(|i| format!("k-{}", i % 1_200)),
+                )),
+                Arc::new(Int64Array::from_iter_values((0..2_500).map(|i| i as i64))),
+            ],
+        )
+        .unwrap();
+        let nested_stats = single_thread_pool.install(|| {
+            compute_field_stats_from_batches(std::slice::from_ref(&batch), "nested", &schema, 25)
+        });
+        let legacy_stats = legacy_compute_field_stats_from_batches(&[batch], "nested", &schema, 25);
+        assert_eq!(nested_stats, legacy_stats);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn proptest_accumulator_matches_legacy_across_random_batches(
+            seed in proptest::prelude::any::<u64>(),
+            batch_lens in proptest::collection::vec(0usize..=2_200, 1..=4),
+            cardinality in proptest::sample::select(vec![5usize, 1020, 1024, 1500, 3000]),
+            null_mod in proptest::sample::select(vec![0usize, 17, 64]),
+        ) {
+            use super::compute_field_stats_from_batches;
+
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("s", DataType::Utf8, true),
+                Field::new("sv", DataType::Utf8View, true),
+                Field::new("i", DataType::Int64, true),
+                Field::new("f", DataType::Float64, true),
+                Field::new("ts", DataType::Timestamp(TimeUnit::Millisecond, None), true),
+            ]));
+
+            let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut next_u64 = || {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                state
+            };
+
+            let mut batches = Vec::with_capacity(batch_lens.len());
+            for len in batch_lens {
+                if len == 0 {
+                    batches.push(RecordBatch::new_empty(schema.clone()));
+                    continue;
+                }
+                let mut s_col = Vec::with_capacity(len);
+                let mut sv_col = Vec::with_capacity(len);
+                let mut i_col = Vec::with_capacity(len);
+                let mut f_col = Vec::with_capacity(len);
+                let mut ts_col = Vec::with_capacity(len);
+
+                // Pick a per-batch burst key to exercise repeated tails and evictions.
+                let burst_key = (next_u64() as usize) % (cardinality * 2 + 1);
+                for row in 0..len {
+                    let r = next_u64() as usize;
+                    let is_null = null_mod > 0 && (r % null_mod == 0);
+                    let key = if row % 37 == 0 {
+                        burst_key
+                    } else {
+                        r % cardinality
+                    };
+                    if is_null {
+                        s_col.push(None);
+                        sv_col.push(None);
+                        i_col.push(None);
+                        f_col.push(None);
+                        ts_col.push(None);
+                    } else {
+                        s_col.push(Some(format!("v-{key}")));
+                        sv_col.push(Some(format!("vw-{key}")));
+                        i_col.push(Some(key as i64 - 500));
+                        let fv = match key % 25 {
+                            0 => 0.0,
+                            1 => -0.0,
+                            2 => f64::NAN,
+                            3 => -f64::NAN,
+                            _ => key as f64 * 0.25,
+                        };
+                        f_col.push(Some(fv));
+                        let tsv = if key % 31 == 0 {
+                            i64::MIN
+                        } else if key % 31 == 1 {
+                            i64::MAX
+                        } else {
+                            1_730_000_000_000 + key as i64 * 100
+                        };
+                        ts_col.push(Some(tsv));
+                    }
+                }
+
+                batches.push(
+                    RecordBatch::try_new(
+                        schema.clone(),
+                        vec![
+                            Arc::new(StringArray::from(s_col)),
+                            Arc::new(StringViewArray::from(sv_col)),
+                            Arc::new(Int64Array::from(i_col)),
+                            Arc::new(Float64Array::from(f_col)),
+                            Arc::new(TimestampMillisecondArray::from(ts_col)),
+                        ],
+                    )
+                    .unwrap(),
+                );
+            }
+
+            let actual = compute_field_stats_from_batches(&batches, "prop", &schema, 25);
+            let expected = legacy_compute_field_stats_from_batches(&batches, "prop", &schema, 25);
+            proptest::prop_assert_eq!(actual, expected);
+        }
     }
 }
 
