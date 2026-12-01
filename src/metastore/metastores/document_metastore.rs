@@ -54,9 +54,11 @@ use arrow_schema::Schema;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
+#[allow(unused_imports)]
 use futures::{StreamExt, TryStreamExt};
 use relative_path::{RelativePath, RelativePathBuf};
 use tonic::async_trait;
+#[allow(unused_imports)]
 use tracing::{info, warn};
 use ulid::Ulid;
 

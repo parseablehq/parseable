@@ -821,7 +821,7 @@ impl Writer {
             .append(rb, preencoded)
             .and_then(|()| if flush { writer.flush_staged() } else { Ok(()) });
         if let Err(err) = result {
-            let orphan = (writer.acknowledged() == 0).then(|| writer.path().to_path_buf());
+            let orphan = (writer.acknowledged_len() == 0).then(|| writer.path().to_path_buf());
             writer.retire_failed();
             drop(writer);
             if let Some(path) = orphan {

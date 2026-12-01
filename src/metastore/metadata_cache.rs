@@ -154,10 +154,10 @@ impl CacheWeight for ObjectStoreFormat {
                 .map(String::capacity)
                 .sum::<usize>();
         let tags_bytes =
-            self.dataset_tags.capacity() * std::mem::size_of::<crate::storage::DatasetTag>();
+            self.dataset_tags.capacity() * std::mem::size_of::<crate::handlers::DatasetTag>();
 
         std::mem::size_of::<Self>()
-            + manifests.capacity() * std::mem::size_of::<crate::storage::ManifestItem>()
+            + manifests.capacity() * std::mem::size_of::<crate::catalog::snapshot::ManifestItem>()
             + manifests
                 .iter()
                 .map(|item| item.manifest_path.capacity())
