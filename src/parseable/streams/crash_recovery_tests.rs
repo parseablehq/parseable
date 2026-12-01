@@ -2221,7 +2221,7 @@ fn zstd_parquet_and_compressed_staging_zero_memory_recovers_every_boundary() {
         let stream = fresh(options.clone());
         // Force disk-only staging (0-byte memory budget) with batches above the
         // IPC compression threshold (>= 100 rows) and Zstd Parquet output.
-        let budget = Arc::new(StagingMemoryBudget::new(0));
+        let budget = StagingMemoryBudget::new(0);
         stream.writer.lock().unwrap().mem = Some(MemWriter::with_budget(budget));
         stream.stage_schema_file(schema(false)).unwrap();
 
