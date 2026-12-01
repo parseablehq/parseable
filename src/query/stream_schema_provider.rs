@@ -2416,6 +2416,9 @@ fn emit_range_batches(
         )
         .map_err(|err| DataFusionError::Execution(format!("Cannot read staging rows: {err}")))?;
     for batch in reader {
+        if tx.is_closed() {
+            return Ok(false);
+        }
         let batch = batch.map_err(|err| {
             DataFusionError::Execution(format!(
                 "Cannot read staging rows: {}",
@@ -2486,7 +2489,11 @@ fn emit_two_phase_range_batches(
                 Ok::<_, DataFusionError>(mask.clone())
             },
         )
-        .map_err(|err| DataFusionError::Execution(format!("Cannot read staging rows: {err}")))?;
+        .map_err(|err| DataFusionError::Execution(format!("Cannot read staging rows: {err}")))?
+        .with_cancel_check({
+            let tx_cancel = tx.clone();
+            move || tx_cancel.is_closed()
+        });
     for batch in reader {
         let batch = batch.map_err(|err| match err {
             crate::parseable::staging::reader::TwoPhaseReadError::Io(io_err) => {
