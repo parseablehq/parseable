@@ -32,18 +32,28 @@
 //!   statistics of a file scan (table level, or per file when every
 //!   `PartitionedFile` carries statistics). Row order inside files is never
 //!   trusted. Everything else (memory staging, staging files, sources without
-//!   exact statistics) is *unbounded* and always runs first.
+//!   exact statistics, scans with a pushed-down `limit`) is *unbounded* and is
+//!   always executed.
 //! * After at least `fetch` rows are held, the `fetch`-th row's primary key is
 //!   the threshold `t`. A unit is prunable when, for `DESC`, its exact
 //!   `max < t` (for `ASC`, `min > t`), and, under `NULLS FIRST`, it provably
 //!   holds no `NULL` keys. Ties never prune, so secondary sort keys stay exact.
+//!   More rows can only move the `fetch`-th row earlier in the sort order, so a
+//!   threshold learned from completed units is final-safe even while other
+//!   (unbounded) units still run; the query itself only finishes once every
+//!   unbounded unit has completed.
 //! * Each unit is reduced with DataFusion's own TopK (`SortExec` with `fetch`),
-//!   and the per-unit results are merged into at most `fetch` rows.
-//! * Bounded units are started with a ramp (1, 2, then `target_partitions`
-//!   concurrent units) so sparse queries keep full parallelism.
-//! * The scans' TopK dynamic filter (pushed down by DataFusion for the original
-//!   `SortExec`) is driven from the global threshold, so in-flight scans keep
-//!   pruning row groups.
+//!   and the per-unit results are merged into at most `fetch` rows. Held rows
+//!   and merge buffers are reserved in the query's memory pool.
+//! * Every unit counts its output partitions against one shared budget of
+//!   `target_partitions` running partitions. Unbounded units start first;
+//!   bounded units start in best-bound order once the unbounded units finish
+//!   or have run for [`OVERLAP_DELAY`] (so slow unbounded work does not
+//!   serialize sparse queries), ramping 1, 2, then the full budget.
+//! * Each execution drives its own fresh copy of the scans' TopK dynamic filter
+//!   (pushed down by DataFusion for the original `SortExec`) from the global
+//!   threshold, so in-flight scans keep pruning row groups, and marks it
+//!   complete when the execution ends.
 //!
 //! Dropping the output stream aborts every running unit task.
 
@@ -51,6 +61,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use datafusion::arrow::array::Array;
 use datafusion::arrow::compute::{concat_batches, lexsort_to_indices, take_record_batch};
@@ -67,6 +78,7 @@ use datafusion::datasource::physical_plan::{
 };
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::TaskContext;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::expressions::{
     BinaryExpr, Column, DynamicFilterPhysicalExpr, IsNotNullExpr, IsNullExpr, Literal, lit,
@@ -95,6 +107,11 @@ use futures::{StreamExt, TryStreamExt};
 /// Largest `fetch` (LIMIT + OFFSET) the progressive TopK handles. It holds at
 /// most `fetch` rows plus one in-flight batch per running unit.
 pub(crate) const MAX_PROGRESSIVE_FETCH: usize = 10_000;
+
+/// How long unbounded units run alone before bounded units may use the spare
+/// partition budget. Fast unbounded units (memory staging) usually fill the
+/// limit within this window and prune every bounded unit unopened.
+pub(crate) const OVERLAP_DELAY: Duration = Duration::from_millis(100);
 
 /// Replaces bounded TopK sorts over multi-source scans with
 /// [`ProgressiveTopKExec`] when at least one source has a certified bound.
@@ -498,8 +515,49 @@ fn rebuild_path(
     Ok(plan)
 }
 
+/// Size used to balance file pieces across groups.
+fn piece_size(file: &PartitionedFile) -> u64 {
+    match &file.range {
+        Some(range) => u64::try_from(range.end - range.start).unwrap_or(0),
+        None => file.object_meta.size,
+    }
+}
+
+/// Spreads `pieces` over at most `groups` file groups with similar byte sizes
+/// (largest piece first onto the lightest group).
+fn balanced_groups(mut pieces: Vec<PartitionedFile>, groups: usize) -> Vec<FileGroup> {
+    let groups = groups.clamp(1, pieces.len().max(1));
+    if groups == 1 {
+        return vec![FileGroup::new(pieces)];
+    }
+    pieces.sort_by_key(|piece| std::cmp::Reverse(piece_size(piece)));
+    let mut buckets = vec![(0_u64, Vec::new()); groups];
+    for piece in pieces {
+        let lightest = buckets
+            .iter_mut()
+            .min_by_key(|(bytes, _)| *bytes)
+            .expect("at least one group");
+        lightest.0 += piece_size(&piece);
+        lightest.1.push(piece);
+    }
+    buckets
+        .into_iter()
+        .filter(|(_, files)| !files.is_empty())
+        .map(|(_, files)| FileGroup::new(files))
+        .collect()
+}
+
 /// Splits a source into units, attaching certified bounds where available.
-fn analyze_source(source: &Arc<dyn ExecutionPlan>, key: PrimaryKey) -> Result<Vec<Unit>> {
+///
+/// Certified files become one unit each. Uncertified files of a split scan
+/// stay together in one unit with at most `min(target_partitions, original
+/// group count)` balanced file groups, so splitting never raises the scan's
+/// partition count for files that cannot be pruned.
+fn analyze_source(
+    source: &Arc<dyn ExecutionPlan>,
+    key: PrimaryKey,
+    target_partitions: usize,
+) -> Result<Vec<Unit>> {
     let unbounded = || {
         vec![Unit {
             plan: Arc::clone(source),
@@ -555,45 +613,55 @@ fn analyze_source(source: &Arc<dyn ExecutionPlan>, key: PrimaryKey) -> Result<Ve
             .is_some_and(|predicate| rejects_nulls(&predicate, table_index, table_field.name()));
     let path_no_nulls = traced.null_rejected || scan_rejects_nulls || !output_field.is_nullable();
 
-    // Per-file units, when the files carry their own statistics.
+    // Per-file units, when the files carry their own statistics. A scan with a
+    // pushed-down `limit` stays whole: every per-file copy would apply the
+    // limit again and return up to `units * limit` rows.
     let mut locations: Vec<(String, Vec<PartitionedFile>)> = Vec::new();
     let mut positions = HashMap::new();
-    for file in config.file_groups.iter().flat_map(|group| group.iter()) {
-        let location = file.object_meta.location.to_string();
-        let position = *positions.entry(location.clone()).or_insert_with(|| {
-            locations.push((location, Vec::new()));
-            locations.len() - 1
-        });
-        locations[position].1.push(file.clone());
+    if config.limit.is_none() && config.output_partitioning.is_none() {
+        for file in config.file_groups.iter().flat_map(|group| group.iter()) {
+            let location = file.object_meta.location.to_string();
+            let position = *positions.entry(location.clone()).or_insert_with(|| {
+                locations.push((location, Vec::new()));
+                locations.len() - 1
+            });
+            locations[position].1.push(file.clone());
+        }
     }
     let file_bound = |pieces: &[PartitionedFile]| -> Option<UnitBound> {
         let stats = pieces.first()?.statistics.as_ref()?;
-        let column = stats.column_statistics.get(table_index);
-        let value = exact_bound(column, key)?;
+        let value = exact_bound(stats.column_statistics.get(table_index), key)?;
         // Every byte-range piece of a file must carry the same certificate.
-        for piece in &pieces[1..] {
-            let other = piece.statistics.as_ref()?;
-            if exact_bound(other.column_statistics.get(table_index), key).as_ref() != Some(&value) {
+        let mut no_nulls = true;
+        for piece in pieces {
+            let column = piece
+                .statistics
+                .as_ref()?
+                .column_statistics
+                .get(table_index);
+            if exact_bound(column, key).as_ref() != Some(&value) {
                 return None;
             }
+            // The NULL certificate must hold for every piece, not just the
+            // first one.
+            no_nulls &= exact_no_nulls(column);
         }
         Some(UnitBound {
             value,
-            no_nulls: path_no_nulls || exact_no_nulls(column),
+            no_nulls: path_no_nulls || no_nulls,
         })
     };
     let split = locations.len() >= 2
-        && config.output_partitioning.is_none()
         && locations
             .iter()
             .any(|(_, pieces)| file_bound(pieces).is_some());
     if split {
-        let file_unit = |pieces: Vec<PartitionedFile>, stats: Statistics| -> Result<_> {
-            let groups = pieces
-                .into_iter()
-                .map(|piece| FileGroup::new(vec![piece]))
-                .collect();
-            let scan = FileScanConfigBuilder::from(config.clone())
+        // One template without files, cloned per unit: cloning `config` itself
+        // would copy every file of the scan for every unit (quadratic).
+        let mut template = config.clone();
+        template.file_groups = Vec::new();
+        let file_unit = |groups: Vec<FileGroup>, stats: Statistics| -> Result<_> {
+            let scan = FileScanConfigBuilder::from(template.clone())
                 .with_file_groups(groups)
                 .with_statistics(stats)
                 .build();
@@ -601,6 +669,7 @@ fn analyze_source(source: &Arc<dyn ExecutionPlan>, key: PrimaryKey) -> Result<Ve
                 Arc::new(exec.clone().with_data_source(Arc::new(scan)));
             rebuild_path(&traced.path, leaf)
         };
+        let original_groups = config.file_groups.len().max(1);
         let mut units = Vec::new();
         let mut uncertified = Vec::new();
         for (_, pieces) in locations {
@@ -611,8 +680,12 @@ fn analyze_source(source: &Arc<dyn ExecutionPlan>, key: PrimaryKey) -> Result<Ve
                         .as_deref()
                         .cloned()
                         .unwrap_or_else(|| Statistics::new_unknown(&table_schema));
+                    let groups = pieces
+                        .into_iter()
+                        .map(|piece| FileGroup::new(vec![piece]))
+                        .collect();
                     units.push(Unit {
-                        plan: file_unit(pieces, stats)?,
+                        plan: file_unit(groups, stats)?,
                         bound: Some(bound),
                     });
                 }
@@ -620,8 +693,10 @@ fn analyze_source(source: &Arc<dyn ExecutionPlan>, key: PrimaryKey) -> Result<Ve
             }
         }
         if !uncertified.is_empty() {
+            let groups =
+                balanced_groups(uncertified, target_partitions.max(1).min(original_groups));
             units.push(Unit {
-                plan: file_unit(uncertified, Statistics::new_unknown(&table_schema))?,
+                plan: file_unit(groups, Statistics::new_unknown(&table_schema))?,
                 bound: None,
             });
         }
@@ -630,12 +705,13 @@ fn analyze_source(source: &Arc<dyn ExecutionPlan>, key: PrimaryKey) -> Result<Ve
 
     // One unit for the whole scan. `FileScanConfig::statistics` marks every
     // statistic inexact once a predicate is pushed into the scan, although a
-    // filter can only narrow the true range; read the unfiltered table
-    // statistics through a predicate-free copy of the scan.
+    // filter (or a limit) can only narrow the true range; read the unfiltered
+    // table statistics through a predicate-free copy of the scan.
     let raw = FileScanConfigBuilder::from(config.clone())
         .with_source(Arc::new(ParquetSource::new(
             config.file_source().table_schema().clone(),
         )))
+        .with_limit(None)
         .build()
         .statistics();
     let column = raw.column_statistics.get(table_index);
@@ -660,10 +736,17 @@ pub struct ProgressiveTopKExec {
     sources: Vec<Arc<dyn ExecutionPlan>>,
     /// Unbounded units first (in source order), then bounded units best-first.
     units: Arc<Vec<Unit>>,
+    /// The `SortExec`'s TopK dynamic filter as pushed into the scans. It is a
+    /// template only: every execution rebinds the scans to a fresh copy.
     dynamic_filter: Option<Arc<dyn PhysicalExpr>>,
+    /// Shared budget of concurrently running unit partitions.
     max_concurrency: usize,
+    overlap_delay: Duration,
     cache: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
+    /// The per-execution dynamic filters, for tests.
+    #[cfg(test)]
+    run_filters: Arc<std::sync::Mutex<Vec<Arc<DynamicFilterPhysicalExpr>>>>,
 }
 
 impl ProgressiveTopKExec {
@@ -680,7 +763,7 @@ impl ProgressiveTopKExec {
         let mut bounded = Vec::new();
         for source in &sources {
             let units = match key {
-                Some(key) => analyze_source(source, key)?,
+                Some(key) => analyze_source(source, key, max_concurrency)?,
                 None => vec![Unit {
                     plan: Arc::clone(source),
                     bound: None,
@@ -753,8 +836,11 @@ impl ProgressiveTopKExec {
             units: Arc::new(units),
             dynamic_filter,
             max_concurrency: max_concurrency.max(1),
+            overlap_delay: OVERLAP_DELAY,
             cache: Arc::new(cache),
             metrics: ExecutionPlanMetricsSet::new(),
+            #[cfg(test)]
+            run_filters: Arc::default(),
         })
     }
 
@@ -845,14 +931,16 @@ impl ExecutionPlan for ProgressiveTopKExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(Self::try_new(
+        let mut exec = Self::try_new(
             self.expr.clone(),
             self.fetch,
             Arc::clone(&self.schema),
             children,
             self.dynamic_filter.clone(),
             self.max_concurrency,
-        )?))
+        )?;
+        exec.overlap_delay = self.overlap_delay;
+        Ok(Arc::new(exec))
     }
 
     fn execute(
@@ -865,19 +953,40 @@ impl ExecutionPlan for ProgressiveTopKExec {
                 "ProgressiveTopKExec has a single partition, got {partition}"
             )));
         }
+        // Every execution gets its own dynamic filter, bound into the units'
+        // scans as they launch, so concurrent or repeated executions never
+        // share (or reset) each other's thresholds.
+        let filter = self
+            .dynamic_filter
+            .as_ref()
+            .filter(|filter| filter.downcast_ref::<DynamicFilterPhysicalExpr>().is_some())
+            .and_then(|template| {
+                let template_id = template.expression_id()?;
+                let children = template.children().into_iter().cloned().collect();
+                Some(RunFilter {
+                    template_id,
+                    filter: Arc::new(DynamicFilterPhysicalExpr::new(children, lit(true))),
+                })
+            });
+        #[cfg(test)]
+        if let Some(filter) = &filter {
+            self.run_filters
+                .lock()
+                .expect("run filters")
+                .push(Arc::clone(&filter.filter));
+        }
         let run = ProgressiveRun {
             expr: self.expr.clone(),
             fetch: self.fetch,
             key: self.key,
             schema: Arc::clone(&self.schema),
             units: Arc::clone(&self.units),
-            dynamic_filter: self.dynamic_filter.clone(),
+            filter: CompleteOnDrop(filter),
             max_concurrency: self.max_concurrency,
+            overlap_delay: self.overlap_delay,
             executed: MetricBuilder::new(&self.metrics).counter("units_executed", partition),
             pruned: MetricBuilder::new(&self.metrics).counter("units_pruned", partition),
         };
-        // A re-executed plan must not start from a previous run's threshold.
-        run.publish_filter(lit(true))?;
         let batch_size = context.session_config().batch_size().max(1);
         let stream = futures::stream::once(run.run(context))
             .map_ok(move |batch| {
@@ -909,26 +1018,170 @@ impl ExecutionPlan for ProgressiveTopKExec {
     }
 }
 
+/// One execution's dynamic filter. The scans' copies of the template filter
+/// (`template_id`) are rebound to `filter` when a unit launches.
+struct RunFilter {
+    template_id: u64,
+    filter: Arc<DynamicFilterPhysicalExpr>,
+}
+
+/// Marks the execution's dynamic filter complete however the run ends:
+/// finished, failed or dropped.
+struct CompleteOnDrop(Option<RunFilter>);
+
+impl Drop for CompleteOnDrop {
+    fn drop(&mut self) {
+        if let Some(run) = &self.0 {
+            run.filter.mark_complete();
+        }
+    }
+}
+
+/// Rebinds every copy of the template dynamic filter in `predicate` to the
+/// execution's filter, keeping each copy's column remapping.
+fn rebind_predicate(
+    predicate: &Arc<dyn PhysicalExpr>,
+    filter: &RunFilter,
+) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
+    let fresh: Arc<dyn PhysicalExpr> = Arc::clone(&filter.filter) as Arc<dyn PhysicalExpr>;
+    Arc::clone(predicate).transform_down(|node| {
+        if node.downcast_ref::<DynamicFilterPhysicalExpr>().is_some()
+            && node.expression_id() == Some(filter.template_id)
+        {
+            let children = node.children().into_iter().cloned().collect();
+            let rebound = Arc::clone(&fresh).with_new_children(children)?;
+            Ok(Transformed::new(rebound, true, TreeNodeRecursion::Jump))
+        } else {
+            Ok(Transformed::no(node))
+        }
+    })
+}
+
+/// Rebinds a Parquet scan's copy of the template dynamic filter.
+fn rebind_scan(
+    node: &Arc<dyn ExecutionPlan>,
+    filter: &RunFilter,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    let Some(exec) = node.downcast_ref::<DataSourceExec>() else {
+        return Ok(None);
+    };
+    let Some(config) = exec.data_source().downcast_ref::<FileScanConfig>() else {
+        return Ok(None);
+    };
+    let Some(parquet) = config.file_source().downcast_ref::<ParquetSource>() else {
+        return Ok(None);
+    };
+    let Some(predicate) = config.file_source().filter() else {
+        return Ok(None);
+    };
+    let rebound = rebind_predicate(&predicate, filter)?;
+    if !rebound.transformed {
+        return Ok(None);
+    }
+    let scan = FileScanConfigBuilder::from(config.clone())
+        .with_source(Arc::new(parquet.with_predicate(rebound.data)))
+        .build();
+    Ok(Some(Arc::new(
+        exec.clone().with_data_source(Arc::new(scan)),
+    )))
+}
+
+/// A fresh, executable copy of a unit's plan: per-execution node state (such
+/// as a scan's shared work queue) is reset, and the scans use this
+/// execution's dynamic filter.
+fn prepare_unit(
+    plan: &Arc<dyn ExecutionPlan>,
+    filter: Option<&RunFilter>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    Arc::clone(plan)
+        .transform_up(|node| {
+            let node = node.reset_state()?;
+            let node = match filter {
+                Some(filter) => rebind_scan(&node, filter)?.unwrap_or(node),
+                None => node,
+            };
+            Ok(Transformed::yes(node))
+        })
+        .map(|transformed| transformed.data)
+}
+
+/// At most `fetch` sorted rows, with their memory (and the merge buffers
+/// needed to combine them with a new batch) reserved in the query's pool.
+struct HeldRows {
+    schema: SchemaRef,
+    expr: LexOrdering,
+    fetch: usize,
+    rows: Option<RecordBatch>,
+    reservation: MemoryReservation,
+}
+
+impl HeldRows {
+    fn new(
+        name: &str,
+        schema: SchemaRef,
+        expr: LexOrdering,
+        fetch: usize,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> Self {
+        Self {
+            schema,
+            expr,
+            fetch,
+            rows: None,
+            reservation: MemoryConsumer::new(name).register(pool),
+        }
+    }
+
+    fn rows(&self) -> Option<&RecordBatch> {
+        self.rows.as_ref()
+    }
+
+    fn push(&mut self, batch: RecordBatch) -> Result<()> {
+        if batch.num_rows() == 0 {
+            return Ok(());
+        }
+        let held = self
+            .rows
+            .as_ref()
+            .map_or(0, RecordBatch::get_array_memory_size);
+        // Both inputs plus their concatenation, which the merge sorts.
+        self.reservation
+            .try_resize(2 * (held + batch.get_array_memory_size()))?;
+        let merged = merge_topk(
+            &self.schema,
+            &self.expr,
+            self.fetch,
+            self.rows.take(),
+            batch,
+        )?;
+        self.reservation
+            .try_resize(merged.get_array_memory_size())?;
+        self.rows = Some(merged);
+        Ok(())
+    }
+
+    fn into_rows(self) -> Option<RecordBatch> {
+        self.rows
+    }
+}
+
 struct ProgressiveRun {
     expr: LexOrdering,
     fetch: usize,
     key: PrimaryKey,
     schema: SchemaRef,
     units: Arc<Vec<Unit>>,
-    dynamic_filter: Option<Arc<dyn PhysicalExpr>>,
+    filter: CompleteOnDrop,
     max_concurrency: usize,
+    overlap_delay: Duration,
     executed: datafusion::physical_plan::metrics::Count,
     pruned: datafusion::physical_plan::metrics::Count,
 }
 
 impl ProgressiveRun {
     fn publish_filter(&self, predicate: Arc<dyn PhysicalExpr>) -> Result<()> {
-        if let Some(filter) = self
-            .dynamic_filter
-            .as_ref()
-            .and_then(|filter| filter.downcast_ref::<DynamicFilterPhysicalExpr>())
-        {
-            filter.update(predicate)?;
+        if let Some(run) = &self.filter.0 {
+            run.filter.update(predicate)?;
         }
         Ok(())
     }
@@ -958,14 +1211,40 @@ impl ProgressiveRun {
         })
     }
 
+    fn bound(&self, index: usize) -> &UnitBound {
+        self.units[index].bound.as_ref().expect("bounded unit")
+    }
+
+    /// Whether bounded unit `a` has a strictly better bound than `b`.
+    fn better(&self, a: usize, b: usize) -> bool {
+        match compare_values(&self.bound(a).value, &self.bound(b).value) {
+            Some(Ordering::Greater) => self.key.descending,
+            Some(Ordering::Less) => !self.key.descending,
+            _ => false,
+        }
+    }
+
+    fn partitions(&self, index: usize) -> usize {
+        self.units[index]
+            .plan
+            .output_partitioning()
+            .partition_count()
+            .max(1)
+    }
+
     async fn run(self, context: Arc<TaskContext>) -> Result<RecordBatch> {
         let mut unbounded = VecDeque::new();
-        let mut bounded = VecDeque::new();
+        // Pending bounded units, best bound first. Under NULLS FIRST a unit
+        // without a no-NULL certificate can never be pruned, so those wait in
+        // `pinned`: the prunable units of `pending` then always form a suffix
+        // (bounds only get worse towards the back), removed from the back.
+        let mut pending = VecDeque::new();
+        let mut pinned = VecDeque::new();
         for (index, unit) in self.units.iter().enumerate() {
-            if unit.bound.is_some() {
-                bounded.push_back(index);
-            } else {
-                unbounded.push_back(index);
+            match &unit.bound {
+                None => unbounded.push_back(index),
+                Some(bound) if self.key.nulls_first && !bound.no_nulls => pinned.push_back(index),
+                Some(_) => pending.push_back(index),
             }
         }
         let mut tasks = JoinSet::new();
@@ -973,55 +1252,104 @@ impl ProgressiveRun {
             HashMap::new();
         let mut aborted = HashSet::new();
         let mut running_unbounded = 0;
-        let mut running_bounded = 0;
-        // Bounded units start under a partition budget that ramps 1, 2, then
-        // `max_concurrency` (`target_partitions`), so a query that cannot
-        // prune still reaches full parallelism after two completions.
+        // Every unit counts its partitions against one budget of
+        // `max_concurrency` (`target_partitions`) running partitions. A unit
+        // larger than the budget runs alone. Bounded units additionally ramp
+        // 1, 2, then the full budget, so a query that cannot prune still
+        // reaches full parallelism after two completions.
         let mut running_partitions = 0;
-        let mut budget = 1;
-        let partitions = |index: usize| {
-            self.units[index]
-                .plan
-                .output_partitioning()
-                .partition_count()
-                .max(1)
-        };
-        let mut held: Option<RecordBatch> = None;
+        let mut bounded_partitions = 0;
+        let mut ramp = 1;
+        // Bounded units may overlap still-running unbounded units once those
+        // have had `overlap_delay` to fill the limit on their own.
+        let overlap_at = tokio::time::Instant::now() + self.overlap_delay;
+        let mut overlap = self.overlap_delay.is_zero();
+        let mut held = HeldRows::new(
+            "ProgressiveTopKExec",
+            Arc::clone(&self.schema),
+            self.expr.clone(),
+            self.fetch,
+            context.memory_pool(),
+        );
         let mut threshold: Option<ScalarValue> = None;
 
         let spawn = |tasks: &mut JoinSet<Result<Option<RecordBatch>>>,
                      running: &mut HashMap<_, _>,
-                     index: usize| {
+                     index: usize|
+         -> Result<()> {
             self.executed.add(1);
+            let plan = prepare_unit(&self.units[index].plan, self.filter.0.as_ref())?;
             let handle = tasks.spawn(run_unit(
-                Arc::clone(&self.units[index].plan),
+                plan,
                 self.expr.clone(),
                 self.fetch,
                 Arc::clone(&self.schema),
                 Arc::clone(&context),
             ));
             running.insert(handle.id(), (index, handle));
+            Ok(())
         };
 
-        // Unbounded units can never be pruned, and their rows may prune every
-        // bounded unit, so they all start first.
-        while let Some(index) = unbounded.pop_front() {
-            spawn(&mut tasks, &mut running, index);
-            running_unbounded += 1;
-        }
         loop {
-            if running_unbounded == 0 {
-                while let Some(&index) = bounded.front() {
-                    if running_bounded > 0 && running_partitions + partitions(index) > budget {
+            // Unbounded units can never be pruned and their rows may prune
+            // every bounded unit, so they take the budget first.
+            while let Some(&index) = unbounded.front() {
+                let needed = self.partitions(index);
+                if running_partitions > 0 && running_partitions + needed > self.max_concurrency {
+                    break;
+                }
+                unbounded.pop_front();
+                spawn(&mut tasks, &mut running, index)?;
+                running_unbounded += 1;
+                running_partitions += needed;
+            }
+            if unbounded.is_empty() && (running_unbounded == 0 || overlap) {
+                loop {
+                    let from_pinned = match (pending.front(), pinned.front()) {
+                        (Some(&best), Some(&other)) => self.better(other, best),
+                        (None, Some(_)) => true,
+                        (Some(_), None) => false,
+                        (None, None) => break,
+                    };
+                    let index = if from_pinned { pinned[0] } else { pending[0] };
+                    let needed = self.partitions(index);
+                    let fits = running_partitions == 0
+                        || (running_partitions + needed <= self.max_concurrency
+                            && (bounded_partitions == 0 || bounded_partitions + needed <= ramp));
+                    if !fits {
                         break;
                     }
-                    bounded.pop_front();
-                    spawn(&mut tasks, &mut running, index);
-                    running_bounded += 1;
-                    running_partitions += partitions(index);
+                    if from_pinned {
+                        pinned.pop_front();
+                    } else {
+                        pending.pop_front();
+                    }
+                    spawn(&mut tasks, &mut running, index)?;
+                    running_partitions += needed;
+                    bounded_partitions += needed;
                 }
             }
-            let Some(joined) = tasks.join_next_with_id().await else {
+            let await_overlap = !overlap
+                && running_unbounded > 0
+                && unbounded.is_empty()
+                && !(pending.is_empty() && pinned.is_empty());
+            let joined = if await_overlap {
+                tokio::select! {
+                    joined = tasks.join_next_with_id() => joined,
+                    () = tokio::time::sleep_until(overlap_at) => {
+                        overlap = true;
+                        continue;
+                    }
+                }
+            } else {
+                tasks.join_next_with_id().await
+            };
+            let Some(joined) = joined else {
+                if !(unbounded.is_empty() && pending.is_empty() && pinned.is_empty()) {
+                    return Err(DataFusionError::Internal(
+                        "progressive TopK stopped with pending units".to_owned(),
+                    ));
+                }
                 break;
             };
             let (id, result) = match joined {
@@ -1042,10 +1370,11 @@ impl ProgressiveRun {
             let Some((index, _)) = running.remove(&id) else {
                 continue;
             };
+            let needed = self.partitions(index);
+            running_partitions -= needed;
             if self.units[index].bound.is_some() {
-                running_bounded -= 1;
-                running_partitions -= partitions(index);
-                budget = if budget < 2 {
+                bounded_partitions -= needed;
+                ramp = if ramp < 2 {
                     2
                 } else {
                     self.max_concurrency.max(2)
@@ -1054,32 +1383,31 @@ impl ProgressiveRun {
                 running_unbounded -= 1;
             }
             if let Some(batch) = result? {
-                held = Some(merge_topk(
-                    &self.schema,
-                    &self.expr,
-                    self.fetch,
-                    held,
-                    batch,
-                )?);
+                held.push(batch)?;
             }
 
-            let Some(rows) = held.as_ref().filter(|rows| rows.num_rows() >= self.fetch) else {
+            let Some(rows) = held.rows().filter(|rows| rows.num_rows() >= self.fetch) else {
                 continue;
             };
             let column = self.expr.first().evaluate_to_sort_column(rows)?.values;
             let current = ScalarValue::try_from_array(&column, self.fetch - 1)?;
-            if threshold.as_ref() != Some(&current) {
-                if let Some(predicate) = self.threshold_filter(&current) {
-                    self.publish_filter(predicate)?;
-                }
-                threshold = Some(current.clone());
+            // Pending units were already checked against an unchanged
+            // threshold. The threshold only ever moves earlier in the sort
+            // order (more rows can only improve the `fetch`-th row), so a unit
+            // prunable now stays prunable whatever the running units return.
+            if threshold.as_ref() == Some(&current) {
+                continue;
             }
-            let before = bounded.len();
-            bounded.retain(|&index| {
-                let bound = self.units[index].bound.as_ref().expect("bounded unit");
-                !prunable(bound, &current, self.key)
-            });
-            self.pruned.add(before - bounded.len());
+            if let Some(predicate) = self.threshold_filter(&current) {
+                self.publish_filter(predicate)?;
+            }
+            while let Some(&index) = pending.back() {
+                if !prunable(self.bound(index), &current, self.key) {
+                    break;
+                }
+                pending.pop_back();
+                self.pruned.add(1);
+            }
             let prunable_running = running
                 .iter()
                 .filter(|(_, (index, _))| {
@@ -1094,13 +1422,17 @@ impl ProgressiveRun {
                 if let Some((index, handle)) = running.remove(&id) {
                     handle.abort();
                     aborted.insert(id);
-                    running_bounded -= 1;
-                    running_partitions -= partitions(index);
+                    let needed = self.partitions(index);
+                    running_partitions -= needed;
+                    bounded_partitions -= needed;
                     self.pruned.add(1);
                 }
             }
+            threshold = Some(current);
         }
-        Ok(held.unwrap_or_else(|| RecordBatch::new_empty(Arc::clone(&self.schema))))
+        Ok(held
+            .into_rows()
+            .unwrap_or_else(|| RecordBatch::new_empty(Arc::clone(&self.schema))))
     }
 }
 
@@ -1123,12 +1455,18 @@ async fn run_unit(
     } else {
         sort
     };
-    let mut stream = top.execute(0, context)?;
-    let mut held = None;
+    let mut stream = top.execute(0, Arc::clone(&context))?;
+    let mut held = HeldRows::new(
+        "ProgressiveTopKExec[unit]",
+        schema,
+        expr,
+        fetch,
+        context.memory_pool(),
+    );
     while let Some(batch) = stream.next().await {
-        held = Some(merge_topk(&schema, &expr, fetch, held, batch?)?);
+        held.push(batch?)?;
     }
-    Ok(held)
+    Ok(held.into_rows())
 }
 
 /// Keeps the best `fetch` rows of `held` and `batch`, sorted.
@@ -1161,6 +1499,7 @@ fn merge_topk(
 mod tests {
     use super::*;
 
+    use std::future::Future;
     use std::pin::Pin;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
@@ -1178,14 +1517,16 @@ mod tests {
         DefaultParquetFileReaderFactory, ParquetFileReaderFactory,
     };
     use datafusion::execution::SessionStateBuilder;
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
     use datafusion::execution::object_store::ObjectStoreUrl;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::logical_expr::{
         BinaryExpr as LogicalBinary, TableProviderFilterPushDown, TableType,
     };
     use datafusion::parquet::arrow::ArrowWriter;
     use datafusion::parquet::arrow::async_reader::AsyncFileReader;
     use datafusion::physical_plan::filter::FilterExecBuilder;
-    use datafusion::physical_plan::{RecordBatchStream, displayable};
+    use datafusion::physical_plan::{RecordBatchStream, collect, displayable};
     use datafusion::prelude::{Expr, SessionConfig, SessionContext};
     use object_store::local::LocalFileSystem;
     use tempfile::TempDir;
@@ -2145,23 +2486,32 @@ mod tests {
         assert_eq!(got, expected);
     }
 
-    /// A source that never produces a batch and records when its stream drops.
+    /// A slow source: never produces a batch, or produces `release`'s batch
+    /// after its delay. Records starts and stream drops.
     #[derive(Debug)]
     struct PendingExec {
         cache: Arc<PlanProperties>,
         started: Arc<AtomicUsize>,
         dropped: Arc<AtomicUsize>,
+        release: Option<(Duration, RecordBatch)>,
     }
 
     struct PendingStream {
         dropped: Arc<AtomicUsize>,
+        release: Option<(Pin<Box<tokio::time::Sleep>>, Option<RecordBatch>)>,
     }
 
     impl futures::Stream for PendingStream {
         type Item = Result<RecordBatch>;
 
-        fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            Poll::Pending
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            match &mut self.release {
+                None => Poll::Pending,
+                Some((sleep, batch)) => {
+                    std::task::ready!(sleep.as_mut().poll(cx));
+                    Poll::Ready(batch.take().map(Ok))
+                }
+            }
         }
     }
 
@@ -2214,13 +2564,188 @@ mod tests {
             self.started.fetch_add(1, AtomicOrdering::SeqCst);
             Ok(Box::pin(PendingStream {
                 dropped: Arc::clone(&self.dropped),
+                release: self.release.as_ref().map(|(delay, batch)| {
+                    (Box::pin(tokio::time::sleep(*delay)), Some(batch.clone()))
+                }),
             }))
         }
     }
 
+    fn pending_exec(
+        started: &Arc<AtomicUsize>,
+        dropped: &Arc<AtomicUsize>,
+        release: Option<(Duration, RecordBatch)>,
+    ) -> Arc<dyn ExecutionPlan> {
+        Arc::new(PendingExec {
+            cache: Arc::new(PlanProperties::new(
+                EquivalenceProperties::new(schema()),
+                Partitioning::UnknownPartitioning(1),
+                EmissionType::Incremental,
+                Boundedness::Bounded,
+            )),
+            started: Arc::clone(started),
+            dropped: Arc::clone(dropped),
+            release,
+        })
+    }
+
+    fn ts_order(descending: bool, nulls_first: bool) -> LexOrdering {
+        LexOrdering::new([PhysicalSortExpr::new(
+            Arc::new(Column::new("ts", 0)),
+            SortOptions {
+                descending,
+                nulls_first,
+            },
+        )])
+        .unwrap()
+    }
+
+    /// The stock `SortPreservingMergeExec -> SortExec -> UnionExec` TopK.
+    fn stock_topk(
+        inputs: Vec<Arc<dyn ExecutionPlan>>,
+        expr: LexOrdering,
+        fetch: usize,
+    ) -> Arc<dyn ExecutionPlan> {
+        let union = UnionExec::try_new(inputs).unwrap();
+        let sort = Arc::new(
+            SortExec::new(expr.clone(), union)
+                .with_fetch(Some(fetch))
+                .with_preserve_partitioning(true),
+        );
+        Arc::new(SortPreservingMergeExec::new(expr, sort).with_fetch(Some(fetch)))
+    }
+
+    async fn wait_for(counter: &AtomicUsize, expected: usize) {
+        for _ in 0..200 {
+            if counter.load(AtomicOrdering::SeqCst) == expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(counter.load(AtomicOrdering::SeqCst), expected);
+    }
+
+    async fn parquet_scan(table: &Arc<TestTable>) -> Arc<dyn ExecutionPlan> {
+        let ctx = context(Arc::clone(table), false);
+        table.scan(&ctx.state(), None, &[], None).await.unwrap()
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn dropping_the_stream_cancels_running_units() {
+    async fn bounded_units_overlap_a_slow_unbounded_unit_and_drop_cancels() {
         let data = dataset(29, true, &[], 0);
+        let layout = Layout {
+            staging: false,
+            ..Layout::default()
+        };
+        let table = TestTable::new(&data, layout);
+        let ctx = context(Arc::clone(&table), false);
+        let parquet = parquet_scan(&table).await;
+        let started = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let pending = pending_exec(&started, &dropped, None);
+        let merge = stock_topk(vec![pending, parquet], ts_order(true, false), 5);
+        let plan = ProgressiveTopKRule
+            .optimize(merge, ctx.state().config_options())
+            .unwrap();
+        assert!(plan.is::<ProgressiveTopKExec>());
+        let mut stream = plan.execute(0, ctx.task_ctx()).unwrap();
+        let next = tokio::time::timeout(OVERLAP_DELAY * 6, stream.next()).await;
+        assert!(next.is_err(), "the pending unbounded unit blocks the TopK");
+        assert_eq!(started.load(AtomicOrdering::SeqCst), 1);
+        // Bounded units used the spare budget while the unbounded unit ran,
+        // best bound first; the threshold they set pruned every older
+        // disjoint file unopened.
+        assert!(table.total_opens() > 0, "bounded units did not overlap");
+        for i in 1..6 {
+            let name = format!("f{i}.parquet");
+            assert_eq!(table.opened(&name), 0, "{name} was opened");
+        }
+        drop(stream);
+        wait_for(&dropped, 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pruning_while_an_unbounded_unit_runs_matches_datafusion() {
+        let data = dataset(37, true, &[], 0);
+        let layout = Layout {
+            staging: false,
+            ..Layout::default()
+        };
+        // The slow unit returns the newest row and NULL keys, which win under
+        // NULLS FIRST, after the bounded units have set a threshold.
+        let late = [
+            Row {
+                ts: None,
+                id: 100_000,
+                level: Some("error"),
+                val: None,
+            },
+            Row {
+                ts: Some(BASE + 5),
+                id: 100_001,
+                level: Some("info"),
+                val: Some(1),
+            },
+            Row {
+                ts: None,
+                id: 100_002,
+                level: None,
+                val: Some(2),
+            },
+        ];
+        for (descending, nulls_first) in [(true, true), (true, false), (false, true)] {
+            // `id` breaks ties between the late NULL keys.
+            let expr = LexOrdering::new(ts_order(descending, nulls_first).iter().cloned().chain([
+                PhysicalSortExpr::new(Arc::new(Column::new("id", 1)), SortOptions::default()),
+            ]))
+            .unwrap();
+            let release = || Some((OVERLAP_DELAY * 4, batch(&late)));
+            let unused = Arc::new(AtomicUsize::new(0));
+            let stock_table = TestTable::new(&data, layout);
+            let stock = stock_topk(
+                vec![
+                    pending_exec(&unused, &unused, release()),
+                    parquet_scan(&stock_table).await,
+                ],
+                expr.clone(),
+                6,
+            );
+            let progressive_table = TestTable::new(&data, layout);
+            let ctx = context(Arc::clone(&progressive_table), false);
+            let plan = ProgressiveTopKRule
+                .optimize(
+                    stock_topk(
+                        vec![
+                            pending_exec(&unused, &unused, release()),
+                            parquet_scan(&progressive_table).await,
+                        ],
+                        expr,
+                        6,
+                    ),
+                    ctx.state().config_options(),
+                )
+                .unwrap();
+            assert!(plan.is::<ProgressiveTopKExec>());
+            let format =
+                |batches: Vec<RecordBatch>| pretty_format_batches(&batches).unwrap().to_string();
+            let expected = format(collect(stock, ctx.task_ctx()).await.unwrap());
+            let got = format(collect(plan, ctx.task_ctx()).await.unwrap());
+            assert_eq!(
+                expected, got,
+                "descending={descending} nulls_first={nulls_first}"
+            );
+            if descending {
+                for i in 1..6 {
+                    let name = format!("f{i}.parquet");
+                    assert_eq!(progressive_table.opened(&name), 0, "{name} was opened");
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn unbounded_units_share_the_partition_budget() {
+        let data = dataset(41, true, &[], 0);
         let table = TestTable::new(
             &data,
             Layout {
@@ -2229,56 +2754,425 @@ mod tests {
             },
         );
         let ctx = context(Arc::clone(&table), false);
-        let state = ctx.state();
-        let parquet = table.scan(&state, None, &[], None).await.unwrap();
         let started = Arc::new(AtomicUsize::new(0));
         let dropped = Arc::new(AtomicUsize::new(0));
-        let pending = Arc::new(PendingExec {
-            cache: Arc::new(PlanProperties::new(
-                EquivalenceProperties::new(schema()),
-                Partitioning::UnknownPartitioning(1),
-                EmissionType::Incremental,
-                Boundedness::Bounded,
-            )),
-            started: Arc::clone(&started),
-            dropped: Arc::clone(&dropped),
-        });
-        let expr = LexOrdering::new([PhysicalSortExpr::new(
-            Arc::new(Column::new("ts", 0)),
-            SortOptions {
-                descending: true,
-                nulls_first: false,
-            },
-        )])
-        .unwrap();
-        let union = UnionExec::try_new(vec![pending as Arc<dyn ExecutionPlan>, parquet]).unwrap();
-        let sort = Arc::new(
-            SortExec::new(expr.clone(), union)
-                .with_fetch(Some(5))
-                .with_preserve_partitioning(true),
+        let mut sources = (0..6)
+            .map(|_| pending_exec(&started, &dropped, None))
+            .collect::<Vec<_>>();
+        sources.extend(
+            distribute_over_union(&parquet_scan(&table).await)
+                .unwrap()
+                .unwrap(),
         );
-        let merge = Arc::new(SortPreservingMergeExec::new(expr, sort).with_fetch(Some(5)));
-        let plan = ProgressiveTopKRule
-            .optimize(merge, state.config_options())
-            .unwrap();
-        assert!(plan.is::<ProgressiveTopKExec>());
-        let mut stream = plan.execute(0, ctx.task_ctx()).unwrap();
-        let next = tokio::time::timeout(std::time::Duration::from_millis(200), stream.next()).await;
-        assert!(next.is_err(), "the pending unbounded unit blocks the TopK");
-        assert_eq!(started.load(AtomicOrdering::SeqCst), 1);
-        // Bounded units wait for the unbounded unit, so no file was opened.
-        assert_eq!(table.total_opens(), 0);
-        drop(stream);
-        for _ in 0..100 {
-            if dropped.load(AtomicOrdering::SeqCst) == 1 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        let exec =
+            ProgressiveTopKExec::try_new(ts_order(true, false), 5, schema(), sources, None, 4)
+                .unwrap();
+        assert_eq!(exec.units.len(), 6 + 7);
+        assert_eq!(exec.bounded_units(), 7);
+        let mut stream = exec.execute(0, ctx.task_ctx()).unwrap();
+        let next = tokio::time::timeout(OVERLAP_DELAY * 4, stream.next()).await;
+        assert!(next.is_err());
         assert_eq!(
-            dropped.load(AtomicOrdering::SeqCst),
-            1,
-            "running unit was not cancelled"
+            started.load(AtomicOrdering::SeqCst),
+            4,
+            "unbounded units must stay within `target_partitions`"
         );
+        assert_eq!(
+            table.total_opens(),
+            0,
+            "no budget is left for bounded units"
+        );
+        drop(stream);
+        wait_for(&dropped, 4).await;
+    }
+
+    #[test]
+    fn held_rows_are_reserved_in_the_memory_pool() {
+        let mut rng = Rng(3);
+        let mut id = 0;
+        let rows = rows(&mut rng, &mut id, 300, 0, 10_000, None);
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let mut held = HeldRows::new(
+            "ProgressiveTopKExec",
+            schema(),
+            ts_order(true, false),
+            50,
+            &pool,
+        );
+        for chunk in rows.chunks(100) {
+            held.push(batch(chunk)).unwrap();
+            assert_eq!(
+                pool.reserved(),
+                held.rows().unwrap().get_array_memory_size()
+            );
+        }
+        assert_eq!(held.rows().unwrap().num_rows(), 50);
+        drop(held);
+        assert_eq!(pool.reserved(), 0);
+
+        let tiny: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
+        let mut held = HeldRows::new(
+            "ProgressiveTopKExec",
+            schema(),
+            ts_order(true, false),
+            50,
+            &tiny,
+        );
+        let error = held.push(batch(&rows)).unwrap_err();
+        assert!(error.to_string().contains("ProgressiveTopKExec"), "{error}");
+        assert!(held.rows().is_none());
+        assert_eq!(tiny.reserved(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn queries_run_within_the_session_memory_pool() {
+        let data = dataset(43, true, &[], 120);
+        let sql = "SELECT * FROM t ORDER BY ts DESC NULLS LAST, id LIMIT 200";
+        let expected = run(
+            &context(TestTable::new(&data, Layout::default()), false),
+            sql,
+        )
+        .await;
+        let with_pool = |pool: Arc<dyn MemoryPool>| {
+            let runtime = RuntimeEnvBuilder::new()
+                .with_memory_pool(pool)
+                .build_arc()
+                .unwrap();
+            let state = SessionStateBuilder::new()
+                .with_default_features()
+                .with_config(session_config(4))
+                .with_runtime_env(runtime)
+                .with_physical_optimizer_rule(Arc::new(ProgressiveTopKRule))
+                .build();
+            let ctx = SessionContext::new_with_state(state);
+            ctx.register_table("t", TestTable::new(&data, Layout::default()))
+                .unwrap();
+            ctx
+        };
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 << 20));
+        let ctx = with_pool(Arc::clone(&pool));
+        assert!(
+            physical_plan(&ctx, sql)
+                .await
+                .contains("ProgressiveTopKExec")
+        );
+        assert_eq!(run(&ctx, sql).await, expected);
+        assert_eq!(pool.reserved(), 0, "every reservation is released");
+
+        let ctx = with_pool(Arc::new(GreedyMemoryPool::new(2048)));
+        let result = ctx.sql(sql).await.unwrap().collect().await;
+        let error = result.expect_err("a tiny pool must fail the TopK");
+        assert!(error.to_string().contains("Resources exhausted"), "{error}");
+    }
+
+    fn ts(value: i64) -> ScalarValue {
+        ScalarValue::TimestampMillisecond(Some(value), None)
+    }
+
+    fn ts_stats(min: i64, max: i64, nulls: usize) -> Statistics {
+        let mut stats = Statistics::new_unknown(&schema());
+        let column = &mut stats.column_statistics[0];
+        column.min_value = Precision::Exact(ts(min));
+        column.max_value = Precision::Exact(ts(max));
+        column.null_count = Precision::Exact(nulls);
+        stats
+    }
+
+    fn fake_file(i: usize, stats: Option<Statistics>) -> PartitionedFile {
+        let file = PartitionedFile::new(format!("/fake/f{i}.parquet"), 1_000 + i as u64);
+        match stats {
+            Some(stats) => file.with_statistics(Arc::new(stats)),
+            None => file,
+        }
+    }
+
+    /// A Parquet scan that is planned but never executed.
+    fn fake_scan(
+        groups: Vec<Vec<PartitionedFile>>,
+        limit: Option<usize>,
+    ) -> Arc<dyn ExecutionPlan> {
+        let config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(ParquetSource::new(schema())),
+        )
+        .with_file_groups(groups.into_iter().map(FileGroup::new).collect())
+        .with_limit(limit)
+        .build();
+        DataSourceExec::from_data_source(config)
+    }
+
+    fn round_robin(files: Vec<PartitionedFile>, groups: usize) -> Vec<Vec<PartitionedFile>> {
+        let mut out = vec![Vec::new(); groups];
+        for (i, file) in files.into_iter().enumerate() {
+            out[i % groups].push(file);
+        }
+        out
+    }
+
+    fn scan_config(plan: &Arc<dyn ExecutionPlan>) -> &FileScanConfig {
+        plan.downcast_ref::<DataSourceExec>()
+            .unwrap()
+            .data_source()
+            .downcast_ref::<FileScanConfig>()
+            .unwrap()
+    }
+
+    const DESC_NULLS_LAST: PrimaryKey = PrimaryKey {
+        index: 0,
+        descending: true,
+        nulls_first: false,
+    };
+
+    #[test]
+    fn a_limited_scan_is_never_split_per_file() {
+        let files = (0..3)
+            .map(|i| fake_file(i, Some(ts_stats(i as i64 * 10, i as i64 * 10 + 9, 0))))
+            .collect::<Vec<_>>();
+        let limited = fake_scan(vec![files.clone()], Some(5));
+        let units = analyze_source(&limited, DESC_NULLS_LAST, 4).unwrap();
+        assert_eq!(units.len(), 1, "a per-file split would multiply the limit");
+        assert!(Arc::ptr_eq(&units[0].plan, &limited));
+        assert_eq!(scan_config(&units[0].plan).limit, Some(5));
+        let unlimited = fake_scan(vec![files], None);
+        assert_eq!(
+            analyze_source(&unlimited, DESC_NULLS_LAST, 4)
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn uncertified_files_keep_the_scan_partition_count() {
+        let files = (0..2000)
+            .map(|i| fake_file(i, (i % 200 == 0).then(|| ts_stats(i as i64, i as i64, 0))))
+            .collect::<Vec<_>>();
+        let scan = fake_scan(round_robin(files, 4), None);
+        for target in [1, 2, 4, 16] {
+            let units = analyze_source(&scan, DESC_NULLS_LAST, target).unwrap();
+            assert_eq!(units.len(), 11);
+            let uncertified = units
+                .iter()
+                .filter(|unit| unit.bound.is_none())
+                .collect::<Vec<_>>();
+            assert_eq!(uncertified.len(), 1);
+            let plan = &uncertified[0].plan;
+            assert_eq!(
+                plan.output_partitioning().partition_count(),
+                target.min(4),
+                "target_partitions={target}"
+            );
+            let groups = &scan_config(plan).file_groups;
+            assert_eq!(groups.iter().map(|g| g.len()).sum::<usize>(), 1990);
+            let bytes = groups
+                .iter()
+                .map(|g| g.iter().map(piece_size).sum::<u64>())
+                .collect::<Vec<_>>();
+            let spread = bytes.iter().max().unwrap() - bytes.iter().min().unwrap();
+            assert!(spread <= 3_000, "unbalanced groups: {bytes:?}");
+            for unit in units.iter().filter(|unit| unit.bound.is_some()) {
+                assert_eq!(unit.plan.output_partitioning().partition_count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn planning_thousands_of_certified_files_is_linear() {
+        let plan_files = |count: usize| {
+            let files = (0..count)
+                .map(|i| fake_file(i, Some(ts_stats(i as i64 * 10, i as i64 * 10 + 9, 0))))
+                .collect::<Vec<_>>();
+            let scan = fake_scan(round_robin(files, 4), None);
+            let started = std::time::Instant::now();
+            let units = analyze_source(&scan, DESC_NULLS_LAST, 4).unwrap();
+            let elapsed = started.elapsed();
+            assert_eq!(units.len(), count);
+            for unit in &units {
+                let groups = &scan_config(&unit.plan).file_groups;
+                assert_eq!(groups.len(), 1);
+                assert_eq!(groups[0].len(), 1);
+            }
+            elapsed
+        };
+        let small = (0..3).map(|_| plan_files(500)).min().unwrap();
+        let large = (0..3).map(|_| plan_files(2000)).min().unwrap();
+        println!("500 files: {small:?}, 2000 files: {large:?}");
+        // 4x the files: ~4x the time when linear, ~16x when quadratic.
+        assert!(
+            large < small * 10 + Duration::from_millis(50),
+            "planning is not linear: 500 files {small:?}, 2000 files {large:?}"
+        );
+        assert!(large < Duration::from_secs(2), "{large:?}");
+
+        let files = (0..2000)
+            .map(|i| fake_file(i, Some(ts_stats(i as i64 * 10, i as i64 * 10 + 9, 0))))
+            .collect::<Vec<_>>();
+        let exec = ProgressiveTopKExec::try_new(
+            ts_order(true, false),
+            10,
+            schema(),
+            vec![fake_scan(round_robin(files, 4), None)],
+            None,
+            4,
+        )
+        .unwrap();
+        assert_eq!(exec.bounded_units(), 2000);
+    }
+
+    #[test]
+    fn every_piece_of_a_file_must_certify_no_nulls() {
+        let key = PrimaryKey {
+            index: 0,
+            descending: true,
+            nulls_first: true,
+        };
+        let piece = |start, end, nulls| {
+            PartitionedFile::new("/fake/split.parquet", 1_000)
+                .with_range(start, end)
+                .with_statistics(Arc::new(ts_stats(0, 99, nulls)))
+        };
+        for (first, second, no_nulls) in [(0, 0, true), (0, 3, false), (3, 0, false)] {
+            let other = fake_file(1, Some(ts_stats(100, 199, 0)));
+            let scan = fake_scan(
+                vec![
+                    vec![piece(0, 500, first), other],
+                    vec![piece(500, 1_000, second)],
+                ],
+                None,
+            );
+            let units = analyze_source(&scan, key, 4).unwrap();
+            assert_eq!(units.len(), 2);
+            let split = units
+                .iter()
+                .find(|unit| unit.bound.as_ref().unwrap().value == ts(99))
+                .unwrap();
+            assert_eq!(split.plan.output_partitioning().partition_count(), 2);
+            let bound = split.bound.as_ref().unwrap();
+            assert_eq!(
+                bound.no_nulls, no_nulls,
+                "pieces with {first}/{second} NULLs"
+            );
+            // `ts DESC NULLS FIRST` with a threshold above the file's max: a
+            // NULL in any piece could still enter the TopK.
+            assert_eq!(prunable(bound, &ts(150), key), no_nulls);
+        }
+    }
+
+    fn find_progressive(plan: &Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+        let mut found = None;
+        plan.apply(|node| {
+            if node.is::<ProgressiveTopKExec>() {
+                found = Some(Arc::clone(node));
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        found.expect("plan has a ProgressiveTopKExec")
+    }
+
+    /// Expression ids of the dynamic filters in the plan's file scans.
+    fn scan_filter_ids(plan: &Arc<dyn ExecutionPlan>) -> Vec<u64> {
+        let mut ids = Vec::new();
+        plan.apply(|node| {
+            let config = node
+                .downcast_ref::<DataSourceExec>()
+                .and_then(|exec| exec.data_source().downcast_ref::<FileScanConfig>());
+            if let Some(predicate) = config.and_then(|config| config.file_source().filter()) {
+                predicate.apply(|expr| {
+                    if expr.downcast_ref::<DynamicFilterPhysicalExpr>().is_some() {
+                        ids.extend(expr.expression_id());
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })?;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        ids
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn repeated_and_concurrent_executions_use_fresh_state() {
+        let data = dataset(31, true, &[], 120);
+        let sql = "SELECT * FROM t ORDER BY ts DESC NULLS LAST, id LIMIT 30";
+        let expected = run(
+            &context(TestTable::new(&data, Layout::default()), false),
+            sql,
+        )
+        .await;
+        let ctx = context(TestTable::new(&data, Layout::default()), true);
+        let plan = ctx
+            .sql(sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let node = find_progressive(&plan);
+        let exec = node.downcast_ref::<ProgressiveTopKExec>().unwrap();
+        let format =
+            |batches: Vec<RecordBatch>| pretty_format_batches(&batches).unwrap().to_string();
+        for _ in 0..2 {
+            let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await.unwrap();
+            assert_eq!(format(batches), expected, "repeated execution");
+        }
+        let (a, b) = tokio::join!(
+            collect(Arc::clone(&plan), ctx.task_ctx()),
+            collect(Arc::clone(&plan), ctx.task_ctx())
+        );
+        assert_eq!(format(a.unwrap()), expected, "concurrent execution");
+        assert_eq!(format(b.unwrap()), expected, "concurrent execution");
+
+        // The TopK dynamic filter was pushed into the Parquet scans; each run
+        // rebinds the scans to its own filter and the template stays untouched.
+        let template = exec
+            .dynamic_filter
+            .as_ref()
+            .expect("SortExec dynamic filter");
+        let template_id = template.expression_id().unwrap();
+        assert!(
+            exec.units
+                .iter()
+                .any(|unit| scan_filter_ids(&unit.plan).contains(&template_id)),
+            "the dynamic filter reached the scans"
+        );
+        assert_eq!(
+            template
+                .downcast_ref::<DynamicFilterPhysicalExpr>()
+                .unwrap()
+                .current()
+                .unwrap()
+                .to_string(),
+            "true"
+        );
+        let filters = exec.run_filters.lock().unwrap().clone();
+        assert_eq!(filters.len(), 4);
+        let ids = filters
+            .iter()
+            .map(|filter| filter.expression_id().unwrap())
+            .collect::<HashSet<_>>();
+        assert_eq!(ids.len(), 4, "every execution has its own filter");
+        assert!(!ids.contains(&template_id));
+        for filter in &filters {
+            tokio::time::timeout(Duration::from_secs(1), filter.wait_complete())
+                .await
+                .expect("the run marked its filter complete");
+            assert_ne!(filter.current().unwrap().to_string(), "true");
+        }
+        let run = RunFilter {
+            template_id,
+            filter: Arc::clone(&filters[0]),
+        };
+        let fresh = filters[0].expression_id().unwrap();
+        for unit in exec.units.iter() {
+            let before = scan_filter_ids(&unit.plan);
+            let after = scan_filter_ids(&prepare_unit(&unit.plan, Some(&run)).unwrap());
+            assert!(!after.contains(&template_id));
+            assert_eq!(
+                after.iter().filter(|id| **id == fresh).count(),
+                before.iter().filter(|id| **id == template_id).count()
+            );
+        }
     }
 }
