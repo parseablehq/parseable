@@ -22,7 +22,7 @@ pub(crate) mod staging_parquet;
 use staging_parquet::{lease_staging_parquet, validate_staging_parquet_with_schema};
 
 use arrow_array::RecordBatch;
-use arrow_schema::{Schema, SchemaRef};
+use arrow_schema::{DataType, Schema, SchemaRef};
 use chrono::{DateTime, NaiveDateTime, TimeDelta, Timelike, Utc};
 use datafusion::{
     catalog::{SchemaProvider, Session, streaming::StreamingTable},
@@ -100,6 +100,7 @@ use super::listing_table_builder::ListingTableBuilder;
 pub struct GlobalSchemaProvider {
     pub storage: Arc<dyn ObjectStorage>,
     pub tenant_id: Option<String>,
+    pub schema_force_view_types: bool,
 }
 
 #[async_trait::async_trait]
@@ -113,8 +114,10 @@ impl SchemaProvider for GlobalSchemaProvider {
             let stream = PARSEABLE
                 .get_stream(name, &self.tenant_id)
                 .expect(STREAM_EXISTS);
+            let storage_schema = stream.get_schema();
             Ok(Some(Arc::new(StandardTableProvider {
-                schema: stream.get_schema(),
+                schema: parquet_query_schema(&storage_schema, self.schema_force_view_types),
+                storage_schema,
                 stream: name.to_owned(),
                 tenant_id: self.tenant_id.clone(),
                 time_partition: stream.get_time_partition(),
@@ -134,6 +137,7 @@ impl SchemaProvider for GlobalSchemaProvider {
 #[derive(Clone, Debug)]
 struct StandardTableProvider {
     schema: SchemaRef,
+    storage_schema: SchemaRef,
     // prefix under which to find snapshot
     stream: String,
     tenant_id: Option<String>,
@@ -197,12 +201,8 @@ pub(super) fn guarded_hot_tier_table_source(
 ) -> Option<Arc<dyn TableSource>> {
     let provider = standard_table_provider(source)?;
     Some(provider_as_source(Arc::new(StandardTableProvider {
-        schema: provider.schema.clone(),
-        stream: provider.stream.clone(),
-        tenant_id: provider.tenant_id.clone(),
-        time_partition: provider.time_partition.clone(),
         hot_tier_guarded: true,
-        planning_cache: provider.planning_cache.clone(),
+        ..provider.clone()
     })))
 }
 
@@ -277,6 +277,34 @@ async fn scan_enforcing_exact_filters(
     Ok(Arc::new(filter))
 }
 
+/// DataFusion's Parquet reader can decode a top-level string directly into
+/// views when its explicit file schema requests them. Use the same fields for
+/// SQL planning, file statistics, and all branches of the table scan.
+pub fn parquet_query_schema(schema: &SchemaRef, force_views: bool) -> SchemaRef {
+    if !force_views
+        || !schema
+            .fields()
+            .iter()
+            .any(|f| f.data_type() == &DataType::Utf8)
+    {
+        return Arc::clone(schema);
+    }
+    let fields = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            if field.data_type() == &DataType::Utf8 {
+                Arc::new(field.as_ref().clone().with_data_type(DataType::Utf8View))
+            } else {
+                Arc::clone(field)
+            }
+        })
+        .collect_vec();
+    Arc::new(Schema::new_with_metadata(fields, schema.metadata.clone()))
+}
+
+/// Pass the schema advertised by the table provider. Call `parquet_query_schema`
+/// at registration to opt both SQL planning and file decoding into string views.
 pub fn build_parquet_scan_components(
     schema: SchemaRef,
     filters: &[Expr],
@@ -310,13 +338,7 @@ fn build_parquet_scan_components_with_filters(
         ParquetSource::new(schema.clone()).with_table_parquet_options(parquet_options);
 
     if let Some(expr) = conjunction(source_filters) {
-        let table_df_schema = schema.as_ref().clone().to_dfschema()?;
-        let predicate = create_physical_expr(
-            &expr,
-            &table_df_schema,
-            state.execution_props(),
-            &PhysicalPlanningContext::default(),
-        )?;
+        let predicate = state.create_physical_expr(expr, &schema.to_dfschema()?)?;
         file_source = file_source.with_predicate(predicate);
     }
 
@@ -1448,7 +1470,7 @@ impl TableProvider for StandardTableProvider {
             match PARSEABLE.get_stream(&self.stream, &self.tenant_id) {
                 Ok(staging) => {
                     let (records, files) = staging
-                        .capture_staging_sources(&self.schema, lease_staging_parquet)
+                        .capture_staging_sources(&self.storage_schema, lease_staging_parquet)
                         .map_err(|error| {
                             DataFusionError::Execution(format!(
                                 "Cannot capture staging record batches: {error}"
@@ -3403,13 +3425,17 @@ pub(super) async fn staging_execution_plans(
         disk: disk_sources,
     } = staged;
 
-    if !records.is_empty() {
+    if let Some(first) = records.first() {
+        // Capture validated these batches against the persisted schema. Build
+        // views only for the rows and columns this scan actually emits; a
+        // LIMIT or COUNT(*) must not convert the entire resident cache.
+        let memory_schema = first.schema();
         let arrow_exec = if limit.is_some() {
             // A scan asked to stop early reads the newest rows first, from one
             // partition, and copies only the rows it emits.
             reversed_staging_memory_plan(
                 records,
-                schema.clone(),
+                memory_schema.clone(),
                 projection,
                 filters,
                 limit,
@@ -3430,7 +3456,7 @@ pub(super) async fn staging_execution_plans(
                 .map_or(filters, |r| r.residual_filters.as_slice());
             let (mem_table, mem_projection) = projected_staging_mem_table(
                 records,
-                schema.clone(),
+                memory_schema.clone(),
                 projection,
                 filters,
                 target_partitions,
@@ -3438,6 +3464,12 @@ pub(super) async fn staging_execution_plans(
             )?;
             scan_enforcing_exact_filters(&mem_table, state, mem_projection.as_ref(), filters, limit)
                 .await?
+        };
+        let arrow_exec = if &memory_schema == schema {
+            arrow_exec
+        } else {
+            let target = datafusion::common::utils::project_schema(schema, projection)?;
+            project_string_views(arrow_exec, &target)?
         };
         execution_plans.push(arrow_exec);
     }
@@ -3477,6 +3509,58 @@ pub(super) async fn staging_execution_plans(
     }
 
     Ok(())
+}
+
+fn project_string_views(
+    plan: Arc<dyn ExecutionPlan>,
+    target: &SchemaRef,
+) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+    use datafusion::{
+        physical_expr::{
+            PhysicalExpr,
+            expressions::{CastExpr, Column},
+        },
+        physical_plan::projection::ProjectionExec,
+    };
+    let source = plan.schema();
+    if source == *target {
+        return Ok(plan);
+    }
+    if source.fields().len() != target.fields().len() {
+        return Err(DataFusionError::Plan(
+            "Staging projection has a different number of fields than the table projection".into(),
+        ));
+    }
+    let mut exprs = Vec::with_capacity(target.fields().len());
+    for (index, (input, field)) in source.fields().iter().zip(target.fields()).enumerate() {
+        if input.name() != field.name() {
+            return Err(DataFusionError::Plan(format!(
+                "Expected staging column {} at index {index}, got {}",
+                field.name(),
+                input.name()
+            )));
+        }
+        let mut expr: Arc<dyn PhysicalExpr> = Arc::new(Column::new(input.name(), index));
+        if input.data_type() != field.data_type() {
+            if (input.data_type(), field.data_type()) != (&DataType::Utf8, &DataType::Utf8View) {
+                return Err(DataFusionError::Plan(format!(
+                    "Unexpected staging type for {}: {} (expected {})",
+                    field.name(),
+                    input.data_type(),
+                    field.data_type()
+                )));
+            }
+            expr = Arc::new(CastExpr::new_with_target_field(
+                expr,
+                Arc::clone(field),
+                None,
+            ));
+        }
+        exprs.push((expr, field.name().clone()));
+    }
+    Ok(Arc::new(ProjectionExec::try_new_with_schema_metadata(
+        exprs, plan, target,
+    )?))
 }
 
 /// Sums manifest `num_rows` with checked `u64` arithmetic so corrupt metadata
@@ -4532,7 +4616,11 @@ pub fn extract_timestamp_bound(
             binexpr.op,
             DateTime::from_timestamp_nanos(*value).naive_utc(),
         )),
-        ScalarValue::Utf8(Some(str_value)) if is_time_partition => {
+        ScalarValue::Utf8(Some(str_value))
+        | ScalarValue::LargeUtf8(Some(str_value))
+        | ScalarValue::Utf8View(Some(str_value))
+            if is_time_partition =>
+        {
             match str_value.parse::<NaiveDateTime>() {
                 Ok(dt) => Some((binexpr.op, dt)),
                 Err(_) => None,
@@ -4681,7 +4769,9 @@ fn cast_or_none(scalar: &ScalarValue) -> Option<CastRes<'_>> {
         ScalarValue::UInt64(val) => val
             .and_then(|val| i64::try_from(val).ok())
             .map(CastRes::Int),
-        ScalarValue::Utf8(val) => val.as_ref().map(|val| CastRes::String(val)),
+        ScalarValue::Utf8(val) | ScalarValue::LargeUtf8(val) | ScalarValue::Utf8View(val) => {
+            val.as_deref().map(CastRes::String)
+        }
         ScalarValue::Date32(val) => val.map(|val| CastRes::Int(val as i64)),
         _ => None,
     }
@@ -4879,6 +4969,7 @@ mod tests {
         use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder};
         use datafusion::prelude::{col, lit};
         let source = provider_as_source(Arc::new(StandardTableProvider {
+            storage_schema: Arc::new(Schema::empty()),
             schema: Arc::new(Schema::new(vec![Field::new(
                 "p_timestamp",
                 DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, None),
@@ -4992,6 +5083,7 @@ mod tests {
     #[test]
     fn guarded_hot_tier_source_preserves_provider_identity() {
         let source = provider_as_source(Arc::new(StandardTableProvider {
+            storage_schema: Arc::new(Schema::empty()),
             schema: Arc::new(Schema::empty()),
             stream: "logs".to_owned(),
             tenant_id: Some("other-tenant".to_owned()),
@@ -5143,6 +5235,36 @@ mod tests {
             assert!(options.global.enable_page_index);
             assert_eq!(options.global.max_predicate_cache_size, Some(987_654));
             assert!(options.global.schema_force_view_types);
+        }
+    }
+
+    #[test]
+    fn explicit_parquet_schema_preserves_nested_fields_and_metadata() {
+        let meta = std::collections::HashMap::from([("key".into(), "value".into())]);
+        let schema = Arc::new(Schema::new_with_metadata(
+            vec![
+                Field::new("label", DataType::Utf8, true).with_metadata(meta.clone()),
+                Field::new("items", DataType::new_list(DataType::Utf8, true), false),
+            ],
+            meta,
+        ));
+        let ctx = SessionContext::new();
+        for views in [false, true] {
+            let declared = super::parquet_query_schema(&schema, views);
+            assert_eq!(declared.metadata(), schema.metadata());
+            assert_eq!(declared.field(0).metadata(), schema.field(0).metadata());
+            assert!(Arc::ptr_eq(&declared.fields()[1], &schema.fields()[1]));
+            let (_, source) =
+                build_parquet_scan_components(declared.clone(), &[], &ctx.state()).unwrap();
+            assert_eq!(source.table_schema().file_schema(), &declared);
+            assert_eq!(
+                declared.field(0).data_type(),
+                if views {
+                    &DataType::Utf8View
+                } else {
+                    &DataType::Utf8
+                }
+            );
         }
     }
 
@@ -5658,24 +5780,20 @@ mod tests {
     #[test]
     fn string_timestamp() {
         let timestamp = "2023-01-01T00:00:00";
-        let binexpr = BinaryExpr {
-            left: Box::new(Expr::Column("timestamp_column".into())),
-            op: Operator::Lt,
-            right: Box::new(Expr::Literal(
-                ScalarValue::Utf8(Some(timestamp.to_owned())),
-                None,
-            )),
-        };
-
-        let time_partition = Some("timestamp_column".to_string());
-        let result = extract_timestamp_bound(&binexpr, &time_partition);
-
-        let expected = Some((
-            Operator::Lt,
-            NaiveDateTime::parse_from_str(timestamp, "%Y-%m-%dT%H:%M:%S").unwrap(),
-        ));
-
-        assert_eq!(result, expected);
+        let time_partition = Some("timestamp_column".to_owned());
+        let expected = Some((Operator::Lt, timestamp.parse::<NaiveDateTime>().unwrap()));
+        for string in [
+            ScalarValue::Utf8,
+            ScalarValue::LargeUtf8,
+            ScalarValue::Utf8View,
+        ] {
+            let binexpr = BinaryExpr {
+                left: Box::new(Expr::Column("timestamp_column".into())),
+                op: Operator::Lt,
+                right: Box::new(Expr::Literal(string(Some(timestamp.to_owned())), None)),
+            };
+            assert_eq!(extract_timestamp_bound(&binexpr, &time_partition), expected);
+        }
     }
 
     #[test]
@@ -6603,7 +6721,9 @@ mod track_q1_tests {
         schema: SchemaRef,
         time_partition: Option<String>,
         manifest_files: Vec<File>,
-        staged_memory: Vec<RecordBatch>,
+        published_store: ObjectStoreUrl,
+        staging: StagingCapture,
+        staged_parquet: Vec<PartitionedFile>,
     }
 
     #[async_trait::async_trait]
@@ -6651,26 +6771,24 @@ mod track_q1_tests {
                 Some((&exact_filter_plan, &self.schema)),
             );
 
-            if !self.staged_memory.is_empty() {
-                staging_execution_plans(
-                    &self.schema,
-                    &mut execution_plans,
-                    projection,
-                    filters,
-                    limit,
-                    state,
-                    (
-                        StagingCapture {
-                            memory: self.staged_memory.clone(),
-                            disk: Vec::new(),
-                        },
-                        Vec::new(),
-                    ),
-                    1024,
-                    self.time_partition.as_deref(),
-                )
-                .await?;
-            }
+            staging_execution_plans(
+                &self.schema,
+                &mut execution_plans,
+                projection,
+                filters,
+                limit,
+                state,
+                (
+                    StagingCapture {
+                        memory: self.staging.memory.clone(),
+                        disk: self.staging.disk.clone(),
+                    },
+                    self.staged_parquet.clone(),
+                ),
+                1024,
+                self.time_partition.as_deref(),
+            )
+            .await?;
 
             if !surviving.is_empty() {
                 let can_use_interior_row_count =
@@ -6701,7 +6819,7 @@ mod track_q1_tests {
                     );
                     let plan = parquet_scan_plan_with_cache_options(
                         self.schema.clone(),
-                        ObjectStoreUrl::local_filesystem(),
+                        self.published_store.clone(),
                         partitions,
                         statistics,
                         projection,
@@ -6726,7 +6844,7 @@ mod track_q1_tests {
                     );
                     let plan = parquet_scan_plan_with_cache_options(
                         self.schema.clone(),
-                        ObjectStoreUrl::local_filesystem(),
+                        self.published_store.clone(),
                         partitions,
                         statistics,
                         projection,
@@ -6751,6 +6869,227 @@ mod track_q1_tests {
                 Ok(execution_plans.pop().unwrap())
             } else {
                 UnionExec::try_new(execution_plans)
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn string_views_match_offset_results_across_staging_and_published_parquet() {
+        use crate::{
+            OBJECT_STORE_DATA_GRANULARITY,
+            parseable::{
+                StagingMemoryBudget,
+                staging::writer::{MemWriter, Writer},
+            },
+            utils::time::TimeRange,
+        };
+        use arrow_array::StringViewArray;
+        use datafusion::{
+            datasource::physical_plan::FileSource, execution::session_state::SessionStateBuilder,
+        };
+        use object_store::{ObjectStoreExt, memory::InMemory};
+
+        let dir = TempDir::new().unwrap();
+        let stored = Arc::new(Schema::new(vec![
+            Field::new(
+                DEFAULT_TIMESTAMP_KEY,
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("app", DataType::Utf8, true),
+        ]));
+        let batch = |source: i64| {
+            RecordBatch::try_new(
+                stored.clone(),
+                vec![
+                    Arc::new(TimestampMillisecondArray::from_iter_values(
+                        (0..48).map(|i| 4 * i + source),
+                    )),
+                    Arc::new(StringArray::from_iter((0..48).map(|i| match i % 4 {
+                        0 => None,
+                        1 => Some("api"),
+                        2 => Some("Api-very-long-label"),
+                        _ => Some("worker"),
+                    }))),
+                ],
+            )
+            .unwrap()
+        };
+        let memory = batch(0);
+        let ipc = batch(1);
+        let staged = write_parquet(&dir.path().join("staging.parquet"), &batch(2));
+        let published_path = dir.path().join("published.parquet");
+        let mut published = write_parquet(&published_path, &batch(3));
+        let store = Arc::new(InMemory::new());
+        published.file_path = "published.parquet".to_owned();
+        store
+            .put(
+                &object_store::path::Path::from(published.file_path.as_str()),
+                fs::read(published_path).unwrap().into(),
+            )
+            .await
+            .unwrap();
+        let published_store = ObjectStoreUrl::parse("memory://archive").unwrap();
+        let mut writer = Writer {
+            mem: Some(MemWriter::with_budget(StagingMemoryBudget::new(0))),
+            disk: Default::default(),
+        };
+        let range = TimeRange::granularity_range(chrono::Utc::now(), OBJECT_STORE_DATA_GRANULARITY);
+        writer
+            .push_disk_and_memory("rows", "key", &ipc, dir.path().join("rows.arrows"), range)
+            .unwrap();
+        let disk = writer.capture(&stored).unwrap().disk;
+        assert_eq!(disk.len(), 1);
+        let mut baseline = Vec::new();
+        for views in [false, true] {
+            let mut config = SessionConfig::new().with_target_partitions(2);
+            let options = config.options_mut();
+            options.execution.parquet.schema_force_view_types = views;
+            options.execution.parquet.pushdown_filters = true;
+            options.optimizer.enable_dynamic_filter_pushdown = true;
+            let schema = super::parquet_query_schema(
+                &stored,
+                options.execution.parquet.schema_force_view_types,
+            );
+            let ctx = SessionContext::new_with_state(
+                SessionStateBuilder::new()
+                    .with_default_features()
+                    .with_config(config)
+                    .with_physical_optimizer_rule(Arc::new(
+                        crate::query::ordered_topk::ProgressiveTopKRule,
+                    ))
+                    .build(),
+            );
+            ctx.runtime_env()
+                .register_object_store(published_store.as_ref(), store.clone());
+            let state = ctx.state();
+            let (_, source) =
+                super::build_parquet_scan_components(schema.clone(), &[], &state).unwrap();
+            let expected = if views {
+                &DataType::Utf8View
+            } else {
+                &DataType::Utf8
+            };
+            assert_eq!(
+                source.table_schema().file_schema().field(1).data_type(),
+                expected
+            );
+            let parquet_file = PartitionedFile::new(staged.file_path.clone(), staged.file_size);
+            let plan = super::parquet_scan_plan(
+                schema.clone(),
+                ObjectStoreUrl::local_filesystem(),
+                vec![vec![parquet_file.clone()]],
+                datafusion::common::Statistics::new_unknown(&schema),
+                Some(&vec![1]),
+                &[],
+                None,
+                &state,
+                1024,
+            )
+            .await
+            .unwrap();
+            let decoded = collect(plan, ctx.task_ctx()).await.unwrap();
+            assert_eq!(decoded[0].column(0).data_type(), expected);
+            assert_eq!(decoded[0].column(0).as_any().is::<StringViewArray>(), views);
+
+            ctx.register_table(
+                "t",
+                Arc::new(InteriorSplitTestTable {
+                    published_store: published_store.clone(),
+                    schema: schema.clone(),
+                    staging: StagingCapture {
+                        memory: vec![memory.clone()],
+                        disk: disk.clone(),
+                    },
+                    staged_parquet: vec![parquet_file],
+                    manifest_files: vec![published.clone()],
+                    time_partition: None,
+                }),
+            )
+            .unwrap();
+            ctx.register_table(
+                "empty_t",
+                Arc::new(InteriorSplitTestTable {
+                    published_store: ObjectStoreUrl::local_filesystem(),
+                    schema,
+                    time_partition: None,
+                    staging: StagingCapture::default(),
+                    staged_parquet: Vec::new(),
+                    manifest_files: Vec::new(),
+                }),
+            )
+            .unwrap();
+            let topk = "SELECT p_timestamp, app FROM t ORDER BY p_timestamp DESC LIMIT 100";
+            let queries = [
+                (
+                    "SELECT app, p_timestamp FROM t WHERE app = 'api' ORDER BY p_timestamp",
+                    48,
+                ),
+                ("SELECT app, count(*) FROM t GROUP BY app ORDER BY app", 4),
+                (
+                    "SELECT app, p_timestamp FROM t WHERE app ILIKE 'api%' ORDER BY p_timestamp",
+                    96,
+                ),
+                (topk, 100),
+                (
+                    "SELECT app, p_timestamp FROM t ORDER BY app DESC NULLS LAST, p_timestamp LIMIT 100",
+                    100,
+                ),
+                ("SELECT app FROM t WHERE app = 'worker' LIMIT 2", 2),
+                (
+                    "SELECT * FROM (SELECT app, p_timestamp FROM t UNION ALL SELECT app, p_timestamp FROM empty_t) ORDER BY p_timestamp",
+                    192,
+                ),
+                (
+                    "SELECT app, p_timestamp FROM (SELECT app, p_timestamp FROM t LIMIT 500) ORDER BY p_timestamp",
+                    192,
+                ),
+                ("SELECT app FROM empty_t", 0),
+                ("SELECT min(app) AS app, max(app) AS last FROM t", 1),
+            ];
+            for (i, (sql, count)) in queries.into_iter().enumerate() {
+                let plan = ctx
+                    .sql(sql)
+                    .await
+                    .unwrap()
+                    .create_physical_plan()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    plan.schema().field_with_name("app").unwrap().data_type(),
+                    expected,
+                    "{sql}"
+                );
+                if sql == topk {
+                    let display = displayable(plan.as_ref()).indent(true).to_string();
+                    assert!(display.contains("ProgressiveTopKExec"), "{display}");
+                    assert!(
+                        display
+                            .lines()
+                            .any(|line| line.contains("file_type=parquet")
+                                && line.contains("DynamicFilter")),
+                        "{display}"
+                    );
+                }
+                let batches = collect(plan, ctx.task_ctx()).await.unwrap();
+                // PromQL and Traces use this row converter. Check the HTTP SQL
+                // response writer independently against the same rows.
+                let rows = crate::utils::arrow::record_batches_to_json(&batches).unwrap();
+                let response = crate::response::QueryResponse {
+                    records: batches,
+                    fields: Vec::new(),
+                    fill_null: false,
+                    with_fields: false,
+                };
+                let json: Vec<serde_json::Map<String, serde_json::Value>> =
+                    serde_json::from_slice(&response.to_json_bytes().unwrap()).unwrap();
+                assert_eq!(json, rows, "{sql}");
+                assert_eq!(rows.len(), count, "{sql}");
+                if views {
+                    assert_eq!(rows, baseline[i], "{sql}");
+                } else {
+                    baseline.push(rows);
+                }
             }
         }
     }
@@ -7182,10 +7521,15 @@ mod track_q1_tests {
             ctx.register_table(
                 "t",
                 Arc::new(InteriorSplitTestTable {
+                    published_store: ObjectStoreUrl::local_filesystem(),
                     schema: schema.clone(),
                     time_partition: None,
                     manifest_files: manifest_files_oldest_first.clone(),
-                    staged_memory: vec![staged_batch.clone()],
+                    staging: StagingCapture {
+                        memory: vec![staged_batch.clone()],
+                        disk: vec![],
+                    },
+                    staged_parquet: Vec::new(),
                 }),
             )
             .unwrap();
@@ -7415,10 +7759,12 @@ mod track_q1_tests {
         ctx.register_table(
             "t",
             Arc::new(InteriorSplitTestTable {
+                published_store: ObjectStoreUrl::local_filesystem(),
                 schema: schema.clone(),
                 time_partition: None,
                 manifest_files: vec![f_end, f_mid2, f_mid1, f_start],
-                staged_memory: Vec::new(),
+                staging: StagingCapture::default(),
+                staged_parquet: Vec::new(),
             }),
         )
         .unwrap();
@@ -7494,10 +7840,12 @@ mod track_q1_tests {
         ctx.register_table(
             "t",
             Arc::new(InteriorSplitTestTable {
+                published_store: ObjectStoreUrl::local_filesystem(),
                 schema,
                 time_partition: None,
                 manifest_files: vec![f_mid],
-                staged_memory: Vec::new(),
+                staging: StagingCapture::default(),
+                staged_parquet: Vec::new(),
             }),
         )
         .unwrap();
@@ -7696,10 +8044,12 @@ mod track_q1_tests {
         ctx.register_table(
             "t",
             Arc::new(InteriorSplitTestTable {
+                published_store: ObjectStoreUrl::local_filesystem(),
                 schema: nullable_schema,
                 time_partition: None,
                 manifest_files: vec![f_null],
-                staged_memory: Vec::new(),
+                staging: StagingCapture::default(),
+                staged_parquet: Vec::new(),
             }),
         )
         .unwrap();
@@ -7764,10 +8114,12 @@ mod track_q1_tests {
         ctx.register_table(
             "t",
             Arc::new(InteriorSplitTestTable {
+                published_store: ObjectStoreUrl::local_filesystem(),
                 schema: schema.clone(),
                 time_partition: custom_tp.clone(),
                 manifest_files: vec![f],
-                staged_memory: Vec::new(),
+                staging: StagingCapture::default(),
+                staged_parquet: Vec::new(),
             }),
         )
         .unwrap();
@@ -7912,10 +8264,12 @@ mod track_q1_tests {
         ctx.register_table(
             "t",
             Arc::new(InteriorSplitTestTable {
+                published_store: ObjectStoreUrl::local_filesystem(),
                 schema,
                 time_partition: None,
                 manifest_files: vec![f3, f2, f1],
-                staged_memory: Vec::new(),
+                staging: StagingCapture::default(),
+                staged_parquet: Vec::new(),
             }),
         )
         .unwrap();
@@ -8732,10 +9086,12 @@ mod track_q1_tests {
         ctx.register_table(
             "t",
             Arc::new(InteriorSplitTestTable {
+                published_store: ObjectStoreUrl::local_filesystem(),
                 schema,
                 time_partition: None,
                 manifest_files: interior,
-                staged_memory: Vec::new(),
+                staging: StagingCapture::default(),
+                staged_parquet: Vec::new(),
             }),
         )
         .unwrap();

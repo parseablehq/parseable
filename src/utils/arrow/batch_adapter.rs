@@ -57,6 +57,8 @@ enum ColumnMapping {
 enum ColumnSource {
     /// This column of the batch.
     Batch(usize),
+    /// Same string values, stored with offsets in one schema and views in the other.
+    CastString(usize),
     /// The batch has no column of that name: this entry of `NullColumns`.
     Null(usize),
 }
@@ -157,6 +159,14 @@ impl BatchAdapter {
                 .fields()
                 .iter()
                 .map(|field| match first_index.get(field.name().as_str()) {
+                    Some(&index)
+                        if string_layout_differs(
+                            source_schema.field(index).data_type(),
+                            field.data_type(),
+                        ) =>
+                    {
+                        ColumnSource::CastString(index)
+                    }
                     Some(index) => ColumnSource::Batch(*index),
                     None => ColumnSource::Null(
                         *null_index.entry(field.data_type()).or_insert_with(|| {
@@ -195,12 +205,16 @@ impl BatchAdapter {
         }
         let mapping = &plan.columns;
         let select = || match mapping {
-            ColumnMapping::Identity => batch.columns().to_vec(),
+            ColumnMapping::Identity => Ok(batch.columns().to_vec()),
             ColumnMapping::Indices { sources, nulls } => sources
                 .iter()
-                .map(|source| match source {
-                    ColumnSource::Batch(index) => Arc::clone(batch.column(*index)),
-                    ColumnSource::Null(index) => Arc::clone(&nulls.arrays[*index]),
+                .zip(table_schema.fields())
+                .map(|(source, field)| match source {
+                    ColumnSource::Batch(index) => Ok(Arc::clone(batch.column(*index))),
+                    ColumnSource::CastString(index) => {
+                        cast(batch.column(*index), field.data_type())
+                    }
+                    ColumnSource::Null(index) => Ok(Arc::clone(&nulls.arrays[*index])),
                 })
                 .collect(),
         };
@@ -208,25 +222,33 @@ impl BatchAdapter {
     }
 }
 
+fn string_layout_differs(from: &DataType, to: &DataType) -> bool {
+    matches!(
+        (from, to),
+        (DataType::Utf8, DataType::Utf8View) | (DataType::Utf8View, DataType::Utf8)
+    )
+}
+
 /// Builds the batch the columns `select` yields form under `table_schema`.
 /// When Arrow refuses it, columns whose type differs from the table's only by
-/// a nested widening (see `widens_losslessly`) are relabelled and it is tried
-/// once more; what still does not fit is reported with the field that stands
+/// a string layout or nested widening (see `widens_losslessly`) are adapted
+/// before retrying. What still does not fit is reported with the field that stands
 /// in the way. `select` is called again only for that retry, so a batch that
 /// fits costs what it did before. `source` is the batch the columns come from.
 fn present(
     table_schema: &Arc<Schema>,
-    select: impl Fn() -> Vec<ArrayRef>,
+    select: impl Fn() -> Result<Vec<ArrayRef>, ArrowError>,
     source: &RecordBatch,
 ) -> Result<RecordBatch, ArrowError> {
-    let error = match RecordBatch::try_new(Arc::clone(table_schema), select()) {
+    let error = match RecordBatch::try_new(Arc::clone(table_schema), select()?) {
         Ok(batch) => return Ok(batch),
         Err(error) => error,
     };
-    let columns = select();
+    let columns = select()?;
     let widens = |column: &ArrayRef, field: &Arc<Field>| {
         column.data_type() != field.data_type()
-            && widens_losslessly(column.data_type(), field.data_type())
+            && (string_layout_differs(column.data_type(), field.data_type())
+                || widens_losslessly(column.data_type(), field.data_type()))
     };
     if columns.len() != table_schema.fields().len()
         || !columns
@@ -413,7 +435,7 @@ pub fn try_adapt_batch(
     // for field `i` and never build a null array. Hand the same columns to the
     // same `try_new` directly, which skips the O(fields²) lookup.
     if has_same_unique_field_names(&table_schema, batch_schema) {
-        return present(&table_schema, || batch.columns().to_vec(), batch);
+        return present(&table_schema, || Ok(batch.columns().to_vec()), batch);
     }
 
     // Arrow permits duplicate names. Match column_with_name's first occurrence
@@ -428,7 +450,7 @@ pub fn try_adapt_batch(
         // One all-null array stands for every missing field of its type (see
         // `NullColumns`). Nothing is allocated for a batch that lacks none.
         let mut nulls: HashMap<&DataType, ArrayRef> = HashMap::new();
-        table_schema
+        Ok(table_schema
             .fields()
             .iter()
             .map(
@@ -439,7 +461,7 @@ pub fn try_adapt_batch(
                     })),
                 },
             )
-            .collect::<Vec<ArrayRef>>()
+            .collect::<Vec<ArrayRef>>())
     };
     present(&table_schema, select, batch)
 }
@@ -479,6 +501,36 @@ mod tests {
     use datafusion::arrow::record_batch::RecordBatchOptions;
 
     use super::*;
+
+    #[test]
+    fn top_level_string_views_reuse_long_values_and_preserve_slice_nulls() {
+        use arrow_array::StringViewArray;
+        let array = StringArray::from(vec![
+            Some("discarded string"),
+            None,
+            Some("a string longer than twelve bytes"),
+        ]);
+        let values = array.value_data().as_ptr();
+        let input = RecordBatch::try_from_iter([("s", Arc::new(array) as ArrayRef)])
+            .unwrap()
+            .slice(1, 2);
+        let target = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8View, true)]));
+        let batch = BatchAdapter::new(target).adapt(&input).unwrap();
+        let views = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .unwrap();
+        assert_eq!(views.data_buffers()[0].as_ptr(), values);
+        assert_eq!(
+            views.iter().collect::<Vec<_>>(),
+            [None, Some("a string longer than twelve bytes")]
+        );
+        assert_eq!(
+            BatchAdapter::new(input.schema()).adapt(&batch).unwrap(),
+            input
+        );
+    }
 
     // Verbatim copy of adapt_batch before the fast path, used as the oracle.
     fn legacy_adapt_batch(table_schema: Arc<Schema>, batch: &RecordBatch) -> RecordBatch {
