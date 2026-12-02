@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use actix_web::error::JsonPayloadError;
 use actix_web::http::StatusCode;
-use actix_web::web::{self, Json, Path};
+use actix_web::web::{self, Path};
 use actix_web::{
     HttpMessage, HttpRequest, HttpResponse,
     http::header::{ContentType, HeaderMap},
@@ -122,7 +122,7 @@ fn is_internal_stream(stream_name: &str, tenant_id: &Option<String>) -> bool {
 /// so only larger bodies leave the worker.
 const INLINE_PARSE_MAX_BYTES: usize = 4 * 1024;
 
-/// The parsed body of a request to `/api/v1/ingest`
+/// The parsed body of a request to `/api/v1/ingest` or `/api/v1/logstream/{logstream}`
 enum IngestBody {
     /// The JSON value, for the general path
     Json(Value),
@@ -144,7 +144,8 @@ struct FlatBody {
 }
 
 /// Configuration for `JsonBytes`, matching `actix_web::web::JsonConfig`'s
-/// payload limit while letting `/api/v1/ingest` parse JSON off the worker thread.
+/// payload limit while letting `/api/v1/ingest` and `/api/v1/logstream/{logstream}`
+/// parse JSON off the worker thread.
 #[derive(Clone, Copy, Debug)]
 pub struct JsonBytesConfig {
     pub limit: usize,
@@ -269,12 +270,11 @@ fn has_json_content_type(req: &HttpRequest) -> bool {
     )
 }
 
-/// The stream a request with `LogSource::Json` would be staged into, when it
-/// is in memory and flat rows are not flattened further, for
-/// `parse_flat_body`. Nothing is reported from here: every problem with the
-/// request is left to the handler, which only loses the shorter path.
-fn flat_ingest_stream(req: &HttpRequest) -> Option<StreamRef> {
-    let stream_name = optional_header_str(req.headers(), STREAM_NAME_HEADER_KEY).ok()??;
+/// Looks up `stream_name` in memory when flat rows are eligible for
+/// `parse_flat_body` (flattening enabled and stream is non-internal).
+/// Nothing is reported from here: every problem with the request is left to
+/// the handler, which only loses the shorter path.
+fn flat_stream_by_name(req: &HttpRequest, stream_name: &str) -> Option<StreamRef> {
     let tenant_id = get_tenant_id_from_request(req).ok()?;
     // As `process_non_partitioned` asks before it takes a batch as flat
     if PARSEABLE.options.event_flatten_level < 2 {
@@ -282,6 +282,15 @@ fn flat_ingest_stream(req: &HttpRequest) -> Option<StreamRef> {
     }
     let stream = PARSEABLE.get_stream(stream_name, &tenant_id).ok()?;
     (stream.get_stream_type() != StreamType::Internal).then_some(stream)
+}
+
+/// The stream a request with `LogSource::Json` would be staged into, when it
+/// is in memory and flat rows are not flattened further, for
+/// `parse_flat_body`. Nothing is reported from here: every problem with the
+/// request is left to the handler, which only loses the shorter path.
+fn flat_ingest_stream(req: &HttpRequest) -> Option<StreamRef> {
+    let stream_name = optional_header_str(req.headers(), STREAM_NAME_HEADER_KEY).ok()??;
+    flat_stream_by_name(req, stream_name)
 }
 
 /// The stream's schema, when a flat batch of a `LogSource::Json` request is
@@ -903,58 +912,97 @@ pub async fn handle_otel_traces_ingestion(
 // Handler for POST /api/v1/logstream/{logstream}
 // only ingests events into the specified logstream
 // fails if the logstream does not exist
+//
+// The body is taken as bytes and parsed off the worker thread, matching
+// `/api/v1/ingest`. It used to be extracted as `Json<StrictValue>`, which
+// parsed it on the worker before the handler ran; a request that extractor
+// refused (bad Content-Type, oversized payload, or invalid JSON) is still
+// refused first with the response the extractor gave, before stream lookup
+// or tenant/internal-stream checks.
 pub async fn post_event(
     req: HttpRequest,
     logstream: Path<String>,
-    Json(json): Json<StrictValue>,
+    body: JsonBytes,
 ) -> Result<HttpResponse, PostError> {
+    let body = body.0;
+    if !has_json_content_type(&req) {
+        return Ok(HttpResponse::from_error(JsonPayloadError::ContentType));
+    }
     let stream_name = logstream.into_inner();
-    let tenant_id = get_tenant_id_from_request(&req)?;
-    // One stream lookup instead of locking every stream of the tenant to list
-    // the internal stream names.
-    if is_internal_stream(&stream_name, &tenant_id) {
-        return Err(PostError::InternalStream(stream_name));
-    }
-    if !PARSEABLE.streams.contains(&stream_name, &tenant_id) {
-        // For distributed deployments, if the stream not found in memory map,
-        // check if it exists in the storage
-        // create stream and schema from storage
-        if PARSEABLE.options.mode != Mode::All {
-            match PARSEABLE
-                .create_stream_and_schema_from_storage(&stream_name, &tenant_id)
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => return Err(StreamNotFound(stream_name.clone()).into()),
-                Err(e) => return Err(e.into()),
-            }
-        } else {
-            return Err(StreamNotFound(stream_name.clone()).into());
-        }
-    }
-
     let log_source = req
         .headers()
         .get(LOG_SOURCE_KEY)
         .and_then(|h| h.to_str().ok())
         .map_or(LogSource::default(), LogSource::from);
+    // Only a plain JSON body can be built into a batch without its value:
+    // a custom source extracts fields from the value, the others reshape it.
+    let flat_stream = (log_source == LogSource::Json)
+        .then(|| flat_stream_by_name(&req, &stream_name))
+        .flatten();
+    let p_custom_fields = get_custom_fields_from_header(&req);
+    let (parsed_body, mut p_custom_fields) =
+        parse_body_off_worker(body, flat_stream, p_custom_fields).await?;
+    let mut body = match parsed_body {
+        Ok(body) => body,
+        Err(e) => return Ok(HttpResponse::from_error(JsonPayloadError::Deserialize(e))),
+    };
+
+    let tenant_id = get_tenant_id_from_request(&req)?;
+    // One stream lookup answers both existence and internal-stream checks without
+    // locking every stream of the tenant.
+    let stream = match PARSEABLE.get_stream(&stream_name, &tenant_id) {
+        Ok(stream) => {
+            if stream.get_stream_type() == StreamType::Internal {
+                return Err(PostError::InternalStream(stream_name));
+            }
+            stream
+        }
+        Err(StreamNotFound(_)) => {
+            // For distributed deployments, if the stream is not found in the memory map,
+            // check if it exists in storage and create stream and schema from storage.
+            if PARSEABLE.options.mode != Mode::All {
+                match PARSEABLE
+                    .create_stream_and_schema_from_storage(&stream_name, &tenant_id)
+                    .await
+                {
+                    Ok(true) => {
+                        let stream =
+                            PARSEABLE
+                                .get_stream(&stream_name, &tenant_id)
+                                .map_err(|e| {
+                                    let post_err: PostError = e.into();
+                                    error!("Ingestion failed for stream {stream_name}: {post_err}");
+                                    post_err
+                                })?;
+                        if stream.get_stream_type() == StreamType::Internal {
+                            return Err(PostError::InternalStream(stream_name));
+                        }
+                        stream
+                    }
+                    Ok(false) => return Err(StreamNotFound(stream_name.clone()).into()),
+                    Err(e) => return Err(e.into()),
+                }
+            } else {
+                return Err(StreamNotFound(stream_name.clone()).into());
+            }
+        }
+    };
 
     let extract_log = req
         .headers()
         .get(EXTRACT_LOG_KEY)
         .and_then(|h| h.to_str().ok());
-    let mut p_custom_fields = get_custom_fields_from_header(&req);
-    let mut json = json.into_inner();
-    match &log_source {
-        LogSource::OtelLogs | LogSource::OtelMetrics | LogSource::OtelTraces => {
+    // A body of a custom source is always parsed to its value
+    match (&log_source, &mut body) {
+        (LogSource::OtelLogs | LogSource::OtelMetrics | LogSource::OtelTraces, _) => {
             error!(
                 "Ingestion failed for stream {stream_name}: OTEL log sources are not supported on /api/v1/logstream endpoint"
             );
             return Err(PostError::OtelNotSupported(stream_name));
         }
-        LogSource::Custom(src) => {
+        (LogSource::Custom(src), IngestBody::Json(json)) => {
             if let Err(e) = KNOWN_SCHEMA_LIST.extract_from_inline_log(
-                &mut json,
+                json,
                 &mut p_custom_fields,
                 src,
                 extract_log,
@@ -966,30 +1014,38 @@ pub async fn post_event(
         _ => {}
     }
 
-    // if stream exists, fetch the stream log source
-    // return error if the stream log source is otel traces or otel metrics or otel logs
-    let stream = PARSEABLE
-        .get_stream(&stream_name, &tenant_id)
-        .map_err(|e| {
-            let post_err: PostError = e.into();
-            error!("Ingestion failed for stream {stream_name}: {post_err}");
-            post_err
-        })?;
+    // Validate that the stream is not being deleted and its log source is compatible
     if let Err(e) = validate_stream_ref_for_ingestion(&stream, &log_source) {
         error!("Ingestion failed for stream {stream_name}: {e}");
         return Err(e);
     }
 
-    stage_json_body_async(
-        stream,
-        tenant_id,
-        log_source,
-        TelemetryType::Logs,
-        p_custom_fields,
-        json,
-        None,
-    )
-    .await?;
+    match body {
+        IngestBody::Json(json) => {
+            stage_json_body_async(
+                stream,
+                tenant_id,
+                log_source,
+                TelemetryType::Logs,
+                p_custom_fields,
+                json,
+                None,
+            )
+            .await?;
+        }
+        IngestBody::Flat(flat) => {
+            stage_flat_body_async(
+                *flat,
+                stream,
+                tenant_id,
+                log_source,
+                TelemetryType::Logs,
+                p_custom_fields,
+                None,
+            )
+            .await?;
+        }
+    }
 
     Ok(HttpResponse::Ok().finish())
 }
@@ -1760,7 +1816,6 @@ mod header_error_tests {
             header::{CONTENT_TYPE, HeaderValue},
         },
         test::TestRequest,
-        web::Json,
     };
 
     use super::*;
@@ -1771,16 +1826,12 @@ mod header_error_tests {
         HeaderValue::from_bytes(b"name\xff").expect("obs-text is a valid header value")
     }
 
-    fn empty_body() -> Json<StrictValue> {
-        Json(serde_json::from_str("{}").expect("empty object is strict JSON"))
-    }
-
-    /// The body `/api/v1/ingest` takes as bytes
+    /// The body `/api/v1/ingest` and `/api/v1/logstream/{logstream}` take as bytes
     fn empty_bytes() -> web::Bytes {
         web::Bytes::from_static(b"{}")
     }
 
-    /// A request with the content type `/api/v1/ingest` asks for
+    /// A request with the content type `/api/v1/ingest` and `/api/v1/logstream/{logstream}` ask for
     fn json_request() -> TestRequest {
         TestRequest::default().insert_header((CONTENT_TYPE, "application/json"))
     }
@@ -1824,10 +1875,10 @@ mod header_error_tests {
 
     #[actix_web::test]
     async fn post_event_rejects_malformed_tenant_with_400() {
-        let req = TestRequest::default()
+        let req = json_request()
             .insert_header((TENANT_ID, non_ascii()))
             .to_http_request();
-        let err = post_event(req, Path::from("app".to_owned()), empty_body())
+        let err = post_event(req, Path::from("app".to_owned()), empty_bytes().into())
             .await
             .unwrap_err();
         assert!(matches!(
@@ -2421,10 +2472,48 @@ mod dataset_tag_tests {
 mod ingest_body_tests {
     use actix_web::http::header::CONTENT_TYPE;
     use actix_web::test::TestRequest;
-    use actix_web::{FromRequest, ResponseError, body::to_bytes};
+    use actix_web::web::Json;
+    use actix_web::{App, FromRequest, ResponseError, body::to_bytes};
     use arrow_schema::Schema;
 
     use super::*;
+
+    /// Encodes `data` as a valid gzip stream using stored (uncompressed) deflate blocks.
+    fn gzip_stored(data: &[u8]) -> Vec<u8> {
+        let mut crc = 0xffff_ffffu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb8_8320 & (0u32.wrapping_sub(crc & 1)));
+            }
+        }
+        crc = !crc;
+        let max_block = usize::from(u16::MAX);
+        let mut out = Vec::with_capacity(data.len() + 24);
+        out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 0xff]);
+        if data.is_empty() {
+            out.push(0x01); // final stored deflate block
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&(!0u16).to_le_bytes());
+        } else {
+            let mut offset = 0;
+            while offset < data.len() {
+                let end = (offset + max_block).min(data.len());
+                let chunk = &data[offset..end];
+                let is_final = end == data.len();
+                let len = chunk.len() as u16;
+                let nlen = !len;
+                out.push(u8::from(is_final));
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&nlen.to_le_bytes());
+                out.extend_from_slice(chunk);
+                offset = end;
+            }
+        }
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out
+    }
 
     async fn parts(response: HttpResponse) -> (StatusCode, Option<String>, Bytes) {
         let content_type = response
@@ -2602,29 +2691,6 @@ mod ingest_body_tests {
     #[actix_web::test]
     async fn json_bytes_decompresses_encoded_bodies_like_actix_json() {
         const LIMIT: usize = 256;
-
-        fn gzip_stored(data: &[u8]) -> Vec<u8> {
-            assert!(data.len() <= u16::MAX as usize);
-            let mut crc = 0xffff_ffffu32;
-            for &b in data {
-                crc ^= u32::from(b);
-                for _ in 0..8 {
-                    crc = (crc >> 1) ^ (0xedb8_8320 & (0u32.wrapping_sub(crc & 1)));
-                }
-            }
-            crc = !crc;
-            let len = data.len() as u16;
-            let nlen = !len;
-            let mut out = Vec::with_capacity(data.len() + 23);
-            out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 0xff]);
-            out.push(0x01); // final stored deflate block
-            out.extend_from_slice(&len.to_le_bytes());
-            out.extend_from_slice(&nlen.to_le_bytes());
-            out.extend_from_slice(data);
-            out.extend_from_slice(&crc.to_le_bytes());
-            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            out
-        }
 
         let small = br#"[{"level":"info","msg":"hello compressed"}]"#.to_vec();
         let big = format!(r#"[{{"msg":"{}"}}]"#, "x".repeat(LIMIT + 64)).into_bytes();
@@ -2851,6 +2917,7 @@ mod ingest_body_tests {
                 .keep(),
             event_flatten_level: 10,
             dataset_fields_allowed_limit: 1000,
+            max_event_payload_size: 10 * 1024 * 1024,
             max_flatten_rows_per_event: limits.max_rows_per_event,
             max_flatten_rows_per_request: limits.max_rows_per_request,
             max_flatten_bytes_per_request: limits.max_bytes_per_request,
@@ -3108,5 +3175,805 @@ mod ingest_body_tests {
         let (_, batches) = staged(&built_for);
         let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(rows, rows_before + 4);
+    }
+
+    /// Creates a user-defined V1 JSON stream directly in `PARSEABLE`, as
+    /// `PUT /api/v1/logstream/{stream}` does.
+    async fn create_json_stream(stream: &str) {
+        PARSEABLE
+            .ensure_stream_with(
+                stream,
+                StreamType::UserDefined,
+                None,
+                vec![LogSourceEntry::new(LogSource::Json, HashSet::new())],
+                TelemetryType::Logs,
+                &None,
+                || Ok(vec![]),
+                vec![],
+            )
+            .await
+            .unwrap();
+    }
+
+    #[actix_web::test]
+    async fn post_event_flat_fast_path_nested_fallback_and_schema_modes() {
+        if !in_deployed_process("post_event_flat_fast_path_nested_fallback_and_schema_modes") {
+            return;
+        }
+        use actix_web::test::{call_service, init_service};
+        use arrow_schema::{DataType, TimeUnit};
+
+        let app = init_service(
+            App::new().route("/api/v1/logstream/{logstream}", web::post().to(post_event)),
+        )
+        .await;
+
+        let (direct, twin) = (
+            new_stream_name("lsflatdirect"),
+            new_stream_name("lsflattwin"),
+        );
+        create_json_stream(&direct).await;
+        create_json_stream(&twin).await;
+
+        let headers_req = |stream: &str, body: Vec<u8>| {
+            TestRequest::post()
+                .uri(&format!("/api/v1/logstream/{stream}"))
+                .insert_header((CONTENT_TYPE, "application/json"))
+                .insert_header(("x-p-team", "search"))
+                .insert_header(("x-p-tag-env", "prod"))
+                .insert_header(("x-p-timestamp", "2025-01-02T03:04:05Z"))
+                .set_payload(body)
+        };
+        let general_with_headers = |stream: &str, body: &str| {
+            let req = TestRequest::post()
+                .insert_header((CONTENT_TYPE, "application/json"))
+                .insert_header(("x-p-team", "search"))
+                .insert_header(("x-p-tag-env", "prod"))
+                .insert_header(("x-p-timestamp", "2025-01-02T03:04:05Z"))
+                .to_http_request();
+            ingest_helper(
+                stream.to_owned(),
+                None,
+                LogSource::Json,
+                TelemetryType::Logs,
+                get_custom_fields_from_header(&req),
+                serde_json::from_str::<StrictValue>(body)
+                    .unwrap()
+                    .into_inner(),
+                None,
+            )
+        };
+
+        // First event initializes schema via general path
+        assert!(flat_staging_schema(&PARSEABLE.get_stream(&direct, &None).unwrap()).is_none());
+        let resp = call_service(
+            &app,
+            headers_req(&direct, FIRST.as_bytes().to_vec()).to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        general_with_headers(&twin, FIRST).unwrap();
+
+        // Stream now has a V1 dynamic schema -> eligible for flat fast path
+        let probe_req = TestRequest::post().to_http_request();
+        assert!(flat_stream_by_name(&probe_req, &direct).is_some());
+        assert!(flat(&direct, FLAT).is_some());
+
+        // Small flat JSON body (inline parse) -> flat fast path
+        let resp = call_service(
+            &app,
+            headers_req(&direct, FLAT.as_bytes().to_vec()).to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        general_with_headers(&twin, FLAT).unwrap();
+        assert_eq!(staged(&direct), staged(&twin));
+
+        // Large flat JSON body (> INLINE_PARSE_MAX_BYTES, off-worker Rayon parse) -> flat fast path
+        let row = r#"{"msg":"off-worker flat row","n":3.5,"ok":true,"count":42}"#;
+        let repeats = INLINE_PARSE_MAX_BYTES / row.len() + 2;
+        let large_flat = format!("[{}]", vec![row; repeats].join(","));
+        assert!(large_flat.len() > INLINE_PARSE_MAX_BYTES);
+        {
+            let stream_ref = PARSEABLE.get_stream(&direct, &None).unwrap();
+            let custom = get_custom_fields_from_header(&probe_req);
+            assert!(
+                parse_flat_body(&web::Bytes::from(large_flat.clone()), &stream_ref, &custom)
+                    .is_some(),
+                "large flat payload must hit the flat JSON fast path"
+            );
+        }
+        let resp = call_service(
+            &app,
+            headers_req(&direct, large_flat.as_bytes().to_vec()).to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        general_with_headers(&twin, &large_flat).unwrap();
+        let (schema, batches) = staged(&direct);
+        assert_eq!((schema, batches.clone()), staged(&twin));
+        assert_eq!(
+            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            1 + 4 + repeats
+        );
+        // Custom headers (`x-p-team`, `x-p-tag-env`, `x-p-timestamp`) are preserved on every batch
+        for col in ["team", "tag-env", "timestamp"] {
+            assert!(
+                batches.iter().all(|b| b.column_by_name(col).is_some()),
+                "missing custom header column {col}"
+            );
+        }
+
+        // Nested / array / new-field / type-conflict bodies fall back to StrictValue general path
+        for body in [
+            r#"{"msg":"nested","at":{"day":2,"month":1}}"#,
+            r#"[{"msg":"an array","tags":["a","b"]}]"#,
+            r#"{"msg":"a new field","extra":1}"#,
+            r#"{"msg":"a conflict","n":"text"}"#,
+        ] {
+            assert!(flat(&direct, body).is_none(), "{body}");
+            let resp = call_service(
+                &app,
+                headers_req(&direct, body.as_bytes().to_vec()).to_request(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "{body}");
+            general_with_headers(&twin, body).unwrap();
+            assert_eq!(staged(&direct), staged(&twin), "{body}");
+        }
+
+        // OTEL log sources are still refused with 400 on an existing stream
+        let otel_resp = call_service(
+            &app,
+            TestRequest::post()
+                .uri(&format!("/api/v1/logstream/{direct}"))
+                .insert_header((CONTENT_TYPE, "application/json"))
+                .insert_header((LOG_SOURCE_KEY, "otel-logs"))
+                .set_payload(r#"[{"msg":"nope"}]"#)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(otel_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Custom log source + x-p-extract-log extracts fields via general path
+        let custom_name = new_stream_name("lscustomsrc");
+        create_json_stream(&custom_name).await;
+        let custom_resp = call_service(
+            &app,
+            TestRequest::post()
+                .uri(&format!("/api/v1/logstream/{custom_name}"))
+                .insert_header((CONTENT_TYPE, "application/json"))
+                .insert_header((LOG_SOURCE_KEY, "access_log"))
+                .insert_header((EXTRACT_LOG_KEY, "raw_log"))
+                .set_payload(
+                    r#"{"raw_log":"10.0.1.45 - - [15/Jan/2024:00:59:04 +0000] \"GET /health HTTP/1.1\" 200 123 \"-\" \"curl/8.1.2\""}"#,
+                )
+                .to_request(),
+        )
+        .await;
+        assert_eq!(custom_resp.status(), StatusCode::OK);
+        let (custom_schema, _) = staged(&custom_name);
+        assert!(custom_schema.field_with_name("c_ip").is_ok());
+        assert!(custom_schema.field_with_name("cs_method").is_ok());
+        assert!(custom_schema.field_with_name("sc_status").is_ok());
+
+        // Schema V0 stream falls back to general path and preserves Int64 typing
+        let v0_name = new_stream_name("lsv0");
+        PARSEABLE.streams.get_or_create(
+            PARSEABLE.options.clone(),
+            v0_name.clone(),
+            crate::metadata::LogStreamMetadata {
+                schema_version: SchemaVersion::V0,
+                log_source: vec![LogSourceEntry::new(LogSource::Json, HashSet::new())],
+                ..Default::default()
+            },
+            None,
+            &None,
+        );
+        let resp = call_service(
+            &app,
+            TestRequest::post()
+                .uri(&format!("/api/v1/logstream/{v0_name}"))
+                .insert_header((CONTENT_TYPE, "application/json"))
+                .set_payload(r#"[{"a":1,"msg":"v0"}]"#)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v0_stream = PARSEABLE.get_stream(&v0_name, &None).unwrap();
+        assert!(flat_staging_schema(&v0_stream).is_none());
+        let (v0_schema, _) = staged(&v0_name);
+        assert_eq!(
+            v0_schema.field_with_name("a").unwrap().data_type(),
+            &DataType::Int64
+        );
+
+        // Static schema stream falls back to general path (never takes flat fast path)
+        let static_name = new_stream_name("lsstatic");
+        let static_fields: HashMap<String, Arc<Field>> = [
+            Field::new(
+                crate::event::DEFAULT_TIMESTAMP_KEY,
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                true,
+            ),
+            Field::new("msg", DataType::Utf8, true),
+            Field::new(USER_AGENT_KEY, DataType::Utf8, true),
+            Field::new(crate::event::SOURCE_IP_KEY, DataType::Utf8, true),
+        ]
+        .into_iter()
+        .map(|f| (f.name().clone(), Arc::new(f)))
+        .collect();
+        PARSEABLE.streams.get_or_create(
+            PARSEABLE.options.clone(),
+            static_name.clone(),
+            crate::metadata::LogStreamMetadata {
+                schema_version: SchemaVersion::V1,
+                static_schema_flag: true,
+                schema: static_fields,
+                log_source: vec![LogSourceEntry::new(LogSource::Json, HashSet::new())],
+                ..Default::default()
+            },
+            None,
+            &None,
+        );
+        let static_stream = PARSEABLE.get_stream(&static_name, &None).unwrap();
+        assert!(flat_staging_schema(&static_stream).is_none());
+        let resp = call_service(
+            &app,
+            TestRequest::post()
+                .uri(&format!("/api/v1/logstream/{static_name}"))
+                .insert_header((CONTENT_TYPE, "application/json"))
+                .set_payload(r#"[{"msg":"static ok"}]"#)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let (_, static_batches) = staged(&static_name);
+        assert_eq!(
+            static_batches
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum::<usize>(),
+            1
+        );
+    }
+
+    #[actix_web::test]
+    async fn post_event_decompresses_gzip_and_zstd_bodies() {
+        if !in_deployed_process("post_event_decompresses_gzip_and_zstd_bodies") {
+            return;
+        }
+        use actix_web::test::{call_service, init_service};
+
+        let app = init_service(
+            App::new().route("/api/v1/logstream/{logstream}", web::post().to(post_event)),
+        )
+        .await;
+
+        let stream = new_stream_name("lscompressed");
+        create_json_stream(&stream).await;
+
+        // Seed schema with an uncompressed request
+        let resp = call_service(
+            &app,
+            TestRequest::post()
+                .uri(&format!("/api/v1/logstream/{stream}"))
+                .insert_header((CONTENT_TYPE, "application/json"))
+                .set_payload(FIRST)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Large flat JSON body (> INLINE_PARSE_MAX_BYTES) compressed with gzip and zstd
+        let row = r#"{"msg":"compressed flat","n":2.5,"ok":false,"count":9}"#;
+        let repeats = INLINE_PARSE_MAX_BYTES / row.len() + 2;
+        let large_flat = format!("[{}]", vec![row; repeats].join(","));
+        assert!(large_flat.len() > INLINE_PARSE_MAX_BYTES);
+
+        let gzip_body = gzip_stored(large_flat.as_bytes());
+        let zstd_body = zstd::stream::encode_all(FLAT.as_bytes(), 3).unwrap();
+        let nested_zstd = zstd::stream::encode_all(
+            br#"[{"msg":"nested compressed","meta":{"k":"v"}}]"#.as_slice(),
+            3,
+        )
+        .unwrap();
+
+        for (encoding, payload) in [
+            ("gzip", gzip_body),
+            ("zstd", zstd_body),
+            ("zstd", nested_zstd),
+        ] {
+            let resp = call_service(
+                &app,
+                TestRequest::post()
+                    .uri(&format!("/api/v1/logstream/{stream}"))
+                    .insert_header((CONTENT_TYPE, "application/json"))
+                    .insert_header(("content-encoding", encoding))
+                    .insert_header(("content-length", payload.len().to_string()))
+                    .set_payload(payload)
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "encoding={encoding}");
+        }
+
+        let (_, batches) = staged(&stream);
+        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 1 + repeats + 4 + 1);
+
+        // Corrupted gzip body is refused with 400
+        let corrupt = call_service(
+            &app,
+            TestRequest::post()
+                .uri(&format!("/api/v1/logstream/{stream}"))
+                .insert_header((CONTENT_TYPE, "application/json"))
+                .insert_header(("content-encoding", "gzip"))
+                .set_payload(b"not valid gzip bytes".to_vec())
+                .to_request(),
+        )
+        .await;
+        assert_eq!(corrupt.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// `/api/v1/logstream/{stream}` preserves Actix `Json<StrictValue>` error
+    /// precedence: bad `Content-Type` (400), oversized body (413), and invalid
+    /// JSON (400) are rejected BEFORE stream existence (404), internal stream
+    /// (400), or tenant header checks.
+    #[actix_web::test]
+    async fn post_event_error_precedence_and_payload_limits() {
+        if !in_deployed_process("post_event_error_precedence_and_payload_limits") {
+            return;
+        }
+        use actix_web::test::{call_service, init_service, read_body};
+
+        const LIMIT: usize = 128;
+
+        // Register an internal stream to verify precedence against InternalStream
+        let internal = new_stream_name("pmeta_ls_prec");
+        PARSEABLE.streams.get_or_create(
+            PARSEABLE.options.clone(),
+            internal.clone(),
+            crate::metadata::LogStreamMetadata {
+                stream_type: StreamType::Internal,
+                log_source: vec![LogSourceEntry::new(LogSource::Json, HashSet::new())],
+                ..Default::default()
+            },
+            None,
+            &None,
+        );
+        let missing = new_stream_name("ls_does_not_exist");
+
+        let limited_app = init_service(
+            App::new()
+                .app_data(JsonBytesConfig { limit: LIMIT })
+                .route("/api/v1/logstream/{logstream}", web::post().to(post_event)),
+        )
+        .await;
+
+        // 1. Missing or non-JSON Content-Type -> 400 BEFORE 404 / 413 / InternalStream
+        for target in [&missing, &internal] {
+            for ct in [None, Some("text/plain")] {
+                let mut req = TestRequest::post()
+                    .uri(&format!("/api/v1/logstream/{target}"))
+                    .set_payload("x".repeat(LIMIT * 2));
+                if let Some(ct) = ct {
+                    req = req.insert_header((CONTENT_TYPE, ct));
+                }
+                let resp = call_service(&limited_app, req.to_request()).await;
+                assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+                let text = String::from_utf8(read_body(resp).await.to_vec()).unwrap();
+                assert!(text.starts_with("Content type error"), "{text}");
+            }
+        }
+
+        // 2. Oversized uncompressed (declared and streaming) and decompressed gzip/zstd
+        //    on a non-existent stream -> 413 BEFORE 404
+        let oversized_raw = format!(r#"[{{"msg":"{}"}}]"#, "x".repeat(LIMIT + 32)).into_bytes();
+        assert!(oversized_raw.len() > LIMIT);
+        let oversized_gzip = gzip_stored(&oversized_raw);
+        let oversized_zstd = zstd::stream::encode_all(oversized_raw.as_slice(), 3).unwrap();
+        assert!(
+            oversized_zstd.len() < LIMIT,
+            "compressed zstd should be under LIMIT to verify post-decompression enforcement"
+        );
+
+        for (label, encoding, declared_len, payload) in [
+            (
+                "declared_raw",
+                None,
+                Some(oversized_raw.len()),
+                oversized_raw.clone(),
+            ),
+            ("streaming_raw", None, None, oversized_raw.clone()),
+            (
+                "gzip_decompressed",
+                Some("gzip"),
+                Some(oversized_gzip.len()),
+                oversized_gzip,
+            ),
+            (
+                "zstd_decompressed",
+                Some("zstd"),
+                Some(oversized_zstd.len()),
+                oversized_zstd,
+            ),
+        ] {
+            let mut req = TestRequest::post()
+                .uri(&format!("/api/v1/logstream/{missing}"))
+                .insert_header((CONTENT_TYPE, "application/json"))
+                .set_payload(payload);
+            if let Some(enc) = encoding {
+                req = req.insert_header(("content-encoding", enc));
+            }
+            if let Some(len) = declared_len {
+                req = req.insert_header(("content-length", len.to_string()));
+            }
+            let resp = call_service(&limited_app, req.to_request()).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "case={label} must return 413 before 404"
+            );
+        }
+
+        // 3. Invalid / non-strict JSON (both inline and > INLINE_PARSE_MAX_BYTES off-worker)
+        //    on a non-existent stream and on an internal stream -> 400 BEFORE 404 / InternalStream,
+        //    matching Actix Json<StrictValue>'s exact response.
+        let large_app = init_service(
+            App::new().route("/api/v1/logstream/{logstream}", web::post().to(post_event)),
+        )
+        .await;
+        let row = r#"{"msg":"padding row for off-worker invalid json check","n":1},"#;
+        let large_invalid = format!(
+            "[{}{}",
+            row.repeat(INLINE_PARSE_MAX_BYTES / row.len() + 1),
+            r#"{"a":1,"a":2}]"#
+        );
+        assert!(large_invalid.len() > INLINE_PARSE_MAX_BYTES);
+
+        for bad_body in [
+            "",
+            "{",
+            r#"{"a":1,"a":2}"#,
+            r#"{"a":1e400}"#,
+            large_invalid.as_str(),
+        ] {
+            let (oracle_req, mut oracle_payload) = TestRequest::post()
+                .app_data(web::JsonConfig::default().limit(10 * 1024 * 1024))
+                .insert_header((CONTENT_TYPE, "application/json"))
+                .set_payload(bad_body.as_bytes().to_vec())
+                .to_http_parts();
+            let oracle = Json::<StrictValue>::from_request(&oracle_req, &mut oracle_payload)
+                .await
+                .unwrap_err();
+            let expected = parts(oracle.error_response()).await;
+
+            for target in [&missing, &internal] {
+                let resp = call_service(
+                    &large_app,
+                    TestRequest::post()
+                        .uri(&format!("/api/v1/logstream/{target}"))
+                        .insert_header((CONTENT_TYPE, "application/json"))
+                        .set_payload(bad_body.as_bytes().to_vec())
+                        .to_request(),
+                )
+                .await;
+                let actual_ct = resp
+                    .headers()
+                    .get(CONTENT_TYPE)
+                    .map(|v| v.to_str().unwrap().to_owned());
+                let actual_status = resp.status();
+                let actual_body = read_body(resp).await;
+                assert_eq!(
+                    (actual_status, actual_ct, actual_body),
+                    expected,
+                    "target={target} bad_body_len={}",
+                    bad_body.len()
+                );
+                assert_eq!(actual_status, StatusCode::BAD_REQUEST);
+            }
+        }
+
+        // 4. Valid JSON on non-existent stream -> 404 Not Found
+        let not_found = call_service(
+            &large_app,
+            TestRequest::post()
+                .uri(&format!("/api/v1/logstream/{missing}"))
+                .insert_header((CONTENT_TYPE, "application/json"))
+                .set_payload(r#"[{"msg":"hello"}]"#)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+
+        // 5. Valid JSON on internal stream -> 400 InternalStream
+        let internal_resp = call_service(
+            &large_app,
+            TestRequest::post()
+                .uri(&format!("/api/v1/logstream/{internal}"))
+                .insert_header((CONTENT_TYPE, "application/json"))
+                .set_payload(r#"[{"msg":"hello"}]"#)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(internal_resp.status(), StatusCode::BAD_REQUEST);
+        let internal_text = String::from_utf8(read_body(internal_resp).await.to_vec()).unwrap();
+        assert!(
+            internal_text.contains("reserved for internal use"),
+            "{internal_text}"
+        );
+    }
+
+    /// Verifies OTLP/HTTP (`POST /v1/logs`, `/v1/metrics`, `/v1/traces`)
+    /// `Content-Encoding: gzip` parity through Actix's `web::Bytes` extractor
+    /// (`Decompress::from_headers`) for both JSON and Protobuf payloads, plus
+    /// decompressed overflow (413) and corrupt gzip (400) handling.
+    #[actix_web::test]
+    async fn otlp_http_endpoints_decompress_gzip_json_and_protobuf() {
+        if !in_deployed_process("otlp_http_endpoints_decompress_gzip_json_and_protobuf") {
+            return;
+        }
+        use actix_web::test::{call_service, init_service};
+        use opentelemetry_proto::tonic::collector::{
+            logs::v1::ExportLogsServiceRequest, metrics::v1::ExportMetricsServiceRequest,
+            trace::v1::ExportTraceServiceRequest,
+        };
+        use opentelemetry_proto::tonic::common::v1::{AnyValue, any_value};
+        use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+        use opentelemetry_proto::tonic::metrics::v1::{
+            Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, metric,
+            number_data_point,
+        };
+        use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
+        use prost::Message as _;
+
+        let app = init_service(
+            App::new()
+                .app_data(
+                    web::PayloadConfig::default()
+                        .limit(crate::handlers::http::max_event_payload_size()),
+                )
+                .route("/v1/logs", web::post().to(handle_otel_logs_ingestion))
+                .route("/v1/metrics", web::post().to(handle_otel_metrics_ingestion))
+                .route("/v1/traces", web::post().to(handle_otel_traces_ingestion)),
+        )
+        .await;
+
+        let logs_json = br#"{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000000000000000","observedTimeUnixNano":"1700000000000000000","severityText":"INFO","body":{"stringValue":"gzip otlp log"}}]}]}]}"#.to_vec();
+        let metrics_json = br#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"gzip_metric","gauge":{"dataPoints":[{"startTimeUnixNano":"1700000000000000000","timeUnixNano":"1700000000000000000","asDouble":42.5}]}}]}]}]}"#.to_vec();
+        let traces_json = br#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"0102030405060708","name":"gzip-span","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000001000000000"}]}]}]}"#.to_vec();
+
+        let logs_proto = ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                scope_logs: vec![ScopeLogs {
+                    log_records: vec![LogRecord {
+                        time_unix_nano: 1_700_000_000_000_000_000,
+                        observed_time_unix_nano: 1_700_000_000_000_000_000,
+                        severity_text: "INFO".to_owned(),
+                        body: Some(AnyValue {
+                            value: Some(any_value::Value::StringValue(
+                                "gzip otlp proto log".to_owned(),
+                            )),
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }
+        .encode_to_vec();
+
+        let metrics_proto = ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                scope_metrics: vec![ScopeMetrics {
+                    metrics: vec![Metric {
+                        name: "gzip_proto_metric".to_owned(),
+                        data: Some(metric::Data::Gauge(Gauge {
+                            data_points: vec![NumberDataPoint {
+                                start_time_unix_nano: 1_700_000_000_000_000_000,
+                                time_unix_nano: 1_700_000_000_000_000_000,
+                                value: Some(number_data_point::Value::AsDouble(42.5)),
+                                ..Default::default()
+                            }],
+                        })),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }
+        .encode_to_vec();
+
+        let traces_proto = ExportTraceServiceRequest {
+            resource_spans: vec![ResourceSpans {
+                scope_spans: vec![ScopeSpans {
+                    spans: vec![Span {
+                        trace_id: (1u8..=16u8).collect(),
+                        span_id: (1u8..=8u8).collect(),
+                        name: "gzip-proto-span".to_owned(),
+                        start_time_unix_nano: 1_700_000_000_000_000_000,
+                        end_time_unix_nano: 1_700_000_001_000_000_000,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }
+        .encode_to_vec();
+
+        for (uri, signal, json_raw, proto_raw) in [
+            ("/v1/logs", "logs", logs_json, logs_proto),
+            ("/v1/metrics", "metrics", metrics_json, metrics_proto),
+            ("/v1/traces", "traces", traces_json, traces_proto),
+        ] {
+            // 1. Gzip JSON matches uncompressed JSON row-for-row
+            let stream_gz = new_stream_name(&format!("otlpgzjson{signal}"));
+            let stream_raw = new_stream_name(&format!("otlprawjson{signal}"));
+            let json_gz = gzip_stored(&json_raw);
+
+            let resp_gz = call_service(
+                &app,
+                TestRequest::post()
+                    .uri(uri)
+                    .insert_header((STREAM_NAME_HEADER_KEY, stream_gz.as_str()))
+                    .insert_header((CONTENT_TYPE, "application/json"))
+                    .insert_header(("content-encoding", "gzip"))
+                    .insert_header(("content-length", json_gz.len().to_string()))
+                    .set_payload(json_gz)
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(resp_gz.status(), StatusCode::OK, "gzip json {signal}");
+
+            let resp_raw = call_service(
+                &app,
+                TestRequest::post()
+                    .uri(uri)
+                    .insert_header((STREAM_NAME_HEADER_KEY, stream_raw.as_str()))
+                    .insert_header((CONTENT_TYPE, "application/json"))
+                    .set_payload(json_raw)
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(resp_raw.status(), StatusCode::OK, "raw json {signal}");
+
+            let (schema_gz, batches_gz) = staged(&stream_gz);
+            assert_eq!(
+                batches_gz.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                1,
+                "gzip json {signal} must stage 1 row"
+            );
+            assert_eq!(
+                (schema_gz, batches_gz),
+                staged(&stream_raw),
+                "gzip json {signal} must match uncompressed json"
+            );
+
+            // 2. Gzip Protobuf matches uncompressed Protobuf row-for-row
+            let stream_pb_gz = new_stream_name(&format!("otlpgzpb{signal}"));
+            let stream_pb_raw = new_stream_name(&format!("otlprawpb{signal}"));
+            let proto_gz = gzip_stored(&proto_raw);
+
+            let resp_pb_gz = call_service(
+                &app,
+                TestRequest::post()
+                    .uri(uri)
+                    .insert_header((STREAM_NAME_HEADER_KEY, stream_pb_gz.as_str()))
+                    .insert_header((CONTENT_TYPE, "application/x-protobuf"))
+                    .insert_header(("content-encoding", "gzip"))
+                    .insert_header(("content-length", proto_gz.len().to_string()))
+                    .set_payload(proto_gz)
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(
+                resp_pb_gz.status(),
+                StatusCode::OK,
+                "gzip protobuf {signal}"
+            );
+            assert_eq!(
+                resp_pb_gz
+                    .headers()
+                    .get(CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("application/x-protobuf"),
+                "gzip protobuf {signal} response content-type"
+            );
+
+            let resp_pb_raw = call_service(
+                &app,
+                TestRequest::post()
+                    .uri(uri)
+                    .insert_header((STREAM_NAME_HEADER_KEY, stream_pb_raw.as_str()))
+                    .insert_header((CONTENT_TYPE, "application/x-protobuf"))
+                    .set_payload(proto_raw)
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(
+                resp_pb_raw.status(),
+                StatusCode::OK,
+                "raw protobuf {signal}"
+            );
+
+            let (schema_pb_gz, batches_pb_gz) = staged(&stream_pb_gz);
+            assert_eq!(
+                batches_pb_gz
+                    .iter()
+                    .map(RecordBatch::num_rows)
+                    .sum::<usize>(),
+                1,
+                "gzip protobuf {signal} must stage 1 row"
+            );
+            assert_eq!(
+                (schema_pb_gz, batches_pb_gz),
+                staged(&stream_pb_raw),
+                "gzip protobuf {signal} must match uncompressed protobuf"
+            );
+        }
+
+        // 3. Decompressed gzip overflow (413) and corrupt gzip (400) on OTLP/HTTP
+        const SMALL_LIMIT: usize = 256;
+        let limited_otel = init_service(
+            App::new()
+                .app_data(web::PayloadConfig::default().limit(SMALL_LIMIT))
+                .route("/v1/logs", web::post().to(handle_otel_logs_ingestion)),
+        )
+        .await;
+
+        let big_otel = format!(
+            r#"{{"resourceLogs":[{{"scopeLogs":[{{"logRecords":[{{"body":{{"stringValue":"{}"}}}}]}}]}}]}}"#,
+            "a".repeat(SMALL_LIMIT + 64)
+        );
+        // Use zstd to ensure wire size < SMALL_LIMIT while decompressed > SMALL_LIMIT,
+        // and gzip_stored without content-length header to verify streaming decompressed limit.
+        let big_zstd = zstd::stream::encode_all(big_otel.as_bytes(), 3).unwrap();
+        assert!(big_zstd.len() < SMALL_LIMIT);
+        let big_gz = gzip_stored(big_otel.as_bytes());
+        let overflow_stream = new_stream_name("otlpoverflow");
+
+        let overflow_zstd = call_service(
+            &limited_otel,
+            TestRequest::post()
+                .uri("/v1/logs")
+                .insert_header((STREAM_NAME_HEADER_KEY, overflow_stream.as_str()))
+                .insert_header((CONTENT_TYPE, "application/json"))
+                .insert_header(("content-encoding", "zstd"))
+                .insert_header(("content-length", big_zstd.len().to_string()))
+                .set_payload(big_zstd)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(overflow_zstd.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let overflow_gz = call_service(
+            &limited_otel,
+            TestRequest::post()
+                .uri("/v1/logs")
+                .insert_header((STREAM_NAME_HEADER_KEY, overflow_stream.as_str()))
+                .insert_header((CONTENT_TYPE, "application/json"))
+                .insert_header(("content-encoding", "gzip"))
+                .set_payload(big_gz)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(overflow_gz.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let corrupt_gz = call_service(
+            &limited_otel,
+            TestRequest::post()
+                .uri("/v1/logs")
+                .insert_header((STREAM_NAME_HEADER_KEY, overflow_stream.as_str()))
+                .insert_header((CONTENT_TYPE, "application/json"))
+                .insert_header(("content-encoding", "gzip"))
+                .set_payload(b"corrupt gzip payload".to_vec())
+                .to_request(),
+        )
+        .await;
+        assert_eq!(corrupt_gz.status(), StatusCode::BAD_REQUEST);
     }
 }
