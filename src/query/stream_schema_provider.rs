@@ -421,7 +421,7 @@ impl StandardTableProvider {
         object_store_url: ObjectStoreUrl,
         partitions: Vec<Vec<PartitionedFile>>,
         statistics: Statistics,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
         state: &dyn Session,
@@ -462,7 +462,7 @@ impl StandardTableProvider {
 
         // Set projection if provided
         if let Some(proj_indices) = projection {
-            conf_builder = conf_builder.with_projection_indices(Some(proj_indices.clone()))?;
+            conf_builder = conf_builder.with_projection_indices(Some(proj_indices.to_vec()))?;
         }
 
         // Set limit if provided
@@ -492,7 +492,7 @@ impl StandardTableProvider {
         execution_plans: &mut Vec<Arc<dyn ExecutionPlan>>,
         hot_tier_manager: &HotTierManager,
         manifest_files: &mut Vec<File>,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
         state: &dyn Session,
@@ -558,7 +558,7 @@ impl StandardTableProvider {
     async fn get_staging_execution_plan(
         &self,
         execution_plans: &mut Vec<Arc<dyn ExecutionPlan>>,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
         state: &dyn Session,
@@ -636,7 +636,7 @@ impl StandardTableProvider {
         glob_storage: Arc<dyn ObjectStorage>,
         time_filters: &[PartialTimeFilter],
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<(), DataFusionError> {
@@ -660,7 +660,7 @@ impl StandardTableProvider {
     fn final_plan(
         &self,
         mut execution_plans: Vec<Arc<dyn ExecutionPlan>>,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
     ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
         let exec: Arc<dyn ExecutionPlan> = if execution_plans.is_empty() {
             let schema = match projection {
@@ -916,7 +916,7 @@ impl TableProvider for StandardTableProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
@@ -1657,7 +1657,7 @@ mod tests {
         async fn scan(
             &self,
             state: &dyn datafusion::catalog::Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[Expr],
             limit: Option<usize>,
         ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
@@ -1668,7 +1668,7 @@ mod tests {
                     .with_file(PartitionedFile::new("test.parquet", 10))
                     .with_limit(limit);
             if let Some(projection) = projection {
-                builder = builder.with_projection_indices(Some(projection.clone()))?;
+                builder = builder.with_projection_indices(Some(projection.to_vec()))?;
             }
             Ok(DataSourceExec::from_data_source(builder.build()))
         }
@@ -1968,7 +1968,7 @@ mod tests {
             async fn scan(
                 &self,
                 state: &dyn datafusion::catalog::Session,
-                projection: Option<&Vec<usize>>,
+                projection: Option<&[usize]>,
                 filters: &[Expr],
                 limit: Option<usize>,
             ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
@@ -2112,7 +2112,10 @@ mod tests {
             let stats = StatisticsContext::new();
             let raw_stats = stats.compute(raw.as_ref(), &StatisticsArgs::new()).unwrap();
             let stripped = super::without_output_ordering(raw);
-            assert!(!stripped.supports_limit_pushdown());
+            assert_eq!(
+                stripped.limit_behavior(),
+                datafusion::physical_plan::execution_plan::LimitBehavior::Stops
+            );
             assert!(stripped.output_ordering().is_none());
             stats.reset_cache();
             assert_eq!(
