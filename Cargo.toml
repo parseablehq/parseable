@@ -16,7 +16,7 @@ webpki-roots = "1"
 arrow = "59.2.0"
 arrow-array = "59.2.0"
 arrow-flight = { version = "59.2.0", features = [
-    "tls-aws-lc",
+    "tls-ring",
     "tls-native-roots",
 ] }
 arrow-ipc = { version = "59.3.0", features = ["zstd"] }
@@ -43,7 +43,7 @@ actix-web-static-files = "4.0"
 http = "1.0"
 http-auth-basic = "0.3.3"
 tonic = { version = "0.14.1", features = [
-    "tls-aws-lc",
+    "tls-ring",
     "tls-native-roots",
     "transport",
     "gzip",

@@ -54,11 +54,21 @@ use std::{
 };
 
 use arrow::{
+    buffer::NullBuffer,
     compute::{concat, interleave},
+    datatypes::ArrowNativeType,
     row::{RowConverter, SortField},
 };
-use arrow_array::{Array, ArrayRef, RecordBatch};
-use arrow_schema::{ArrowError, DataType, Schema, SortOptions};
+use arrow_array::{
+    Array, ArrayRef, DictionaryArray, LargeStringArray, RecordBatch, StringArray, StringViewArray,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    TimestampSecondArray,
+    types::{
+        ArrowDictionaryKeyType, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type,
+        UInt32Type, UInt64Type,
+    },
+};
+use arrow_schema::{ArrowError, DataType, Schema, SortOptions, TimeUnit};
 use parquet::{
     arrow::{
         ArrowWriter,
@@ -75,6 +85,7 @@ use rayon::{
     },
     slice::ParallelSliceMut,
 };
+use rustc_hash::FxHashMap;
 
 use super::{
     DecodedLogBatches, LOG_PARALLEL_ENCODE_MIN_ROWS, LOG_PARALLEL_ROW_GROUP_MAX_ADAPTED_BYTES,
@@ -257,10 +268,535 @@ pub(super) fn resolve_cluster_key(
 /// the whole reordered row group at once.
 pub(super) const CLUSTER_OUTPUT_BATCH_ROWS: usize = 8192;
 
-/// Stable row permutation for the cluster columns ascending, then time descending,
-/// with nulls last throughout. Only the key columns are concatenated. Returns
-/// `None` when the rows are already in that order.
-fn cluster_indices(
+/// Cap on distinct cluster values for the packed-integer fast path.
+/// Above this cardinality, sorting falls back to Arrow's `RowConverter`.
+pub(super) const MAX_FAST_CLUSTER_CARDINALITY: usize = 4096;
+
+/// Packed rank sentinel for NULL cluster values. Strictly greater than any
+/// valid rank (`0..MAX_FAST_CLUSTER_CARDINALITY`) and fits in both the 31-bit
+/// rank field of a packed `u128` key and the 32-bit rank field of `u64`.
+const NULL_CLUSTER_RANK: u32 = (1u32 << 31) - 1;
+
+/// Unpopulated slot sentinel for per-batch dictionary rank caches.
+const UNSEEN_DICT_ENTRY: u32 = u32::MAX;
+
+/// Mask covering the lower 97 bits of a packed `u128` key
+/// (`time_is_null: 1 | inv_timestamp: 64 | row_idx: 32`).
+const PACKED_U128_LOW_MASK: u128 = (1u128 << 97) - 1;
+
+fn is_fast_string_cluster_type(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => true,
+        DataType::Dictionary(key, value) => {
+            matches!(
+                key.as_ref(),
+                DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+                    | DataType::UInt64
+            ) && matches!(
+                value.as_ref(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            )
+        }
+        _ => false,
+    }
+}
+
+/// Maps signed `i64` timestamps to unsigned `u64` keys whose ascending order
+/// equals descending timestamp order (`i64::MAX -> 0`, `i64::MIN -> u64::MAX`).
+#[inline]
+fn invert_timestamp(ts: i64) -> u64 {
+    (ts as u64) ^ 0x7FFF_FFFF_FFFF_FFFF
+}
+
+/// Packs `(rank, time_is_null, inv_timestamp, row_idx)` into a single `u128`
+/// whose natural unsigned order equals `(rank ASC, time DESC NULLS LAST, row_idx ASC)`:
+/// - bits `[127..97]` (31 bits): cluster rank (`0..4096`, or `NULL_CLUSTER_RANK`)
+/// - bit  `[96]`      (1 bit):  `1` if timestamp is NULL, `0` otherwise
+/// - bits `[95..32]`  (64 bits): inverted timestamp (`0` when timestamp is NULL)
+/// - bits `[31..0]`   (32 bits): original row index for exact stability
+#[inline]
+fn pack_u128_key(rank: u32, time_is_null: bool, inv_ts: u64, row_idx: u32) -> u128 {
+    ((rank as u128) << 97)
+        | ((time_is_null as u128) << 96)
+        | ((inv_ts as u128) << 32)
+        | (row_idx as u128)
+}
+
+/// Packs `(rank, row_idx)` into a single `u64` when no secondary time column
+/// is present.
+#[inline]
+fn pack_u64_key(rank: u32, row_idx: u32) -> u64 {
+    ((rank as u64) << 32) | (row_idx as u64)
+}
+
+fn timestamp_values_and_nulls(array: &dyn Array) -> Option<(&[i64], Option<&NullBuffer>)> {
+    match array.data_type() {
+        DataType::Timestamp(TimeUnit::Second, _) => {
+            let a = array.as_any().downcast_ref::<TimestampSecondArray>()?;
+            Some((
+                a.values().as_ref(),
+                a.nulls().filter(|n| n.null_count() > 0),
+            ))
+        }
+        DataType::Timestamp(TimeUnit::Millisecond, _) => {
+            let a = array.as_any().downcast_ref::<TimestampMillisecondArray>()?;
+            Some((
+                a.values().as_ref(),
+                a.nulls().filter(|n| n.null_count() > 0),
+            ))
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, _) => {
+            let a = array.as_any().downcast_ref::<TimestampMicrosecondArray>()?;
+            Some((
+                a.values().as_ref(),
+                a.nulls().filter(|n| n.null_count() > 0),
+            ))
+        }
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+            let a = array.as_any().downcast_ref::<TimestampNanosecondArray>()?;
+            Some((
+                a.values().as_ref(),
+                a.nulls().filter(|n| n.null_count() > 0),
+            ))
+        }
+        _ => None,
+    }
+}
+
+struct StringInterner<'a> {
+    map: FxHashMap<&'a [u8], u32>,
+    distinct: Vec<&'a [u8]>,
+    last: Option<(&'a [u8], u32)>,
+}
+
+impl<'a> StringInterner<'a> {
+    fn new() -> Self {
+        Self {
+            map: FxHashMap::default(),
+            distinct: Vec::new(),
+            last: None,
+        }
+    }
+
+    #[inline]
+    fn intern(&mut self, bytes: &'a [u8]) -> Option<u32> {
+        if let Some((last_bytes, last_id)) = self.last
+            && last_bytes == bytes
+        {
+            return Some(last_id);
+        }
+        let id = if let Some(&id) = self.map.get(bytes) {
+            id
+        } else {
+            if self.distinct.len() >= MAX_FAST_CLUSTER_CARDINALITY {
+                return None;
+            }
+            let id = self.distinct.len() as u32;
+            self.distinct.push(bytes);
+            self.map.insert(bytes, id);
+            id
+        };
+        self.last = Some((bytes, id));
+        Some(id)
+    }
+
+    /// Returns `Some(temp_to_rank)` mapping each temporary ID to its
+    /// lexicographical UTF-8 byte rank, or `None` when temporary IDs are
+    /// already in strictly increasing lexicographical order.
+    fn finish_ranks(self) -> Option<Vec<u32>> {
+        let len = self.distinct.len();
+        if len <= 1 || self.distinct.windows(2).all(|w| w[0] < w[1]) {
+            return None;
+        }
+        let mut order: Vec<u32> = (0..len as u32).collect();
+        order.sort_unstable_by(|&a, &b| self.distinct[a as usize].cmp(self.distinct[b as usize]));
+        let mut temp_to_rank = vec![0u32; len];
+        for (rank, &temp_id) in order.iter().enumerate() {
+            temp_to_rank[temp_id as usize] = rank as u32;
+        }
+        Some(temp_to_rank)
+    }
+}
+
+enum StringValues<'a> {
+    Utf8(&'a StringArray),
+    LargeUtf8(&'a LargeStringArray),
+    Utf8View(&'a StringViewArray),
+}
+
+impl<'a> StringValues<'a> {
+    fn try_from_array(array: &'a dyn Array) -> Option<Self> {
+        match array.data_type() {
+            DataType::Utf8 => array.as_any().downcast_ref().map(Self::Utf8),
+            DataType::LargeUtf8 => array.as_any().downcast_ref().map(Self::LargeUtf8),
+            DataType::Utf8View => array.as_any().downcast_ref().map(Self::Utf8View),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Utf8(a) => a.len(),
+            Self::LargeUtf8(a) => a.len(),
+            Self::Utf8View(a) => a.len(),
+        }
+    }
+
+    #[inline]
+    fn nulls(&self) -> Option<&NullBuffer> {
+        match self {
+            Self::Utf8(a) => a.nulls().filter(|n| n.null_count() > 0),
+            Self::LargeUtf8(a) => a.nulls().filter(|n| n.null_count() > 0),
+            Self::Utf8View(a) => a.nulls().filter(|n| n.null_count() > 0),
+        }
+    }
+
+    #[inline]
+    fn value_bytes(&self, index: usize) -> &'a [u8] {
+        match self {
+            Self::Utf8(a) => a.value(index).as_bytes(),
+            Self::LargeUtf8(a) => a.value(index).as_bytes(),
+            Self::Utf8View(a) => a.value(index).as_bytes(),
+        }
+    }
+}
+
+fn intern_string_slice<'a>(
+    len: usize,
+    nulls: Option<&NullBuffer>,
+    value_at: impl Fn(usize) -> &'a [u8],
+    interner: &mut StringInterner<'a>,
+    mut on_rank: impl FnMut(usize, u32),
+) -> bool {
+    match nulls {
+        None => {
+            for i in 0..len {
+                let Some(id) = interner.intern(value_at(i)) else {
+                    return false;
+                };
+                on_rank(i, id);
+            }
+        }
+        Some(nulls) => {
+            for i in 0..len {
+                let id = if nulls.is_null(i) {
+                    NULL_CLUSTER_RANK
+                } else {
+                    let Some(id) = interner.intern(value_at(i)) else {
+                        return false;
+                    };
+                    id
+                };
+                on_rank(i, id);
+            }
+        }
+    }
+    true
+}
+
+fn intern_dictionary_column<'a, K: ArrowDictionaryKeyType>(
+    dict: &'a DictionaryArray<K>,
+    interner: &mut StringInterner<'a>,
+    mut on_rank: impl FnMut(usize, u32),
+) -> bool {
+    let Some(values) = StringValues::try_from_array(dict.values().as_ref()) else {
+        return false;
+    };
+    let keys = dict.keys();
+    let key_nulls = keys.nulls().filter(|n| n.null_count() > 0);
+    let val_nulls = values.nulls();
+    let key_slice = keys.values();
+    let values_len = values.len();
+
+    // Populate per-dictionary-entry cache lazily so unreferenced entries in
+    // sliced dictionaries never count toward the cardinality cap.
+    let mut local_ids = if values_len <= keys.len() {
+        vec![UNSEEN_DICT_ENTRY; values_len]
+    } else {
+        Vec::new()
+    };
+
+    for (i, &raw_key) in key_slice.iter().enumerate() {
+        if key_nulls.is_some_and(|nulls| nulls.is_null(i)) {
+            on_rank(i, NULL_CLUSTER_RANK);
+            continue;
+        }
+        let Some(dict_idx) = raw_key.to_usize() else {
+            return false;
+        };
+        if dict_idx >= values_len {
+            return false;
+        }
+        let id = if let Some(slot) = local_ids.get_mut(dict_idx) {
+            if *slot == UNSEEN_DICT_ENTRY {
+                *slot = if val_nulls.is_some_and(|nulls| nulls.is_null(dict_idx)) {
+                    NULL_CLUSTER_RANK
+                } else {
+                    let Some(id) = interner.intern(values.value_bytes(dict_idx)) else {
+                        return false;
+                    };
+                    id
+                };
+            }
+            *slot
+        } else if val_nulls.is_some_and(|nulls| nulls.is_null(dict_idx)) {
+            NULL_CLUSTER_RANK
+        } else {
+            let Some(id) = interner.intern(values.value_bytes(dict_idx)) else {
+                return false;
+            };
+            id
+        };
+        on_rank(i, id);
+    }
+    true
+}
+
+fn intern_cluster_column<'a>(
+    array: &'a dyn Array,
+    interner: &mut StringInterner<'a>,
+    on_rank: impl FnMut(usize, u32),
+) -> bool {
+    match array.data_type() {
+        DataType::Utf8 => {
+            let Some(a) = array.as_any().downcast_ref::<StringArray>() else {
+                return false;
+            };
+            intern_string_slice(
+                a.len(),
+                a.nulls().filter(|n| n.null_count() > 0),
+                |i| a.value(i).as_bytes(),
+                interner,
+                on_rank,
+            )
+        }
+        DataType::LargeUtf8 => {
+            let Some(a) = array.as_any().downcast_ref::<LargeStringArray>() else {
+                return false;
+            };
+            intern_string_slice(
+                a.len(),
+                a.nulls().filter(|n| n.null_count() > 0),
+                |i| a.value(i).as_bytes(),
+                interner,
+                on_rank,
+            )
+        }
+        DataType::Utf8View => {
+            let Some(a) = array.as_any().downcast_ref::<StringViewArray>() else {
+                return false;
+            };
+            intern_string_slice(
+                a.len(),
+                a.nulls().filter(|n| n.null_count() > 0),
+                |i| a.value(i).as_bytes(),
+                interner,
+                on_rank,
+            )
+        }
+        DataType::Dictionary(key_type, _) => match key_type.as_ref() {
+            DataType::Int8 => array
+                .as_any()
+                .downcast_ref::<DictionaryArray<Int8Type>>()
+                .is_some_and(|d| intern_dictionary_column(d, interner, on_rank)),
+            DataType::Int16 => array
+                .as_any()
+                .downcast_ref::<DictionaryArray<Int16Type>>()
+                .is_some_and(|d| intern_dictionary_column(d, interner, on_rank)),
+            DataType::Int32 => array
+                .as_any()
+                .downcast_ref::<DictionaryArray<Int32Type>>()
+                .is_some_and(|d| intern_dictionary_column(d, interner, on_rank)),
+            DataType::Int64 => array
+                .as_any()
+                .downcast_ref::<DictionaryArray<Int64Type>>()
+                .is_some_and(|d| intern_dictionary_column(d, interner, on_rank)),
+            DataType::UInt8 => array
+                .as_any()
+                .downcast_ref::<DictionaryArray<UInt8Type>>()
+                .is_some_and(|d| intern_dictionary_column(d, interner, on_rank)),
+            DataType::UInt16 => array
+                .as_any()
+                .downcast_ref::<DictionaryArray<UInt16Type>>()
+                .is_some_and(|d| intern_dictionary_column(d, interner, on_rank)),
+            DataType::UInt32 => array
+                .as_any()
+                .downcast_ref::<DictionaryArray<UInt32Type>>()
+                .is_some_and(|d| intern_dictionary_column(d, interner, on_rank)),
+            DataType::UInt64 => array
+                .as_any()
+                .downcast_ref::<DictionaryArray<UInt64Type>>()
+                .is_some_and(|d| intern_dictionary_column(d, interner, on_rank)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Fast packed-integer sort for the common single low-cardinality string
+/// cluster column + optional timestamp column (`DESC NULLS LAST`).
+///
+/// Returns:
+/// - `None` when the key/types or cardinality are ineligible (caller falls
+///   back to Arrow's `RowConverter`).
+/// - `Some(None)` when the rows are already in cluster order.
+/// - `Some(Some(indices))` with the exact stable row permutation.
+pub(super) fn try_fast_cluster_indices(
+    buffer: &[RecordBatch],
+    rows_len: usize,
+    key: &LogClusterKey,
+) -> Option<Option<Vec<u32>>> {
+    let [cluster_idx] = key.cluster_indices.as_slice() else {
+        return None;
+    };
+    let schema = buffer.first()?.schema();
+    if !is_fast_string_cluster_type(schema.fields().get(*cluster_idx)?.data_type()) {
+        return None;
+    }
+    if let Some(time_idx) = key.time_idx
+        && !matches!(
+            schema.fields().get(time_idx)?.data_type(),
+            DataType::Timestamp(_, _)
+        )
+    {
+        return None;
+    }
+    if rows_len < 2 {
+        return Some(None);
+    }
+    if rows_len > u32::MAX as usize
+        || buffer.iter().map(RecordBatch::num_rows).sum::<usize>() != rows_len
+    {
+        return None;
+    }
+
+    let mut interner = StringInterner::new();
+    match key.time_idx {
+        Some(time_idx) => {
+            let mut keys: Vec<u128> = Vec::with_capacity(rows_len);
+            let mut prev_key = 0u128;
+            let mut sorted_if_identity = true;
+
+            for batch in buffer {
+                if batch.num_rows() == 0 {
+                    continue;
+                }
+                let (ts_values, ts_nulls) =
+                    timestamp_values_and_nulls(batch.column(time_idx).as_ref())?;
+                let base_row = keys.len() as u32;
+                let ok = match ts_nulls {
+                    None => intern_cluster_column(
+                        batch.column(*cluster_idx).as_ref(),
+                        &mut interner,
+                        |i, temp_rank| {
+                            let packed = pack_u128_key(
+                                temp_rank,
+                                false,
+                                invert_timestamp(ts_values[i]),
+                                base_row + i as u32,
+                            );
+                            if packed < prev_key {
+                                sorted_if_identity = false;
+                            }
+                            prev_key = packed;
+                            keys.push(packed);
+                        },
+                    ),
+                    Some(nulls) => intern_cluster_column(
+                        batch.column(*cluster_idx).as_ref(),
+                        &mut interner,
+                        |i, temp_rank| {
+                            let (time_null, inv_ts) = if nulls.is_null(i) {
+                                (true, 0)
+                            } else {
+                                (false, invert_timestamp(ts_values[i]))
+                            };
+                            let packed =
+                                pack_u128_key(temp_rank, time_null, inv_ts, base_row + i as u32);
+                            if packed < prev_key {
+                                sorted_if_identity = false;
+                            }
+                            prev_key = packed;
+                            keys.push(packed);
+                        },
+                    ),
+                };
+                if !ok {
+                    return None;
+                }
+            }
+
+            if let Some(temp_to_rank) = interner.finish_ranks() {
+                for key in &mut keys {
+                    let temp_id = (*key >> 97) as u32;
+                    if temp_id != NULL_CLUSTER_RANK {
+                        let rank = temp_to_rank[temp_id as usize];
+                        *key = (*key & PACKED_U128_LOW_MASK) | ((rank as u128) << 97);
+                    }
+                }
+            } else if sorted_if_identity {
+                return Some(None);
+            }
+
+            keys.par_sort_unstable();
+            Some(Some(keys.into_iter().map(|k| k as u32).collect()))
+        }
+        None => {
+            let mut keys: Vec<u64> = Vec::with_capacity(rows_len);
+            let mut prev_key = 0u64;
+            let mut sorted_if_identity = true;
+
+            for batch in buffer {
+                if batch.num_rows() == 0 {
+                    continue;
+                }
+                let base_row = keys.len() as u32;
+                let ok = intern_cluster_column(
+                    batch.column(*cluster_idx).as_ref(),
+                    &mut interner,
+                    |i, temp_rank| {
+                        let packed = pack_u64_key(temp_rank, base_row + i as u32);
+                        if packed < prev_key {
+                            sorted_if_identity = false;
+                        }
+                        prev_key = packed;
+                        keys.push(packed);
+                    },
+                );
+                if !ok {
+                    return None;
+                }
+            }
+
+            if let Some(temp_to_rank) = interner.finish_ranks() {
+                for key in &mut keys {
+                    let temp_id = (*key >> 32) as u32;
+                    if temp_id != NULL_CLUSTER_RANK {
+                        let rank = temp_to_rank[temp_id as usize];
+                        *key = ((rank as u64) << 32) | (*key & u32::MAX as u64);
+                    }
+                }
+            } else if sorted_if_identity {
+                return Some(None);
+            }
+
+            keys.par_sort_unstable();
+            Some(Some(keys.into_iter().map(|k| k as u32).collect()))
+        }
+    }
+}
+
+/// General-purpose row-encoded sort via Arrow `RowConverter`, used for
+/// composite keys, non-string cluster types, and high-cardinality string
+/// columns (above [`MAX_FAST_CLUSTER_CARDINALITY`]).
+pub(super) fn cluster_indices_row_converter(
     buffer: &[RecordBatch],
     rows_len: usize,
     key: &LogClusterKey,
@@ -313,6 +849,29 @@ fn cluster_indices(
         return Ok(None);
     }
     Ok(Some(indices))
+}
+
+/// Stable row permutation for the cluster columns ascending, then time descending,
+/// with nulls last throughout. Only the key columns are concatenated when
+/// falling back to `RowConverter`. Returns `None` when the rows are already in
+/// that order.
+pub(super) fn cluster_indices(
+    buffer: &[RecordBatch],
+    rows_len: usize,
+    key: &LogClusterKey,
+) -> Result<Option<Vec<u32>>, ArrowError> {
+    if rows_len < 2 {
+        return Ok(None);
+    }
+    if rows_len > u32::MAX as usize {
+        return Err(ArrowError::ComputeError(format!(
+            "Cannot represent {rows_len} cluster sort indices as UInt32"
+        )));
+    }
+    if let Some(fast) = try_fast_cluster_indices(buffer, rows_len, key) {
+        return Ok(fast);
+    }
+    cluster_indices_row_converter(buffer, rows_len, key)
 }
 
 /// Clusters one row group's buffered slices and passes the reordered rows to
