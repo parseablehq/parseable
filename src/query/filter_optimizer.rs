@@ -62,7 +62,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{
     DFSchema, DFSchemaRef, DataFusionError, Result, ScalarValue, exec_err, internal_err, plan_err,
 };
-use datafusion::logical_expr::expr::{Cast, Like, ScalarFunction};
+use datafusion::logical_expr::expr::{Cast, ScalarFunction};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::utils::merge_schema;
 use datafusion::logical_expr::{
@@ -204,32 +204,24 @@ fn rewrite_ilike_in_expr(expr: Expr, schema: &DFSchema) -> Result<Transformed<Ex
             return Ok(Transformed::no(Expr::Like(like)));
         }
 
-        // Unwrap a type-preserving Cast(Dictionary(_, V), V) inserted by DataFusion's
-        // LIKE type coercion for Utf8View/LargeUtf8 dictionaries so we evaluate directly
-        // on the unique dictionary values instead of materializing every row.
-        let input_expr = unwrap_dictionary_string_cast(*like.expr, schema);
-
-        let Ok(expr_type) = input_expr.get_type(schema) else {
-            return Ok(Transformed::no(Expr::Like(Like {
-                expr: Box::new(input_expr),
-                ..like
-            })));
+        let Ok(expr_type) = like.expr.get_type(schema) else {
+            return Ok(Transformed::no(Expr::Like(like)));
         };
         if !is_supported_string_type(&expr_type) {
-            return Ok(Transformed::no(Expr::Like(Like {
-                expr: Box::new(input_expr),
-                ..like
-            })));
+            return Ok(Transformed::no(Expr::Like(like)));
         }
 
         let Ok(matcher) = get_or_compile_matcher(pattern) else {
             // If regex compilation fails (e.g. adversarial multi-MB pattern),
-            // defer to DataFusion's standard runtime error path.
-            return Ok(Transformed::no(Expr::Like(Like {
-                expr: Box::new(input_expr),
-                ..like
-            })));
+            // defer to DataFusion's standard runtime error path without mutating `like.expr`.
+            return Ok(Transformed::no(Expr::Like(like)));
         };
+
+        // Unwrap a type-preserving Cast(Dictionary(_, V), V) inserted by DataFusion's
+        // LIKE type coercion for Utf8View/LargeUtf8 dictionaries only once the rewrite
+        // is guaranteed to succeed, so we evaluate directly on the unique dictionary
+        // values instead of materializing every row.
+        let input_expr = unwrap_dictionary_string_cast(*like.expr, schema);
 
         let udf = Arc::new(ScalarUDF::from(CompiledILikeUdf::new(
             pattern.to_owned(),
@@ -545,6 +537,13 @@ impl CompiledMatcher {
             });
         }
         if core.as_bytes().contains(&b'%') {
+            return Ok(Self {
+                kind: MatcherKind::Regex(compile_like_regex(pattern)?),
+            });
+        }
+        // Cap the first+last-byte ASCII contains scan to short needles so adversarial
+        // long `%...%` patterns stay linear-time via the pre-compiled regex engine.
+        if has_leading && has_trailing && core.len() > 64 {
             return Ok(Self {
                 kind: MatcherKind::Regex(compile_like_regex(pattern)?),
             });

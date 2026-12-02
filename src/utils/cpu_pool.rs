@@ -125,7 +125,19 @@ fn worker_loop(shared: Arc<SharedPool>) {
         let Some(job) = job else {
             return;
         };
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
+            let message = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_owned()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "non-string panic payload".to_owned()
+            };
+            tracing::error!(
+                panic = %message,
+                "FutexWorkerPool job panicked"
+            );
+        }
     }
 }
 
