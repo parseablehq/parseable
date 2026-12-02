@@ -2156,6 +2156,10 @@ fn split_ipc_messages_by_bytes(
     chunks
 }
 
+pub(crate) type CertifiedTimeBounds = Option<(i64, i64)>;
+pub(crate) type StagingTopKUnit = (CertifiedTimeBounds, Arc<dyn ExecutionPlan>);
+type StagingTopKMessageSlice = (CertifiedTimeBounds, Vec<(u64, usize)>);
+
 /// Leaf wrapper over a parallel `StreamingTable` staging-disk scan that also
 /// exposes chronologically sliced, `p_timestamp`-bounded single-partition plans
 /// to `ProgressiveTopKRule`. Non-TopK queries execute `inner` directly with zero
@@ -2164,11 +2168,11 @@ fn split_ipc_messages_by_bytes(
 #[derive(Debug)]
 pub(crate) struct StagingDiskScanExec {
     inner: Arc<dyn ExecutionPlan>,
-    topk_units: Vec<(Option<(i64, i64)>, Arc<dyn ExecutionPlan>)>,
+    topk_units: Vec<StagingTopKUnit>,
 }
 
 impl StagingDiskScanExec {
-    pub(crate) fn topk_units(&self) -> &[(Option<(i64, i64)>, Arc<dyn ExecutionPlan>)] {
+    pub(crate) fn topk_units(&self) -> &[StagingTopKUnit] {
         &self.topk_units
     }
 }
@@ -2272,7 +2276,7 @@ impl TableProvider for BoundedStagingTable {
 fn slice_indexed_messages_for_topk(
     messages: &[crate::parseable::staging::reader::ValidatedIpcMessage],
     bounds: &[crate::parseable::staging::disk_source::TimestampBounds],
-) -> Vec<(Option<(i64, i64)>, Vec<(u64, usize)>)> {
+) -> Vec<StagingTopKMessageSlice> {
     use crate::parseable::staging::disk_source::TimestampBounds;
 
     let n = messages.len();
