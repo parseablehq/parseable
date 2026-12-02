@@ -408,6 +408,7 @@ mod tests {
             None,
             &context.state(),
             2,
+            super::super::ParquetScanSource::Staging,
         )
         .await
         .unwrap()
@@ -618,6 +619,7 @@ mod tests {
             None,
             &context.state(),
             2,
+            super::super::ParquetScanSource::Staging,
         )
         .await;
         assert!(result.is_err());

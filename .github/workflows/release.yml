@@ -89,7 +89,11 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   build-linux:
-    name: Build for ${{matrix.target}}
+    name: Build for ${{ matrix.target }}${{ matrix.suffix }}
+    env:
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
+      PARSEABLE_TARGET_CPU: ${{ matrix.cpu }}
+      ASSET: Parseable_OSS_${{ matrix.target }}${{ matrix.suffix }}
     runs-on: ${{ matrix.os }}
     permissions:
       id-token: write
@@ -101,15 +105,32 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
+            cpu: portable
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            cpu: x86-64-v3
+            suffix: -v3
           # A hosted runner lost contact during the cross-compiled LTO build,
           # so aarch64 builds natively on an Arm runner.
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
+            cpu: portable
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.build-profile == 'release-thin-lto' && inputs.tag || format('refs/tags/{0}', inputs.tag) }}
+
+      # A manually selected release ref can predate this build helper.
+      - &release-tools
+        name: Check out release tooling from the workflow revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: .release-tools
+          sparse-checkout: /scripts/build-release.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
 
       - name: Prepare Linux build resources
         if: runner.os == 'Linux'
@@ -153,25 +174,25 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}-default-${{ env.RELEASE_PROFILE }}
+          key: ${{ matrix.target }}-${{ matrix.cpu }}-default-${{ env.RELEASE_PROFILE }}
 
       - name: Build native
-        run: cargo build --profile "$RELEASE_PROFILE" --target ${{ matrix.target }}
+        run: ./.release-tools/scripts/build-release.sh
 
       - name: Rename binary
         run: |
-          mv target/${{ matrix.target }}/$RELEASE_PROFILE/parseable Parseable_OSS_${{ matrix.target }}
+          mv "target/$CARGO_BUILD_TARGET/$RELEASE_PROFILE/parseable" "$ASSET"
 
       - name: Generate artifact attestation
         uses: actions/attest-build-provenance@v1
         with:
-          subject-path: Parseable_OSS_${{ matrix.target }}
+          subject-path: ${{ env.ASSET }}
 
       - name: Create Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Parseable_OSS_${{ matrix.target }}
-          path: Parseable_OSS_${{ matrix.target }}
+          name: ${{ env.ASSET }}
+          path: ${{ env.ASSET }}
 
       - name: Publish Archive to Release Page
         if: env.RELEASE_PROFILE == 'release-lto'
@@ -179,7 +200,7 @@ jobs:
         with:
           draft: false
           tag_name: ${{ inputs.tag }}
-          files: Parseable_OSS_${{ matrix.target }}
+          files: ${{ env.ASSET }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -254,6 +275,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   build-mac:
+    env:
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
     runs-on: macos-latest
     timeout-minutes: 120
     permissions:
@@ -270,6 +293,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.build-profile == 'release-thin-lto' && inputs.tag || format('refs/tags/{0}', inputs.tag) }}
+
+      - *release-tools
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -298,16 +323,16 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}-default-${{ env.RELEASE_PROFILE }}
+          key: ${{ matrix.target }}-apple-m1-default-${{ env.RELEASE_PROFILE }}
 
       - name: Build
         run: |
-          cargo build --profile "$RELEASE_PROFILE" --target ${{ matrix.target }}
-          strip target/${{ matrix.target }}/$RELEASE_PROFILE/Parseable
+          ./.release-tools/scripts/build-release.sh
+          strip "target/$CARGO_BUILD_TARGET/$RELEASE_PROFILE/parseable"
 
       - name: Rename binary
         run: |
-          mv target/${{ matrix.target }}/$RELEASE_PROFILE/Parseable Parseable_OSS_${{ matrix.target }}
+          mv "target/$CARGO_BUILD_TARGET/$RELEASE_PROFILE/parseable" Parseable_OSS_${{ matrix.target }}
 
       - name: Generate artifact attestation
         uses: actions/attest-build-provenance@v1
@@ -331,7 +356,18 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   build-kafka-linux:
-    name: Build Kafka for x86_64-unknown-linux-gnu
+    name: Build Kafka for x86_64-unknown-linux-gnu${{ matrix.suffix }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cpu: portable
+          - cpu: x86-64-v3
+            suffix: -v3
+    env:
+      CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
+      PARSEABLE_TARGET_CPU: ${{ matrix.cpu }}
+      ASSET: Parseable_OSS_x86_64-unknown-linux-gnu${{ matrix.suffix }}-kafka
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     permissions:
@@ -342,6 +378,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.build-profile == 'release-thin-lto' && inputs.tag || format('refs/tags/{0}', inputs.tag) }}
+
+      - *release-tools
 
       - name: Prepare Linux build resources
         if: runner.os == 'Linux'
@@ -401,7 +439,7 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
-          key: x86_64-unknown-linux-gnu-kafka-${{ env.RELEASE_PROFILE }}
+          key: x86_64-unknown-linux-gnu-${{ matrix.cpu }}-kafka-${{ env.RELEASE_PROFILE }}
 
       - name: Find and fix librdkafka CMakeLists.txt
         run: |
@@ -424,22 +462,22 @@ jobs:
           CC: gcc-11
           CXX: g++-11
           LIBRDKAFKA_SSL_VENDORED: "1"
-        run: cargo build --profile "$RELEASE_PROFILE" --target x86_64-unknown-linux-gnu --features kafka
+        run: ./.release-tools/scripts/build-release.sh --features kafka
 
       - name: Rename binary
         run: |
-          mv target/x86_64-unknown-linux-gnu/$RELEASE_PROFILE/parseable Parseable_OSS_x86_64-unknown-linux-gnu-kafka
+          mv "target/$CARGO_BUILD_TARGET/$RELEASE_PROFILE/parseable" "$ASSET"
 
       - name: Generate artifact attestation
         uses: actions/attest-build-provenance@v1
         with:
-          subject-path: Parseable_OSS_x86_64-unknown-linux-gnu-kafka
+          subject-path: ${{ env.ASSET }}
 
       - name: Create Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Parseable_OSS_x86_64-unknown-linux-gnu-kafka
-          path: Parseable_OSS_x86_64-unknown-linux-gnu-kafka
+          name: ${{ env.ASSET }}
+          path: ${{ env.ASSET }}
 
       - name: Publish Archive to Release Page
         if: env.RELEASE_PROFILE == 'release-lto'
@@ -447,12 +485,14 @@ jobs:
         with:
           draft: false
           tag_name: ${{ inputs.tag }}
-          files: Parseable_OSS_x86_64-unknown-linux-gnu-kafka
+          files: ${{ env.ASSET }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   build-kafka-mac:
     name: Build Kafka for aarch64-apple-darwin
+    env:
+      CARGO_BUILD_TARGET: aarch64-apple-darwin
     runs-on: macos-latest
     timeout-minutes: 120
     permissions:
@@ -464,6 +504,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.build-profile == 'release-thin-lto' && inputs.tag || format('refs/tags/{0}', inputs.tag) }}
+
+      - *release-tools
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -502,7 +544,7 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
-          key: aarch64-apple-darwin-kafka-${{ env.RELEASE_PROFILE }}
+          key: aarch64-apple-darwin-apple-m1-kafka-${{ env.RELEASE_PROFILE }}
 
       - name: Find and fix librdkafka CMakeLists.txt
         run: |
@@ -524,12 +566,12 @@ jobs:
         env:
           LIBRDKAFKA_SSL_VENDORED: "1"
         run: |
-          cargo build --profile "$RELEASE_PROFILE" --target aarch64-apple-darwin --features kafka
-          strip target/aarch64-apple-darwin/$RELEASE_PROFILE/Parseable
+          ./.release-tools/scripts/build-release.sh --features kafka
+          strip "target/$CARGO_BUILD_TARGET/$RELEASE_PROFILE/parseable"
 
       - name: Rename binary
         run: |
-          mv target/aarch64-apple-darwin/$RELEASE_PROFILE/Parseable Parseable_OSS_aarch64-apple-darwin-kafka
+          mv "target/$CARGO_BUILD_TARGET/$RELEASE_PROFILE/parseable" Parseable_OSS_aarch64-apple-darwin-kafka
 
       - name: Generate artifact attestation
         uses: actions/attest-build-provenance@v1

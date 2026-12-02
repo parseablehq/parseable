@@ -19,6 +19,7 @@
 pub mod actix;
 pub mod allocator;
 pub mod arrow;
+pub mod cpu_pool;
 pub mod disk;
 pub mod error;
 pub mod header_parsing;

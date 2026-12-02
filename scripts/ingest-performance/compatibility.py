@@ -10,7 +10,8 @@ EXPECTED_STATUSES = {
     'renames': [200, 400], 'duplicates': [400, 400, 400, 400],
     'numbers': [200, 200, 400], 'timestamps': [200, 200],
     'partitioned': [200, 400, 400],
-    # Inherited partial-ingest failure, deliberately pinned rather than allowing 5xx.
+    # PR #86 all-or-nothing schema admission rejects the type conflict with 500
+    # and publishes zero rows, an empty schema, and zero ingestion accounting.
     'partitiontypes': [500], 'invalidinferheader': [],
     'static': [200, 200, 400, 400, 400],
     'otlpempty': [200], 'otlpoverflow': [400],
@@ -20,9 +21,13 @@ EXPECTED_STATUSES = {
 EXPECTED_COUNTS = {
     'flat': 2, 'nested': 2, 'collision': 2, 'arrays': 5, 'nestedarrays': 4,
     'evolution': 4, 'renames': 1, 'duplicates': 0, 'numbers': 2,
-    'timestamps': 3, 'partitioned': 3, 'partitiontypes': 1, 'static': 2,
+    'timestamps': 3, 'partitioned': 3, 'partitiontypes': 0, 'static': 2,
     'otlpvalidlogs': 1, 'otlpvalidmetrics': 2, 'otlpvalidtraces': 1,
 }
+PARTITIONTYPES_ERROR = (
+    "Event Error: Staging Failed: Unable to create recordbatch stream: "
+    "Schema error: Fail to merge schema field 'v' because the from data_type = Utf8 does not equal Boolean"
+)
 
 def validate_result(item):
     name = item['name']
@@ -39,6 +44,19 @@ def validate_result(item):
         assert isinstance(item['schema'][1], dict) and isinstance(item['schema'][1].get('fields'), list), item
         stats = item['ingestion'][1]
         assert isinstance(stats, dict) and stats.get('count') == stats.get('lifetime_count') == count, item
+    if name == 'partitiontypes':
+        assert [list(r) for r in item['responses']] == [[500, PARTITIONTYPES_ERROR]], item
+        assert item['schema'][1] == {'fields': [], 'metadata': {}}, item
+        assert item['rows'][1] == [], item
+        assert item['ingestion'][1] == {
+            'count': 0,
+            'size': 0,
+            'format': 'json',
+            'lifetime_count': 0,
+            'lifetime_size': 0,
+            'deleted_count': 0,
+            'deleted_size': 0,
+        }, item
     if name == 'static':
         fields = item['schema'][1]['fields']
         types = {

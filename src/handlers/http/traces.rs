@@ -15,6 +15,7 @@ use actix_web::{
     },
     web::Json,
 };
+use arrow_array::RecordBatch;
 use chrono::{DateTime, Duration, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -834,16 +835,17 @@ async fn execute_trace_query(
 
     match target {
         TraceQueryTarget::Local(credentials) => {
-            let (records, _) = get_records_and_fields(&request, &credentials, tenant_id)
+            let (records, fields) = get_records_and_fields(&request, &credentials, tenant_id)
                 .await
                 .map_err(|error| {
                     error!("traces/{query_name} query failed: {error:?}");
                     TraceError::Query(error)
                 })?;
-            let records = records.unwrap_or_default();
-            let records = record_batches_to_json(&records)
-                .map_err(|error| TraceError::BadRequest(error.to_string()))?;
-            Ok(records.into_iter().map(Value::Object).collect())
+            local_trace_records(
+                records.unwrap_or_default(),
+                fields.unwrap_or_default(),
+                request.send_null,
+            )
         }
         TraceQueryTarget::Remote(_, auth) => {
             let (response, _) = send_query_request(Some(auth), &request, tenant_id)
@@ -871,6 +873,25 @@ async fn execute_trace_query(
             ))
         }
     }
+}
+
+fn local_trace_records(
+    records: Vec<RecordBatch>,
+    fields: Vec<String>,
+    send_null: bool,
+) -> Result<Vec<Value>, TraceError> {
+    let mut json_records = record_batches_to_json(&records)
+        .map_err(|error| TraceError::BadRequest(error.to_string()))?;
+    if send_null {
+        for map in &mut json_records {
+            for field in &fields {
+                if !map.contains_key(field) {
+                    map.insert(field.clone(), Value::Null);
+                }
+            }
+        }
+    }
+    Ok(json_records.into_iter().map(Value::Object).collect())
 }
 
 fn response_type(response: &Value) -> &'static str {
@@ -1335,6 +1356,43 @@ FROM (VALUES
             TimeRange::parse_human_time("2026-01-01T00:00:00Z", "2026-01-01T01:00:00Z").unwrap();
         let context = TraceSqlContext::new("traces\"archive", "p_timestamp", &range, None);
         assert_eq!(context.table, "\"traces\"\"archive\"");
+    }
+
+    #[test]
+    fn local_trace_records_respects_send_null_parity() {
+        use arrow_array::{ArrayRef, StringArray};
+        use std::sync::Arc;
+
+        let batch = RecordBatch::try_from_iter(vec![
+            (
+                "span_span_id",
+                Arc::new(StringArray::from(vec![Some("root"), Some("child")])) as ArrayRef,
+            ),
+            (
+                "span_parent_span_id",
+                Arc::new(StringArray::from(vec![None, Some("root")])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let fields = vec!["span_span_id".to_owned(), "span_parent_span_id".to_owned()];
+
+        let with_nulls = local_trace_records(vec![batch.clone()], fields.clone(), true).unwrap();
+        assert_eq!(
+            with_nulls,
+            vec![
+                serde_json::json!({"span_span_id": "root", "span_parent_span_id": null}),
+                serde_json::json!({"span_span_id": "child", "span_parent_span_id": "root"}),
+            ]
+        );
+
+        let without_nulls = local_trace_records(vec![batch], fields, false).unwrap();
+        assert_eq!(
+            without_nulls,
+            vec![
+                serde_json::json!({"span_span_id": "root"}),
+                serde_json::json!({"span_span_id": "child", "span_parent_span_id": "root"}),
+            ]
+        );
     }
 }
 

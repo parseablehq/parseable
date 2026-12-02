@@ -22,7 +22,7 @@ COPY frontend/ ./
 RUN npm run build
 
 # build stage
-FROM  rust:1.96.0-bookworm AS builder
+FROM rust:1.96.0-bookworm AS builder
 
 LABEL org.opencontainers.image.title="Parseable"
 LABEL maintainer="Parseable Team <hi@parseable.io>"
@@ -43,10 +43,12 @@ RUN apt-get update && \
 WORKDIR /parseable
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY build_support ./build_support
+COPY scripts/build-release.sh ./scripts/
 
 # The build script requires native assets, including during dependency warmup.
 COPY --from=frontend /frontend/dist /parseable/frontend/dist
 ENV NEXT_ASSETS_PATH=/parseable/frontend/dist
+ARG PARSEABLE_TARGET_CPU=portable
 
 # Fix librdkafka CMakeLists.txt before building
 RUN mkdir -p src && echo "fn main() {}" > src/main.rs && \
@@ -68,7 +70,7 @@ RUN mkdir -p src && echo "fn main() {}" > src/main.rs && \
     fi
 
 # Now build dependencies with the fixed CMakeLists.txt
-RUN cargo build --release --features kafka && \
+RUN ./scripts/build-release.sh --features kafka && \
     rm -rf src
 
 # Copy the actual source code
@@ -77,7 +79,7 @@ COPY resources ./resources
 
 # Build the actual binary with kafka feature
 # Invalidate the dummy crate even when COPY preserves older source timestamps.
-RUN touch src/main.rs src/lib.rs && cargo build --release --features kafka
+RUN touch src/main.rs src/lib.rs && ./scripts/build-release.sh --features kafka
 
 # final stage
 FROM gcr.io/distroless/cc-debian12:latest
@@ -91,7 +93,7 @@ COPY --from=builder /usr/lib/${LIB_DIR}/libcrypto.so.3 /usr/lib/${LIB_DIR}/
 WORKDIR /parseable
 
 # Copy the Parseable binary from builder
-COPY --from=builder /parseable/target/release/parseable /usr/bin/parseable
+COPY --from=builder /parseable/target/*-unknown-linux-gnu/release-lto/parseable /usr/bin/parseable
 
 # Copy CA certificates
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/

@@ -17,12 +17,14 @@
  */
 
 pub mod decoded_size;
+pub(crate) mod json_fast;
 pub mod logs;
 pub mod metrics;
 pub mod otel_utils;
 pub mod protobuf_stream;
 pub mod sink;
 pub mod traces;
+pub mod wire;
 
 #[cfg(test)]
 mod corpus_tests;

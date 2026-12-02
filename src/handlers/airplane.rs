@@ -39,8 +39,8 @@ use crate::metrics::QUERY_EXECUTE_TIME;
 use crate::parseable::{DEFAULT_TENANT, PARSEABLE};
 use crate::query::{QUERY_SESSION, ReadOnlySql, execute};
 use crate::utils::arrow::flight::{
-    append_temporary_events, get_query_from_ticket, into_flight_data, run_do_get_rpc,
-    send_to_ingester,
+    advertised_flight_schema, append_temporary_events, get_query_from_ticket, into_flight_data,
+    run_do_get_rpc, send_to_ingester,
 };
 use crate::utils::time::TimeRange;
 use crate::utils::user_auth_for_datasets;
@@ -124,6 +124,7 @@ impl FlightService for AirServiceImpl {
             .get_schema();
 
         let options = IpcWriteOptions::default();
+        let schema = advertised_flight_schema(&schema);
         let schema_result = SchemaAsIpc::new(&schema, &options)
             .try_into()
             .map_err(|err: ArrowError| Status::internal(err.to_string()))?;

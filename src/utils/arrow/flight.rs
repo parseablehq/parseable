@@ -23,16 +23,19 @@ use crate::parseable::PARSEABLE;
 use crate::query::stream_schema_provider::{extract_primary_filter, is_within_staging_window};
 use crate::{handlers::http::modal::IngestorMetadata, option::Mode};
 
-use arrow_array::RecordBatch;
+use std::sync::Arc;
+
+use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions, make_array};
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::{FlightData, Ticket};
 use arrow_ipc::writer::IpcWriteOptions;
+use arrow_schema::{ArrowError, DataType, FieldRef, Schema, SchemaRef};
 use arrow_select::concat::concat_batches;
 use datafusion::common::Spans;
 use datafusion::logical_expr::BinaryExpr;
 use datafusion::prelude::Expr;
 use datafusion::scalar::ScalarValue;
-use futures::{TryStreamExt, stream};
+use futures::{Stream, StreamExt, TryStreamExt, stream};
 
 use tonic::{Request, Response, Status};
 
@@ -104,13 +107,44 @@ pub async fn append_temporary_events(
         .get_stream(stream_name, &None)
         .map_err(|err| Status::failed_precondition(format!("Metadata Error: {err}")))?
         .get_schema();
-    let rb = concat_batches(&schema, minute_result)
+    let rb = concat_ingestor_batches(&schema, minute_result)
         .map_err(|err| Status::failed_precondition(format!("ArrowError: {err}")))?;
 
     let event = push_logs_unchecked(rb, stream_name)
         .await
         .map_err(|err| Status::internal(err.to_string()))?;
     Ok(event)
+}
+
+/// Ingestors send the SQL result schema. Temporary events must use the
+/// persisted stream schema, including offset strings on streams that use
+/// string views for queries. Older ingestors can still send offset strings.
+fn concat_ingestor_batches(
+    schema: &SchemaRef,
+    batches: Vec<&RecordBatch>,
+) -> Result<RecordBatch, ArrowError> {
+    if batches.iter().all(|b| b.schema_ref() == schema) {
+        return concat_batches(schema, batches);
+    }
+    let wire_schema = advertised_flight_schema(schema);
+    let mut adapter = super::batch_adapter::BatchAdapter::new(wire_schema);
+    let adapted = batches
+        .into_iter()
+        .map(|batch| {
+            if batch.schema_ref() == schema {
+                return Ok(batch.clone());
+            }
+            // Older ingestors can send views on the wire. Align by field name
+            // before restoring the stream's native types (which can contain views).
+            let normalized = batch_with_flight_types(
+                batch.clone(),
+                &materialized_flight_schema(batch.schema_ref()),
+            )?;
+            let aligned = adapter.adapt(&normalized)?;
+            batch_with_flight_types(aligned, schema)
+        })
+        .collect::<Result<Vec<_>, ArrowError>>()?;
+    concat_batches(schema, &adapted)
 }
 
 pub fn send_to_ingester(start: i64, end: i64) -> bool {
@@ -169,40 +203,321 @@ pub fn into_flight_data_stream(
         )))
     });
 
-    let write_options = IpcWriteOptions::default()
-        .try_with_compression(Some(arrow_ipc::CompressionType(1)))
-        .map_err(|err| Status::failed_precondition(err.to_string()))?;
-
-    let flight_data_stream = FlightDataEncoderBuilder::new()
-        .with_max_flight_data_size(4 * 1024 * 1024)
-        .with_options(write_options)
-        .build(record_stream);
-
-    let flight_data_stream = flight_data_stream.map_err(|err| Status::unknown(err.to_string()));
-
-    Ok(Response::new(Box::pin(flight_data_stream) as DoGetStream))
+    encode_flight_batches(record_stream)
 }
 
 pub fn into_flight_data(records: Vec<RecordBatch>) -> Result<Response<DoGetStream>, Box<Status>> {
-    let input_stream = futures::stream::iter(records.into_iter().map(Ok));
+    encode_flight_batches(futures::stream::iter(records.into_iter().map(Ok)))
+}
+
+fn flight_field(field: &FieldRef) -> FieldRef {
+    let ty = flight_type(field.data_type());
+    if &ty == field.data_type() {
+        Arc::clone(field)
+    } else {
+        Arc::new(field.as_ref().clone().with_data_type(ty))
+    }
+}
+
+fn flight_type(ty: &DataType) -> DataType {
+    use DataType::*;
+    match ty {
+        Utf8View => Utf8,
+        BinaryView => Binary,
+        Struct(fields) => Struct(fields.iter().map(flight_field).collect()),
+        List(f) => List(flight_field(f)),
+        LargeList(f) => LargeList(flight_field(f)),
+        FixedSizeList(f, size) => FixedSizeList(flight_field(f), *size),
+        ListView(f) => ListView(flight_field(f)),
+        LargeListView(f) => LargeListView(flight_field(f)),
+        Map(f, sorted) => Map(flight_field(f), *sorted),
+        Dictionary(keys, values) => Dictionary(keys.clone(), Box::new(flight_type(values))),
+        RunEndEncoded(ends, values) => RunEndEncoded(ends.clone(), flight_field(values)),
+        Union(fields, mode) => Union(
+            fields.iter().map(|(id, f)| (id, flight_field(f))).collect(),
+            *mode,
+        ),
+        other => other.clone(),
+    }
+}
+
+fn materialized_flight_schema(schema: &SchemaRef) -> SchemaRef {
+    let fields: arrow_schema::Fields = schema.fields().iter().map(flight_field).collect();
+    if &fields == schema.fields() {
+        Arc::clone(schema)
+    } else {
+        Arc::new(Schema::new_with_metadata(fields, schema.metadata.clone()))
+    }
+}
+
+/// Advertise exactly the types the Flight encoder emits, including its normal
+/// dictionary hydration after byte views have been materialized.
+pub(crate) fn advertised_flight_schema(schema: &SchemaRef) -> SchemaRef {
+    FlightDataEncoderBuilder::new()
+        .with_schema(materialized_flight_schema(schema))
+        .build(stream::empty())
+        .known_schema()
+        .expect("an encoder constructed with a schema has a known schema")
+}
+
+// IPC writes every backing buffer attached to a byte-view array, including
+// bytes outside a filtered or sliced result. Copy only the referenced values
+// before Flight measures and splits the batch. All container buffers continue
+// to address the same child rows, including dictionary keys and union type IDs.
+fn flight_column(column: &ArrayRef, target: &DataType) -> Result<ArrayRef, ArrowError> {
+    if column.data_type() == target {
+        return Ok(Arc::clone(column));
+    }
+    // Arrow's cast handles byte layouts, dictionary hydration and list
+    // offset widths. It does not implement Union-to-Union casts, including
+    // for a union nested inside another container.
+    if arrow::compute::can_cast_types(column.data_type(), target) {
+        return arrow::compute::cast(column, target);
+    }
+    use DataType::*;
+    let data = column.to_data();
+    if data.child_data().is_empty()
+        || std::mem::discriminant(column.data_type()) != std::mem::discriminant(target)
+    {
+        return Err(ArrowError::CastError(format!(
+            "Cannot materialize {} as {target}",
+            column.data_type()
+        )));
+    }
+    let children = data
+        .child_data()
+        .iter()
+        .enumerate()
+        .map(|(i, child)| {
+            let target_child = match target {
+                Struct(fields) => fields[i].data_type(),
+                Union(fields, _) => fields.get(i).unwrap().1.data_type(),
+                Dictionary(_, values) => values,
+                List(f)
+                | LargeList(f)
+                | FixedSizeList(f, _)
+                | Map(f, _)
+                | ListView(f)
+                | LargeListView(f) => f.data_type(),
+                RunEndEncoded(ends, values) => {
+                    if i == 0 {
+                        ends.data_type()
+                    } else {
+                        values.data_type()
+                    }
+                }
+                _ => {
+                    return Err(ArrowError::CastError(format!(
+                        "Cannot materialize {} as {target}",
+                        column.data_type()
+                    )));
+                }
+            };
+            flight_column(&make_array(child.clone()), target_child).map(|arr| arr.to_data())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(make_array(
+        data.into_builder()
+            .data_type(target.clone())
+            .child_data(children)
+            .build()?,
+    ))
+}
+
+fn batch_with_flight_types(
+    batch: RecordBatch,
+    target: &SchemaRef,
+) -> Result<RecordBatch, ArrowError> {
+    if batch.schema_ref() == target {
+        return Ok(batch);
+    }
+    let columns = batch
+        .columns()
+        .iter()
+        .zip(target.fields())
+        .map(|(col, field)| flight_column(col, field.data_type()))
+        .collect::<Result<_, _>>()?;
+    RecordBatch::try_new_with_options(
+        Arc::clone(target),
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )
+}
+
+fn encode_flight_batches(
+    input: impl Stream<Item = Result<RecordBatch, arrow_flight::error::FlightError>> + Send + 'static,
+) -> Result<Response<DoGetStream>, Box<Status>> {
     let write_options = IpcWriteOptions::default()
         .try_with_compression(Some(arrow_ipc::CompressionType(1)))
         .map_err(|err| Status::failed_precondition(err.to_string()))?;
-
-    let flight_data_stream = FlightDataEncoderBuilder::new()
+    let mut schemas: Option<(SchemaRef, SchemaRef)> = None;
+    let stream = input.map(move |result| {
+        let batch = result?;
+        let source = batch.schema_ref();
+        if schemas
+            .as_ref()
+            .is_none_or(|(previous, _)| previous != source)
+        {
+            schemas = Some((Arc::clone(source), materialized_flight_schema(source)));
+        }
+        Ok(batch_with_flight_types(
+            batch,
+            &schemas.as_ref().unwrap().1,
+        )?)
+    });
+    let encoded = FlightDataEncoderBuilder::new()
         .with_max_flight_data_size(4 * 1024 * 1024)
         .with_options(write_options)
-        // .with_schema(schema.into())
-        .build(input_stream);
-
-    let flight_data_stream = flight_data_stream.map_err(|err| Status::unknown(err.to_string()));
-
-    Ok(Response::new(Box::pin(flight_data_stream) as DoGetStream))
+        .build(stream)
+        .map_err(|err| Status::unknown(err.to_string()));
+    Ok(Response::new(Box::pin(encoded)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn both_flight_encoders_send_only_visible_string_and_binary_values() {
+        use arrow_array::{BinaryViewArray, StringViewArray, StructArray};
+        use arrow_flight::decode::FlightRecordBatchStream;
+        use arrow_schema::Field;
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+
+        let sliced = |hidden: &str| {
+            let text: ArrayRef = Arc::new(StringViewArray::from(vec![
+                Some(hidden),
+                Some("the selected long string"),
+                None,
+            ]));
+            let bytes: ArrayRef = Arc::new(BinaryViewArray::from_iter([
+                Some(hidden.as_bytes()),
+                Some(b"the selected long bytes".as_slice()),
+                None,
+            ]));
+            let nested: ArrayRef = Arc::new(StructArray::from(vec![(
+                Arc::new(Field::new("bytes", DataType::BinaryView, true)),
+                bytes,
+            )]));
+            RecordBatch::try_from_iter([("text", text), ("nested", nested)])
+                .unwrap()
+                .slice(1, 2)
+        };
+        let selected = sliced("unselected backing data A");
+        let wire = batch_with_flight_types(
+            selected.clone(),
+            &materialized_flight_schema(selected.schema_ref()),
+        )
+        .unwrap();
+        assert_eq!(wire.schema().field(0).data_type(), &DataType::Utf8);
+        assert_eq!(
+            wire.schema().field(1).data_type(),
+            &DataType::Struct(vec![Field::new("bytes", DataType::Binary, true)].into())
+        );
+        let messages = |batch: RecordBatch, streaming| async move {
+            let response = if streaming {
+                let input =
+                    RecordBatchStreamAdapter::new(batch.schema(), stream::iter([Ok(batch)]));
+                into_flight_data_stream(Box::pin(input))
+            } else {
+                into_flight_data(vec![batch])
+            }
+            .unwrap();
+            response.into_inner().try_collect::<Vec<_>>().await.unwrap()
+        };
+        let expected = messages(wire.clone(), false).await;
+        for streaming in [false, true] {
+            // Compare the complete compressed messages. Different discarded bytes
+            // and a larger backing buffer must produce exactly the same wire data.
+            assert_eq!(messages(selected.clone(), streaming).await, expected);
+            assert_eq!(
+                messages(sliced(&"discard this payload ".repeat(2048)), streaming).await,
+                expected
+            );
+        }
+        let decoded = FlightRecordBatchStream::new_from_flight_data(stream::iter(
+            expected.into_iter().map(Ok),
+        ))
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+        assert_eq!(
+            decoded[0].schema(),
+            advertised_flight_schema(selected.schema_ref())
+        );
+        assert_eq!(
+            decoded[0].schema(),
+            advertised_flight_schema(wire.schema_ref())
+        );
+        assert_eq!(
+            concat_ingestor_batches(selected.schema_ref(), vec![&decoded[0]]).unwrap(),
+            selected
+        );
+        assert_eq!(decoded, [wire]);
+    }
+
+    #[test]
+    fn mixed_ingestor_versions_deliver_the_persisted_event_schema() {
+        use arrow_array::{StringArray, StringViewArray};
+        let offsets = RecordBatch::try_from_iter([(
+            "message",
+            Arc::new(StringArray::from(vec![Some("old"), None])) as ArrayRef,
+        )])
+        .unwrap();
+        let views = RecordBatch::try_from_iter([(
+            "message",
+            Arc::new(StringViewArray::from(vec![
+                Some("new ingestor message"),
+                None,
+            ])) as ArrayRef,
+        )])
+        .unwrap();
+        let combined = concat_ingestor_batches(&offsets.schema(), vec![&views, &offsets]).unwrap();
+        assert_eq!(combined.schema(), offsets.schema());
+        assert_eq!(
+            combined
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some("new ingestor message"), None, Some("old"), None]
+        );
+    }
+
+    #[test]
+    fn nested_flight_views_preserve_container_types_and_field_metadata() {
+        use arrow_schema::Field;
+        let schema = |string, binary| {
+            let text = Arc::new(Field::new("item", string, true).with_metadata(
+                std::collections::HashMap::from([("unit".into(), "name".into())]),
+            ));
+            let pair = Arc::new(Field::new_struct(
+                "entries",
+                vec![
+                    Field::new("key", binary, false),
+                    Field::new_list("values", text.clone(), true),
+                ],
+                false,
+            ));
+            Arc::new(Schema::new(vec![
+                Field::new("lists", DataType::LargeList(text.clone()), true),
+                Field::new("pairs", DataType::FixedSizeList(text, 2), true),
+                Field::new("map", DataType::Map(pair, false), false),
+            ]))
+        };
+        let original = RecordBatch::new_empty(schema(DataType::Utf8View, DataType::BinaryView));
+        let expected = RecordBatch::new_empty(schema(DataType::Utf8, DataType::Binary));
+        assert_eq!(
+            batch_with_flight_types(
+                original.clone(),
+                &materialized_flight_schema(original.schema_ref())
+            )
+            .unwrap(),
+            expected
+        );
+    }
 
     #[test]
     fn only_query_and_prism_nodes_ask_ingestors_for_recent_rows() {

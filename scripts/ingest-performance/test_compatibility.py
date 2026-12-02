@@ -11,7 +11,8 @@ import compatibility
 class CompatibilityOracleTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        # Captured at baseline 6aaee1d61c261c6b71c0dad30b6bee75ac654cab.
+        # Captured at baseline 6aaee1d61c261c6b71c0dad30b6bee75ac654cab, with
+        # `partitiontypes` updated at bc4c6c79 for PR #86 all-or-nothing schema admission.
         cls.recorded = json.loads(pathlib.Path(__file__).with_name('compatibility-baseline.json').read_text())
 
     def replay(self, records):
@@ -77,6 +78,29 @@ class CompatibilityOracleTests(unittest.TestCase):
             lambda x: x['ingestion'][1].__setitem__('count', 3),
             lambda x: x['ingestion'][1].__setitem__('lifetime_count', 3),
             lambda x: x['responses'][2].__setitem__(0, 200),
+        ]
+        for index, mutate in enumerate(mutations):
+            with self.subTest(mutation=index):
+                altered = copy.deepcopy(self.recorded)
+                mutate(altered[case])
+                with self.assertRaises(AssertionError):
+                    self.replay(altered)
+
+    def test_partitiontypes_rejects_partial_ingest_leaked_schema_and_wrong_500(self):
+        case = next(i for i, x in enumerate(self.recorded) if x['name'] == 'partitiontypes')
+        mutations = [
+            # Historical one-row partial prefix
+            lambda x: (
+                x['rows'].__setitem__(1, [{'tenant': 'a', 'v': True}]),
+                x['ingestion'][1].update({'count': 1, 'lifetime_count': 1, 'size': 23, 'lifetime_size': 23}),
+            ),
+            # Leaked schema field despite 0 rows
+            lambda x: x['schema'][1]['fields'].append({'name': 'v', 'data_type': 'Boolean'}),
+            # Non-zero ingestion byte accounting
+            lambda x: x['ingestion'][1].__setitem__('size', 1),
+            lambda x: x['ingestion'][1].__setitem__('lifetime_size', 1),
+            # Unrelated 500 error body
+            lambda x: x['responses'].__setitem__(0, [500, 'internal error']),
         ]
         for index, mutate in enumerate(mutations):
             with self.subTest(mutation=index):

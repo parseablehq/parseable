@@ -455,6 +455,12 @@ pub(crate) trait FlatRowSink {
     fn f64(&mut self, column: Self::Column, value: f64) -> Option<()>;
     /// A string, unescaped
     fn str(&mut self, column: Self::Column, value: &str) -> Option<()>;
+    /// A string borrowed directly from the JSON input slice (no escapes,
+    /// quotes, or control bytes `< 0x20`, so its compact JSON length is
+    /// `value.len() + 2`).
+    fn str_raw(&mut self, column: Self::Column, value: &str) -> Option<()> {
+        self.str(column, value)
+    }
     /// The current row is complete
     fn end_row(&mut self) -> Option<()>;
 }
@@ -465,191 +471,451 @@ pub(crate) trait FlatRowSink {
 /// `Some` only when `bytes` is a complete JSON document of that shape and the
 /// sink took every part of it. A `StrictValue` then parses from the same bytes,
 /// provided the sink refused duplicate keys, and holds what the sink was given:
-/// both read the document through the same `serde_json` deserializer, so
-/// strings are unescaped and numbers classified identically. Anything else is
-/// `None`: malformed JSON, trailing data, a nested value, a row that is not an
-/// object, or a refusal by the sink. A sink that was given rows before a `None`
-/// has to be discarded.
+/// unescaped strings are validated in a single zero-`unsafe` SWAR pass, plain
+/// decimals with `<= 15` significant digits and `1..=15` fractional digits use
+/// Clinger's single-rounding IEEE-754 fast path, and escaped strings as well as
+/// exponents/long floats delegate directly to `serde_json` so values and bit
+/// patterns match identically. Anything else is `None`: malformed JSON,
+/// trailing data, a nested value, a row that is not an object, or a refusal by
+/// the sink. A sink that was given rows before a `None` has to be discarded.
 pub(crate) fn parse_flat_rows<S: FlatRowSink>(bytes: &[u8], sink: &mut S) -> Option<()> {
-    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    FlatRows(sink).deserialize(&mut deserializer).ok()?;
-    // Nothing but whitespace may follow the document
-    deserializer.end().ok()
-}
-
-fn refused<E: serde::de::Error>() -> E {
-    E::custom("not a flat batch the sink takes")
-}
-
-/// The document: a row, or an array of rows
-struct FlatRows<'a, S>(&'a mut S);
-
-impl<'de, S: FlatRowSink> DeserializeSeed<'de> for FlatRows<'_, S> {
-    type Value = ();
-
-    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        deserializer.deserialize_any(self)
+    // Validate UTF-8 once with SIMD (`simdutf8` AVX2/SSE4.2/NEON); invalid
+    // UTF-8 returns `None` and falls back to `StrictValue` (`from_slice`) to
+    // keep identical error semantics.
+    let text = simdutf8::basic::from_utf8(bytes).ok()?;
+    let b = text.as_bytes();
+    let mut i = skip_ws(b, 0);
+    if i >= b.len() {
+        return None;
     }
-}
-
-impl<'de, S: FlatRowSink> Visitor<'de> for FlatRows<'_, S> {
-    type Value = ();
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-        formatter.write_str("an object or an array of objects")
-    }
-
-    fn visit_seq<A>(self, mut seq: A) -> Result<(), A::Error>
-    where
-        A: serde::de::SeqAccess<'de>,
-    {
-        while seq.next_element_seed(FlatRow(&mut *self.0))?.is_some() {}
-        Ok(())
-    }
-
-    fn visit_map<A>(self, map: A) -> Result<(), A::Error>
-    where
-        A: serde::de::MapAccess<'de>,
-    {
-        FlatRow(self.0).visit_map(map)
-    }
-}
-
-/// One row: an object of scalars
-struct FlatRow<'a, S>(&'a mut S);
-
-impl<'de, S: FlatRowSink> DeserializeSeed<'de> for FlatRow<'_, S> {
-    type Value = ();
-
-    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        deserializer.deserialize_any(self)
-    }
-}
-
-impl<'de, S: FlatRowSink> Visitor<'de> for FlatRow<'_, S> {
-    type Value = ();
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-        formatter.write_str("an object")
-    }
-
-    fn visit_map<A>(self, mut map: A) -> Result<(), A::Error>
-    where
-        A: serde::de::MapAccess<'de>,
-    {
-        while let Some(column) = map.next_key_seed(FlatKey(&mut *self.0))? {
-            map.next_value_seed(FlatScalar(&mut *self.0, column))?;
+    match b[i] {
+        b'{' => {
+            i = parse_flat_object(text, b, i, sink)?;
         }
-        self.0.end_row().ok_or_else(refused)
-    }
-}
-
-struct FlatKey<'a, S>(&'a mut S);
-
-impl<'de, S: FlatRowSink> DeserializeSeed<'de> for FlatKey<'_, S> {
-    type Value = S::Column;
-
-    fn deserialize<D>(self, deserializer: D) -> Result<S::Column, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        deserializer.deserialize_str(self)
-    }
-}
-
-impl<S: FlatRowSink> Visitor<'_> for FlatKey<'_, S> {
-    type Value = S::Column;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-        formatter.write_str("a key")
-    }
-
-    fn visit_str<E>(self, key: &str) -> Result<S::Column, E>
-    where
-        E: serde::de::Error,
-    {
-        self.0.key(key).ok_or_else(refused)
-    }
-}
-
-/// A value of a row. The methods mirror `ValueSeed`'s, so a number reaches the
-/// sink as the `Number` variant a `StrictValue` would hold; an object or an
-/// array is refused by the methods left to their defaults.
-struct FlatScalar<'a, S: FlatRowSink>(&'a mut S, S::Column);
-
-impl<'de, S: FlatRowSink> DeserializeSeed<'de> for FlatScalar<'_, S> {
-    type Value = ();
-
-    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        deserializer.deserialize_any(self)
-    }
-}
-
-impl<S: FlatRowSink> Visitor<'_> for FlatScalar<'_, S> {
-    type Value = ();
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-        formatter.write_str("a scalar")
-    }
-
-    fn visit_bool<E>(self, v: bool) -> Result<(), E>
-    where
-        E: serde::de::Error,
-    {
-        self.0.bool(self.1, v).ok_or_else(refused)
-    }
-
-    fn visit_i64<E>(self, v: i64) -> Result<(), E>
-    where
-        E: serde::de::Error,
-    {
-        // As `Number::from(i64)`: only a negative integer is a `NegInt`
-        match u64::try_from(v) {
-            Ok(v) => self.0.u64(self.1, v),
-            Err(_) => self.0.i64(self.1, v),
+        b'[' => {
+            i = skip_ws(b, i + 1);
+            if i >= b.len() {
+                return None;
+            }
+            if b[i] == b']' {
+                i += 1;
+            } else {
+                loop {
+                    if i >= b.len() || b[i] != b'{' {
+                        return None;
+                    }
+                    i = parse_flat_object(text, b, i, sink)?;
+                    i = skip_ws(b, i);
+                    if i >= b.len() {
+                        return None;
+                    }
+                    match b[i] {
+                        b',' => i = skip_ws(b, i + 1),
+                        b']' => {
+                            i += 1;
+                            break;
+                        }
+                        _ => return None,
+                    }
+                }
+            }
         }
-        .ok_or_else(refused)
+        _ => return None,
     }
+    i = skip_ws(b, i);
+    (i == b.len()).then_some(())
+}
 
-    fn visit_u64<E>(self, v: u64) -> Result<(), E>
-    where
-        E: serde::de::Error,
-    {
-        self.0.u64(self.1, v).ok_or_else(refused)
+#[inline(always)]
+fn skip_ws(b: &[u8], mut i: usize) -> usize {
+    if i < b.len() && b[i] > b' ' {
+        return i;
     }
-
-    fn visit_f64<E>(self, v: f64) -> Result<(), E>
-    where
-        E: serde::de::Error,
-    {
-        // `StrictValue` refuses a number JSON cannot hold
-        if !v.is_finite() {
-            return Err(refused());
+    while i < b.len() {
+        match b[i] {
+            b' ' | b'\n' | b'\r' | b'\t' => i += 1,
+            _ => break,
         }
-        self.0.f64(self.1, v).ok_or_else(refused)
+    }
+    i
+}
+
+/// Zero-`unsafe` single-pass 8-byte SWAR scan for the first byte in
+/// `{'"', '\\', 0x00..=0x1F}`.
+///
+/// If all 8 bytes are `>= 0x20` and neither `"` nor `\`, none of the three
+/// lane subtractions borrow and every lane's bit 7 after `& !x` is 0.
+/// Otherwise, the lowest matching lane `k` receives borrow 0 in all three
+/// formulas and sets bit `8*k + 7`, so `trailing_zeros() >> 3 == k`.
+#[inline(always)]
+fn find_str_special_swar(b: &[u8], mut i: usize) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const SUB20: u64 = 0x2020_2020_2020_2020;
+    const QUOTE: u64 = 0x2222_2222_2222_2222;
+    const BSLASH: u64 = 0x5C5C_5C5C_5C5C_5C5C;
+
+    while i + 8 <= b.len() {
+        let w = u64::from_le_bytes([
+            b[i],
+            b[i + 1],
+            b[i + 2],
+            b[i + 3],
+            b[i + 4],
+            b[i + 5],
+            b[i + 6],
+            b[i + 7],
+        ]);
+        let ctrl = w.wrapping_sub(SUB20) & !w;
+        let q = w ^ QUOTE;
+        let has_q = q.wrapping_sub(LO) & !q;
+        let s = w ^ BSLASH;
+        let has_s = s.wrapping_sub(LO) & !s;
+        let mask = (ctrl | has_q | has_s) & HI;
+        if mask != 0 {
+            return Some(i + (mask.trailing_zeros() >> 3) as usize);
+        }
+        i += 8;
+    }
+    while i < b.len() {
+        let c = b[i];
+        if c == b'"' || c == b'\\' || c < 0x20 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Scans a JSON string starting at `quote_pos` (`b[quote_pos] == b'"'`).
+/// Returns `Some((Some(raw_str), next_pos))` for unescaped valid strings,
+/// or `Some((None, quote_pos))` when a backslash escape is encountered.
+#[inline(always)]
+fn scan_flat_string<'a>(
+    text: &'a str,
+    b: &[u8],
+    quote_pos: usize,
+) -> Option<(Option<&'a str>, usize)> {
+    let start = quote_pos + 1;
+    let end = find_str_special_swar(b, start)?;
+    match b[end] {
+        b'"' => Some((Some(&text[start..end]), end + 1)),
+        b'\\' => Some((None, quote_pos)),
+        _ => None, // raw control byte < 0x20
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn parse_escaped_str(text: &str, quote_pos: usize) -> Option<(String, usize)> {
+    let mut stream = serde_json::Deserializer::from_str(&text[quote_pos..]).into_iter::<String>();
+    let s = stream.next()?.ok()?;
+    let next = quote_pos + stream.byte_offset();
+    Some((s, next))
+}
+
+const POW10: [f64; 16] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+];
+
+#[cold]
+#[inline(never)]
+fn parse_float_serde<S: FlatRowSink>(
+    text: &str,
+    start: usize,
+    mut i: usize,
+    sink: &mut S,
+    col: S::Column,
+) -> Option<usize> {
+    let b = text.as_bytes();
+    while i < b.len() && matches!(b[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-') {
+        i += 1;
+    }
+    let v: f64 = serde_json::from_str(&text[start..i]).ok()?;
+    if !v.is_finite() {
+        return None;
+    }
+    sink.f64(col, v)?;
+    Some(i)
+}
+
+/// Bit-exact Clinger fast path for plain decimals with `<= 15` significant
+/// digits and `1..=15` fractional digits; delegates exponents, longer
+/// mantissas, and overflow to `serde_json::from_str::<f64>`.
+#[inline(always)]
+fn parse_decimal_fast<S: FlatRowSink>(
+    text: &str,
+    start: usize,
+    dot_pos: usize,
+    neg: bool,
+    mut sig: u64,
+    sink: &mut S,
+    col: S::Column,
+) -> Option<usize> {
+    let b = text.as_bytes();
+    let mut i = dot_pos + 1;
+    if i >= b.len() || !b[i].is_ascii_digit() {
+        return None;
+    }
+    let mut frac_digits = 0usize;
+    while i < b.len() {
+        let d = b[i].wrapping_sub(b'0');
+        if d > 9 {
+            break;
+        }
+        if sig > 99_999_999_999_999 || frac_digits >= 15 {
+            return parse_float_serde(text, start, i, sink, col);
+        }
+        sig = sig * 10 + d as u64;
+        frac_digits += 1;
+        i += 1;
+    }
+    if i < b.len() && matches!(b[i], b'e' | b'E') {
+        return parse_float_serde(text, start, i, sink, col);
+    }
+    let mut f = (sig as f64) / POW10[frac_digits];
+    if neg {
+        f = -f;
+    }
+    sink.f64(col, f)?;
+    Some(i)
+}
+
+#[cold]
+#[inline(never)]
+fn parse_long_number<S: FlatRowSink>(
+    text: &str,
+    start: usize,
+    mut i: usize,
+    neg: bool,
+    mut val: u64,
+    sink: &mut S,
+    col: S::Column,
+) -> Option<usize> {
+    let b = text.as_bytes();
+    let mut overflow = false;
+    while i < b.len() {
+        let d = b[i].wrapping_sub(b'0');
+        if d > 9 {
+            if matches!(b[i], b'.' | b'e' | b'E') {
+                return parse_float_serde(text, start, i, sink, col);
+            }
+            break;
+        }
+        if !overflow {
+            match val.checked_mul(10).and_then(|v| v.checked_add(d as u64)) {
+                Some(v) => val = v,
+                None => overflow = true,
+            }
+        }
+        i += 1;
+    }
+    if !overflow {
+        if neg {
+            if val <= i64::MAX as u64 {
+                sink.i64(col, -(val as i64))?;
+                return Some(i);
+            } else if val == (i64::MAX as u64) + 1 {
+                sink.i64(col, i64::MIN)?;
+                return Some(i);
+            }
+        } else {
+            sink.u64(col, val)?;
+            return Some(i);
+        }
+    }
+    let v: f64 = serde_json::from_str(&text[start..i]).ok()?;
+    if !v.is_finite() {
+        return None;
+    }
+    sink.f64(col, v)?;
+    Some(i)
+}
+
+#[inline(always)]
+fn parse_flat_number<S: FlatRowSink>(
+    text: &str,
+    b: &[u8],
+    mut i: usize,
+    sink: &mut S,
+    col: S::Column,
+) -> Option<usize> {
+    let start = i;
+    let neg = b[i] == b'-';
+    if neg {
+        i += 1;
+        if i >= b.len() {
+            return None;
+        }
+    }
+    let first = b[i];
+    if first == b'0' {
+        i += 1;
+        if i < b.len() {
+            let next = b[i];
+            if next.is_ascii_digit() {
+                return None;
+            }
+            if next == b'.' {
+                return parse_decimal_fast(text, start, i, neg, 0, sink, col);
+            }
+            if matches!(next, b'e' | b'E') {
+                return parse_float_serde(text, start, i, sink, col);
+            }
+        }
+        if neg {
+            sink.f64(col, -0.0)?;
+        } else {
+            sink.u64(col, 0)?;
+        }
+        return Some(i);
+    }
+    let first_d = first.wrapping_sub(b'0');
+    if first_d > 9 {
+        return None;
+    }
+    let mut val = first_d as u64;
+    i += 1;
+
+    let fast_end = b.len().min(i + 17);
+    while i < fast_end {
+        let d = b[i].wrapping_sub(b'0');
+        if d > 9 {
+            let next = b[i];
+            if next == b'.' {
+                return parse_decimal_fast(text, start, i, neg, val, sink, col);
+            }
+            if matches!(next, b'e' | b'E') {
+                return parse_float_serde(text, start, i, sink, col);
+            }
+            if neg {
+                sink.i64(col, -(val as i64))?;
+            } else {
+                sink.u64(col, val)?;
+            }
+            return Some(i);
+        }
+        val = val * 10 + d as u64;
+        i += 1;
     }
 
-    fn visit_str<E>(self, v: &str) -> Result<(), E>
-    where
-        E: serde::de::Error,
-    {
-        self.0.str(self.1, v).ok_or_else(refused)
+    if i == b.len() {
+        if neg {
+            sink.i64(col, -(val as i64))?;
+        } else {
+            sink.u64(col, val)?;
+        }
+        return Some(i);
     }
+    let next = b[i];
+    if !next.is_ascii_digit() {
+        if matches!(next, b'.' | b'e' | b'E') {
+            return parse_float_serde(text, start, i, sink, col);
+        }
+        if neg {
+            sink.i64(col, -(val as i64))?;
+        } else {
+            sink.u64(col, val)?;
+        }
+        return Some(i);
+    }
+    parse_long_number(text, start, i, neg, val, sink, col)
+}
 
-    fn visit_unit<E>(self) -> Result<(), E>
-    where
-        E: serde::de::Error,
-    {
-        self.0.null(self.1).ok_or_else(refused)
+#[inline(always)]
+fn parse_flat_object<S: FlatRowSink>(
+    text: &str,
+    b: &[u8],
+    mut i: usize,
+    sink: &mut S,
+) -> Option<usize> {
+    debug_assert_eq!(b[i], b'{');
+    i = skip_ws(b, i + 1);
+    if i >= b.len() {
+        return None;
+    }
+    if b[i] == b'}' {
+        sink.end_row()?;
+        return Some(i + 1);
+    }
+    loop {
+        if i >= b.len() || b[i] != b'"' {
+            return None;
+        }
+        let col = match scan_flat_string(text, b, i)? {
+            (Some(k), next) => {
+                i = next;
+                sink.key(k)?
+            }
+            (None, quote_pos) => {
+                let (key, next) = parse_escaped_str(text, quote_pos)?;
+                i = next;
+                sink.key(&key)?
+            }
+        };
+
+        i = skip_ws(b, i);
+        if i >= b.len() || b[i] != b':' {
+            return None;
+        }
+        i = skip_ws(b, i + 1);
+        if i >= b.len() {
+            return None;
+        }
+
+        match b[i] {
+            b'"' => match scan_flat_string(text, b, i)? {
+                (Some(v), next) => {
+                    i = next;
+                    sink.str_raw(col, v)?;
+                }
+                (None, quote_pos) => {
+                    let (val, next) = parse_escaped_str(text, quote_pos)?;
+                    i = next;
+                    sink.str(col, &val)?;
+                }
+            },
+            b'0'..=b'9' | b'-' => {
+                i = parse_flat_number(text, b, i, sink, col)?;
+            }
+            b't' => {
+                if !b[i..].starts_with(b"true") {
+                    return None;
+                }
+                i += 4;
+                sink.bool(col, true)?;
+            }
+            b'f' => {
+                if !b[i..].starts_with(b"false") {
+                    return None;
+                }
+                i += 5;
+                sink.bool(col, false)?;
+            }
+            b'n' => {
+                if !b[i..].starts_with(b"null") {
+                    return None;
+                }
+                i += 4;
+                sink.null(col)?;
+            }
+            _ => return None,
+        }
+
+        i = skip_ws(b, i);
+        if i >= b.len() {
+            return None;
+        }
+        match b[i] {
+            b',' => {
+                i = skip_ws(b, i + 1);
+            }
+            b'}' => {
+                sink.end_row()?;
+                return Some(i + 1);
+            }
+            _ => return None,
+        }
     }
 }
 
@@ -1319,6 +1585,215 @@ mod tests {
                 .map_err(|e| e.to_string());
             assert_eq!(new, old, "{entries:?}");
             assert_eq!(new.unwrap_err(), expected, "{entries:?}");
+        }
+    }
+
+    #[test]
+    fn flat_rows_routes_unescaped_strings_to_str_raw_and_escaped_to_str() {
+        #[derive(Default)]
+        struct Capture {
+            raw: Vec<(String, String)>,
+            escaped: Vec<(String, String)>,
+            keys: Vec<String>,
+        }
+        impl FlatRowSink for Capture {
+            type Column = usize;
+            fn key(&mut self, key: &str) -> Option<usize> {
+                let id = self.keys.len();
+                self.keys.push(key.to_owned());
+                Some(id)
+            }
+            fn null(&mut self, _: usize) -> Option<()> {
+                Some(())
+            }
+            fn bool(&mut self, _: usize, _: bool) -> Option<()> {
+                Some(())
+            }
+            fn u64(&mut self, _: usize, _: u64) -> Option<()> {
+                Some(())
+            }
+            fn i64(&mut self, _: usize, _: i64) -> Option<()> {
+                Some(())
+            }
+            fn f64(&mut self, _: usize, _: f64) -> Option<()> {
+                Some(())
+            }
+            fn str(&mut self, col: usize, value: &str) -> Option<()> {
+                self.escaped
+                    .push((self.keys[col].clone(), value.to_owned()));
+                Some(())
+            }
+            fn str_raw(&mut self, col: usize, value: &str) -> Option<()> {
+                // Borrowed strings must have compact JSON length == value.len() + 2
+                assert_eq!(
+                    super::super::flatten::string_json_len(value),
+                    Some(value.len() + 2)
+                );
+                self.raw.push((self.keys[col].clone(), value.to_owned()));
+                Some(())
+            }
+            fn end_row(&mut self) -> Option<()> {
+                Some(())
+            }
+        }
+        let body =
+            r#"[{"plain":"hello world","utf8":"日本語","esc":"a\nb","quote":"a\"b"}]"#.as_bytes();
+        let mut cap = Capture::default();
+        parse_flat_rows(body, &mut cap).unwrap();
+        assert_eq!(
+            cap.raw,
+            vec![
+                ("plain".to_owned(), "hello world".to_owned()),
+                ("utf8".to_owned(), "日本語".to_owned()),
+            ]
+        );
+        assert_eq!(
+            cap.escaped,
+            vec![
+                ("esc".to_owned(), "a\nb".to_owned()),
+                ("quote".to_owned(), "a\"b".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn flat_rows_swar_and_clinger_match_strict_value_on_edge_cases() {
+        #[derive(Debug, PartialEq)]
+        enum Ev {
+            Key(String),
+            Null,
+            Bool(bool),
+            U64(u64),
+            I64(i64),
+            F64Bits(u64),
+            Str(String),
+            EndRow,
+        }
+        #[derive(Default)]
+        struct Rec {
+            events: Vec<Ev>,
+            seen: std::collections::HashSet<String>,
+        }
+        impl FlatRowSink for Rec {
+            type Column = ();
+            fn key(&mut self, key: &str) -> Option<()> {
+                if !self.seen.insert(key.to_owned()) {
+                    return None;
+                }
+                self.events.push(Ev::Key(key.to_owned()));
+                Some(())
+            }
+            fn null(&mut self, _: ()) -> Option<()> {
+                self.events.push(Ev::Null);
+                Some(())
+            }
+            fn bool(&mut self, _: (), v: bool) -> Option<()> {
+                self.events.push(Ev::Bool(v));
+                Some(())
+            }
+            fn u64(&mut self, _: (), v: u64) -> Option<()> {
+                self.events.push(Ev::U64(v));
+                Some(())
+            }
+            fn i64(&mut self, _: (), v: i64) -> Option<()> {
+                self.events.push(Ev::I64(v));
+                Some(())
+            }
+            fn f64(&mut self, _: (), v: f64) -> Option<()> {
+                self.events.push(Ev::F64Bits(v.to_bits()));
+                Some(())
+            }
+            fn str(&mut self, _: (), v: &str) -> Option<()> {
+                self.events.push(Ev::Str(v.to_owned()));
+                Some(())
+            }
+            fn end_row(&mut self) -> Option<()> {
+                self.seen.clear();
+                self.events.push(Ev::EndRow);
+                Some(())
+            }
+        }
+
+        // Valid edge cases: bit-exact floats, integer boundaries, DEL 0x7F, escapes, unicode
+        let valid_cases = [
+            r#"{"neg0":-0,"pos0":0,"neg0f":-0.0,"pos0f":0.0}"#,
+            r#"{"imin":-9223372036854775808,"imin_over":-9223372036854775809}"#,
+            r#"{"umax":18446744073709551615,"umax_over":18446744073709551616}"#,
+            r#"{"clinger1":99999999999999.9,"clinger2":999999999999999.1,"clinger3":0.123456789012345,"clinger4":0.0000000000000001}"#,
+            r#"{"nonrt1":2.2250738585072011e-308,"nonrt2":2.2250738585072014e-308,"tiny":5e-324,"zero":1e-400}"#,
+            "{\"del\":\"\x7f\",\"k\\n1\":\"v\\u0041\\uD83D\\uDE00\",\"empty\":\"\"}",
+            r#"[{"a":true,"b":false,"c":null},{}]"#,
+        ];
+        for raw in valid_cases {
+            let mut rec = Rec::default();
+            parse_flat_rows(raw.as_bytes(), &mut rec).unwrap_or_else(|| panic!("failed: {raw}"));
+            let sv = serde_json::from_slice::<StrictValue>(raw.as_bytes())
+                .unwrap()
+                .into_inner();
+            let rows = match sv {
+                serde_json::Value::Array(a) => a,
+                other => vec![other],
+            };
+            let mut expected = Vec::new();
+            for row in rows {
+                for (k, v) in row.as_object().unwrap() {
+                    expected.push(Ev::Key(k.clone()));
+                    match v {
+                        serde_json::Value::Null => expected.push(Ev::Null),
+                        serde_json::Value::Bool(b) => expected.push(Ev::Bool(*b)),
+                        serde_json::Value::String(s) => expected.push(Ev::Str(s.clone())),
+                        serde_json::Value::Number(n) => {
+                            if let Some(u) = n.as_u64() {
+                                expected.push(Ev::U64(u));
+                            } else if let Some(i) = n.as_i64() {
+                                expected.push(Ev::I64(i));
+                            } else {
+                                expected.push(Ev::F64Bits(n.as_f64().unwrap().to_bits()));
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                expected.push(Ev::EndRow);
+            }
+            assert_eq!(rec.events, expected, "mismatch on {raw}");
+        }
+
+        // Control bytes 0x00..=0x1F must be rejected at every alignment 0..=15
+        for offset in 0..=15 {
+            let pad = "a".repeat(offset);
+            for ctrl in 0u8..=0x1F {
+                let mut buf = format!("{{\"k\":\"{pad}").into_bytes();
+                buf.push(ctrl);
+                buf.extend_from_slice(b"z\"}");
+                let mut rec = Rec::default();
+                assert!(
+                    parse_flat_rows(&buf, &mut rec).is_none(),
+                    "control 0x{ctrl:02x} at offset {offset} must fail"
+                );
+            }
+        }
+
+        // Malformed / non-flat cases must return None
+        for bad in [
+            r#"{"a":1e400}"#,
+            r#"{"a":01}"#,
+            r#"{"a":1.}"#,
+            r#"{"a":1.e2}"#,
+            r#"{"a":true1}"#,
+            r#"{"a":"\uD800"}"#,
+            r#"{"a":"\x41"}"#,
+            r#"{"a":1} trailing"#,
+            "\u{feff}{\"a\":1}",
+            r#"{"a":1,"a":2}"#,
+            r#"{"a":[]}"#,
+            r#"{"a":{}}"#,
+        ] {
+            let mut rec = Rec::default();
+            assert!(
+                parse_flat_rows(bad.as_bytes(), &mut rec).is_none(),
+                "expected None for {bad:?}"
+            );
         }
     }
 }

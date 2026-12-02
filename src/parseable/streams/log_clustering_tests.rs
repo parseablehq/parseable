@@ -2348,3 +2348,690 @@ fn inline_clustered_stats_are_dropped_when_approximate_or_over_budget() {
     );
     assert_eq!(output.stats.unwrap().finish(), expected);
 }
+
+// ---------------------------------------------------------------------------
+// Differential and property tests: packed-u128/u64 fast path vs RowConverter
+// ---------------------------------------------------------------------------
+
+mod packed_sort_differential_tests {
+    use super::super::log_clustering::{
+        LogClusterKey, MAX_FAST_CLUSTER_CARDINALITY, cluster_indices,
+        cluster_indices_row_converter, try_fast_cluster_indices,
+    };
+    use super::*;
+    use arrow_array::{
+        LargeStringArray, PrimitiveArray, StringViewArray, TimestampMicrosecondArray,
+        TimestampNanosecondArray, TimestampSecondArray,
+        types::{
+            ArrowDictionaryKeyType, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type,
+            UInt16Type, UInt32Type, UInt64Type,
+        },
+    };
+    use proptest::prelude::*;
+
+    #[derive(Clone, Copy, Debug)]
+    enum StringKind {
+        Utf8,
+        LargeUtf8,
+        Utf8View,
+        DictInt8Utf8,
+        DictInt16LargeUtf8,
+        DictInt32Utf8,
+        DictInt64Utf8View,
+        DictUInt8Utf8,
+        DictUInt16LargeUtf8,
+        DictUInt32Utf8View,
+        DictUInt64Utf8,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum TimeKind {
+        None,
+        Second,
+        Millisecond,
+        MicrosecondUtc,
+        NanosecondOffset,
+    }
+
+    fn build_string_values(values: &[Option<String>], kind: &DataType) -> ArrayRef {
+        match kind {
+            DataType::Utf8 => Arc::new(StringArray::from_iter(values.iter().map(|v| v.as_deref()))),
+            DataType::LargeUtf8 => Arc::new(LargeStringArray::from_iter(
+                values.iter().map(|v| v.as_deref()),
+            )),
+            DataType::Utf8View => Arc::new(StringViewArray::from_iter(
+                values.iter().map(|v| v.as_deref()),
+            )),
+            other => panic!("unexpected string value type: {other}"),
+        }
+    }
+
+    /// Builds a dictionary array whose `values` table deliberately contains
+    /// an embedded NULL entry (when `embed_null_value` is true) so both
+    /// key-nulls and value-nulls are exercised, and whose distinct values are
+    /// inserted in reverse/shuffled order relative to lexicographical order.
+    fn build_dict_array<K>(
+        values: &[Option<String>],
+        value_type: &DataType,
+        embed_null_value: bool,
+        batch_salt: usize,
+    ) -> ArrayRef
+    where
+        K: ArrowDictionaryKeyType,
+        K::Native: TryFrom<usize>,
+        <K::Native as TryFrom<usize>>::Error: std::fmt::Debug,
+    {
+        let mut dict_values: Vec<Option<String>> = Vec::new();
+        // Optional unused prefix entries so per-batch dictionaries differ.
+        for s in 0..(batch_salt % 3) {
+            dict_values.push(Some(format!("__unused_{batch_salt}_{s}")));
+        }
+        let null_val_slot = if embed_null_value {
+            let idx = dict_values.len();
+            dict_values.push(None);
+            Some(idx)
+        } else {
+            None
+        };
+        let mut index_by_val: HashMap<String, usize> = HashMap::new();
+        let mut keys: Vec<Option<K::Native>> = Vec::with_capacity(values.len());
+        for (row_idx, item) in values.iter().enumerate() {
+            match item {
+                None => {
+                    if let Some(slot) = null_val_slot
+                        && row_idx % 2 == 1
+                    {
+                        keys.push(Some(K::Native::try_from(slot).unwrap()));
+                    } else {
+                        keys.push(None);
+                    }
+                }
+                Some(s) => {
+                    let idx = *index_by_val.entry(s.clone()).or_insert_with(|| {
+                        let next = dict_values.len();
+                        dict_values.push(Some(s.clone()));
+                        next
+                    });
+                    keys.push(Some(K::Native::try_from(idx).unwrap()));
+                }
+            }
+        }
+        let keys_arr = PrimitiveArray::<K>::from_iter(keys);
+        let vals_arr = build_string_values(&dict_values, value_type);
+        Arc::new(DictionaryArray::<K>::try_new(keys_arr, vals_arr).unwrap())
+    }
+
+    fn build_cluster_array(
+        values: &[Option<String>],
+        kind: StringKind,
+        batch_salt: usize,
+    ) -> ArrayRef {
+        match kind {
+            StringKind::Utf8 => build_string_values(values, &DataType::Utf8),
+            StringKind::LargeUtf8 => build_string_values(values, &DataType::LargeUtf8),
+            StringKind::Utf8View => build_string_values(values, &DataType::Utf8View),
+            StringKind::DictInt8Utf8 => {
+                build_dict_array::<Int8Type>(values, &DataType::Utf8, true, batch_salt)
+            }
+            StringKind::DictInt16LargeUtf8 => {
+                build_dict_array::<Int16Type>(values, &DataType::LargeUtf8, true, batch_salt)
+            }
+            StringKind::DictInt32Utf8 => {
+                build_dict_array::<Int32Type>(values, &DataType::Utf8, true, batch_salt)
+            }
+            StringKind::DictInt64Utf8View => {
+                build_dict_array::<Int64Type>(values, &DataType::Utf8View, true, batch_salt)
+            }
+            StringKind::DictUInt8Utf8 => {
+                build_dict_array::<UInt8Type>(values, &DataType::Utf8, true, batch_salt)
+            }
+            StringKind::DictUInt16LargeUtf8 => {
+                build_dict_array::<UInt16Type>(values, &DataType::LargeUtf8, true, batch_salt)
+            }
+            StringKind::DictUInt32Utf8View => {
+                build_dict_array::<UInt32Type>(values, &DataType::Utf8View, true, batch_salt)
+            }
+            StringKind::DictUInt64Utf8 => {
+                build_dict_array::<UInt64Type>(values, &DataType::Utf8, true, batch_salt)
+            }
+        }
+    }
+
+    fn build_time_array(times: &[Option<i64>], kind: TimeKind) -> Option<ArrayRef> {
+        match kind {
+            TimeKind::None => None,
+            TimeKind::Second => Some(Arc::new(TimestampSecondArray::from(times.to_vec()))),
+            TimeKind::Millisecond => {
+                Some(Arc::new(TimestampMillisecondArray::from(times.to_vec())))
+            }
+            TimeKind::MicrosecondUtc => Some(Arc::new(
+                TimestampMicrosecondArray::from(times.to_vec()).with_timezone("UTC"),
+            )),
+            TimeKind::NanosecondOffset => Some(Arc::new(
+                TimestampNanosecondArray::from(times.to_vec()).with_timezone("+05:30"),
+            )),
+        }
+    }
+
+    /// Builds a sequence of batches according to `split_lens`, optionally
+    /// wrapping a batch in padding rows and slicing it to exercise non-zero
+    /// Arrow buffer offsets.
+    fn build_batches(
+        strings: &[Option<String>],
+        times: &[Option<i64>],
+        split_lens: &[usize],
+        string_kind: StringKind,
+        time_kind: TimeKind,
+        slice_with_offsets: bool,
+    ) -> (Vec<RecordBatch>, LogClusterKey) {
+        assert_eq!(strings.len(), times.len());
+        let mut batches = Vec::new();
+        let mut offset = 0usize;
+        let mut salt = 0usize;
+
+        let make_batch = |s_slice: &[Option<String>], t_slice: &[Option<i64>], salt: usize| {
+            let cluster_col = build_cluster_array(s_slice, string_kind, salt);
+            let mut fields = vec![Field::new("sev", cluster_col.data_type().clone(), true)];
+            let mut cols = vec![cluster_col];
+            if let Some(time_col) = build_time_array(t_slice, time_kind) {
+                fields.push(Field::new("ts", time_col.data_type().clone(), true));
+                cols.push(time_col);
+            }
+            RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).unwrap()
+        };
+
+        for &len in split_lens {
+            if offset >= strings.len() && len > 0 {
+                break;
+            }
+            let take = len.min(strings.len() - offset);
+            let s_slice = &strings[offset..offset + take];
+            let t_slice = &times[offset..offset + take];
+            let batch = if slice_with_offsets && take > 0 {
+                // Prepend 3 dummy rows and append 2 dummy rows, then slice out
+                // the middle so array offsets and NullBuffer bit offsets are non-zero.
+                let mut padded_s = vec![Some("pad_head".to_owned()), None, Some("zzz".to_owned())];
+                padded_s.extend_from_slice(s_slice);
+                padded_s.push(Some("pad_tail".to_owned()));
+                padded_s.push(None);
+                let mut padded_t = vec![Some(i64::MAX), None, Some(i64::MIN)];
+                padded_t.extend_from_slice(t_slice);
+                padded_t.push(Some(42));
+                padded_t.push(None);
+                make_batch(&padded_s, &padded_t, salt).slice(3, take)
+            } else {
+                make_batch(s_slice, t_slice, salt)
+            };
+            batches.push(batch);
+            offset += take;
+            salt += 1;
+        }
+        if offset < strings.len() || batches.is_empty() {
+            batches.push(make_batch(&strings[offset..], &times[offset..], salt));
+        }
+
+        let key = LogClusterKey {
+            cluster_indices: vec![0],
+            time_idx: (!matches!(time_kind, TimeKind::None)).then_some(1),
+        };
+        (batches, key)
+    }
+
+    fn assert_fast_matches_row_converter(
+        batches: &[RecordBatch],
+        rows_len: usize,
+        key: &LogClusterKey,
+        context: &str,
+    ) {
+        let expected = cluster_indices_row_converter(batches, rows_len, key).unwrap();
+        let fast = try_fast_cluster_indices(batches, rows_len, key);
+        assert!(
+            fast.is_some(),
+            "expected fast path to handle case ({context}), but it fell back"
+        );
+        assert_eq!(
+            fast.unwrap(),
+            expected,
+            "fast path permutation diverged from RowConverter ({context})"
+        );
+        let actual = cluster_indices(batches, rows_len, key).unwrap();
+        assert_eq!(
+            actual, expected,
+            "cluster_indices diverged from RowConverter ({context})"
+        );
+    }
+
+    #[test]
+    fn fast_packed_sort_matches_row_converter_edge_cases() {
+        let strings: Vec<Option<String>> = vec![
+            Some("WARN".into()),
+            None,
+            Some(String::new()),
+            Some("\0".into()),
+            Some("\0\0".into()),
+            Some("a".into()),
+            Some("a\0".into()),
+            Some("a\0b".into()),
+            Some("aa".into()),
+            Some("INFO".into()),
+            Some("ERROR".into()),
+            Some("error".into()),
+            // Non-ASCII UTF-8 bytes & code-point boundaries.
+            Some("\u{007f}".into()),
+            Some("\u{0080}".into()),
+            Some("Ä".into()),
+            Some("ä".into()),
+            Some("é".into()),
+            Some("è".into()),
+            Some("日本語".into()),
+            Some("中文".into()),
+            Some("🔥".into()),
+            Some("🚀".into()),
+            Some("\u{10ffff}".into()),
+            // Long strings straddling 8-, 12-, 32-, and 64-byte boundaries.
+            Some("prefix__12345678".into()),
+            Some("prefix__1234567".into()),
+            Some("prefix__1234567890123456789012345".into()),
+            Some("prefix__123456789012345678901234".into()),
+            Some(format!("{}A", "x".repeat(64))),
+            Some(format!("{}B", "x".repeat(64))),
+            // Repeated values to test i64::MIN / i64::MAX / NULL timestamp ties.
+            Some("SAME".into()),
+            Some("SAME".into()),
+            Some("SAME".into()),
+            Some("SAME".into()),
+            Some("SAME".into()),
+            Some("SAME".into()),
+            Some("SAME".into()),
+            Some("SAME".into()),
+            Some("SAME".into()),
+            Some("SAME".into()),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ];
+        let times: Vec<Option<i64>> = vec![
+            Some(10),
+            Some(i64::MIN),
+            Some(i64::MIN),
+            None,
+            Some(i64::MAX),
+            Some(0),
+            Some(-1),
+            Some(1),
+            Some(i64::MIN + 1),
+            Some(i64::MAX - 1),
+            Some(500),
+            Some(500),
+            Some(-100),
+            Some(100),
+            None,
+            Some(0),
+            Some(i64::MIN),
+            Some(i64::MAX),
+            Some(42),
+            Some(42),
+            None,
+            Some(0),
+            Some(-1),
+            Some(1),
+            Some(1),
+            Some(2),
+            Some(2),
+            Some(3),
+            Some(3),
+            // Exact boundary sweep on "SAME":
+            Some(i64::MIN),
+            None,
+            Some(i64::MAX),
+            Some(0),
+            Some(-1),
+            Some(1),
+            Some(i64::MIN),
+            None,
+            Some(i64::MAX),
+            Some(i64::MIN + 1),
+            // Boundary sweep on NULL cluster key:
+            None,
+            Some(i64::MIN),
+            Some(i64::MAX),
+            Some(0),
+            None,
+        ];
+        let rows_len = strings.len();
+        assert_eq!(rows_len, times.len());
+
+        let all_string_kinds = [
+            StringKind::Utf8,
+            StringKind::LargeUtf8,
+            StringKind::Utf8View,
+            StringKind::DictInt8Utf8,
+            StringKind::DictInt16LargeUtf8,
+            StringKind::DictInt32Utf8,
+            StringKind::DictInt64Utf8View,
+            StringKind::DictUInt8Utf8,
+            StringKind::DictUInt16LargeUtf8,
+            StringKind::DictUInt32Utf8View,
+            StringKind::DictUInt64Utf8,
+        ];
+        let all_time_kinds = [
+            TimeKind::None,
+            TimeKind::Second,
+            TimeKind::Millisecond,
+            TimeKind::MicrosecondUtc,
+            TimeKind::NanosecondOffset,
+        ];
+
+        for &string_kind in &all_string_kinds {
+            for &time_kind in &all_time_kinds {
+                for (splits, sliced) in [
+                    (vec![rows_len], false),
+                    (vec![0, 7, 0, 13, 9, 15], false),
+                    (vec![5, 0, 11, 17, 11], true),
+                ] {
+                    let (batches, key) =
+                        build_batches(&strings, &times, &splits, string_kind, time_kind, sliced);
+                    let ctx = format!("{string_kind:?}/{time_kind:?}/sliced={sliced}");
+                    assert_fast_matches_row_converter(&batches, rows_len, &key, &ctx);
+
+                    // Also verify already-sorted detection returns None identically.
+                    if let Some(order) = cluster_indices(&batches, rows_len, &key).unwrap() {
+                        let sorted_s: Vec<_> =
+                            order.iter().map(|&i| strings[i as usize].clone()).collect();
+                        let sorted_t: Vec<_> = order.iter().map(|&i| times[i as usize]).collect();
+                        let (sorted_batches, key) = build_batches(
+                            &sorted_s,
+                            &sorted_t,
+                            &splits,
+                            string_kind,
+                            time_kind,
+                            sliced,
+                        );
+                        let fast_sorted = try_fast_cluster_indices(&sorted_batches, rows_len, &key);
+                        assert_eq!(fast_sorted, Some(None), "already-sorted ({ctx})");
+                        assert_eq!(
+                            cluster_indices_row_converter(&sorted_batches, rows_len, &key).unwrap(),
+                            None,
+                            "already-sorted RowConverter ({ctx})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_packed_sort_all_null_and_single_value_cases() {
+        for (strings, times) in [
+            (
+                vec![None, None, None, None],
+                vec![Some(1), None, Some(i64::MAX), Some(i64::MIN)],
+            ),
+            (vec![None, None, None, None], vec![None, None, None, None]),
+            (
+                vec![Some("INFO".into()); 5],
+                vec![Some(10), Some(9), Some(9), Some(i64::MIN), None],
+            ),
+            (
+                vec![Some("INFO".into()); 5],
+                vec![Some(i64::MIN), Some(0), Some(i64::MAX), None, Some(5)],
+            ),
+        ] {
+            let rows_len = strings.len();
+            for string_kind in [
+                StringKind::Utf8,
+                StringKind::LargeUtf8,
+                StringKind::Utf8View,
+                StringKind::DictInt32Utf8,
+            ] {
+                for time_kind in [TimeKind::None, TimeKind::Millisecond] {
+                    let (batches, key) = build_batches(
+                        &strings,
+                        &times,
+                        &[2, rows_len - 2],
+                        string_kind,
+                        time_kind,
+                        true,
+                    );
+                    assert_fast_matches_row_converter(
+                        &batches,
+                        rows_len,
+                        &key,
+                        &format!("{string_kind:?}/{time_kind:?}"),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_packed_sort_high_cardinality_boundary_and_fallback() {
+        // Exactly MAX_FAST_CLUSTER_CARDINALITY distinct values: fast path MUST run.
+        let at_limit = MAX_FAST_CLUSTER_CARDINALITY;
+        let mut strings: Vec<Option<String>> = (0..at_limit)
+            .rev()
+            .map(|i| Some(format!("val_{i:05}")))
+            .collect();
+        // Add duplicates and NULLs without exceeding the distinct count cap.
+        strings.push(None);
+        strings.push(Some("val_00000".into()));
+        strings.push(Some(format!("val_{:05}", at_limit - 1)));
+        let times: Vec<Option<i64>> = (0..strings.len())
+            .map(|i| (i % 17 != 0).then_some((i as i64 * 31) - 10_000))
+            .collect();
+        let rows_len = strings.len();
+        let (batches, key) = build_batches(
+            &strings,
+            &times,
+            &[1500, rows_len - 1500],
+            StringKind::Utf8,
+            TimeKind::Millisecond,
+            false,
+        );
+        assert_fast_matches_row_converter(&batches, rows_len, &key, "at cardinality cap");
+
+        // MAX_FAST_CLUSTER_CARDINALITY + 1 distinct values: fast path MUST fall back,
+        // and cluster_indices MUST still match RowConverter identically.
+        strings.push(Some(format!("val_{at_limit:05}")));
+        let mut times_over = times.clone();
+        times_over.push(Some(999));
+        let over_len = strings.len();
+        for kind in [
+            StringKind::Utf8,
+            StringKind::LargeUtf8,
+            StringKind::Utf8View,
+            StringKind::DictInt32Utf8,
+        ] {
+            let (batches, key) = build_batches(
+                &strings,
+                &times_over,
+                &[2000, over_len - 2000],
+                kind,
+                TimeKind::Millisecond,
+                false,
+            );
+            assert_eq!(
+                try_fast_cluster_indices(&batches, over_len, &key),
+                None,
+                "expected fallback above cardinality cap for {kind:?}"
+            );
+            assert_eq!(
+                cluster_indices(&batches, over_len, &key).unwrap(),
+                cluster_indices_row_converter(&batches, over_len, &key).unwrap(),
+                "fallback result mismatch for {kind:?}"
+            );
+        }
+
+        // Sliced DictionaryArray with > MAX_FAST_CLUSTER_CARDINALITY entries in its
+        // values table, but only 4 entries actually referenced in the slice:
+        // lazy dictionary interning MUST stay on the fast path.
+        let huge_dict_values: Vec<String> = (0..(MAX_FAST_CLUSTER_CARDINALITY + 500))
+            .map(|i| format!("dict_{i:05}"))
+            .collect();
+        let slice_keys: Vec<Option<i32>> = vec![
+            Some((MAX_FAST_CLUSTER_CARDINALITY + 100) as i32),
+            None,
+            Some(3),
+            Some((MAX_FAST_CLUSTER_CARDINALITY + 100) as i32),
+            Some(1),
+            Some(2),
+            Some(3),
+        ];
+        let dict = DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(slice_keys),
+            Arc::new(StringArray::from(huge_dict_values)),
+        )
+        .unwrap();
+        let ts = TimestampMillisecondArray::from(vec![
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(10),
+            None,
+            Some(i64::MIN),
+            Some(i64::MAX),
+        ]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("sev", dict.data_type().clone(), true),
+            Field::new("ts", ts.data_type().clone(), true),
+        ]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(dict), Arc::new(ts)]).unwrap();
+        let key = LogClusterKey {
+            cluster_indices: vec![0],
+            time_idx: Some(1),
+        };
+        assert_fast_matches_row_converter(&[batch], 7, &key, "huge unused dictionary values");
+
+        // Composite keys and non-string columns must cleanly fall back.
+        let comp_schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Utf8, true),
+            Field::new("b", DataType::Utf8, true),
+            Field::new("n", DataType::Int32, true),
+            Field::new("ts", DataType::Timestamp(TimeUnit::Millisecond, None), true),
+        ]));
+        let comp_batch = RecordBatch::try_new(
+            comp_schema,
+            vec![
+                Arc::new(StringArray::from(vec![Some("b"), Some("a"), None])),
+                Arc::new(StringArray::from(vec![Some("x"), Some("y"), Some("x")])),
+                Arc::new(Int32Array::from(vec![Some(5), None, Some(1)])),
+                Arc::new(TimestampMillisecondArray::from(vec![
+                    Some(10),
+                    Some(20),
+                    Some(30),
+                ])),
+            ],
+        )
+        .unwrap();
+        for key in [
+            LogClusterKey {
+                cluster_indices: vec![0, 1],
+                time_idx: Some(3),
+            },
+            LogClusterKey {
+                cluster_indices: vec![2],
+                time_idx: Some(3),
+            },
+        ] {
+            assert_eq!(
+                try_fast_cluster_indices(&[comp_batch.clone()], 3, &key),
+                None
+            );
+            assert_eq!(
+                cluster_indices(&[comp_batch.clone()], 3, &key).unwrap(),
+                cluster_indices_row_converter(&[comp_batch.clone()], 3, &key).unwrap()
+            );
+        }
+    }
+
+    fn prop_string_strategy() -> impl Strategy<Value = Option<String>> {
+        prop_oneof![
+            2 => Just(None),
+            1 => Just(Some(String::new())),
+            1 => Just(Some("\0".to_owned())),
+            1 => Just(Some("a\0b".to_owned())),
+            3 => prop::sample::select(vec![
+                "INFO", "WARN", "ERROR", "DEBUG", "TRACE", "error", "info",
+                "ä", "Ä", "é", "è", "日本語", "🔥", "🚀", "\u{007f}", "\u{0080}",
+                "long_prefix_0123456789_0123456789_a",
+                "long_prefix_0123456789_0123456789_b",
+            ]).prop_map(|s| Some(s.to_owned())),
+            2 => prop::collection::vec(prop::sample::select(vec!['a', 'b', 'Z', '\0', 'é', '日']), 0..16)
+                .prop_map(|chars| Some(chars.into_iter().collect())),
+        ]
+    }
+
+    fn prop_timestamp_strategy() -> impl Strategy<Value = Option<i64>> {
+        prop_oneof![
+            2 => Just(None),
+            3 => prop::sample::select(vec![
+                i64::MIN,
+                i64::MIN + 1,
+                -1,
+                0,
+                1,
+                2,
+                3,
+                i64::MAX - 1,
+                i64::MAX,
+            ]).prop_map(Some),
+            3 => any::<i64>().prop_map(Some),
+        ]
+    }
+
+    fn prop_string_kind_strategy() -> impl Strategy<Value = StringKind> {
+        prop::sample::select(vec![
+            StringKind::Utf8,
+            StringKind::LargeUtf8,
+            StringKind::Utf8View,
+            StringKind::DictInt8Utf8,
+            StringKind::DictInt16LargeUtf8,
+            StringKind::DictInt32Utf8,
+            StringKind::DictInt64Utf8View,
+            StringKind::DictUInt8Utf8,
+            StringKind::DictUInt16LargeUtf8,
+            StringKind::DictUInt32Utf8View,
+            StringKind::DictUInt64Utf8,
+        ])
+    }
+
+    fn prop_time_kind_strategy() -> impl Strategy<Value = TimeKind> {
+        prop::sample::select(vec![
+            TimeKind::None,
+            TimeKind::Second,
+            TimeKind::Millisecond,
+            TimeKind::MicrosecondUtc,
+            TimeKind::NanosecondOffset,
+        ])
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn proptest_fast_packed_sort_matches_row_converter(
+            rows in prop::collection::vec((prop_string_strategy(), prop_timestamp_strategy()), 0..=110),
+            splits in prop::collection::vec(0usize..=40, 1..=8),
+            string_kind in prop_string_kind_strategy(),
+            time_kind in prop_time_kind_strategy(),
+            slice_with_offsets in any::<bool>(),
+        ) {
+            let rows_len = rows.len();
+            let (strings, times): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+            let (batches, key) = build_batches(
+                &strings,
+                &times,
+                &splits,
+                string_kind,
+                time_kind,
+                slice_with_offsets,
+            );
+            let ctx = format!(
+                "rows={rows_len}/{string_kind:?}/{time_kind:?}/sliced={slice_with_offsets}"
+            );
+            assert_fast_matches_row_converter(&batches, rows_len, &key, &ctx);
+        }
+    }
+}

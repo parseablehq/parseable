@@ -879,8 +879,8 @@ pub struct Options {
         long,
         env = "P_MULTIPART_MIN_SIZE",
         default_value = "16777216",
-        value_parser = clap::value_parser!(u64).range(5_242_880..),
-        help = "Minimum file size in bytes for multipart uploads (at least 5 MiB)"
+        value_parser = clap::value_parser!(u64).range(5_242_880..=5_368_709_120),
+        help = "Minimum file size and base part size in bytes for multipart uploads (5 MiB to 5 GiB). Parts grow past it automatically for files that would otherwise take more than 10,000 parts"
     )]
     pub min_multipart_size: u64,
 }
@@ -1103,6 +1103,20 @@ mod tests {
         assert_eq!(overrides.max_concurrent_object_store_uploads, 4);
         assert_eq!(overrides.max_concurrent_stream_syncs, 2);
         assert!(Options::try_parse_from(["parseable", "--min-multipart-size", "5242879"]).is_err());
+    }
+
+    #[test]
+    fn min_multipart_size_is_bounded_by_the_object_store_part_limits() {
+        let parse = |value: &str| {
+            Options::try_parse_from(["parseable", "--min-multipart-size", value])
+                .map(|options| options.min_multipart_size)
+        };
+        // 5 MiB to 5 GiB, the smallest and largest part S3 and GCS accept.
+        assert_eq!(parse("5242880").unwrap(), 5 * 1024 * 1024);
+        assert_eq!(parse("5368709120").unwrap(), 5 * 1024 * 1024 * 1024);
+        for rejected in ["0", "5242879", "5368709121", "18446744073709551615", "-1"] {
+            assert!(parse(rejected).is_err(), "{rejected} must be rejected");
+        }
     }
 
     #[test]

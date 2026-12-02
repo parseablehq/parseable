@@ -239,20 +239,26 @@ pub enum UploadBuffering {
     /// chunks, as the local filesystem store does.
     Unbuffered,
     /// A file below `part_size`, and every file when `multipart` is off, is
-    /// read whole for a single PUT. Any other file is sent one `part_size`
-    /// part at a time.
+    /// read whole for a single PUT. Any other file is sent one part at a
+    /// time: `part_size` bytes, or more for a file that would otherwise take
+    /// more than [`MAX_MULTIPART_PARTS`](super::s3::MAX_MULTIPART_PARTS) parts.
     Parts { part_size: u64, multipart: bool },
 }
 
 impl UploadBuffering {
     /// The most bytes of a `file_size`-byte file that are in memory at once.
+    ///
+    /// For a multipart upload that is the part size the upload really uses,
+    /// raised as the object stores raise it for a file too large for
+    /// [`MAX_MULTIPART_PARTS`](super::s3::MAX_MULTIPART_PARTS) parts of `part_size`, so that the reservation
+    /// covers the buffer the upload allocates.
     fn payload_bytes(self, file_size: u64) -> u64 {
         match self {
             Self::Unbuffered => 0,
             Self::Parts {
                 part_size,
                 multipart: true,
-            } => file_size.min(part_size),
+            } => file_size.min(part_size_within_part_limit(file_size, part_size)),
             Self::Parts {
                 multipart: false, ..
             } => file_size,
@@ -274,6 +280,11 @@ const MAX_UPLOAD_MEMORY_ENV: &str = "P_MAX_UPLOAD_MEMORY_BYTES";
 static MAX_UPLOAD_MEMORY_BYTES: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
     parse_max_upload_memory_bytes(std::env::var(MAX_UPLOAD_MEMORY_ENV).ok().as_deref())
 });
+
+/// The process-wide upload memory budget in bytes, `P_MAX_UPLOAD_MEMORY_BYTES`.
+pub(super) fn max_upload_memory_bytes() -> u64 {
+    *MAX_UPLOAD_MEMORY_BYTES
+}
 
 /// The upload memory budget in bytes. Without a value it is the default. A
 /// value that is not a positive number of bytes is reported and ignored: the
@@ -489,7 +500,7 @@ use super::{
     ALERTS_ROOT_DIRECTORY, MANIFEST_FILE, ObjectStorageError, ObjectStoreFormat,
     PARSEABLE_METADATA_FILE_NAME, PARSEABLE_ROOT_DIRECTORY, SCHEMA_FILE_NAME,
     STREAM_METADATA_FILE_NAME, STREAM_ROOT_DIRECTORY, TOMBSTONE_MARKER_FILE_NAME,
-    TOMBSTONE_ROOT_DIRECTORY, retention::Retention,
+    TOMBSTONE_ROOT_DIRECTORY, retention::Retention, s3::part_size_within_part_limit,
 };
 
 /// Context for upload operations containing stream information
@@ -880,7 +891,7 @@ pub(crate) async fn put_cloud_metadata(
 }
 
 #[async_trait]
-pub trait ObjectStorage: Debug + Send + Sync + 'static {
+pub trait ObjectStorage: std::any::Any + Debug + Send + Sync {
     /// Paths already contain the trusted tenant prefix; tenant_id is metrics context.
     async fn get_metadata_versioned(
         &self,
@@ -2033,12 +2044,18 @@ async fn process_parquet_files(
     let mut join_set = JoinSet::new();
 
     // collect all parquet files to upload
-    let claims: Vec<QueuedUpload> = upload_context
-        .stream
-        .parquet_files()
-        .into_par_iter()
-        .filter_map(claim_staged_file_for_upload)
-        .collect();
+    let parquet_files = upload_context.stream.parquet_files();
+    let claims: Vec<QueuedUpload> = if parquet_files.len() >= 64 {
+        parquet_files
+            .into_par_iter()
+            .filter_map(claim_staged_file_for_upload)
+            .collect()
+    } else {
+        parquet_files
+            .into_iter()
+            .filter_map(claim_staged_file_for_upload)
+            .collect()
+    };
 
     let postgres = PARSEABLE.options.postgres.enabled();
     let retirement_paths: Vec<PathBuf> = if postgres {
@@ -2304,19 +2321,31 @@ fn remove_uploaded_staged_file(path: PathBuf) {
 
 /// Retries local deletion for files whose remote upload already succeeded.
 fn retry_pending_staged_file_cleanup() {
-    UPLOADED_STAGED_FILES_PENDING_CLEANUP
+    let pending: Vec<_> = UPLOADED_STAGED_FILES_PENDING_CLEANUP
         .iter()
         .map(|entry| entry.key().clone())
-        .collect::<Vec<_>>()
-        .into_par_iter()
-        .for_each(remove_uploaded_staged_file);
+        .collect();
+    if pending.len() >= 64 {
+        pending
+            .into_par_iter()
+            .for_each(remove_uploaded_staged_file);
+    } else {
+        pending.into_iter().for_each(remove_uploaded_staged_file);
+    }
 }
 
 async fn cleanup_uploaded_staged_files(uploaded_files: Vec<UploadedParquetFile>) {
-    uploaded_files
-        .into_par_iter()
-        .map(|uploaded_parquet_file| uploaded_parquet_file.file_path)
-        .for_each(remove_uploaded_staged_file);
+    if uploaded_files.len() >= 64 {
+        uploaded_files
+            .into_par_iter()
+            .map(|uploaded_parquet_file| uploaded_parquet_file.file_path)
+            .for_each(remove_uploaded_staged_file);
+    } else {
+        uploaded_files
+            .into_iter()
+            .map(|uploaded_parquet_file| uploaded_parquet_file.file_path)
+            .for_each(remove_uploaded_staged_file);
+    }
 
     // Use monotonic time so cleanup is immune to system clock adjustments.
     expire_stale_upload_claims(Instant::now());
@@ -2922,6 +2951,7 @@ mod stream_data_path_tests {
 #[cfg(test)]
 mod sync_limit_tests {
     use super::*;
+    use crate::storage::s3::MAX_MULTIPART_PARTS;
     use crate::{cli::Options, metadata::LogStreamMetadata, storage::LocalFS};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3552,8 +3582,43 @@ mod sync_limit_tests {
         // Below the multipart threshold the whole file is one PUT.
         assert_eq!(parts.payload_bytes(MIB), MIB);
         assert_eq!(parts.payload_bytes(25 * MIB), 25 * MIB);
-        // From there on it is one part at a time, whatever the file's size.
+        // From there on it is one part at a time ...
         assert_eq!(parts.payload_bytes(10 * 1024 * MIB), 25 * MIB);
+        // ... of the configured size up to 10,000 parts' worth ...
+        let largest_at_base = MAX_MULTIPART_PARTS * 25 * MIB;
+        assert_eq!(parts.payload_bytes(largest_at_base), 25 * MIB);
+        // ... and of the part size the upload raises it to past that, which
+        // is what the upload then buffers.
+        assert_eq!(parts.payload_bytes(largest_at_base + 1), 25 * MIB + 1);
+        let half_tib = 512 * 1024 * MIB;
+        assert_eq!(
+            parts.payload_bytes(half_tib),
+            half_tib.div_ceil(MAX_MULTIPART_PARTS)
+        );
+        assert!(parts.payload_bytes(half_tib) > 25 * MIB);
+        // Matches the part size the S3 backend uploads with.
+        for file_size in [25 * MIB, largest_at_base, largest_at_base + 1, half_tib] {
+            assert_eq!(
+                parts.payload_bytes(file_size),
+                crate::storage::s3::multipart_part_size(
+                    file_size,
+                    25 * MIB,
+                    crate::storage::s3::S3_MULTIPART_LIMITS
+                )
+                .unwrap()
+            );
+        }
+        // No part size is accepted, but none must not divide by zero either.
+        let unsized_parts = UploadBuffering::Parts {
+            part_size: 0,
+            multipart: true,
+        };
+        assert_eq!(unsized_parts.payload_bytes(0), 0);
+        assert_eq!(unsized_parts.payload_bytes(20_000), 2);
+        assert_eq!(
+            unsized_parts.payload_bytes(u64::MAX),
+            u64::MAX.div_ceil(MAX_MULTIPART_PARTS)
+        );
         // With multipart off every file is one PUT.
         let single_put = UploadBuffering::Parts {
             part_size: 25 * MIB,
@@ -3611,6 +3676,54 @@ mod sync_limit_tests {
 
         // Two parts fit the budget and a third does not.
         assert_eq!(peak.load(Ordering::SeqCst), 2 * PART);
+        assert_eq!(free_upload_memory(&budget), BUDGET);
+    }
+
+    /// A part raised past the configured size for a very large file can be
+    /// larger than the whole budget. The object stores refuse such an upload
+    /// before buffering a part, but its reservation, taken first, must not
+    /// wait for ever: it is granted the whole budget once the uploads ahead
+    /// of it are done, and the uploads behind it wait until it is released.
+    #[tokio::test]
+    async fn a_raised_part_larger_than_the_budget_takes_all_of_it() {
+        const BUDGET: u64 = 256 * MIB;
+        let buffering = UploadBuffering::Parts {
+            part_size: 16 * MIB,
+            multipart: true,
+        };
+        let budget = UploadMemoryBudget::new(BUDGET);
+        let five_tib = 5 * 1024 * 1024 * MIB;
+        let raised = buffering.payload_bytes(five_tib);
+        assert_eq!(raised, five_tib.div_ceil(MAX_MULTIPART_PARTS));
+        assert!(raised > BUDGET);
+
+        let ahead = budget.reserve(buffering.payload_bytes(64 * MIB)).await;
+        assert_eq!(free_upload_memory(&budget), BUDGET - 16 * MIB);
+        let large = tokio::spawn({
+            let budget = budget.clone();
+            async move { budget.reserve(raised).await }
+        });
+        settle().await;
+        assert!(!large.is_finished(), "waits for the upload ahead of it");
+        drop(ahead);
+        let large = tokio::time::timeout(Duration::from_secs(5), large)
+            .await
+            .expect("an oversized reservation is granted the whole budget")
+            .unwrap();
+        assert_eq!(free_upload_memory(&budget), 0);
+
+        let behind = tokio::spawn({
+            let budget = budget.clone();
+            async move { budget.reserve(16 * MIB).await }
+        });
+        settle().await;
+        assert!(!behind.is_finished(), "nothing buffers beside it");
+        drop(large);
+        let behind = tokio::time::timeout(Duration::from_secs(5), behind)
+            .await
+            .expect("the budget is free again")
+            .unwrap();
+        drop(behind);
         assert_eq!(free_upload_memory(&budget), BUDGET);
     }
 

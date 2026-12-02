@@ -21,6 +21,7 @@ use serde::Serialize;
 
 use crate::storage::ObjectStorageError;
 
+pub mod decoded_manifest_cache;
 pub mod metadata_cache;
 pub mod metastore_traits;
 pub mod metastores;

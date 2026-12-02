@@ -47,6 +47,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use indexmap::IndexSet;
 
 use crate::{catalog::manifest::Manifest, storage::ObjectStoreFormat};
 
@@ -190,13 +191,13 @@ impl CacheWeight for HashSet<String> {
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct StreamKey {
+pub(super) struct StreamKey {
     tenant: Option<String>,
     stream: String,
 }
 
 impl StreamKey {
-    fn new(stream: &str, tenant: &Option<String>) -> Self {
+    pub(super) fn new(stream: &str, tenant: &Option<String>) -> Self {
         Self {
             // `None`, "" and the default tenant all address the same root.
             tenant: tenant
@@ -232,12 +233,45 @@ impl<T> Slot<T> {
     }
 }
 
+// Preserve the ownership contract of existing callers. Shared readers keep
+// the same Manifest allocation in both tiers; neither cache retains a copy.
+#[derive(Debug)]
+enum CachedManifest {
+    Owned(Arc<Option<Manifest>>),
+    Shared(Option<Arc<Manifest>>),
+}
+
+impl CachedManifest {
+    fn owned(&self) -> Arc<Option<Manifest>> {
+        match self {
+            Self::Owned(m) => m.clone(),
+            Self::Shared(m) => Arc::new(m.as_deref().cloned()),
+        }
+    }
+
+    fn shared(&self) -> Option<Arc<Manifest>> {
+        match self {
+            Self::Owned(m) => m.as_ref().as_ref().cloned().map(Arc::new),
+            Self::Shared(m) => m.clone(),
+        }
+    }
+}
+
+impl CacheWeight for CachedManifest {
+    fn cache_weight(&self) -> usize {
+        match self {
+            Self::Owned(m) => m.cache_weight(),
+            Self::Shared(m) => m.as_deref().map_or(0, Manifest::memory_size),
+        }
+    }
+}
+
 /// The cache a manifest slot was reserved in, and its key there: where the
 /// manifest is charged once the slot is filled.
 #[derive(Clone)]
 struct ManifestHome {
     inner: Arc<Mutex<Inner>>,
-    key: Arc<(StreamKey, String)>,
+    key: ManifestKey,
     ttl: Duration,
 }
 
@@ -251,7 +285,7 @@ impl std::fmt::Debug for ManifestHome {
 }
 
 impl ManifestHome {
-    fn charge(&self, slot: &Arc<Slot<Option<Manifest>>>, bytes: usize) {
+    fn charge(&self, slot: &Arc<Slot<CachedManifest>>, bytes: usize) {
         let evicted =
             lock(&self.inner)
                 .manifests
@@ -264,7 +298,7 @@ impl ManifestHome {
 /// Handle to a reserved manifest slot in [`MetadataCache`].
 #[derive(Clone, Debug)]
 pub struct ManifestSlot {
-    slot: Arc<Slot<Option<Manifest>>>,
+    slot: Arc<Slot<CachedManifest>>,
     home: ManifestHome,
 }
 
@@ -275,6 +309,26 @@ impl ManifestSlot {
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Option<Manifest>, E>>,
+    {
+        self.load(|| async { Ok(CachedManifest::Owned(Arc::new(load().await?))) })
+            .await
+            .map(|v| v.owned())
+    }
+
+    pub async fn get_or_load_shared<E, F, Fut>(&self, load: F) -> Result<Option<Arc<Manifest>>, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Option<Arc<Manifest>>, E>>,
+    {
+        self.load(|| async { load().await.map(CachedManifest::Shared) })
+            .await
+            .map(|v| v.shared())
+    }
+
+    async fn load<E, F, Fut>(&self, load: F) -> Result<Arc<CachedManifest>, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<CachedManifest, E>>,
     {
         if let Some((_, value)) = self.slot.cell.get() {
             return Ok(value.clone());
@@ -313,13 +367,21 @@ impl ManifestSlot {
 /// back cleanly to a single fetch.
 #[derive(Debug)]
 pub struct ManifestBatchLease {
-    slot: Arc<Slot<Option<Manifest>>>,
+    slot: Arc<Slot<CachedManifest>>,
     home: ManifestHome,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl ManifestBatchLease {
     pub fn fulfill(self, value: Option<Manifest>) {
+        self.fill(CachedManifest::Owned(Arc::new(value)));
+    }
+
+    pub fn fulfill_shared(self, value: Option<Arc<Manifest>>) {
+        self.fill(CachedManifest::Shared(value));
+    }
+
+    fn fill(self, value: CachedManifest) {
         let value = Arc::new(value);
         let bytes = value.cache_weight();
         if self.slot.cell.set((Instant::now(), value)).is_ok() {
@@ -338,9 +400,40 @@ struct Entry<T> {
     sequence: u64,
 }
 
+/// Manifest keys are shared by the lookup table, eviction queues and stream index.
+type ManifestKey = Arc<(StreamKey, String)>;
+type ManifestIndex = HashMap<StreamKey, IndexSet<ManifestKey>>;
+
+trait SlotIndex<K>: Default {
+    fn insert_key(&mut self, key: &K);
+    fn remove_key(&mut self, key: &K);
+}
+
+// The other maps already have a single entry per stream or tenant.
+impl<K> SlotIndex<K> for () {
+    fn insert_key(&mut self, _: &K) {}
+    fn remove_key(&mut self, _: &K) {}
+}
+
+impl SlotIndex<ManifestKey> for ManifestIndex {
+    fn insert_key(&mut self, key: &ManifestKey) {
+        self.entry(key.0.clone()).or_default().insert(key.clone());
+    }
+
+    fn remove_key(&mut self, key: &ManifestKey) {
+        if let Some(keys) = self.get_mut(&key.0) {
+            keys.swap_remove(key);
+            if keys.is_empty() {
+                self.remove(&key.0);
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
-struct SlotMap<K, T> {
+struct SlotMap<K, T, I = ()> {
     slots: HashMap<K, Entry<T>>,
+    index: I,
     /// Keys of the slots that are still loading, in the order they were
     /// reserved in.
     loading: VecDeque<(u64, K)>,
@@ -358,10 +451,11 @@ struct SlotMap<K, T> {
     bytes: usize,
 }
 
-impl<K: Eq + Hash + Clone, T> SlotMap<K, T> {
+impl<K: Eq + Hash + Clone, T, I: SlotIndex<K>> SlotMap<K, T, I> {
     fn new(capacity: usize, max_bytes: usize) -> Self {
         Self {
             slots: HashMap::new(),
+            index: I::default(),
             loading: VecDeque::new(),
             filled: VecDeque::new(),
             next_sequence: 0,
@@ -383,6 +477,7 @@ impl<K: Eq + Hash + Clone, T> SlotMap<K, T> {
 
     fn remove(&mut self, key: &K) -> Option<Arc<Slot<T>>> {
         let entry = self.slots.remove(key)?;
+        self.index.remove_key(key);
         self.bytes = self.bytes.saturating_sub(entry.bytes);
         Some(entry.slot)
     }
@@ -499,6 +594,7 @@ impl<K: Eq + Hash + Clone, T> SlotMap<K, T> {
             },
         );
         self.loading.push_back((sequence, key.clone()));
+        self.index.insert_key(key);
         self.compact();
         (slot, evicted)
     }
@@ -555,6 +651,7 @@ impl<K: Eq + Hash + Clone, T> SlotMap<K, T> {
 
     /// Empties the map and returns its slots
     fn clear(&mut self) -> Vec<Arc<Slot<T>>> {
+        self.index = I::default();
         self.loading.clear();
         self.filled.clear();
         self.bytes = 0;
@@ -567,7 +664,7 @@ struct Inner {
     formats: SlotMap<StreamKey, ObjectStoreFormat>,
     all_stream_jsons: SlotMap<StreamKey, Vec<Bytes>>,
     stream_dates: SlotMap<StreamKey, Vec<String>>,
-    manifests: SlotMap<(StreamKey, String), Option<Manifest>>,
+    manifests: SlotMap<ManifestKey, CachedManifest, ManifestIndex>,
     listings: SlotMap<Option<String>, HashSet<String>>,
 }
 
@@ -782,9 +879,11 @@ impl MetadataCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Option<Manifest>, E>>,
     {
-        let key = (StreamKey::new(stream, tenant), path.to_owned());
-        self.get_or_load(|inner| &mut inner.manifests, &key, load)
-            .await
+        let Some((slot, lease)) = self.reserve_manifest_slot(stream, tenant, path) else {
+            return load().await.map(Arc::new);
+        };
+        drop(lease);
+        slot.get_or_load(load).await
     }
 
     /// Reserve a manifest slot before issuing a batched fetch.
@@ -802,7 +901,7 @@ impl MetadataCache {
         if !self.enabled() {
             return None;
         }
-        let key = (StreamKey::new(stream, tenant), path.to_owned());
+        let key = Arc::new((StreamKey::new(stream, tenant), path.to_owned()));
         let (slot, evicted) = {
             let mut inner = lock(&self.inner);
             inner.manifests.slot(&key, self.ttl, Instant::now())
@@ -810,7 +909,7 @@ impl MetadataCache {
         drop(evicted);
         let home = ManifestHome {
             inner: self.inner.clone(),
-            key: Arc::new(key),
+            key,
             ttl: self.ttl,
         };
         let lease = if slot.cell.get().is_none() {
@@ -841,17 +940,17 @@ impl MetadataCache {
         if !self.enabled() {
             return None;
         }
-        let key = (StreamKey::new(stream, tenant), path.to_owned());
+        let key = Arc::new((StreamKey::new(stream, tenant), path.to_owned()));
         let inner = lock(&self.inner);
         let slot = inner.manifests.get(&key)?;
         let (filled, value) = slot.cell.get()?;
-        (Instant::now().duration_since(*filled) < self.ttl).then(|| value.clone())
+        (Instant::now().duration_since(*filled) < self.ttl).then(|| value.owned())
     }
 
     /// Whether a slot for the manifest is held, be it loading, live or expired.
     #[cfg(test)]
     pub fn holds_manifest(&self, stream: &str, tenant: &Option<String>, path: &str) -> bool {
-        let key = (StreamKey::new(stream, tenant), path.to_owned());
+        let key = Arc::new((StreamKey::new(stream, tenant), path.to_owned()));
         lock(&self.inner).manifests.get(&key).is_some()
     }
 
@@ -875,24 +974,19 @@ impl MetadataCache {
     /// when it might not contain the stream (stream creation) or is still loading.
     pub fn invalidate_stream(&self, stream: &str, tenant: &Option<String>) {
         let key = StreamKey::new(stream, tenant);
+        if LazyLock::get(&METADATA_CACHE).is_some_and(|global| std::ptr::eq(self, global)) {
+            super::decoded_manifest_cache::DECODED_MANIFEST_CACHE.invalidate_stream(&key);
+        }
         let (old_format, old_jsons, old_dates, old_manifests, old_listing) = {
             let mut inner = lock(&self.inner);
             let old_format = inner.formats.remove(&key);
             let old_jsons = inner.all_stream_jsons.remove(&key);
             let old_dates = inner.stream_dates.remove(&key);
-            let manifest_keys: Vec<_> = inner
-                .manifests
-                .slots
-                .keys()
-                .filter(|(owner, _)| *owner == key)
-                .cloned()
+            let manifest_keys = inner.manifests.index.remove(&key).unwrap_or_default();
+            let old_manifests: Vec<_> = manifest_keys
+                .into_iter()
+                .filter_map(|manifest_key| inner.manifests.remove(&manifest_key))
                 .collect();
-            let mut old_manifests = Vec::with_capacity(manifest_keys.len());
-            for manifest_key in manifest_keys {
-                if let Some(slot) = inner.manifests.remove(&manifest_key) {
-                    old_manifests.push(slot);
-                }
-            }
             let listed = inner
                 .listings
                 .get(&key.tenant)
@@ -922,6 +1016,51 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     type R<T> = Result<T, String>;
+
+    fn assert_manifest_index(cache: &MetadataCache) {
+        let inner = lock(&cache.inner);
+        let mut expected = ManifestIndex::new();
+        for key in inner.manifests.slots.keys() {
+            expected
+                .entry(key.0.clone())
+                .or_default()
+                .insert(key.clone());
+        }
+        assert_eq!(inner.manifests.index, expected);
+    }
+
+    #[test]
+    fn manifest_index_tracks_loading_slots_capacity_and_stream_invalidation() {
+        let cache = MetadataCache::with_manifest_limits(Duration::from_secs(60), 3, usize::MAX);
+        let tenant = Some("acme".to_owned());
+        let reserve = |stream, tenant: &Option<String>, path| {
+            cache
+                .reserve_manifest_slot(stream, tenant, path)
+                .unwrap()
+                .1
+                .unwrap()
+        };
+        let evicted = reserve("old", &None, "a");
+        let other_tenant = reserve("logs", &tenant, "a");
+        let first = reserve("logs", &None, "a");
+        assert_manifest_index(&cache);
+        let second = reserve("logs", &None, "b");
+        assert!(!cache.holds_manifest("old", &None, "a"));
+        evicted.fulfill(Some(manifest(1)));
+        assert_manifest_index(&cache);
+
+        first.fulfill(Some(manifest(2)));
+        cache.invalidate_stream("logs", &Some(crate::parseable::DEFAULT_TENANT.into()));
+        second.fulfill(Some(manifest(3)));
+        assert_eq!(cache.resident_bytes(), 0);
+        assert!(!cache.holds_manifest("logs", &None, "a"));
+        assert!(!cache.holds_manifest("logs", &None, "b"));
+        assert!(cache.holds_manifest("logs", &tenant, "a"));
+        assert_manifest_index(&cache);
+        other_tenant.fulfill(Some(manifest(4)));
+        assert_eq!(cache.clear().entries, 1);
+        assert_manifest_index(&cache);
+    }
 
     fn manifest(rows: u64) -> Manifest {
         let mut manifest = Manifest::default();
@@ -1371,6 +1510,7 @@ mod tests {
             // One manifest makes way for each one over the limit: the cache
             // never empties, and never holds more than its limit
             assert_eq!(cache.resident_bytes(), weight * (index + 1).min(3));
+            assert_manifest_index(&cache);
             for resident in index.saturating_sub(2)..=index {
                 assert!(
                     cache
@@ -1540,6 +1680,7 @@ mod tests {
                 .unwrap();
         }
         let expiring = cache.resident_bytes();
+        assert_manifest_index(&cache);
         assert_eq!(cache.evict_expired(), Evicted::default());
         tokio::time::sleep(Duration::from_millis(260)).await;
         // Expired, and still resident: nothing has used the cache since
@@ -1553,6 +1694,7 @@ mod tests {
         );
         assert_eq!(cache.resident_bytes(), 0);
         assert_eq!(cache.evict_expired(), Evicted::default());
+        assert_manifest_index(&cache);
     }
 
     #[tokio::test]

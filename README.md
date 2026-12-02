@@ -39,7 +39,10 @@ Some of the key highlights include:
 
 Download the latest published binary from this fork (`VibeEngineeringAI/parseable`).
 The installer requires a published release containing the asset for your platform;
-it will fail if one is unavailable.
+it will fail if one is unavailable. On x86-64 Linux, the installer selects the
+`-v3` asset when glibc reports x86-64-v3 support. Older CPUs, older loaders,
+and releases without the v3 asset use the portable binary. To force a portable
+installation, replace `| sh` below with `| PARSEABLE_PORTABLE=1 sh`.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/VibeEngineeringAI/parseable/main/scripts/download.sh | sh
@@ -93,7 +96,28 @@ functional tests but exclude its six sustained k6 tests. Pushes to `main` and th
 nightly run (06:17 UTC) run the full Quest load suite and upload Rust coverage.
 Manual CI runs can select `full` to exercise those checks before merging.
 
-Release builds cache Rust dependencies per target, feature set, and profile.
+Linux x86-64 releases include portable and x86-64-v3 binaries for both the
+standard server and Kafka. The portable binaries retain their original asset
+names. The optimized names end in `-v3` and `-v3-kafka`. Linux ARM64 keeps
+the ARMv8.0 baseline and uses outlined atomics to take advantage of LSE on
+capable CPUs. Apple Silicon releases target M1, including for native C/C++
+dependencies.
+
+The production Dockerfiles use fat LTO and default to portable Linux builds.
+For a v3-only image, use
+`docker buildx build --platform linux/amd64 --build-arg PARSEABLE_TARGET_CPU=x86-64-v3 .`.
+For ARM64 fleets with a Neoverse N1 CPU floor, use `--platform linux/arm64`
+with `--build-arg PARSEABLE_TARGET_CPU=neoverse-n1`.
+The Kafka Dockerfile accepts the same CPU argument alongside its `LIB_DIR` argument.
+
+Opt-in Profile-Guided Optimization (PGO) is supported by `scripts/build-release.sh`
+via `PARSEABLE_PGO_GENERATE=/path/to/raw-dir` (instrumented build; always run with
+`LLVM_PROFILE_FILE=/path/to/raw-dir/pgo-%p-%m.profraw` and graceful `SIGTERM`
+shutdown, then merge with `llvm-profdata merge -o merged.profdata /path/to/raw-dir`)
+and `PARSEABLE_PGO_USE=/path/to/merged.profdata`. PGO stays opt-in because training
+corpus balance strongly affects small-batch burst ingest versus query/mixed workloads.
+
+Release builds cache Rust dependencies per target, CPU tier, feature set, and profile.
 The manual release workflow defaults to the existing fat-LTO profile. Its
 `release-thin-lto` option is an experiment that only uploads workflow artifacts;
 it accepts a tag, branch, or commit containing that Cargo profile and never

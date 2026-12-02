@@ -181,6 +181,9 @@ pub struct ConsumerConfig {
         env = "P_KAFKA_CONSUMER_ENABLE_AUTO_OFFSET_STORE",
         required = false,
         default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set,
         help = "Enable auto offset store"
     )]
     pub enable_auto_offset_store: bool,
@@ -254,6 +257,9 @@ pub struct ConsumerConfig {
         env = "P_KAFKA_CONSUMER_ENABLE_PARTITION_EOF",
         required = false,
         default_value_t = false,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set,
         help = "Enable partition EOF"
     )]
     pub enable_partition_eof: bool,
@@ -263,6 +269,9 @@ pub struct ConsumerConfig {
         env = "P_KAFKA_CONSUMER_CHECK_CRCS",
         required = false,
         default_value_t = false,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set,
         help = "Check CRCs on messages"
     )]
     pub check_crcs: bool,
@@ -704,7 +713,36 @@ impl KafkaConfig {
     }
 }
 
+const DEFAULT_FETCH_MESSAGE_MAX_BYTES: u64 = 1_048_576;
+const MAX_FETCH_MAX_WAIT_MS: u32 = 300_000;
+const MIN_QUEUED_MIN_MESSAGES: u32 = 1;
+const MAX_QUEUED_MIN_MESSAGES: u32 = 10_000_000;
+const MIN_QUEUED_MAX_MESSAGES_KBYTES: u32 = 1;
+const MAX_QUEUED_MAX_MESSAGES_KBYTES: u32 = 2_097_151;
+const MIN_FETCH_MESSAGE_MAX_BYTES: u64 = 1;
+const MAX_FETCH_MESSAGE_MAX_BYTES: u64 = 1_000_000_000;
+
 impl ConsumerConfig {
+    /// Resolves librdkafka's alias pair `max.partition.fetch.bytes` and
+    /// `fetch.message.max.bytes` into one canonical value.
+    ///
+    /// Setting both keys on `rdkafka::ClientConfig` causes non-deterministic
+    /// clobbering because `ClientConfig` stores properties in a `HashMap`.
+    fn resolved_fetch_message_max_bytes(&self) -> anyhow::Result<u64> {
+        let partition_bytes = u64::from(self.max_partition_fetch_bytes);
+        let message_bytes = self.fetch_message_max_bytes;
+        match (
+            partition_bytes != DEFAULT_FETCH_MESSAGE_MAX_BYTES,
+            message_bytes != DEFAULT_FETCH_MESSAGE_MAX_BYTES,
+        ) {
+            (true, true) if partition_bytes != message_bytes => anyhow::bail!(
+                "Conflicting --consumer-max-partition-fetch-bytes ({partition_bytes}) and --consumer-fetch-message-max-bytes ({message_bytes}): these are aliases in librdkafka and must match"
+            ),
+            (false, true) => Ok(message_bytes),
+            _ => Ok(partition_bytes),
+        }
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.group_id.is_empty() {
             anyhow::bail!("Consumer group ID must not be empty");
@@ -712,10 +750,45 @@ impl ConsumerConfig {
         if self.topics.is_empty() {
             anyhow::bail!("At least one topic must be specified");
         }
+        if self.fetch_max_wait_ms > MAX_FETCH_MAX_WAIT_MS {
+            anyhow::bail!(
+                "Consumer fetch max wait ({}) must be at most {MAX_FETCH_MAX_WAIT_MS} ms",
+                self.fetch_max_wait_ms
+            );
+        }
+        if !(MIN_QUEUED_MIN_MESSAGES..=MAX_QUEUED_MIN_MESSAGES).contains(&self.queued_min_messages)
+        {
+            anyhow::bail!(
+                "Consumer queued min messages ({}) must be between {MIN_QUEUED_MIN_MESSAGES} and {MAX_QUEUED_MIN_MESSAGES}",
+                self.queued_min_messages
+            );
+        }
+        if !(MIN_QUEUED_MAX_MESSAGES_KBYTES..=MAX_QUEUED_MAX_MESSAGES_KBYTES)
+            .contains(&self.queued_max_messages_kbytes)
+        {
+            anyhow::bail!(
+                "Consumer queued max messages kbytes ({}) must be between {MIN_QUEUED_MAX_MESSAGES_KBYTES} and {MAX_QUEUED_MAX_MESSAGES_KBYTES}",
+                self.queued_max_messages_kbytes
+            );
+        }
+        let fetch_message_max_bytes = self.resolved_fetch_message_max_bytes()?;
+        if !(MIN_FETCH_MESSAGE_MAX_BYTES..=MAX_FETCH_MESSAGE_MAX_BYTES)
+            .contains(&fetch_message_max_bytes)
+        {
+            anyhow::bail!(
+                "Consumer fetch message max bytes ({fetch_message_max_bytes}) must be between {MIN_FETCH_MESSAGE_MAX_BYTES} and {MAX_FETCH_MESSAGE_MAX_BYTES}"
+            );
+        }
         Ok(())
     }
 
     fn apply_to_config(&self, config: &mut ClientConfig) {
+        let fetch_message_max_bytes =
+            self.resolved_fetch_message_max_bytes().unwrap_or_else(|_| {
+                self.fetch_message_max_bytes
+                    .max(u64::from(self.max_partition_fetch_bytes))
+            });
+
         config
             .set("group.id", &self.group_id)
             .set(
@@ -732,12 +805,27 @@ impl ConsumerConfig {
                 self.max_poll_interval_ms.to_string(),
             )
             .set("enable.auto.commit", "false")
+            .set(
+                "enable.auto.offset.store",
+                self.enable_auto_offset_store.to_string(),
+            )
             .set("fetch.min.bytes", self.fetch_min_bytes.to_string())
             .set("fetch.max.bytes", self.fetch_max_bytes.to_string())
+            .set("fetch.wait.max.ms", self.fetch_max_wait_ms.to_string())
             .set(
-                "max.partition.fetch.bytes",
-                self.max_partition_fetch_bytes.to_string(),
+                "fetch.message.max.bytes",
+                fetch_message_max_bytes.to_string(),
             )
+            .set("queued.min.messages", self.queued_min_messages.to_string())
+            .set(
+                "queued.max.messages.kbytes",
+                self.queued_max_messages_kbytes.to_string(),
+            )
+            .set(
+                "enable.partition.eof",
+                self.enable_partition_eof.to_string(),
+            )
+            .set("check.crcs", self.check_crcs.to_string())
             .set("isolation.level", self.isolation_level.to_string())
             .set("group.instance.id", self.group_instance_id.to_string())
             .set("statistics.interval.ms", self.stats_interval_ms.to_string());
@@ -1555,6 +1643,223 @@ mod tests {
             .expect_err("an explicitly empty tenant ID must fail parsing");
         assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
         assert!(error.to_string().contains("--consumer-tenant-id"));
+    }
+
+    #[test]
+    fn all_consumer_config_flags_apply_and_validate_with_native_librdkafka() {
+        let mut kafka = KafkaConfig::default();
+        let consumer = kafka.consumer.as_mut().unwrap();
+        consumer.topics = vec!["logs".to_string()];
+        consumer.enable_auto_offset_store = false;
+        consumer.fetch_max_wait_ms = 750;
+        consumer.queued_min_messages = 50_000;
+        consumer.queued_max_messages_kbytes = 32_768;
+        consumer.enable_partition_eof = true;
+        consumer.check_crcs = true;
+        consumer.fetch_message_max_bytes = 2_097_152;
+
+        kafka
+            .validate()
+            .expect("valid custom consumer flags must pass validation");
+
+        let client_config = kafka.to_rdkafka_consumer_config();
+        let expected = [
+            ("enable.auto.offset.store", "false"),
+            ("fetch.wait.max.ms", "750"),
+            ("queued.min.messages", "50000"),
+            ("queued.max.messages.kbytes", "32768"),
+            ("enable.partition.eof", "true"),
+            ("check.crcs", "true"),
+            ("fetch.message.max.bytes", "2097152"),
+        ];
+        for (key, value) in expected {
+            assert_eq!(client_config.get(key), Some(value), "ClientConfig[{key}]");
+        }
+        assert_eq!(
+            client_config.get("max.partition.fetch.bytes"),
+            None,
+            "alias key must not be emitted alongside canonical fetch.message.max.bytes"
+        );
+
+        let native = client_config
+            .create_native_config()
+            .expect("librdkafka must accept every configured consumer property");
+        for (key, value) in expected {
+            assert_eq!(
+                native.get(key).expect("native librdkafka get"),
+                value,
+                "native librdkafka config[{key}]"
+            );
+        }
+        assert_eq!(
+            native
+                .get("max.partition.fetch.bytes")
+                .expect("native alias get"),
+            "2097152"
+        );
+    }
+
+    #[test]
+    fn fetch_message_max_bytes_and_max_partition_fetch_bytes_alias_resolution() {
+        let base_consumer = || ConsumerConfig {
+            topics: vec!["logs".to_string()],
+            ..Default::default()
+        };
+
+        // 1. Only max_partition_fetch_bytes overridden.
+        let mut only_partition = KafkaConfig {
+            consumer: Some(ConsumerConfig {
+                max_partition_fetch_bytes: 4_000_000,
+                ..base_consumer()
+            }),
+            ..Default::default()
+        };
+        assert!(only_partition.validate().is_ok());
+        let cfg = only_partition.to_rdkafka_consumer_config();
+        assert_eq!(cfg.get("fetch.message.max.bytes"), Some("4000000"));
+        assert_eq!(cfg.get("max.partition.fetch.bytes"), None);
+        let native = cfg.create_native_config().unwrap();
+        assert_eq!(native.get("fetch.message.max.bytes").unwrap(), "4000000");
+
+        // 2. Only fetch_message_max_bytes overridden.
+        only_partition.consumer = Some(ConsumerConfig {
+            fetch_message_max_bytes: 8_000_000,
+            ..base_consumer()
+        });
+        assert!(only_partition.validate().is_ok());
+        let cfg = only_partition.to_rdkafka_consumer_config();
+        assert_eq!(cfg.get("fetch.message.max.bytes"), Some("8000000"));
+        assert_eq!(cfg.get("max.partition.fetch.bytes"), None);
+        let native = cfg.create_native_config().unwrap();
+        assert_eq!(native.get("max.partition.fetch.bytes").unwrap(), "8000000");
+
+        // 3. Both set to the same non-default value.
+        let matching = KafkaConfig {
+            consumer: Some(ConsumerConfig {
+                max_partition_fetch_bytes: 4_000_000,
+                fetch_message_max_bytes: 4_000_000,
+                ..base_consumer()
+            }),
+            ..Default::default()
+        };
+        assert!(matching.validate().is_ok());
+        let cfg = matching.to_rdkafka_consumer_config();
+        assert_eq!(cfg.get("fetch.message.max.bytes"), Some("4000000"));
+        assert_eq!(cfg.get("max.partition.fetch.bytes"), None);
+
+        // 4. Both set to conflicting non-default values.
+        let conflicting = KafkaConfig {
+            consumer: Some(ConsumerConfig {
+                max_partition_fetch_bytes: 2_000_000,
+                fetch_message_max_bytes: 4_000_000,
+                ..base_consumer()
+            }),
+            ..Default::default()
+        };
+        let err = conflicting
+            .validate()
+            .expect_err("conflicting alias values must fail validation");
+        assert!(err.to_string().contains("aliases in librdkafka"), "{err}");
+    }
+
+    #[test]
+    fn consumer_config_rejects_out_of_range_librdkafka_values() {
+        let valid = || ConsumerConfig {
+            topics: vec!["logs".to_string()],
+            ..Default::default()
+        };
+        assert!(valid().validate().is_ok());
+
+        let invalid_cases: Vec<(&str, ConsumerConfig)> = vec![
+            (
+                "fetch_max_wait_ms > 300_000",
+                ConsumerConfig {
+                    fetch_max_wait_ms: 300_001,
+                    ..valid()
+                },
+            ),
+            (
+                "queued_min_messages == 0",
+                ConsumerConfig {
+                    queued_min_messages: 0,
+                    ..valid()
+                },
+            ),
+            (
+                "queued_min_messages > 10_000_000",
+                ConsumerConfig {
+                    queued_min_messages: 10_000_001,
+                    ..valid()
+                },
+            ),
+            (
+                "queued_max_messages_kbytes == 0",
+                ConsumerConfig {
+                    queued_max_messages_kbytes: 0,
+                    ..valid()
+                },
+            ),
+            (
+                "queued_max_messages_kbytes > 2_097_151",
+                ConsumerConfig {
+                    queued_max_messages_kbytes: 2_097_152,
+                    ..valid()
+                },
+            ),
+            (
+                "fetch_message_max_bytes == 0",
+                ConsumerConfig {
+                    fetch_message_max_bytes: 0,
+                    ..valid()
+                },
+            ),
+            (
+                "fetch_message_max_bytes > 1_000_000_000",
+                ConsumerConfig {
+                    fetch_message_max_bytes: 1_000_000_001,
+                    ..valid()
+                },
+            ),
+            (
+                "max_partition_fetch_bytes == 0",
+                ConsumerConfig {
+                    max_partition_fetch_bytes: 0,
+                    ..valid()
+                },
+            ),
+        ];
+
+        for (label, cfg) in invalid_cases {
+            assert!(
+                cfg.validate().is_err(),
+                "expected validation error for {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_boolean_consumer_flags_support_explicit_false_and_bare_true() {
+        #[derive(Debug, Parser)]
+        struct ConsumerCli {
+            #[command(flatten)]
+            consumer: ConsumerConfig,
+        }
+
+        let default_cli = ConsumerCli::try_parse_from(["test"]).unwrap();
+        assert!(default_cli.consumer.enable_auto_offset_store);
+        assert!(!default_cli.consumer.enable_partition_eof);
+        assert!(!default_cli.consumer.check_crcs);
+
+        let cli = ConsumerCli::try_parse_from([
+            "test",
+            "--consumer-enable-auto-offset-store=false",
+            "--consumer-enable-partition-eof",
+            "--consumer-check-crcs=true",
+        ])
+        .expect("boolean consumer flags should parse");
+        assert!(!cli.consumer.enable_auto_offset_store);
+        assert!(cli.consumer.enable_partition_eof);
+        assert!(cli.consumer.check_crcs);
     }
 }
 

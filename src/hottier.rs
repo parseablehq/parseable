@@ -17,6 +17,7 @@
  */
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     future::Future,
     io,
@@ -62,9 +63,74 @@ mod local_state;
 mod planner;
 
 use local_state::{
-    RuntimeState, cleanup_stale_partials, load_or_rebuild, persist_checkpoint, verify_bucket,
+    BucketScan, MinuteTotals, RuntimeState, cleanup_stale_partials, load_or_rebuild,
+    persist_checkpoint, verify_bucket,
 };
 use planner::{WorkItem, build_work, local_file_matches_expected_size};
+
+#[derive(Default)]
+struct MinuteInventory {
+    files: BTreeMap<PathBuf, u64>,
+    mismatch: bool,
+}
+
+fn build_local_inventory(
+    manifests: &BTreeMap<String, Vec<Manifest>>,
+    latest_minutes: u64,
+    cache_root: &Path,
+) -> (planner::WorkPlan, HashMap<PathBuf, MinuteInventory>) {
+    let observations = RefCell::new(HashMap::<PathBuf, MinuteInventory>::new());
+    let plan = build_work(manifests, latest_minutes, cache_root, |path, size| {
+        let valid = local_file_matches_expected_size(path, size);
+        if let Some(minute) = planner::minute_ancestor(path) {
+            let mut observations = observations.borrow_mut();
+            let inventory = observations.entry(minute.to_owned()).or_default();
+            inventory.files.insert(path.to_owned(), size);
+            inventory.mismatch |= !valid;
+        }
+        valid
+    });
+    (plan, observations.into_inner())
+}
+
+fn reconcile_active_buckets(
+    scans: &mut HashMap<String, BucketScan>,
+    plan: &planner::WorkPlan,
+    mut observations: HashMap<PathBuf, MinuteInventory>,
+    stream_root: &Path,
+    current_minute: DateTime<Utc>,
+) -> io::Result<Vec<(String, MinuteTotals)>> {
+    scans.retain(|key, _| plan.active_minute_paths.contains(&stream_root.join(key)));
+    let mut verified = Vec::new();
+    for path in &plan.active_minute_paths {
+        let Ok(minute) = path.strip_prefix(stream_root) else {
+            continue;
+        };
+        let key = minute.to_string_lossy();
+        let completed =
+            extract_datetime(&key).is_some_and(|start| start.and_utc() < current_minute);
+        let manifest = observations
+            .remove(path)
+            .filter(|minute| completed && !minute.mismatch)
+            .map(|minute| minute.files);
+        if let Some(files) = &manifest
+            && scans
+                .get(key.as_ref())
+                .is_some_and(|scan| scan.unchanged(files))
+        {
+            continue;
+        }
+        let cacheable = manifest.is_some();
+        let scan = BucketScan::read(path, manifest)?;
+        verified.push((key.to_string(), scan.totals.clone()));
+        if cacheable {
+            scans.insert(key.into_owned(), scan);
+        } else {
+            scans.remove(key.as_ref());
+        }
+    }
+    Ok(verified)
+}
 
 async fn run_bounded_newest_first<T, P, O, Prepare, PrepareFut, Start, StartFut>(
     work: Vec<T>,
@@ -345,6 +411,12 @@ struct DownloadContext {
     disk_budget: DiskBudget,
     active: Arc<AtomicUsize>,
     maximum: Arc<AtomicUsize>,
+}
+
+enum DownloadTarget {
+    Skip,
+    Missing,
+    Removed(u64),
 }
 
 struct PreparedWork {
@@ -1155,7 +1227,7 @@ impl HotTierManager {
         let state = self.get_or_load_state(stream, tenant_id).await?;
         let _sync = state.sync.lock().await;
         let latest_minutes = PARSEABLE.options.hot_tier_latest_minutes;
-        let previous_watermark = state.runtime.lock().await.source_watermark;
+        let previous_watermark = state.runtime.lock().await.source_watermark();
         let candidate_dates = Self::inventory_dates(anchor, previous_watermark, latest_minutes);
         let inventory_started = std::time::Instant::now();
 
@@ -1163,17 +1235,18 @@ impl HotTierManager {
             .fetch_manifests(stream, tenant_id, &candidate_dates)
             .await?;
         let cache_root = self.hot_tier_path;
-        let plan = tokio::task::spawn_blocking(move || {
-            build_work(
-                &s3_manifests,
-                latest_minutes,
-                cache_root,
-                local_file_matches_expected_size,
-            )
+        let stream_root = self.stream_root(stream, tenant_id);
+        let inventory_root = stream_root.clone();
+        let mut scans = state.runtime.lock().await.take_scans();
+        let (plan, verified, scans) = tokio::task::spawn_blocking(move || -> io::Result<_> {
+            let (plan, observations) =
+                build_local_inventory(&s3_manifests, latest_minutes, cache_root);
+            let verified =
+                reconcile_active_buckets(&mut scans, &plan, observations, &inventory_root, anchor)?;
+            Ok((plan, verified, scans))
         })
         .await
-        .map_err(|error| HotTierError::Anyhow(error.into()))?;
-        let stream_root = self.stream_root(stream, tenant_id);
+        .map_err(|error| HotTierError::Anyhow(error.into()))??;
         let total_bytes: u64 = plan.items.iter().map(|item| item.size).sum();
         let oldest_missing_lag_seconds = plan
             .items
@@ -1197,28 +1270,15 @@ impl HotTierManager {
             .record("work_count", plan.items.len())
             .record("total_bytes", total_bytes);
 
-        // The checkpoint is authoritative for old buckets, but the active
-        // source window is remeasured on every pass so wrong-sized/missing
-        // files cannot inflate runtime usage.
         {
             let mut runtime = state.runtime.lock().await;
-            if let Some(watermark) = plan.source_watermark
-                && runtime.source_watermark != Some(watermark)
-            {
-                runtime.source_watermark = Some(watermark);
-                runtime.dirty = true;
+            if let Some(watermark) = plan.source_watermark {
+                runtime.set_source_watermark(watermark);
             }
-            for minute_path in &plan.active_minute_paths {
-                let Ok(minute) = minute_path.strip_prefix(&stream_root) else {
-                    continue;
-                };
-                let key = minute.to_string_lossy().into_owned();
-                let totals = verify_bucket(&stream_root, &key).await?;
-                if runtime.minutes.get(&key) != Some(&totals) {
-                    runtime.minutes.insert(key, totals);
-                    runtime.dirty = true;
-                }
+            for (key, totals) in verified {
+                runtime.set_bucket(key, totals);
             }
+            runtime.restore_scans(scans);
         }
 
         let stats = TickStats {
@@ -1229,8 +1289,9 @@ impl HotTierManager {
                 .download_work(stream, tenant_id, &state, &stream_root, plan.items)
                 .await?
         };
-        let (used, reserved, watermark) =
-            self.flush_state_if_dirty(stream, tenant_id, &state).await?;
+        let (used, reserved, watermark) = self
+            .flush_state_if_dirty(stream, tenant_id, &state, false)
+            .await?;
 
         if let Some(watermark) = watermark {
             HOT_TIER_SOURCE_WATERMARK_SECONDS
@@ -1282,26 +1343,38 @@ impl HotTierManager {
         Ok(())
     }
 
-    // Dirty stays set across failed writes. A subsequent tick retries even if
-    // its inventory, watermark and download counts are otherwise unchanged.
+    // Callers hold the per-stream sync guard, so checkpoint publication is ordered.
     async fn flush_state_if_dirty(
         &self,
         stream: &str,
         tenant_id: &Option<String>,
         state: &StreamSyncState,
+        force: bool,
     ) -> Result<(u64, u64, Option<DateTime<Utc>>), HotTierError> {
-        let mut runtime = state.runtime.lock().await;
-        let used = runtime.used_bytes();
-        let reserved = runtime.reserved_bytes();
-        if runtime.dirty {
-            let mut metadata = self.read_hot_tier_config(stream, tenant_id).await?;
-            persist_checkpoint(&self.stream_root(stream, tenant_id), &runtime).await?;
-            metadata.used_size = used;
-            metadata.available_size = metadata.size.saturating_sub(used.saturating_add(reserved));
-            self.put_hot_tier(stream, &mut metadata, tenant_id).await?;
-            runtime.dirty = false;
-        }
-        Ok((used, reserved, runtime.source_watermark))
+        let runtime = state.runtime.lock().await;
+        let usage = (
+            runtime.used_bytes(),
+            runtime.reserved_bytes(),
+            runtime.source_watermark(),
+        );
+        let Some((generation, snapshot)) = runtime.checkpoint_if_due(force, Instant::now()) else {
+            return Ok(usage);
+        };
+        drop(runtime);
+        let mut metadata = self.read_hot_tier_config(stream, tenant_id).await?;
+        persist_checkpoint(&self.stream_root(stream, tenant_id), snapshot).await?;
+        metadata.used_size = usage.0;
+        metadata.available_size = metadata
+            .size
+            .saturating_sub(usage.0)
+            .saturating_sub(usage.1);
+        self.put_hot_tier(stream, &mut metadata, tenant_id).await?;
+        state
+            .runtime
+            .lock()
+            .await
+            .checkpoint_written(generation, Instant::now());
+        Ok(usage)
     }
 
     fn inventory_dates(
@@ -1549,18 +1622,14 @@ impl HotTierManager {
         if item.size > quota {
             return Ok(None);
         }
-        let Some(removed_wrong_sized_file) = self
+        let local = self
             .prepare_local_file_for_download(state, minute, item, disk_budget)
-            .await?
-        else {
-            return Ok(None);
-        };
+            .await?;
         let mut runtime = state.runtime.lock().await;
-        if removed_wrong_sized_file {
-            runtime.dirty = true;
-            runtime
-                .minutes
-                .insert(minute.to_owned(), verify_bucket(stream_root, minute).await?);
+        match local {
+            DownloadTarget::Skip => return Ok(None),
+            DownloadTarget::Missing => {}
+            DownloadTarget::Removed(bytes) => runtime.remove_file(minute, bytes),
         }
         runtime.mark_bucket_inflight(minute);
         let reclaim_target = required_reclaim(
@@ -1601,7 +1670,7 @@ impl HotTierManager {
                     return Err(error.into());
                 }
             };
-            runtime.minutes.insert(oldest.clone(), totals);
+            runtime.set_bucket(oldest.clone(), totals);
             let path = stream_root.join(&oldest);
             match fs::remove_dir_all(&path).await {
                 Ok(()) => {}
@@ -1631,31 +1700,33 @@ impl HotTierManager {
         minute: &str,
         item: &WorkItem,
         disk_budget: &DiskBudget,
-    ) -> Result<Option<bool>, HotTierError> {
+    ) -> Result<DownloadTarget, HotTierError> {
         let local_path = self.hot_tier_path.join(&item.path);
-        let removed_wrong_sized_file = match fs::metadata(&local_path).await {
-            Ok(metadata) if metadata.len() == item.size => return Ok(None),
+        let target = match fs::metadata(&local_path).await {
+            Ok(metadata) if metadata.len() == item.size => return Ok(DownloadTarget::Skip),
             Ok(_) => {
                 let _reconciliation_guard = state.eviction.write().await;
                 if state.bucket_is_pinned(minute) {
-                    return Ok(None);
+                    return Ok(DownloadTarget::Skip);
                 }
                 match fs::metadata(&local_path).await {
-                    Ok(metadata) if metadata.len() == item.size => return Ok(None),
+                    Ok(metadata) if metadata.len() == item.size => return Ok(DownloadTarget::Skip),
                     Ok(metadata) => {
                         let removed_bytes = metadata.len();
                         fs::remove_file(&local_path).await?;
                         disk_budget.credit_eviction(removed_bytes);
-                        true
+                        DownloadTarget::Removed(removed_bytes)
                     }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        DownloadTarget::Missing
+                    }
                     Err(error) => return Err(error.into()),
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => DownloadTarget::Missing,
             Err(error) => return Err(error.into()),
         };
-        Ok(Some(removed_wrong_sized_file))
+        Ok(target)
     }
 
     async fn remove_file_if_unpinned(
@@ -1742,13 +1813,10 @@ impl HotTierManager {
                     continue;
                 }
             }
-            let mut runtime = state.runtime.lock().await;
-            runtime
-                .minutes
-                .retain(|minute, _| !Path::new(minute).starts_with(&key));
-            runtime.dirty = true;
+            state.runtime.lock().await.remove_date(&key);
         }
-        self.flush_state_if_dirty(stream, tenant_id, &state).await?;
+        self.flush_state_if_dirty(stream, tenant_id, &state, true)
+            .await?;
         drop(admission);
         if let Some(err) = prune_err {
             return Err(err);
@@ -2350,18 +2418,18 @@ mod tests {
         let state = StreamSyncState::default();
         // Even the config is absent: an idle flush must do no filesystem I/O.
         manager
-            .flush_state_if_dirty("logs", &None, &state)
+            .flush_state_if_dirty("logs", &None, &state, false)
             .await
             .unwrap();
         assert!(!root.join("logs").exists());
-        state.runtime.lock().await.dirty = true;
+        state.runtime.lock().await.set_source_watermark(Utc::now());
         assert!(
             manager
-                .flush_state_if_dirty("logs", &None, &state)
+                .flush_state_if_dirty("logs", &None, &state, false)
                 .await
                 .is_err()
         );
-        assert!(state.runtime.lock().await.dirty);
+        assert!(state.runtime.lock().await.is_dirty());
         assert!(!root.join("logs").exists());
         tokio::fs::create_dir_all(root.join("logs")).await.unwrap();
         tokio::fs::write(
@@ -2371,17 +2439,135 @@ mod tests {
         .await
         .unwrap();
         manager
-            .flush_state_if_dirty("logs", &None, &state)
+            .flush_state_if_dirty("logs", &None, &state, false)
             .await
             .unwrap();
-        assert!(!state.runtime.lock().await.dirty);
+        assert!(!state.runtime.lock().await.is_dirty());
         let checkpoint = root.join("logs").join(super::local_state::INDEX_FILENAME);
         tokio::fs::remove_file(&checkpoint).await.unwrap();
         manager
-            .flush_state_if_dirty("logs", &None, &state)
+            .flush_state_if_dirty("logs", &None, &state, false)
             .await
             .unwrap();
         assert!(!checkpoint.exists());
+        state
+            .runtime
+            .lock()
+            .await
+            .set_source_watermark(Utc::now() + chrono::Duration::minutes(1));
+        manager
+            .flush_state_if_dirty("logs", &None, &state, false)
+            .await
+            .unwrap();
+        assert!(state.runtime.lock().await.is_dirty());
+        assert!(!checkpoint.exists());
+        tokio::fs::create_dir(&checkpoint).await.unwrap();
+        assert!(
+            manager
+                .flush_state_if_dirty("logs", &None, &state, true)
+                .await
+                .is_err()
+        );
+        assert!(state.runtime.lock().await.is_dirty());
+        tokio::fs::remove_dir(&checkpoint).await.unwrap();
+        manager
+            .flush_state_if_dirty("logs", &None, &state, true)
+            .await
+            .unwrap();
+        assert!(checkpoint.is_file());
+        assert!(!state.runtime.lock().await.is_dirty());
+    }
+
+    #[test]
+    fn reconciles_live_mismatched_and_modified_minutes_and_skips_unchanged_trees() {
+        use std::{collections::HashMap, fs, time::SystemTime};
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path();
+        let stream = cache.join("logs");
+        let key = "date=2026-07-16/hour=12/minute=00";
+        let minute = stream.join(key);
+        let nested = minute.join("region=west");
+        fs::create_dir_all(&nested).unwrap();
+        let known = nested.join("known.parquet");
+        let extra = nested.join("extra.parquet");
+        fs::write(&known, [0; 7]).unwrap();
+        fs::write(&extra, [0; 3]).unwrap();
+        // Model a settled directory without depending on the test runner's clock speed.
+        for dir in [&nested, &minute] {
+            fs::File::open(dir)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH)
+                .unwrap();
+        }
+        let mut scans = HashMap::new();
+        let timestamp = Utc.with_ymd_and_hms(2026, 7, 16, 12, 0, 0).unwrap();
+        let later = timestamp + chrono::Duration::minutes(1);
+        let file = |path: &std::path::Path, size| {
+            manifest_file(path.strip_prefix(cache).unwrap().to_str().unwrap(), size)
+        };
+        let mut files = vec![file(&known, 7)];
+        let mut tick = |files: &[File], now| {
+            let manifests = std::collections::BTreeMap::from([(
+                "date".into(),
+                vec![super::Manifest {
+                    files: files.to_vec(),
+                    ..Default::default()
+                }],
+            )]);
+            let (plan, observations) = super::build_local_inventory(&manifests, 5, cache);
+            super::reconcile_active_buckets(&mut scans, &plan, observations, &stream, now)
+                .unwrap()
+                .into_iter()
+                .map(|(_, totals)| totals.bytes)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(tick(&files, timestamp), [10]);
+        assert_eq!(tick(&files, timestamp), [10]);
+        assert_eq!(tick(&files, later), [10]);
+        assert!(tick(&files, later).is_empty());
+
+        // Replacing a manifest entry with another of equal size and count must
+        // still refresh the minute. Every file continues through the planner.
+        let replacement = nested.join("replacement.parquet");
+        fs::write(&replacement, [0; 7]).unwrap();
+        fs::File::open(&nested)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(tick(&files, later), [17]);
+        assert!(tick(&files, later).is_empty());
+        files[0] = file(&replacement, 7);
+        assert_eq!(tick(&files, later), [17]);
+        assert!(tick(&files, later).is_empty());
+        files[0] = file(&known, 7);
+        fs::remove_file(replacement).unwrap();
+        fs::File::open(&nested)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(tick(&files, later), [10]);
+
+        // Growing a local-only file leaves all directory stamps unchanged.
+        fs::write(&extra, [0; 12]).unwrap();
+        assert_eq!(tick(&files, later), [19]);
+        assert!(tick(&files, later).is_empty());
+        let new_file = nested.join("late.parquet");
+        fs::write(&new_file, [0; 5]).unwrap();
+        assert_eq!(tick(&files, later), [24]);
+        fs::remove_file(new_file).unwrap();
+        assert_eq!(tick(&files, later), [19]);
+
+        fs::File::open(&nested)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(tick(&files, later), [19]);
+        assert!(tick(&files, later).is_empty());
+        fs::write(&known, [0; 1]).unwrap();
+        assert_eq!(tick(&files, later), [13]);
+        assert_eq!(tick(&files, later), [13]);
+        fs::remove_dir_all(&minute).unwrap();
+        assert_eq!(tick(&files, later), [0]);
     }
 
     #[tokio::test]
@@ -2468,7 +2654,7 @@ mod tests {
         }
         let mut runtime = RuntimeState::default();
         for minute in [oldest, next] {
-            runtime.minutes.insert(
+            runtime.set_bucket(
                 minute.to_owned(),
                 MinuteTotals {
                     bytes: 100,
@@ -2519,7 +2705,7 @@ mod tests {
             .unwrap();
 
         let mut runtime = RuntimeState::default();
-        runtime.minutes.insert(
+        runtime.set_bucket(
             oldest.to_owned(),
             MinuteTotals {
                 bytes: 100,
@@ -2587,7 +2773,7 @@ mod tests {
         tokio::fs::write(&local_path, [0_u8; 100]).await.unwrap();
 
         let mut runtime = RuntimeState::default();
-        runtime.minutes.insert(
+        runtime.set_bucket(
             minute.to_owned(),
             MinuteTotals {
                 bytes: 100,
@@ -2595,6 +2781,12 @@ mod tests {
                 verified: true,
             },
         );
+        // Another download has published its file and is waiting to commit.
+        // Rescanning here would charge these bytes twice.
+        let pending = "logs/date=2026-07-16/hour=12/minute=00/pending.parquet";
+        runtime.mark_bucket_inflight(minute);
+        assert!(runtime.try_reserve(pending, 30, 1000));
+        tokio::fs::write(root.join(pending), [0; 30]).await.unwrap();
         let state = Arc::new(StreamSyncState {
             runtime: tokio::sync::Mutex::new(runtime),
             ..StreamSyncState::default()
@@ -2635,6 +2827,11 @@ mod tests {
 
         assert_eq!(reservation.map(|(bytes, _)| bytes), Some(0));
         assert!(!local_path.exists());
+        let mut runtime = state.runtime.lock().await;
+        assert_eq!(runtime.used_bytes(), 0);
+        runtime.finish_item(pending, minute, true);
+        assert_eq!(runtime.used_bytes(), 30);
+        assert_eq!(runtime.reserved_bytes(), 50);
     }
 
     #[tokio::test]
@@ -2653,7 +2850,7 @@ mod tests {
 
         let mut runtime = RuntimeState::default();
         for minute in [oldest, pinned] {
-            runtime.minutes.insert(
+            runtime.set_bucket(
                 minute.to_owned(),
                 MinuteTotals {
                     bytes: 100,

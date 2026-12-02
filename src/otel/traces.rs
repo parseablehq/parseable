@@ -15,6 +15,8 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  *
  */
+use std::sync::Arc;
+
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::common::v1::InstrumentationScope;
 use opentelemetry_proto::tonic::common::v1::KeyValue;
@@ -30,12 +32,17 @@ use serde_json::{Map, Value};
 
 use crate::metrics::increment_traces_collected_by_date;
 use crate::otel::otel_utils::flatten_attributes;
+use crate::utils::json::flatten::{json_compact_len, string_json_len};
 
+use super::logs::scalar_attributes;
 use super::otel_utils::attribute_capacity;
 use super::otel_utils::convert_epoch_nano_to_timestamp;
 use super::otel_utils::fit_map;
 use super::otel_utils::insert_attributes_fitted;
-use super::sink::RowSink;
+use super::sink::{
+    ENTRY_BYTES, OtelTime, RowSink, VALUE_BYTES, heap_bytes, map_cloned_bytes,
+    value_cloned_heap_bytes, value_heap_bytes,
+};
 
 pub const OTEL_TRACES_KNOWN_FIELD_LIST: [&str; 32] = [
     "scope_name",
@@ -141,6 +148,14 @@ pub fn span_rows<S: RowSink + ?Sized>(
     parents: &SpanParents<'_>,
     sink: &mut S,
 ) -> Result<(), S::Error> {
+    sink.trace_span(span, parents)
+}
+
+pub(crate) fn span_rows_fallback<S: RowSink + ?Sized>(
+    span: &Span,
+    parents: &SpanParents<'_>,
+    sink: &mut S,
+) -> Result<(), S::Error> {
     // The scope, schema URL and resource fields every row of the span gets
     let extra = parents.scope_fields.len() + 1 + parents.resource_fields.len();
     let span_record_json = flatten_span_fields(span, extra);
@@ -184,6 +199,7 @@ pub fn flatten_traces_into<S: RowSink + ?Sized>(
                 scope_schema_url: &scope_span.schema_url,
                 resource_fields: &resource_fields,
             };
+            sink.trace_scope();
             for span in &scope_span.spans {
                 span_rows(span, &parents, sink)?;
             }
@@ -527,6 +543,651 @@ pub fn insert_links_attributes(map: &mut Map<String, Value>, attributes: &[KeyVa
     for (key, value) in attributes_json {
         map.insert(format!("link_{}", key), value);
     }
+}
+
+pub(crate) const SPAN_ID_KEYS: [&str; 3] = ["span_trace_id", "span_span_id", "span_parent_span_id"];
+pub(crate) const SPAN_TIME_KEYS: [&str; 2] =
+    ["span_start_time_unix_nano", "span_end_time_unix_nano"];
+pub(crate) const LINK_ID_KEYS: [&str; 2] = ["link_span_id", "link_trace_id"];
+
+fn trace_fixed_key(key: &str) -> bool {
+    matches!(
+        key,
+        "span_trace_id"
+            | "span_span_id"
+            | "span_trace_state"
+            | "span_parent_span_id"
+            | "span_flags"
+            | "span_flags_description"
+            | "span_name"
+            | "span_kind"
+            | "span_kind_description"
+            | "span_start_time_unix_nano"
+            | "span_start_time_unix_nano_epoch"
+            | "span_end_time_unix_nano"
+            | "span_end_time_unix_nano_epoch"
+            | "span_duration_ns"
+            | "span_dropped_attributes_count"
+            | "span_dropped_events_count"
+            | "span_dropped_links_count"
+            | "span_status_message"
+            | "span_status_code"
+            | "span_status_description"
+            | "event_time_unix_nano"
+            | "event_time_unix_nano_epoch"
+            | "event_name"
+            | "event_duration_ns"
+            | "event_dropped_attributes_count"
+            | "link_span_id"
+            | "link_trace_id"
+            | "link_dropped_attributes_count"
+            | "scope_schema_url"
+    )
+}
+
+#[inline]
+fn scalar_value(value: &Value) -> bool {
+    matches!(value, Value::String(_) | Value::Bool(_) | Value::Number(_))
+}
+
+#[inline]
+fn entry_bytes(key_len: usize, value_cap: usize) -> usize {
+    ENTRY_BYTES + heap_bytes(key_len) + heap_bytes(value_cap)
+}
+
+#[inline]
+fn value_arrow_data_bytes(value: &Value) -> usize {
+    match value {
+        Value::String(s) => s.len(),
+        _ => 0,
+    }
+}
+
+/// Disjoint scope, `scope_schema_url`, and resource fields shared by every span
+/// (and its events/links) in one `ScopeSpans`.
+pub(crate) struct TraceEnvelope {
+    pub(crate) fields: Map<String, Value>,
+    scope_len: usize,
+    pub(crate) bytes: usize,
+    pub(crate) json_fields_len: u64,
+    pub(crate) arrow_data_bytes: usize,
+}
+
+impl TraceEnvelope {
+    pub(crate) fn new(parents: &SpanParents<'_>) -> Option<Self> {
+        if parents
+            .scope_fields
+            .keys()
+            .any(|k| parents.resource_fields.contains_key(k))
+            || parents
+                .scope_fields
+                .keys()
+                .chain(parents.resource_fields.keys())
+                .any(|k| trace_fixed_key(k))
+            || !parents.scope_fields.values().all(scalar_value)
+            || !parents.resource_fields.values().all(scalar_value)
+        {
+            return None;
+        }
+        let mut fields =
+            Map::with_capacity(parents.scope_fields.len() + 1 + parents.resource_fields.len());
+        for (k, v) in parents.scope_fields {
+            fields.insert(k.clone(), v.clone());
+        }
+        fields.insert(
+            "scope_schema_url".to_string(),
+            Value::String(parents.scope_schema_url.to_string()),
+        );
+        for (k, v) in parents.resource_fields {
+            fields.insert(k.clone(), v.clone());
+        }
+        let bytes = map_cloned_bytes(&fields);
+        let mut json_fields_len = 0u64;
+        let mut arrow_data_bytes = 0usize;
+        for (k, v) in &fields {
+            json_fields_len = json_fields_len
+                .checked_add(string_json_len(k)? as u64 + 2 + json_compact_len(v))?;
+            arrow_data_bytes += value_arrow_data_bytes(v);
+        }
+        Some(Self {
+            fields,
+            scope_len: parents.scope_fields.len(),
+            bytes,
+            json_fields_len,
+            arrow_data_bytes,
+        })
+    }
+
+    pub(crate) fn matches_parents(&self, parents: &SpanParents<'_>) -> bool {
+        if self.scope_len != parents.scope_fields.len()
+            || self.fields.len() != parents.scope_fields.len() + 1 + parents.resource_fields.len()
+        {
+            return false;
+        }
+        let mut iter = self.fields.iter();
+        for (ek, ev) in parents.scope_fields {
+            let Some((k, v)) = iter.next() else {
+                return false;
+            };
+            if k != ek || v != ev {
+                return false;
+            }
+        }
+        let Some((url_k, url_v)) = iter.next() else {
+            return false;
+        };
+        if url_k != "scope_schema_url" || url_v.as_str() != Some(parents.scope_schema_url) {
+            return false;
+        }
+        for (ek, ev) in parents.resource_fields {
+            let Some((k, v)) = iter.next() else {
+                return false;
+            };
+            if k != ek || v != ev {
+                return false;
+            }
+        }
+        iter.next().is_none()
+    }
+}
+
+/// One span's own fields plus a shared reference to its scope/resource envelope.
+/// Shared via `Arc` across all event and link rows of the same span.
+pub(crate) struct ScalarSpan {
+    pub(crate) envelope: Arc<TraceEnvelope>,
+    pub(crate) ids: [Vec<u8>; 3],
+    pub(crate) trace_state: String,
+    pub(crate) flags: u32,
+    pub(crate) flags_description: &'static str,
+    pub(crate) name: String,
+    pub(crate) kind: i32,
+    pub(crate) kind_description: &'static str,
+    pub(crate) times: [OtelTime; 2],
+    pub(crate) start_epoch: u64,
+    pub(crate) end_epoch: u64,
+    pub(crate) duration_ns: u64,
+    pub(crate) attrs: Vec<(String, Value)>,
+    pub(crate) dropped_attributes_count: u32,
+    pub(crate) dropped_events_count: u32,
+    pub(crate) dropped_links_count: u32,
+    pub(crate) status: Option<(String, i32, &'static str)>,
+}
+
+impl ScalarSpan {
+    pub(crate) fn try_new(span: &Span, envelope: &Arc<TraceEnvelope>) -> Option<Self> {
+        if !matches!(span.trace_id.len(), 0 | 16)
+            || !matches!(span.span_id.len(), 0 | 8)
+            || !matches!(span.parent_span_id.len(), 0 | 8)
+            || !scalar_attributes(&span.attributes)
+        {
+            return None;
+        }
+        let flattened = flatten_attributes(&span.attributes);
+        if flattened
+            .keys()
+            .any(|k| trace_fixed_key(k) || envelope.fields.contains_key(k))
+        {
+            return None;
+        }
+        let attrs: Vec<(String, Value)> = flattened.into_iter().collect();
+        let duration_ns = span
+            .end_time_unix_nano
+            .saturating_sub(span.start_time_unix_nano);
+        let status = span
+            .status
+            .as_ref()
+            .map(|s| (s.message.clone(), s.code, status_description(s.code)));
+        Some(Self {
+            envelope: Arc::clone(envelope),
+            ids: [
+                span.trace_id.clone(),
+                span.span_id.clone(),
+                span.parent_span_id.clone(),
+            ],
+            trace_state: span.trace_state.clone(),
+            flags: span.flags,
+            flags_description: flags_description(span.flags),
+            name: span.name.clone(),
+            kind: span.kind,
+            kind_description: kind_description(span.kind),
+            times: [
+                OtelTime::new(span.start_time_unix_nano),
+                OtelTime::new(span.end_time_unix_nano),
+            ],
+            start_epoch: span.start_time_unix_nano,
+            end_epoch: span.end_time_unix_nano,
+            duration_ns,
+            attrs,
+            dropped_attributes_count: span.dropped_attributes_count,
+            dropped_events_count: span.dropped_events_count,
+            dropped_links_count: span.dropped_links_count,
+            status,
+        })
+    }
+
+    fn span_fields_bytes(&self, cloned: bool) -> usize {
+        let mut bytes = 0usize;
+        for (key, id) in SPAN_ID_KEYS.into_iter().zip(&self.ids) {
+            bytes += entry_bytes(key.len(), id.len() * 2);
+        }
+        bytes += entry_bytes("span_trace_state".len(), self.trace_state.len());
+        bytes += entry_bytes("span_flags".len(), 0);
+        bytes += entry_bytes("span_flags_description".len(), self.flags_description.len());
+        bytes += entry_bytes("span_name".len(), self.name.len());
+        bytes += entry_bytes("span_kind".len(), 0);
+        bytes += entry_bytes("span_kind_description".len(), self.kind_description.len());
+        for (key, time) in SPAN_TIME_KEYS.into_iter().zip(&self.times) {
+            let cap = if cloned { time.len() } else { time.capacity() };
+            bytes += entry_bytes(key.len(), cap);
+        }
+        bytes += entry_bytes("span_start_time_unix_nano_epoch".len(), 0);
+        bytes += entry_bytes("span_end_time_unix_nano_epoch".len(), 0);
+        bytes += entry_bytes("span_duration_ns".len(), 0);
+        for (k, v) in &self.attrs {
+            let vh = if cloned {
+                value_cloned_heap_bytes(v)
+            } else {
+                value_heap_bytes(v)
+            };
+            bytes += ENTRY_BYTES + heap_bytes(k.len()) + vh;
+        }
+        bytes += entry_bytes("span_dropped_attributes_count".len(), 0);
+        bytes += entry_bytes("span_dropped_events_count".len(), 0);
+        bytes += entry_bytes("span_dropped_links_count".len(), 0);
+        if let Some((msg, _, desc)) = &self.status {
+            bytes += entry_bytes("span_status_message".len(), msg.len());
+            bytes += entry_bytes("span_status_code".len(), 0);
+            bytes += entry_bytes("span_status_description".len(), desc.len());
+        }
+        bytes
+    }
+
+    pub(crate) fn bare_row_bytes(&self) -> usize {
+        VALUE_BYTES + self.envelope.bytes + self.span_fields_bytes(false)
+    }
+
+    pub(crate) fn cloned_span_bytes(&self) -> usize {
+        self.span_fields_bytes(true)
+    }
+
+    pub(crate) fn arrow_data_bytes(&self) -> usize {
+        let mut bytes = self.ids.iter().map(|id| id.len() * 2).sum::<usize>()
+            + self.trace_state.len()
+            + self.flags_description.len()
+            + self.name.len()
+            + self.kind_description.len()
+            + self.times.iter().map(OtelTime::len).sum::<usize>()
+            + self
+                .attrs
+                .iter()
+                .map(|(_, v)| value_arrow_data_bytes(v))
+                .sum::<usize>();
+        if let Some((msg, _, desc)) = &self.status {
+            bytes += msg.len() + desc.len();
+        }
+        bytes
+    }
+
+    fn insert_span_fields_into(&self, map: &mut Map<String, Value>) {
+        map.insert(
+            "span_trace_id".to_string(),
+            Value::String(hex::encode(&self.ids[0])),
+        );
+        map.insert(
+            "span_span_id".to_string(),
+            Value::String(hex::encode(&self.ids[1])),
+        );
+        map.insert(
+            "span_trace_state".to_string(),
+            Value::String(self.trace_state.clone()),
+        );
+        map.insert(
+            "span_parent_span_id".to_string(),
+            Value::String(hex::encode(&self.ids[2])),
+        );
+        map.insert("span_flags".to_string(), Value::Number(self.flags.into()));
+        map.insert(
+            "span_flags_description".to_string(),
+            Value::String(self.flags_description.to_string()),
+        );
+        map.insert("span_name".to_string(), Value::String(self.name.clone()));
+        map.insert("span_kind".to_string(), Value::Number(self.kind.into()));
+        map.insert(
+            "span_kind_description".to_string(),
+            Value::String(self.kind_description.to_string()),
+        );
+        map.insert(
+            "span_start_time_unix_nano".to_string(),
+            Value::String(self.times[0].text().into_owned()),
+        );
+        map.insert(
+            "span_start_time_unix_nano_epoch".to_string(),
+            Value::Number(serde_json::Number::from(self.start_epoch)),
+        );
+        map.insert(
+            "span_end_time_unix_nano".to_string(),
+            Value::String(self.times[1].text().into_owned()),
+        );
+        map.insert(
+            "span_end_time_unix_nano_epoch".to_string(),
+            Value::Number(serde_json::Number::from(self.end_epoch)),
+        );
+        map.insert(
+            "span_duration_ns".to_string(),
+            Value::Number(serde_json::Number::from(self.duration_ns)),
+        );
+        for (k, v) in &self.attrs {
+            map.insert(k.clone(), v.clone());
+        }
+        map.insert(
+            "span_dropped_attributes_count".to_string(),
+            Value::Number(self.dropped_attributes_count.into()),
+        );
+        map.insert(
+            "span_dropped_events_count".to_string(),
+            Value::Number(self.dropped_events_count.into()),
+        );
+        map.insert(
+            "span_dropped_links_count".to_string(),
+            Value::Number(self.dropped_links_count.into()),
+        );
+        if let Some((msg, code, desc)) = &self.status {
+            map.insert(
+                "span_status_message".to_string(),
+                Value::String(msg.clone()),
+            );
+            map.insert(
+                "span_status_code".to_string(),
+                Value::Number((*code).into()),
+            );
+            map.insert(
+                "span_status_description".to_string(),
+                Value::String((*desc).to_string()),
+            );
+        }
+    }
+
+    pub(crate) fn into_json(self) -> Value {
+        let mut row = Map::with_capacity(20 + self.attrs.len() + self.envelope.fields.len());
+        row.insert(
+            "span_trace_id".to_string(),
+            Value::String(hex::encode(&self.ids[0])),
+        );
+        row.insert(
+            "span_span_id".to_string(),
+            Value::String(hex::encode(&self.ids[1])),
+        );
+        row.insert(
+            "span_trace_state".to_string(),
+            Value::String(self.trace_state),
+        );
+        row.insert(
+            "span_parent_span_id".to_string(),
+            Value::String(hex::encode(&self.ids[2])),
+        );
+        row.insert("span_flags".to_string(), Value::Number(self.flags.into()));
+        row.insert(
+            "span_flags_description".to_string(),
+            Value::String(self.flags_description.to_string()),
+        );
+        row.insert("span_name".to_string(), Value::String(self.name));
+        row.insert("span_kind".to_string(), Value::Number(self.kind.into()));
+        row.insert(
+            "span_kind_description".to_string(),
+            Value::String(self.kind_description.to_string()),
+        );
+        let [start_time, end_time] = self.times;
+        row.insert(
+            "span_start_time_unix_nano".to_string(),
+            Value::String(start_time.into_string()),
+        );
+        row.insert(
+            "span_start_time_unix_nano_epoch".to_string(),
+            Value::Number(serde_json::Number::from(self.start_epoch)),
+        );
+        row.insert(
+            "span_end_time_unix_nano".to_string(),
+            Value::String(end_time.into_string()),
+        );
+        row.insert(
+            "span_end_time_unix_nano_epoch".to_string(),
+            Value::Number(serde_json::Number::from(self.end_epoch)),
+        );
+        row.insert(
+            "span_duration_ns".to_string(),
+            Value::Number(serde_json::Number::from(self.duration_ns)),
+        );
+        for (k, v) in self.attrs {
+            row.insert(k, v);
+        }
+        row.insert(
+            "span_dropped_attributes_count".to_string(),
+            Value::Number(self.dropped_attributes_count.into()),
+        );
+        row.insert(
+            "span_dropped_events_count".to_string(),
+            Value::Number(self.dropped_events_count.into()),
+        );
+        row.insert(
+            "span_dropped_links_count".to_string(),
+            Value::Number(self.dropped_links_count.into()),
+        );
+        if let Some((msg, code, desc)) = self.status {
+            row.insert("span_status_message".to_string(), Value::String(msg));
+            row.insert("span_status_code".to_string(), Value::Number(code.into()));
+            row.insert(
+                "span_status_description".to_string(),
+                Value::String(desc.to_string()),
+            );
+        }
+        for (k, v) in &self.envelope.fields {
+            row.insert(k.clone(), v.clone());
+        }
+        Value::Object(row)
+    }
+}
+
+pub(crate) struct ScalarSpanEvent {
+    pub(crate) span: Arc<ScalarSpan>,
+    pub(crate) time: OtelTime,
+    pub(crate) time_epoch: u64,
+    pub(crate) name: String,
+    pub(crate) duration_ns: u64,
+    pub(crate) attrs: Vec<(String, Value)>,
+    pub(crate) dropped_attributes_count: u32,
+}
+
+impl ScalarSpanEvent {
+    pub(crate) fn try_new(
+        event: &Event,
+        span_start_time_unix_nano: u64,
+        span: &Arc<ScalarSpan>,
+    ) -> Option<Self> {
+        if !scalar_attributes(&event.attributes) {
+            return None;
+        }
+        let flattened = flatten_attributes(&event.attributes);
+        let mut attrs = Vec::with_capacity(flattened.len());
+        for (k, v) in flattened {
+            let prefixed = format!("event_{k}");
+            if trace_fixed_key(&prefixed)
+                || span.envelope.fields.contains_key(&prefixed)
+                || span.attrs.iter().any(|(sk, _)| sk == &prefixed)
+            {
+                return None;
+            }
+            attrs.push((prefixed, v));
+        }
+        Some(Self {
+            span: Arc::clone(span),
+            time: OtelTime::new(event.time_unix_nano),
+            time_epoch: event.time_unix_nano,
+            name: event.name.clone(),
+            duration_ns: event
+                .time_unix_nano
+                .saturating_sub(span_start_time_unix_nano),
+            attrs,
+            dropped_attributes_count: event.dropped_attributes_count,
+        })
+    }
+
+    pub(crate) fn row_bytes(&self) -> usize {
+        let mut local = entry_bytes("event_time_unix_nano".len(), self.time.capacity())
+            + entry_bytes("event_time_unix_nano_epoch".len(), 0)
+            + entry_bytes("event_name".len(), self.name.len())
+            + entry_bytes("event_duration_ns".len(), 0)
+            + entry_bytes("event_dropped_attributes_count".len(), 0);
+        for (k, v) in &self.attrs {
+            local += ENTRY_BYTES + heap_bytes(k.capacity()) + value_heap_bytes(v);
+        }
+        VALUE_BYTES + local + self.span.cloned_span_bytes() + self.span.envelope.bytes
+    }
+
+    pub(crate) fn arrow_data_bytes(&self) -> usize {
+        self.time.len()
+            + self.name.len()
+            + self
+                .attrs
+                .iter()
+                .map(|(_, v)| value_arrow_data_bytes(v))
+                .sum::<usize>()
+    }
+
+    pub(crate) fn into_json(self) -> Value {
+        let mut row = Map::with_capacity(
+            6 + self.attrs.len() + 20 + self.span.attrs.len() + self.span.envelope.fields.len(),
+        );
+        row.insert(
+            "event_time_unix_nano".to_string(),
+            Value::String(self.time.into_string()),
+        );
+        row.insert(
+            "event_time_unix_nano_epoch".to_string(),
+            Value::Number(serde_json::Number::from(self.time_epoch)),
+        );
+        row.insert("event_name".to_string(), Value::String(self.name));
+        row.insert(
+            "event_duration_ns".to_string(),
+            Value::Number(serde_json::Number::from(self.duration_ns)),
+        );
+        for (k, v) in self.attrs {
+            row.insert(k, v);
+        }
+        row.insert(
+            "event_dropped_attributes_count".to_string(),
+            Value::Number(self.dropped_attributes_count.into()),
+        );
+        self.span.insert_span_fields_into(&mut row);
+        for (k, v) in &self.span.envelope.fields {
+            row.insert(k.clone(), v.clone());
+        }
+        Value::Object(row)
+    }
+}
+
+pub(crate) struct ScalarSpanLink {
+    pub(crate) span: Arc<ScalarSpan>,
+    pub(crate) ids: [Vec<u8>; 2],
+    pub(crate) attrs: Vec<(String, Value)>,
+    pub(crate) dropped_attributes_count: u32,
+}
+
+impl ScalarSpanLink {
+    pub(crate) fn try_new(link: &Link, span: &Arc<ScalarSpan>) -> Option<Self> {
+        if !matches!(link.span_id.len(), 0 | 8)
+            || !matches!(link.trace_id.len(), 0 | 16)
+            || !scalar_attributes(&link.attributes)
+        {
+            return None;
+        }
+        let flattened = flatten_attributes(&link.attributes);
+        let mut attrs = Vec::with_capacity(flattened.len());
+        for (k, v) in flattened {
+            let prefixed = format!("link_{k}");
+            if trace_fixed_key(&prefixed)
+                || span.envelope.fields.contains_key(&prefixed)
+                || span.attrs.iter().any(|(sk, _)| sk == &prefixed)
+            {
+                return None;
+            }
+            attrs.push((prefixed, v));
+        }
+        Some(Self {
+            span: Arc::clone(span),
+            ids: [link.span_id.clone(), link.trace_id.clone()],
+            attrs,
+            dropped_attributes_count: link.dropped_attributes_count,
+        })
+    }
+
+    pub(crate) fn row_bytes(&self) -> usize {
+        let mut local = entry_bytes("link_span_id".len(), self.ids[0].len() * 2)
+            + entry_bytes("link_trace_id".len(), self.ids[1].len() * 2)
+            + entry_bytes("link_dropped_attributes_count".len(), 0);
+        for (k, v) in &self.attrs {
+            local += ENTRY_BYTES + heap_bytes(k.capacity()) + value_heap_bytes(v);
+        }
+        VALUE_BYTES + local + self.span.cloned_span_bytes() + self.span.envelope.bytes
+    }
+
+    pub(crate) fn arrow_data_bytes(&self) -> usize {
+        self.ids.iter().map(|id| id.len() * 2).sum::<usize>()
+            + self
+                .attrs
+                .iter()
+                .map(|(_, v)| value_arrow_data_bytes(v))
+                .sum::<usize>()
+    }
+
+    pub(crate) fn into_json(self) -> Value {
+        let mut row = Map::with_capacity(
+            5 + self.attrs.len() + 20 + self.span.attrs.len() + self.span.envelope.fields.len(),
+        );
+        row.insert(
+            "link_span_id".to_string(),
+            Value::String(hex::encode(&self.ids[0])),
+        );
+        row.insert(
+            "link_trace_id".to_string(),
+            Value::String(hex::encode(&self.ids[1])),
+        );
+        for (k, v) in self.attrs {
+            row.insert(k, v);
+        }
+        row.insert(
+            "link_dropped_attributes_count".to_string(),
+            Value::Number(self.dropped_attributes_count.into()),
+        );
+        self.span.insert_span_fields_into(&mut row);
+        for (k, v) in &self.span.envelope.fields {
+            row.insert(k.clone(), v.clone());
+        }
+        Value::Object(row)
+    }
+}
+
+pub(crate) fn event_row_with_span(
+    event: &Event,
+    span_start_time_unix_nano: u64,
+    span: &ScalarSpan,
+) -> Map<String, Value> {
+    let extra = 20 + span.attrs.len() + span.envelope.fields.len();
+    let mut row = event_row(event, span_start_time_unix_nano, extra);
+    span.insert_span_fields_into(&mut row);
+    for (k, v) in &span.envelope.fields {
+        row.insert(k.clone(), v.clone());
+    }
+    row
+}
+
+pub(crate) fn link_row_with_span(link: &Link, span: &ScalarSpan) -> Map<String, Value> {
+    let extra = 20 + span.attrs.len() + span.envelope.fields.len();
+    let mut row = link_row(link, extra);
+    span.insert_span_fields_into(&mut row);
+    for (k, v) in &span.envelope.fields {
+        row.insert(k.clone(), v.clone());
+    }
+    row
 }
 
 #[cfg(test)]

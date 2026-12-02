@@ -4877,6 +4877,7 @@ dependencies = [
  "serde_json",
  "serde_repr",
  "sha2 0.10.9",
+ "simdutf8",
  "static-files 0.2.5",
  "sysinfo 0.34.2",
  "temp-dir",
@@ -6420,7 +6421,6 @@ dependencies = [
  "memchr",
  "ntapi",
  "objc2-core-foundation",
- "rayon",
  "windows 0.57.0",
 ]
 

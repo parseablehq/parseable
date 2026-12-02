@@ -16,7 +16,10 @@
  *
  */
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::Arc,
+};
 
 use arrow_schema::Schema;
 use bytes::Bytes;
@@ -56,6 +59,33 @@ pub trait Metastore: std::fmt::Debug + Send + Sync {
         _tenant: &Option<String>,
     ) -> Result<Option<HashMap<String, Option<Manifest>>>, MetastoreError> {
         Ok(None)
+    }
+    /// Batch reads with shared ownership of validated, decoded manifests.
+    async fn manifest_batch_shared(
+        &self,
+        paths: &[String],
+        tenant: &Option<String>,
+    ) -> Result<Option<HashMap<String, Option<Arc<Manifest>>>>, MetastoreError> {
+        Ok(self.manifest_batch(paths, tenant).await?.map(|batch| {
+            batch
+                .into_iter()
+                .map(|(path, value)| (path, value.map(Arc::new)))
+                .collect()
+        }))
+    }
+
+    async fn get_manifest_shared(
+        &self,
+        stream: &str,
+        lower: DateTime<Utc>,
+        upper: DateTime<Utc>,
+        url: Option<String>,
+        tenant: &Option<String>,
+    ) -> Result<Option<Arc<Manifest>>, MetastoreError> {
+        Ok(self
+            .get_manifest(stream, lower, upper, url, tenant)
+            .await?
+            .map(Arc::new))
     }
     /// SQL-only partition inventory for retention recovery.
     async fn metadata_dates(

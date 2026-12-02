@@ -16,7 +16,7 @@ webpki-roots = "1"
 arrow = "59.2.0"
 arrow-array = "59.2.0"
 arrow-flight = { version = "59.2.0", features = [
-    "tls-aws-lc",
+    "tls-ring",
     "tls-native-roots",
 ] }
 arrow-ipc = { version = "59.3.0", features = ["zstd"] }
@@ -43,7 +43,7 @@ actix-web-static-files = "4.0"
 http = "1.0"
 http-auth-basic = "0.3.3"
 tonic = { version = "0.14.1", features = [
-    "tls-aws-lc",
+    "tls-ring",
     "tls-native-roots",
     "transport",
     "gzip",
@@ -167,7 +167,7 @@ crossterm = "0.29.0"
 hostname = "0.4.0"
 human-size = "0.4"
 num_cpus = "1.15"
-sysinfo = { version = "0.34.2", features = ["multithread"] }
+sysinfo = "0.34.2"
 uptime_lib = "0.3.0"
 
 # Utility Libraries
@@ -202,6 +202,9 @@ prost = "0.14.1"
 dashmap = "6.2.1"
 parking_lot = "0.12.5"
 indexmap = { version = "2.14.0", features = ["serde"] }
+# Enable simdutf8's default `std` feature (runtime CPUID dispatch to AVX2/SSE4.2/NEON)
+# so arrow-json and parquet do not compile down to scalar UTF-8 validation on baseline builds.
+simdutf8 = "0.1.5"
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = { version = "0.7.0", features = [

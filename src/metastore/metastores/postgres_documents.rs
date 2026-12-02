@@ -6,7 +6,13 @@ use crate::storage::object_storage::{
 use crate::storage::{ObjectStorage, ObjectStorageError};
 use bytes::Bytes;
 use relative_path::RelativePath;
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
+
+pub(super) struct ManifestRow {
+    pub path: String,
+    pub version: i64,
+    pub body: Option<Bytes>,
+}
 
 pub struct PostgresDocuments {
     pool: deadpool_postgres::Pool,
@@ -458,111 +464,96 @@ impl PostgresDocuments {
     /// Yield at most 32 selected locators and 8 MiB of raw bodies at a time.
     /// A larger single document is indivisible and is yielded alone. The caller
     /// decodes each chunk before requesting another; connections end at yield.
+    pub(super) fn validated_manifest_chunks<'a>(
+        &'a self,
+        paths: &'a [String],
+        t: &'a Option<String>,
+        known: &'a HashMap<String, i64>,
+    ) -> impl futures::Stream<Item = Result<Vec<ManifestRow>, ObjectStorageError>> + Send + 'a {
+        futures::stream::try_unfold(0usize, move |offset| async move {
+            if offset == paths.len() {
+                return Ok(None);
+            }
+            let base = self.storage.absolute_url(RelativePath::new(""));
+            let mut keys = Vec::new();
+            let mut positions = Vec::new();
+            let mut versions = Vec::new();
+            let mut key_bytes = 0;
+            let mut consumed = 0;
+            for (i, path) in paths[offset..].iter().take(32).enumerate() {
+                if i > 0 && key_bytes + path.len() > 64 * 1024 {
+                    break;
+                }
+                key_bytes += path.len();
+                for key in read_keys(path, base.as_ref()) {
+                    keys.push(key);
+                    positions.push(i as i32);
+                    versions.push(known.get(path).copied());
+                }
+                consumed += 1;
+            }
+            // Choose the first existing alias, compare versions and enforce the
+            // body budget in one statement/snapshot, including concurrent writes.
+            let rows = self
+                .client()
+                .await?
+                .query(
+                    "WITH chosen AS (
+                    SELECT DISTINCT ON (r.pos) r.pos, r.known, d.version, d.body
+                    FROM unnest($2::text[], $3::int[], $4::bigint[]) WITH ORDINALITY
+                         AS r(key, pos, known, priority)
+                    JOIN parseable_documents d ON d.tenant = $1 AND d.key = r.key
+                    ORDER BY r.pos, r.priority
+                 ), sized AS (
+                    SELECT *, row_number() OVER w AS n,
+                           sum(CASE WHEN version = known THEN 0 ELSE octet_length(body) END)
+                               OVER w AS total FROM chosen WINDOW w AS (ORDER BY pos)
+                 )
+                 SELECT pos, version, CASE WHEN (n = 1 OR total <= 8388608)
+                            AND version IS DISTINCT FROM known THEN body END,
+                        n > 1 AND total > 8388608 AS withheld
+                 FROM sized ORDER BY pos",
+                    &[&tenant(t), &keys, &positions, &versions],
+                )
+                .await?;
+            let mut batch = Vec::with_capacity(rows.len());
+            for row in rows {
+                let i = row.get::<_, i32>(0) as usize;
+                if row.get::<_, bool>(3) {
+                    consumed = i;
+                    break;
+                }
+                batch.push(ManifestRow {
+                    path: paths[offset + i].clone(),
+                    version: row.get(1),
+                    body: row.get::<_, Option<Vec<u8>>>(2).map(Bytes::from),
+                });
+            }
+            Ok(Some((batch, offset + consumed)))
+        })
+    }
+
     pub fn manifest_chunks<'a>(
         &'a self,
         paths: &'a [String],
         t: &'a Option<String>,
     ) -> impl futures::Stream<Item = Result<Vec<(String, Bytes)>, ObjectStorageError>> + Send + 'a
     {
-        use std::collections::{HashMap, VecDeque};
-        futures::stream::try_unfold(
-            (0usize, VecDeque::<(String, String, usize)>::new()),
-            move |(mut offset, mut pending)| async move {
-                loop {
-                    if pending.is_empty() {
-                        if offset == paths.len() {
-                            return Ok(None);
-                        }
-                        let start = offset;
-                        let mut key_bytes = 0;
-                        while offset < paths.len() && offset - start < 32 {
-                            let size = paths[offset].len();
-                            if offset > start && key_bytes + size > 64 * 1024 {
-                                break;
-                            }
-                            key_bytes += size;
-                            offset += 1;
-                        }
-                        let base = self.storage.absolute_url(RelativePath::new(""));
-                        let candidates: Vec<_> = paths[start..offset]
-                            .iter()
-                            .flat_map(|path| read_keys(path, base.as_ref()))
-                            .collect();
-                        let rows = self.client().await?.query(
-                            "SELECT key,octet_length(body) FROM parseable_documents WHERE tenant=$1 AND key=ANY($2)",
-                            &[&tenant(t), &candidates],
-                        ).await?;
-                        let sizes: HashMap<String, usize> = rows
-                            .into_iter()
-                            .map(|row| (row.get(0), row.get::<_, i32>(1) as usize))
-                            .collect();
-                        for original in &paths[start..offset] {
-                            let keys = read_keys(original, base.as_ref());
-                            let matches: Vec<_> = keys
-                                .iter()
-                                .filter_map(|key| sizes.get(key).map(|size| (key, *size)))
-                                .collect();
-                            if matches.len() > 1 {
-                                tracing::warn!(
-                                    key = original,
-                                    "multiple metadata candidates exist; exact key takes precedence"
-                                );
-                            }
-                            if let Some((key, size)) = matches.first() {
-                                pending.push_back((original.clone(), (*key).clone(), *size));
-                            }
-                        }
-                        if pending.is_empty() {
-                            continue;
-                        }
-                    }
-                    let mut selected = Vec::new();
-                    let mut body_bytes = 0usize;
-                    while let Some((_, _, size)) = pending.front() {
-                        if !selected.is_empty() && body_bytes + size > 8 * 1024 * 1024 {
-                            break;
-                        }
-                        body_bytes += size;
-                        selected.push(pending.pop_front().unwrap());
-                    }
-                    let keys: Vec<_> = selected.iter().map(|(_, key, _)| key.clone()).collect();
-                    let rows = self.client().await?.query(
-                        "WITH sized AS (SELECT key,body,octet_length(body) AS size,row_number() OVER (ORDER BY array_position($2,key)) AS n,sum(octet_length(body)) OVER (ORDER BY array_position($2,key)) AS total FROM parseable_documents WHERE tenant=$1 AND key=ANY($2)) SELECT key,CASE WHEN n=1 OR total<=8388608 THEN body END,size FROM sized",
-                        &[&tenant(t), &keys],
-                    ).await?;
-                    // Recheck the byte bound in the body statement itself: a
-                    // manifest can grow after the sizing query. Requeue only
-                    // rows withheld by the byte budget, never deleted rows.
-                    let bodies: HashMap<String, (Option<Bytes>, usize)> = rows
-                        .into_iter()
-                        .map(|row| {
-                            (
-                                row.get(0),
-                                (
-                                    row.get::<_, Option<Vec<u8>>>(1).map(Bytes::from),
-                                    row.get::<_, i32>(2) as usize,
-                                ),
+        use futures::TryStreamExt;
+        static EMPTY: std::sync::LazyLock<HashMap<String, i64>> =
+            std::sync::LazyLock::new(HashMap::new);
+        self.validated_manifest_chunks(paths, t, &EMPTY)
+            .and_then(|rows| async move {
+                rows.into_iter()
+                    .map(|row| {
+                        row.body.map(|body| (row.path, body)).ok_or_else(|| {
+                            ObjectStorageError::MetastoreUnavailable(
+                                "manifest inventory returned no body".into(),
                             )
                         })
-                        .collect();
-                    for (original, key, _) in selected.iter().rev() {
-                        if let Some((None, size)) = bodies.get(key) {
-                            pending.push_front((original.clone(), key.clone(), *size));
-                        }
-                    }
-                    let batch = selected
-                        .into_iter()
-                        .filter_map(|(original, key, _)| {
-                            bodies
-                                .get(&key)
-                                .and_then(|(body, _)| body.as_ref())
-                                .map(|body| (original, body.clone()))
-                        })
-                        .collect();
-                    return Ok(Some((batch, (offset, pending))));
-                }
-            },
-        )
+                    })
+                    .collect()
+            })
     }
 
     #[cfg(test)]

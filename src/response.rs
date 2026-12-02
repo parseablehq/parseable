@@ -17,6 +17,7 @@
  */
 
 use crate::{handlers::http::query::QueryError, utils::arrow::record_batches_to_json};
+use arrow_array::{Array, Float64Array};
 use arrow_json::writer::{EncoderOptions, NullableEncoder, make_encoder};
 use arrow_schema::{DataType, FieldRef};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -25,7 +26,7 @@ use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use tracing::info;
+use tracing::debug;
 
 pub struct QueryResponse {
     pub records: Vec<RecordBatch>,
@@ -55,7 +56,7 @@ impl QueryResponse {
             return Ok(serde_json::to_vec(&self.to_json()?)?);
         }
 
-        info!("{}", "Returning query results");
+        debug!("Returning query results");
         let mut bytes = Vec::new();
         if self.with_fields {
             bytes.extend_from_slice(b"{\"fields\":");
@@ -78,7 +79,7 @@ impl QueryResponse {
     /// Keep serde's existing scalar conversions while writing rows without
     /// allocating a Value tree or owned map keys and strings for each record.
     fn to_flat_json_bytes(&self) -> Result<Vec<u8>, QueryError> {
-        info!("{}", "Returning query results");
+        debug!("Returning query results");
         match self.write_flat_records()? {
             Some(bytes) => Ok(bytes),
             // The document transcode turns any unparsable scalar into an empty
@@ -87,12 +88,14 @@ impl QueryResponse {
         }
     }
 
-    /// Encode rows with Arrow's own JSON value encoders instead of parsing an
-    /// intermediate Arrow JSON document. Arrow writes strings with serde's
-    /// escaping and integers and booleans in canonical form, which are the
-    /// bytes the transcode reproduced. Floats and timestamps still pass, one
-    /// value at a time, through the same serde scalar conversion. Returns None
-    /// when such a value does not parse.
+    /// Encode rows directly from Arrow columns instead of parsing an
+    /// intermediate Arrow JSON document. Canonical scalar types write straight
+    /// via Arrow's encoders; `Float64` writes directly via `serde_json` whenever
+    /// guaranteed bit-identical to the legacy non-roundtrip parser and falls
+    /// back only for >15-digit / extreme-exponent values; naive timestamps
+    /// (`Timestamp(_, None)`) copy pure-ASCII output directly without serde
+    /// re-parsing; `Float16`/`Float32` keep the legacy scalar round-trip.
+    /// Returns `None` when a transcoded scalar fails to parse.
     fn write_flat_records(&self) -> Result<Option<Vec<u8>>, QueryError> {
         let fields = if self.fill_null {
             self.fields.as_slice()
@@ -100,13 +103,17 @@ impl QueryResponse {
             &[]
         };
         let mut field_indices = HashMap::with_capacity(fields.len());
-        for (index, field) in fields.iter().enumerate() {
-            field_indices.entry(field.as_str()).or_insert(index);
+        let mut null_entries = Vec::with_capacity(fields.len());
+        for field in fields {
+            let next_index = null_entries.len();
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                field_indices.entry(field.as_str())
+            {
+                slot.insert(next_index);
+                null_entries.push(encode_null_field_entry(field)?);
+            }
         }
-        if !fields.is_empty() && field_indices.len() == fields.len() {
-            return self.write_flat_records_unique(fields, field_indices);
-        }
-        let mut seen_fields = vec![false; fields.len()];
+        let mut seen_fields = vec![false; null_entries.len()];
         let mut bytes = Vec::new();
         if self.with_fields {
             bytes.extend_from_slice(b"{\"fields\":");
@@ -131,12 +138,32 @@ impl QueryResponse {
                     let mut key = Vec::with_capacity(field.name().len() + 3);
                     serde_json::to_writer(&mut key, field.name())?;
                     key.push(b':');
+                    let kind = match field.data_type() {
+                        DataType::Float64 => FlatColumnKind::Float64 {
+                            array: array
+                                .as_any()
+                                .downcast_ref::<Float64Array>()
+                                .expect("Float64 field backed by Float64Array"),
+                            field,
+                            encoder: None,
+                        },
+                        DataType::Timestamp(_, None) => FlatColumnKind::TimestampNoTz(
+                            make_encoder(field, array.as_ref(), &options)
+                                .map_err(anyhow::Error::from)?,
+                        ),
+                        DataType::Float16 | DataType::Float32 => FlatColumnKind::Transcode(
+                            make_encoder(field, array.as_ref(), &options)
+                                .map_err(anyhow::Error::from)?,
+                        ),
+                        _ => FlatColumnKind::Direct(
+                            make_encoder(field, array.as_ref(), &options)
+                                .map_err(anyhow::Error::from)?,
+                        ),
+                    };
                     Ok::<_, QueryError>(FlatColumn {
                         key,
                         index: field_indices.get(field.name().as_str()).copied(),
-                        transcode: !is_canonical_json_scalar(field.data_type()),
-                        encoder: make_encoder(field, array.as_ref(), &options)
-                            .map_err(anyhow::Error::from)?,
+                        kind,
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -146,11 +173,14 @@ impl QueryResponse {
                 }
                 first_row = false;
                 bytes.push(b'{');
-                seen_fields.fill(false);
+                let mut seen_count = 0usize;
+                if !seen_fields.is_empty() {
+                    seen_fields.fill(false);
+                }
                 let mut first_field = true;
                 for column in &mut columns {
                     // Arrow elides null values unless explicit nulls are enabled.
-                    if column.encoder.is_null(row) {
+                    if column.kind.is_null(row) {
                         continue;
                     }
                     if !first_field {
@@ -158,126 +188,28 @@ impl QueryResponse {
                     }
                     first_field = false;
                     bytes.extend_from_slice(&column.key);
-                    if let Some(index) = column.index {
+                    if let Some(index) = column.index
+                        && !seen_fields[index]
+                    {
                         seen_fields[index] = true;
+                        seen_count += 1;
                     }
-                    if column.transcode {
-                        scalar.clear();
-                        column.encoder.encode(row, &mut scalar);
-                        let mut deserializer = serde_json::Deserializer::from_slice(&scalar);
-                        let parsed = FlatScalarSeed { bytes: &mut bytes }
-                            .deserialize(&mut deserializer)
-                            .and_then(|()| deserializer.end());
-                        if parsed.is_err() {
-                            return Ok(None);
+                    if !column
+                        .kind
+                        .encode_value(row, &options, &mut scalar, &mut bytes)?
+                    {
+                        return Ok(None);
+                    }
+                }
+                if seen_count < null_entries.len() {
+                    for (index, entry) in null_entries.iter().enumerate() {
+                        if !seen_fields[index] {
+                            if !first_field {
+                                bytes.push(b',');
+                            }
+                            first_field = false;
+                            bytes.extend_from_slice(entry);
                         }
-                    } else {
-                        column.encoder.encode(row, &mut bytes);
-                    }
-                }
-                for field in fields {
-                    let index = field_indices[field.as_str()];
-                    if !seen_fields[index] {
-                        write_flat_key::<serde_json::Error>(&mut bytes, field, &mut first_field)?;
-                        bytes.extend_from_slice(b"null");
-                        seen_fields[index] = true;
-                    }
-                }
-                bytes.push(b'}');
-            }
-        }
-        bytes.push(b']');
-        if self.with_fields {
-            bytes.push(b'}');
-        }
-        // The old transcode reserved about the response size up front; don't
-        // keep a mostly unused doubled buffer alive while it is sent.
-        if bytes.capacity() - bytes.len() > bytes.len() / 4 {
-            bytes.shrink_to_fit();
-        }
-        Ok(Some(bytes))
-    }
-
-    // Called only for nonempty, unique effective null-fill fields.
-    fn write_flat_records_unique(
-        &self,
-        fields: &[String],
-        field_indices: HashMap<&str, usize>,
-    ) -> Result<Option<Vec<u8>>, QueryError> {
-        let mut seen_fields = vec![false; fields.len()];
-        let mut bytes = Vec::new();
-        if self.with_fields {
-            bytes.extend_from_slice(b"{\"fields\":");
-            serde_json::to_writer(&mut bytes, &self.fields)?;
-            bytes.extend_from_slice(b",\"records\":");
-        }
-        bytes.push(b'[');
-        let mut first_row = true;
-        let options = EncoderOptions::default();
-        let mut scalar = Vec::new();
-        for batch in &self.records {
-            // Arrow's writer skips empty batches before creating encoders.
-            if batch.num_rows() == 0 {
-                continue;
-            }
-            let schema = batch.schema();
-            let mut columns = schema
-                .fields()
-                .iter()
-                .zip(batch.columns())
-                .map(|(field, array)| {
-                    let mut key = Vec::with_capacity(field.name().len() + 3);
-                    serde_json::to_writer(&mut key, field.name())?;
-                    key.push(b':');
-                    Ok::<_, QueryError>(FlatColumn {
-                        key,
-                        index: field_indices.get(field.name().as_str()).copied(),
-                        transcode: !is_canonical_json_scalar(field.data_type()),
-                        encoder: make_encoder(field, array.as_ref(), &options)
-                            .map_err(anyhow::Error::from)?,
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            for row in 0..batch.num_rows() {
-                if !first_row {
-                    bytes.push(b',');
-                }
-                first_row = false;
-                bytes.push(b'{');
-                seen_fields.fill(false);
-                let mut first_field = true;
-                for column in &mut columns {
-                    // Arrow elides null values unless explicit nulls are enabled.
-                    if column.encoder.is_null(row) {
-                        continue;
-                    }
-                    if !first_field {
-                        bytes.push(b',');
-                    }
-                    first_field = false;
-                    bytes.extend_from_slice(&column.key);
-                    if let Some(index) = column.index {
-                        seen_fields[index] = true;
-                    }
-                    if column.transcode {
-                        scalar.clear();
-                        column.encoder.encode(row, &mut scalar);
-                        let mut deserializer = serde_json::Deserializer::from_slice(&scalar);
-                        let parsed = FlatScalarSeed { bytes: &mut bytes }
-                            .deserialize(&mut deserializer)
-                            .and_then(|()| deserializer.end());
-                        if parsed.is_err() {
-                            return Ok(None);
-                        }
-                    } else {
-                        column.encoder.encode(row, &mut bytes);
-                    }
-                }
-                for (index, field) in fields.iter().enumerate() {
-                    if !seen_fields[index] {
-                        write_flat_key::<serde_json::Error>(&mut bytes, field, &mut first_field)?;
-                        bytes.extend_from_slice(b"null");
-                        seen_fields[index] = true;
                     }
                 }
                 bytes.push(b'}');
@@ -348,7 +280,7 @@ impl QueryResponse {
     }
 
     pub fn to_json(&self) -> Result<Value, QueryError> {
-        info!("{}", "Returning query results");
+        debug!("Returning query results");
         let mut json_records = record_batches_to_json(&self.records)?;
 
         if self.fill_null {
@@ -408,31 +340,228 @@ fn can_transcode_flat_json(fields: &[FieldRef]) -> bool {
 struct FlatColumn<'a> {
     key: Vec<u8>,
     index: Option<usize>,
-    transcode: bool,
-    encoder: NullableEncoder<'a>,
+    kind: FlatColumnKind<'a>,
 }
 
-/// Whether Arrow's JSON encoding of a non-null value is already the exact
-/// output of parsing it with serde_json and writing it back. Floats can change
-/// in that round trip, and timestamps come from a display formatter that does
-/// not escape its text, so other types keep the serde conversion.
-fn is_canonical_json_scalar(data_type: &DataType) -> bool {
-    matches!(
-        data_type,
-        DataType::Null
-            | DataType::Boolean
-            | DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Utf8
-            | DataType::LargeUtf8
-            | DataType::Utf8View
-    )
+enum FlatColumnKind<'a> {
+    /// Arrow's JSON encoding is already byte-identical to serde's output.
+    Direct(NullableEncoder<'a>),
+    /// Format `Float64` directly via `serde_json` (`zmij`) when guaranteed
+    /// bit-identical to the legacy Arrow -> `serde_json` non-roundtrip parser;
+    /// lazily fall back to the Arrow encoder only for >15-digit / extreme-exponent
+    /// floats where non-roundtrip parsing can shift a bit or overflow.
+    Float64 {
+        array: &'a Float64Array,
+        field: &'a FieldRef,
+        encoder: Option<NullableEncoder<'a>>,
+    },
+    /// Naive `Timestamp(_, None)`: copy Arrow's output directly when it is a
+    /// pure printable ASCII JSON string with no quotes or backslashes, avoiding
+    /// per-row `serde_json::Deserializer` round-trips on `p_timestamp`.
+    TimestampNoTz(NullableEncoder<'a>),
+    /// `Float16` / `Float32`: Display text differs when re-read as `f64`, so
+    /// keep the legacy Arrow -> `serde_json` scalar round-trip.
+    Transcode(NullableEncoder<'a>),
+}
+
+impl<'a> FlatColumnKind<'a> {
+    #[inline]
+    fn is_null(&self, row: usize) -> bool {
+        match self {
+            Self::Direct(encoder) | Self::TimestampNoTz(encoder) | Self::Transcode(encoder) => {
+                encoder.is_null(row)
+            }
+            Self::Float64 { array, .. } => array.is_null(row),
+        }
+    }
+
+    #[inline]
+    fn encode_value(
+        &mut self,
+        row: usize,
+        options: &'a EncoderOptions,
+        scalar: &mut Vec<u8>,
+        bytes: &mut Vec<u8>,
+    ) -> Result<bool, QueryError> {
+        match self {
+            Self::Direct(encoder) => {
+                encoder.encode(row, bytes);
+                Ok(true)
+            }
+            Self::Float64 {
+                array,
+                field,
+                encoder,
+            } => {
+                let value = array.value(row);
+                if !value.is_finite() {
+                    bytes.extend_from_slice(b"null");
+                } else if value == 0.0 {
+                    bytes.extend_from_slice(if value.is_sign_negative() {
+                        b"-0.0"
+                    } else {
+                        b"0.0"
+                    });
+                } else if value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_992.0 {
+                    serde_json::to_writer(&mut *bytes, &value)?;
+                } else {
+                    let start = bytes.len();
+                    serde_json::to_writer(&mut *bytes, &value)?;
+                    if !f64_json_roundtrips_exactly(&bytes[start..]) {
+                        bytes.truncate(start);
+                        let encoder = match encoder {
+                            Some(encoder) => encoder,
+                            None => encoder.insert(
+                                make_encoder(field, *array, options)
+                                    .map_err(anyhow::Error::from)?,
+                            ),
+                        };
+                        return Ok(transcode_scalar(encoder, row, scalar, bytes));
+                    }
+                }
+                Ok(true)
+            }
+            Self::TimestampNoTz(encoder) => {
+                let start = bytes.len();
+                encoder.encode(row, bytes);
+                if !is_safe_ascii_json_string(&bytes[start..]) {
+                    scalar.clear();
+                    scalar.extend_from_slice(&bytes[start..]);
+                    bytes.truncate(start);
+                    return Ok(transcode_scalar_bytes(scalar, bytes));
+                }
+                Ok(true)
+            }
+            Self::Transcode(encoder) => Ok(transcode_scalar(encoder, row, scalar, bytes)),
+        }
+    }
+}
+
+fn encode_null_field_entry(field: &str) -> Result<Vec<u8>, serde_json::Error> {
+    let mut entry = Vec::with_capacity(field.len() + 7);
+    serde_json::to_writer(&mut entry, field)?;
+    entry.extend_from_slice(b":null");
+    Ok(entry)
+}
+
+#[inline]
+fn transcode_scalar(
+    encoder: &mut NullableEncoder<'_>,
+    row: usize,
+    scalar: &mut Vec<u8>,
+    bytes: &mut Vec<u8>,
+) -> bool {
+    scalar.clear();
+    encoder.encode(row, scalar);
+    transcode_scalar_bytes(scalar, bytes)
+}
+
+#[inline]
+fn transcode_scalar_bytes(scalar: &[u8], bytes: &mut Vec<u8>) -> bool {
+    let mut deserializer = serde_json::Deserializer::from_slice(scalar);
+    FlatScalarSeed { bytes }
+        .deserialize(&mut deserializer)
+        .and_then(|()| deserializer.end())
+        .is_ok()
+}
+
+/// Whether `bytes` is a JSON string literal whose interior consists solely of
+/// printable ASCII characters requiring no JSON escaping (`0x20..=0x7e`, no
+/// `"` or `\`). Such bytes parse and re-serialize identically in `serde_json`.
+#[inline]
+fn is_safe_ascii_json_string(bytes: &[u8]) -> bool {
+    bytes.len() >= 2
+        && bytes[0] == b'"'
+        && bytes[bytes.len() - 1] == b'"'
+        && bytes[1..bytes.len() - 1]
+            .iter()
+            .all(|&b| (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\')
+}
+
+/// Whether a `serde_json`-formatted finite `f64` is guaranteed to round-trip
+/// bit-for-bit through Arrow's `lexical_core` encoder and `serde_json`'s
+/// non-`float_roundtrip` parser (`f64_from_parts`).
+///
+/// Any normal `f64` whose shortest decimal representation `M * 10^e` has at
+/// most 15 significant digits (`M < 10^15 < 2^53`) has a unique shortest
+/// decimal representation (so `zmij` and `lexical_core` agree on `(M, e)`),
+/// and when `-21 <= e <= 22` both `significand as f64` and `POW10[|exp|]`
+/// are exact in IEEE-754 binary64 (including when `lexical_core` emits
+/// `d.0e<k>` for a single-digit mantissa, shifting `exp` by `-1`).
+fn f64_json_roundtrips_exactly(formatted: &[u8]) -> bool {
+    let bytes = formatted.strip_prefix(b"-").unwrap_or(formatted);
+    let (mantissa, explicit_exp) = match bytes.iter().position(|&b| b == b'e' || b == b'E') {
+        Some(pos) => {
+            let Some(exp) = parse_small_exponent(&bytes[pos + 1..]) else {
+                return false;
+            };
+            (&bytes[..pos], exp)
+        }
+        None => (bytes, 0),
+    };
+
+    let mut sig_digits: u32 = 0;
+    let mut trailing_zeros: i32 = 0;
+    let mut digits_after_dot: i32 = 0;
+    let mut seen_dot = false;
+    let mut started = false;
+
+    for &b in mantissa {
+        match b {
+            b'.' => {
+                if seen_dot {
+                    return false;
+                }
+                seen_dot = true;
+            }
+            b'0'..=b'9' => {
+                if seen_dot {
+                    digits_after_dot += 1;
+                }
+                if !started {
+                    if b != b'0' {
+                        started = true;
+                        sig_digits = 1;
+                    }
+                } else if b == b'0' {
+                    trailing_zeros += 1;
+                } else {
+                    sig_digits += trailing_zeros as u32 + 1;
+                    if sig_digits > 15 {
+                        return false;
+                    }
+                    trailing_zeros = 0;
+                }
+            }
+            _ => return false,
+        }
+    }
+
+    if !started {
+        return true;
+    }
+
+    let exp = explicit_exp - digits_after_dot + trailing_zeros;
+    (-21..=22).contains(&exp)
+}
+
+fn parse_small_exponent(bytes: &[u8]) -> Option<i32> {
+    let (negative, digits) = match bytes.first()? {
+        b'+' => (false, &bytes[1..]),
+        b'-' => (true, &bytes[1..]),
+        _ => (false, bytes),
+    };
+    if digits.is_empty() || digits.len() > 3 {
+        return None;
+    }
+    let mut value: i32 = 0;
+    for &b in digits {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        value = value * 10 + (b - b'0') as i32;
+    }
+    Some(if negative { -value } else { value })
 }
 
 struct FlatJsonState<'f> {
@@ -1687,5 +1816,68 @@ mod tests {
         let small = wide_fixture_batch(2000, 0, 3);
         assert_flat_matches_legacy(vec![large.clone(), small.clone()], Vec::new());
         assert_flat_matches_legacy(vec![small, large], vec!["absent".into()]);
+    }
+
+    #[test]
+    fn f64_fast_path_boundaries_and_ascii_timestamp_guard_match_legacy() {
+        assert!(super::f64_json_roundtrips_exactly(b"0.0"));
+        assert!(super::f64_json_roundtrips_exactly(b"-0.0"));
+        assert!(super::f64_json_roundtrips_exactly(b"0.1"));
+        assert!(super::f64_json_roundtrips_exactly(b"1.23456789012345"));
+        assert!(super::f64_json_roundtrips_exactly(b"1e-21"));
+        assert!(super::f64_json_roundtrips_exactly(b"1e22"));
+        assert!(super::f64_json_roundtrips_exactly(b"9.99999999999999e36"));
+        assert!(!super::f64_json_roundtrips_exactly(b"1.234567890123456"));
+        assert!(!super::f64_json_roundtrips_exactly(b"1.2345678901234567"));
+        assert!(!super::f64_json_roundtrips_exactly(b"1e-22"));
+        assert!(!super::f64_json_roundtrips_exactly(b"1e23"));
+        assert!(!super::f64_json_roundtrips_exactly(
+            b"1.7976931348623157e308"
+        ));
+
+        assert!(super::is_safe_ascii_json_string(
+            br#""2026-06-17T10:15:42.123456789""#
+        ));
+        assert!(!super::is_safe_ascii_json_string(br#""bad"quote""#));
+        assert!(!super::is_safe_ascii_json_string(br#""bad\slash""#));
+        assert!(!super::is_safe_ascii_json_string(b"\"line\nbreak\""));
+        assert!(!super::is_safe_ascii_json_string("\"雪\"".as_bytes()));
+        assert!(!super::is_safe_ascii_json_string(b"no-quotes"));
+
+        let boundary_doubles = vec![
+            0.0,
+            -0.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            999_999_999.0,
+            1_000_000_000.0,
+            -1_000_000_000.0,
+            900_719_925_474_099.0,
+            9_007_199_254_740_991.0,
+            9_007_199_254_740_992.0,
+            -9_007_199_254_740_992.0,
+            0.1,
+            0.00001,
+            1.23456789012345e-5,
+            1.23456789012345,
+            1.234567890123456,
+            1.2345678901234567,
+            1e-21,
+            1e-22,
+            1e22,
+            1e23,
+            9.99999999999999e36,
+            f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            f64::MAX,
+            f64::MIN,
+        ];
+        let batch = RecordBatch::try_from_iter(vec![(
+            "d",
+            Arc::new(Float64Array::from(boundary_doubles)) as ArrayRef,
+        )])
+        .unwrap();
+        assert_flat_matches_legacy(vec![batch], vec!["d".into(), "missing".into()]);
     }
 }

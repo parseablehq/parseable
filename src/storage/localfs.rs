@@ -19,7 +19,7 @@
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, LazyLock, RwLock},
 };
 
 use async_trait::async_trait;
@@ -91,6 +91,52 @@ impl ObjectStorageProvider for FSConfig {
 
     fn get_endpoint(&self) -> String {
         self.root.to_str().unwrap().to_string()
+    }
+}
+
+type LocalCacheInvalidator = Arc<dyn Fn(&Path, bool) + Send + Sync + 'static>;
+
+static LOCAL_CACHE_INVALIDATORS: LazyLock<RwLock<Vec<LocalCacheInvalidator>>> =
+    LazyLock::new(|| RwLock::new(Vec::new()));
+
+impl FSConfig {
+    /// Registers a synchronous invalidation callback invoked whenever `LocalFS`
+    /// publishes, overwrites, or deletes a file (`is_prefix = false`) or a
+    /// directory prefix (`is_prefix = true`).
+    pub(crate) fn register_local_cache_invalidator<F>(hook: F)
+    where
+        F: Fn(&Path, bool) + Send + Sync + 'static,
+    {
+        let mut hooks = LOCAL_CACHE_INVALIDATORS
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        hooks.push(Arc::new(hook));
+    }
+}
+
+struct InvalidateOnDrop<'a> {
+    path: &'a Path,
+    is_prefix: bool,
+}
+
+impl Drop for InvalidateOnDrop<'_> {
+    fn drop(&mut self) {
+        notify_local_cache_invalidated(self.path, self.is_prefix);
+    }
+}
+
+fn notify_local_cache_invalidated(path: &Path, is_prefix: bool) {
+    let hooks = {
+        let guard = LOCAL_CACHE_INVALIDATORS
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_empty() {
+            return;
+        }
+        guard.clone()
+    };
+    for hook in hooks {
+        hook(path, is_prefix);
     }
 }
 
@@ -272,6 +318,7 @@ impl LocalFS {
                     atomic_replace_parquet_from_file(&self.root, source, &to_path).await?
                 }
             }
+            notify_local_cache_invalidated(&to_path, false);
             record_local_put_metrics(tenant_id);
             return Ok(());
         }
@@ -280,6 +327,7 @@ impl LocalFS {
             let to_path = self.path_in_root(key);
             match copy_into_new_file(source, &to_path).await? {
                 None => {
+                    notify_local_cache_invalidated(&to_path, false);
                     sync_ancestors_of_published_object(self.root.clone(), to_path).await?;
                     record_local_put_metrics(tenant_id);
                     return Ok(());
@@ -724,6 +772,7 @@ impl ObjectStorage for LocalFS {
         tenant_id: &Option<String>,
     ) -> Result<(), ObjectStorageError> {
         let tenant_str = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
+        let invalidation_path = self.path_in_root(path);
         let res = if is_dashboard_metadata(path) {
             self.metadata_with_lock(path, move |path, lock| {
                 rotate_metadata_generation(lock)?;
@@ -733,7 +782,7 @@ impl ObjectStorage for LocalFS {
             .await
             .map_err(local_metadata_error)
         } else if is_immutable_parquet_key(path) {
-            let path = self.path_in_root(path);
+            let path = invalidation_path.clone();
             let root = self.root.clone();
             tokio::task::spawn_blocking(move || atomic_parquet_write(&root, &path, &resource))
                 .await
@@ -742,13 +791,14 @@ impl ObjectStorage for LocalFS {
             // `manifest.json`, `.stream.json`, `.schema` and the like. A
             // truncating write in place would leave an empty or partial
             // object behind if the process died in the middle of it.
-            let path = self.path_in_root(path);
+            let path = invalidation_path.clone();
             let root = self.root.clone();
             tokio::task::spawn_blocking(move || put_plain_object(&root, &path, &resource))
                 .await
                 .map_err(ObjectStorageError::from)?
         };
         if res.is_ok() {
+            notify_local_cache_invalidated(&invalidation_path, false);
             // Record single file written successfully
             increment_files_scanned_in_object_store_calls_by_date(
                 "PUT",
@@ -773,8 +823,12 @@ impl ObjectStorage for LocalFS {
     ) -> Result<(), ObjectStorageError> {
         let path = self.path_in_root(path);
         let tenant_str = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
+        let _invalidate = InvalidateOnDrop {
+            path: &path,
+            is_prefix: true,
+        };
 
-        let result = tokio::fs::remove_dir_all(path).await;
+        let result = tokio::fs::remove_dir_all(&path).await;
         if result.is_ok() {
             increment_object_store_calls_by_date(
                 "DELETE",
@@ -802,6 +856,11 @@ impl ObjectStorage for LocalFS {
         }
 
         let tenant_str = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
+        let target_path = self.path_in_root(path);
+        let _invalidate = InvalidateOnDrop {
+            path: &target_path,
+            is_prefix: false,
+        };
         let result = if is_dashboard_metadata(path) {
             self.metadata_with_lock(path, |path, lock| {
                 rotate_metadata_generation(lock)?;
@@ -812,7 +871,7 @@ impl ObjectStorage for LocalFS {
             .await
             .map_err(local_metadata_error)
         } else {
-            tokio::fs::remove_file(self.path_in_root(path))
+            tokio::fs::remove_file(&target_path)
                 .await
                 .map_err(ObjectStorageError::from)
         };
@@ -856,8 +915,12 @@ impl ObjectStorage for LocalFS {
     ) -> Result<(), ObjectStorageError> {
         let path = self.root.join(stream_name);
         let tenant_str = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
+        let _invalidate = InvalidateOnDrop {
+            path: &path,
+            is_prefix: true,
+        };
 
-        let result = fs::remove_dir_all(path).await;
+        let result = fs::remove_dir_all(&path).await;
         if result.is_ok() {
             increment_object_store_calls_by_date(
                 "DELETE",
@@ -1118,7 +1181,8 @@ impl ObjectStorage for LocalFS {
             fs::create_dir_all(path).await?;
         }
 
-        let result = fs_extra::file::copy(path, to_path, &op);
+        let result = fs_extra::file::copy(path, &to_path, &op);
+        notify_local_cache_invalidated(&to_path, false);
         match result {
             Ok(_) => {
                 increment_object_store_calls_by_date(
@@ -1603,6 +1667,7 @@ where
         match link(&src_path, &to_path) {
             Ok(()) => {
                 drop(source);
+                notify_local_cache_invalidated(&to_path, false);
                 sync_upload_directories(&root, parent)?;
                 Ok(HardLinkBlockingOutcome::Linked)
             }
@@ -1613,6 +1678,7 @@ where
                     && same_unix_inode(&src_fd_meta, &dst_meta)
                 {
                     drop(source);
+                    notify_local_cache_invalidated(&to_path, false);
                     sync_upload_directories(&root, parent)?;
                     return Ok(HardLinkBlockingOutcome::Linked);
                 }
@@ -1714,6 +1780,7 @@ where
         // file-sharing rules.
         drop(private);
         std::fs::rename(&temp.path, &to_path)?;
+        notify_local_cache_invalidated(&to_path, false);
         if let Some(parent) = to_path.parent() {
             sync_upload_directories(&root, parent)?;
         }
@@ -1823,6 +1890,7 @@ fn atomic_parquet_write(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), Ob
     }
     drop(temp.file.take());
     std::fs::rename(&temp.path, path)?;
+    notify_local_cache_invalidated(path, false);
     sync_upload_directories(root, parent)?;
     Ok(())
 }
@@ -1843,7 +1911,9 @@ fn put_plain_object(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), Object
         std::fs::create_dir_all(parent)?;
     }
     if !replace_plain_object(path, bytes)? {
-        write_plain_object_in_place(path, bytes)?;
+        let res = write_plain_object_in_place(path, bytes);
+        notify_local_cache_invalidated(path, false);
+        res?;
     }
     match path.parent().filter(|p| !p.as_os_str().is_empty()) {
         Some(parent) => sync_upload_directories(root, parent),
@@ -1915,6 +1985,7 @@ fn replace_plain_object(path: &Path, bytes: &[u8]) -> Result<bool, ObjectStorage
     // file-sharing rules.
     drop(temp.file.take());
     std::fs::rename(&temp.path, path)?;
+    notify_local_cache_invalidated(path, false);
     Ok(true)
 }
 
@@ -4730,5 +4801,49 @@ mod upload_multipart_tests {
             .map(|(key, _)| key)
             .collect();
         assert_eq!(keys, ["logs/.stream/.stream.json"]);
+    }
+
+    #[tokio::test]
+    async fn local_cache_invalidation_hooks_fire_on_write_and_delete() {
+        use std::sync::Mutex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let events: Arc<Mutex<Vec<(PathBuf, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let filter_root = root.clone();
+        FSConfig::register_local_cache_invalidator(move |path, is_prefix| {
+            if path.starts_with(&filter_root) {
+                events_cb
+                    .lock()
+                    .unwrap()
+                    .push((path.to_path_buf(), is_prefix));
+            }
+        });
+
+        let storage = LocalFS::new(root.clone());
+        let rel = RelativePath::new("stream/date=2026-01-01/a.parquet");
+        storage
+            .put_object(rel, Bytes::from_static(b"v1"), &None)
+            .await
+            .unwrap();
+        storage.delete_object(rel, &None).await.unwrap();
+        storage
+            .put_object(rel, Bytes::from_static(b"v2"), &None)
+            .await
+            .unwrap();
+        storage
+            .delete_prefix(RelativePath::new("stream/date=2026-01-01"), &None)
+            .await
+            .unwrap();
+        storage.delete_stream("stream", &None).await.unwrap();
+
+        let recorded = events.lock().unwrap().clone();
+        assert!(recorded.contains(&(storage.path_in_root(rel), false)));
+        assert!(recorded.contains(&(
+            storage.path_in_root(RelativePath::new("stream/date=2026-01-01")),
+            true
+        )));
+        assert!(recorded.contains(&(root.join("stream"), true)));
     }
 }

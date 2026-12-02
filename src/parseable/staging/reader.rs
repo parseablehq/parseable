@@ -24,7 +24,6 @@ use std::{
     io::{self, BufReader, Read, Seek, SeekFrom},
     ops::Range,
     path::PathBuf,
-    ptr::NonNull,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -62,8 +61,12 @@ use crate::{
 /// Buffer for scanning the IPC message headers of a staged file. Each message
 /// costs two length reads, a metadata read and a skip over its body; 16 KiB
 /// coalesces neighbouring small headers while bounding read-ahead discarded
-/// when skipping large (~200–600 KiB) compressed record-batch bodies.
+/// when skipping large (~200–600 KiB) compressed record-batch bodies. Once a
+/// streak of small messages proves the stream is dense with small batches,
+/// `scan_complete_messages` adapts up to `MESSAGE_READ_BUFFER_BYTES`.
 const MESSAGE_SCAN_BUFFER_BYTES: usize = 16 * 1024;
+const SMALL_MESSAGE_SCAN_THRESHOLD_BYTES: usize = 64 * 1024;
+const SMALL_MESSAGE_SCAN_UPGRADE_STREAK: usize = 4;
 
 /// Buffer between the Arrow stream decoder and a staged file. The decoder
 /// reads a message in several small pieces before its body; the default
@@ -108,6 +111,7 @@ pub(crate) struct ForwardFilePlan {
     schema: Arc<Schema>,
     messages: Vec<(MessageHeader, usize, usize)>,
     record_batches: usize,
+    has_dictionaries: bool,
 }
 
 pub(crate) type ForwardStreamReader = StreamReader<BufReader<MessageRangeReader<File>>>;
@@ -118,18 +122,27 @@ pub(crate) struct ForwardReaderLane {
 }
 
 impl ForwardFilePlan {
-    /// Opens independent virtual Arrow streams over striped record batches.
-    /// Every stream begins with the original schema and receives every
-    /// dictionary update, preserving Arrow IPC decoder state.
+    /// Returns the number of parallel reader lanes to open for this file.
+    ///
+    /// Streams with `DictionaryBatch` messages fall back to a single lane so
+    /// dictionary replacements and delta updates are applied in exact IPC
+    /// stream order relative to the record batches that reference them.
     pub(crate) fn reader_lane_count(&self, readers_per_file: usize) -> usize {
-        readers_per_file.clamp(1, self.record_batches)
+        if self.has_dictionaries {
+            1
+        } else {
+            readers_per_file.clamp(1, self.record_batches)
+        }
     }
 
+    /// Opens independent virtual Arrow streams over striped record batches.
+    /// Streams containing dictionary messages use a single sequential lane to
+    /// preserve dictionary replacement and delta ordering semantics.
     pub(crate) fn open_lanes(
         self,
         readers_per_file: usize,
     ) -> Result<Vec<ForwardReaderLane>, io::Error> {
-        let lane_count = readers_per_file.clamp(1, self.record_batches);
+        let lane_count = self.reader_lane_count(readers_per_file);
         let (_, schema_offset, schema_size) = self.messages[0];
         let schema_range = (schema_offset as u64, schema_size);
         let mut lane_ranges = vec![vec![schema_range]; lane_count];
@@ -210,10 +223,13 @@ impl MergedForwardRecordReader {
                     };
                     let (_, schema_offset, schema_size) = messages[0];
                     let schema_reader = match StreamReader::try_new(
-                        BufReader::new(MessageRangeReader::new(
-                            file,
-                            vec![(schema_offset as u64, schema_size)],
-                        )),
+                        BufReader::with_capacity(
+                            schema_size.clamp(4096, MESSAGE_READ_BUFFER_BYTES),
+                            MessageRangeReader::new(
+                                file,
+                                vec![(schema_offset as u64, schema_size)],
+                            ),
+                        ),
                         None,
                     ) {
                         Ok(reader) => reader,
@@ -223,15 +239,21 @@ impl MergedForwardRecordReader {
                             continue;
                         }
                     };
-                    let record_batches = messages
-                        .iter()
-                        .filter(|(header, _, _)| *header == MessageHeader::RecordBatch)
-                        .count();
+                    let mut record_batches = 0usize;
+                    let mut has_dictionaries = false;
+                    for (header, _, _) in &messages {
+                        match *header {
+                            MessageHeader::RecordBatch => record_batches += 1,
+                            MessageHeader::DictionaryBatch => has_dictionaries = true,
+                            _ => {}
+                        }
+                    }
                     file_plans.push(ForwardFilePlan {
                         path: path.clone(),
                         schema: schema_reader.schema(),
                         messages,
                         record_batches,
+                        has_dictionaries,
                     });
                     readable_files.push(path.clone());
                 }
@@ -449,7 +471,7 @@ impl<R: Read + Seek> MessageRangeReader<R> {
     fn from_shared(reader: R, ranges: Arc<[(u64, usize)]>) -> Self {
         let first = ranges.first().copied();
         let (current_offset, remaining) = first.unwrap_or_default();
-        Self {
+        let mut this = Self {
             reader,
             ranges,
             next_index: usize::from(first.is_some()),
@@ -457,6 +479,32 @@ impl<R: Read + Seek> MessageRangeReader<R> {
             remaining,
             positioned: false,
             finished: first.is_none(),
+        };
+        if !this.finished {
+            this.coalesce_forward();
+        }
+        this
+    }
+
+    /// Merges adjacent forward-contiguous ranges (`offset_i + size_i == offset_{i+1}`)
+    /// into one continuous read span so an outer `BufReader` fills its full
+    /// buffer in a single `read(2)` syscall instead of stopping at every IPC
+    /// message boundary.
+    fn coalesce_forward(&mut self) {
+        while let Some(&(offset, size)) = self.ranges.get(self.next_index) {
+            if size == 0 {
+                self.next_index += 1;
+                continue;
+            }
+            if let Some(end) = self.current_offset.checked_add(self.remaining as u64)
+                && end == offset
+                && let Some(combined) = self.remaining.checked_add(size)
+            {
+                self.remaining = combined;
+                self.next_index += 1;
+            } else {
+                break;
+            }
         }
     }
 
@@ -467,9 +515,76 @@ impl<R: Read + Seek> MessageRangeReader<R> {
                 self.current_offset = offset;
                 self.remaining = size;
                 self.positioned = false;
+                self.coalesce_forward();
             }
             None => self.finished = true,
         }
+    }
+
+    /// When consecutive upcoming ranges lie immediately before the current
+    /// range on disk (reverse-order staging reads) and multiple ranges fit in
+    /// `buf`, reads the contiguous span in one `seek` + `read` directly into
+    /// `buf` and reorders the message blocks in-place with zero extra memory.
+    fn try_read_reverse_contiguous(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        if self.remaining >= buf.len() {
+            return Ok(None);
+        }
+
+        let mut lowest_offset = self.current_offset;
+        let mut total = self.remaining;
+        let mut end_index = self.next_index;
+        let mut count = 1usize;
+
+        while let Some(&(offset, size)) = self.ranges.get(end_index) {
+            if size == 0 {
+                end_index += 1;
+                continue;
+            }
+            let Some(range_end) = offset.checked_add(size as u64) else {
+                break;
+            };
+            if range_end != lowest_offset {
+                break;
+            }
+            let Some(next_total) = total.checked_add(size) else {
+                break;
+            };
+            if next_total > buf.len() {
+                break;
+            }
+            lowest_offset = offset;
+            total = next_total;
+            end_index += 1;
+            count += 1;
+        }
+
+        if count < 2 {
+            return Ok(None);
+        }
+
+        self.positioned = false;
+        self.reader.seek(SeekFrom::Start(lowest_offset))?;
+        read_ipc_exact(&mut self.reader, &mut buf[..total])?;
+
+        // `buf[..total]` now holds the ranges in ascending file-offset order:
+        // `[range_{end-1}, ..., range_{next_index}, current_range]`.
+        // Reversing each individual block and then reversing the whole slice
+        // puts the blocks into `[current_range, range_{next_index}, ..., range_{end-1}]`
+        // order while keeping every block's internal bytes intact.
+        let mut pos = 0usize;
+        for &(_, size) in self.ranges[self.next_index..end_index].iter().rev() {
+            if size > 0 {
+                buf[pos..pos + size].reverse();
+                pos += size;
+            }
+        }
+        buf[pos..pos + self.remaining].reverse();
+        debug_assert_eq!(pos + self.remaining, total);
+        buf[..total].reverse();
+
+        self.next_index = end_index;
+        self.remaining = 0;
+        Ok(Some(total))
     }
 }
 
@@ -484,6 +599,10 @@ impl<R: Read + Seek> Read for MessageRangeReader<R> {
             if self.finished {
                 return Ok(0);
             }
+        }
+
+        if let Some(read) = self.try_read_reverse_contiguous(buf)? {
+            return Ok(read);
         }
 
         if !self.positioned {
@@ -551,14 +670,18 @@ fn scan_complete_messages<T: Read + Seek>(
     let file_len = reader.seek(SeekFrom::End(0))?;
     reader.rewind()?;
     // The scan leaves `reader` at an arbitrary position: every caller seeks
-    // before it reads again.
-    let mut reader = BufReader::with_capacity(MESSAGE_SCAN_BUFFER_BYTES, reader);
+    // before it reads again. Start at 16 KiB to bound discarded read-ahead on
+    // large-message files, and grow to 256 KiB once consecutive small messages
+    // show the file is dense with small batches.
+    let mut scan_buf_bytes = MESSAGE_SCAN_BUFFER_BYTES;
+    let mut reader = BufReader::with_capacity(scan_buf_bytes, reader);
 
     let mut offset: usize = 0;
     let mut messages = Vec::new();
     let mut saw_record_batch = false;
     let mut saw_retain_boundary = retain_from == 0;
     let mut message_count = 0usize;
+    let mut small_streak = 0usize;
 
     loop {
         let remaining = file_len.saturating_sub(offset as u64);
@@ -581,6 +704,11 @@ fn scan_complete_messages<T: Read + Seek>(
                 }
                 if header == MessageHeader::RecordBatch {
                     saw_record_batch = true;
+                    if size <= SMALL_MESSAGE_SCAN_THRESHOLD_BYTES {
+                        small_streak += 1;
+                    } else {
+                        small_streak = 0;
+                    }
                 }
                 // Always retain the schema message, any dictionary batch (which
                 // later batches may reference), and every message at or after
@@ -598,6 +726,25 @@ fn scan_complete_messages<T: Read + Seek>(
                 }
                 message_count += 1;
                 offset = next_offset;
+
+                // Resize only when the buffer is already empty so zero buffered
+                // bytes are discarded and no extra seek is needed.
+                if reader.buffer().is_empty() {
+                    let tail_remaining = file_len.saturating_sub(offset as u64);
+                    if scan_buf_bytes < MESSAGE_READ_BUFFER_BYTES
+                        && small_streak >= SMALL_MESSAGE_SCAN_UPGRADE_STREAK
+                        && tail_remaining > MESSAGE_SCAN_BUFFER_BYTES as u64
+                    {
+                        scan_buf_bytes = MESSAGE_READ_BUFFER_BYTES;
+                        reader = BufReader::with_capacity(scan_buf_bytes, reader.into_inner());
+                    } else if scan_buf_bytes > MESSAGE_SCAN_BUFFER_BYTES
+                        && small_streak == 0
+                        && header == MessageHeader::RecordBatch
+                    {
+                        scan_buf_bytes = MESSAGE_SCAN_BUFFER_BYTES;
+                        reader = BufReader::with_capacity(scan_buf_bytes, reader.into_inner());
+                    }
+                }
             }
             Ok(None) => break,
             Err(err) if err.kind() == io::ErrorKind::UnexpectedEof && message_count > 0 => {
@@ -694,7 +841,7 @@ pub(crate) fn plan_exact_prefix<R: Read + Seek>(
     reader.rewind()?;
     let schema = StreamReader::try_new(
         BufReader::with_capacity(
-            schema_size.clamp(4096, MESSAGE_SCAN_BUFFER_BYTES),
+            schema_size.clamp(4096, MESSAGE_READ_BUFFER_BYTES),
             MessageRangeReader::new(reader, vec![schema_range]),
         ),
         None,
@@ -854,14 +1001,14 @@ impl BatchMessage {
         schema: &Arc<Schema>,
         layout: Option<&[Range<usize>]>,
         projection: &[usize],
-    ) -> Result<RecordBatch, ArrowError> {
+    ) -> Result<(RecordBatch, Option<Buffer>), ArrowError> {
         let message = self.metadata.as_ref();
         let rb = message
             .header_as_record_batch()
             .expect("validated record batch");
         let version = message.version();
         if let Some(body) = &self.full_body {
-            return read_record_batch(
+            let batch = read_record_batch(
                 body,
                 rb,
                 schema.clone(),
@@ -869,7 +1016,8 @@ impl BatchMessage {
                 Some(projection),
                 &version,
             )
-            .map_err(ipc_decode_error);
+            .map_err(ipc_decode_error)?;
+            return Ok((batch, None));
         }
 
         // Rebuild the selected flat fields' nodes and buffer descriptors.
@@ -938,15 +1086,17 @@ impl BatchMessage {
         arrow_ipc::finish_message_buffer(&mut fb, header);
         let header = root_as_message(fb.finished_data())
             .map_err(|e| ArrowError::ParseError(e.to_string()))?;
-        read_record_batch(
-            &Buffer::from(body),
+        let body = Buffer::from(body);
+        let batch = read_record_batch(
+            &body,
             header.header_as_record_batch().expect("built record batch"),
             Arc::new(schema.project(projection)?),
             &HashMap::new(),
             None,
             &version,
         )
-        .map_err(ipc_decode_error)
+        .map_err(ipc_decode_error)?;
+        Ok((batch, Some(body)))
     }
 }
 
@@ -1041,7 +1191,13 @@ impl<R: Read + Seek> Iterator for RangeBatchReader<R> {
                 let batch =
                     BatchMessage::read(reader, offset, size, schema, sparse, Some(*file_len))
                         .and_then(|message| {
-                            message.decode(reader, schema, Some(layout), projection)
+                            let (decoded, _) =
+                                message.decode(reader, schema, Some(layout), projection)?;
+                            if let Some(body) = &message.full_body {
+                                detach_batch_from_raw(decoded, body)
+                            } else {
+                                Ok(decoded)
+                            }
                         });
                 *next = if batch.is_ok() {
                     *next + 1
@@ -1659,7 +1815,7 @@ where
                     None,
                 )
                 .map_err(TwoPhaseReadError::from_decode)?;
-                let filter_batch = message
+                let (filter_batch, filter_sparse_body) = message
                     .decode(
                         reader,
                         &self.file_schema,
@@ -1714,7 +1870,8 @@ where
                                     self.flat_layout.as_deref(),
                                     &self.extra_indices,
                                 )
-                                .map_err(TwoPhaseReadError::from_decode)?,
+                                .map_err(TwoPhaseReadError::from_decode)?
+                                .0,
                         )
                     };
 
@@ -1745,15 +1902,23 @@ where
                     .map_err(TwoPhaseReadError::Arrow)?;
 
                     // Ensure emitted arrays never retain a reference to the whole
-                    // raw IPC message `Buffer` after `_budget_permit` is released.
+                    // raw IPC message `Buffer` (or a sparse filter body holding
+                    // dropped filter-only columns) after `_budget_permit` is released.
                     let result = if true_count == num_rows {
                         combined
                     } else {
                         filter_record_batch(&combined, &mask).map_err(TwoPhaseReadError::Arrow)?
                     };
                     if let Some(body) = &message.full_body {
-                        detach_batch_from_raw(result, body.data_ptr())
-                            .map_err(TwoPhaseReadError::Arrow)?
+                        detach_batch_from_raw(result, body).map_err(TwoPhaseReadError::Arrow)?
+                    } else if let Some(body) = &filter_sparse_body
+                        && self.filter_indices.len()
+                            > self
+                                .output_indices
+                                .len()
+                                .saturating_sub(self.extra_indices.len())
+                    {
+                        detach_batch_from_raw(result, body).map_err(TwoPhaseReadError::Arrow)?
                     } else {
                         result
                     }
@@ -1953,20 +2118,25 @@ where
     TwoPhaseFilteredReader::try_new(reader, ranges, filter_indices, output_indices, eval_filter)
 }
 
-/// Copies any buffer in `batch` whose underlying allocation is `raw_data_ptr`
-/// (e.g., uncompressed IPC slices or empty slices pinning the raw message
-/// allocation) so the whole raw IPC message buffer can be freed immediately.
-fn detach_batch_from_raw(
-    batch: RecordBatch,
-    raw_data_ptr: NonNull<u8>,
-) -> Result<RecordBatch, ArrowError> {
-    if batch.num_columns() == 0 {
+/// Copies any buffer in `batch` whose underlying allocation or slice points
+/// into `raw` (including sliced buffers with `ptr_offset() > 0`, sliced
+/// `NullBuffer` / `BooleanArray` bitmaps with bit `offset > 0`, and empty
+/// slices pinning the raw message allocation) so the parent raw IPC buffer is
+/// released immediately.
+fn detach_batch_from_raw(batch: RecordBatch, raw: &Buffer) -> Result<RecordBatch, ArrowError> {
+    if batch.num_columns() == 0 || (raw.capacity() == 0 && raw.is_empty()) {
         return Ok(batch);
     }
+    let raw_base = raw.data_ptr().as_ptr() as usize;
+    let raw_span = raw
+        .capacity()
+        .max(raw.ptr_offset().saturating_add(raw.len()));
+    let raw_end = raw_base.saturating_add(raw_span);
+
     let needs_detach = batch
         .columns()
         .iter()
-        .any(|col| array_data_references_raw(&col.to_data(), raw_data_ptr));
+        .any(|col| array_data_references_raw(&col.to_data(), raw_base, raw_end));
     if !needs_detach {
         return Ok(batch);
     }
@@ -1976,8 +2146,8 @@ fn detach_batch_from_raw(
     let mut columns = Vec::with_capacity(batch.num_columns());
     for col in batch.columns() {
         let data = col.to_data();
-        if array_data_references_raw(&data, raw_data_ptr) {
-            columns.push(make_array(detach_array_data(data, raw_data_ptr)?));
+        if array_data_references_raw(&data, raw_base, raw_end) {
+            columns.push(make_array(detach_array_data(data, raw_base, raw_end)?));
         } else {
             columns.push(Arc::clone(col));
         }
@@ -1989,44 +2159,61 @@ fn detach_batch_from_raw(
     )
 }
 
-fn array_data_references_raw(data: &ArrayData, raw_data_ptr: NonNull<u8>) -> bool {
+fn buffer_references_raw(buf: &Buffer, raw_base: usize, raw_end: usize) -> bool {
+    let data_addr = buf.data_ptr().as_ptr() as usize;
+    if data_addr == raw_base {
+        return true;
+    }
+    let ptr_addr = buf.as_ptr() as usize;
+    raw_base < raw_end
+        && ((data_addr >= raw_base && data_addr < raw_end)
+            || (ptr_addr >= raw_base && ptr_addr < raw_end))
+}
+
+fn array_data_references_raw(data: &ArrayData, raw_base: usize, raw_end: usize) -> bool {
     if data
         .buffers()
         .iter()
-        .any(|buf| buf.data_ptr() == raw_data_ptr)
+        .any(|buf| buffer_references_raw(buf, raw_base, raw_end))
     {
         return true;
     }
     if let Some(nulls) = data.nulls()
-        && nulls.buffer().data_ptr() == raw_data_ptr
+        && buffer_references_raw(nulls.buffer(), raw_base, raw_end)
     {
         return true;
     }
     data.child_data()
         .iter()
-        .any(|child| array_data_references_raw(child, raw_data_ptr))
+        .any(|child| array_data_references_raw(child, raw_base, raw_end))
 }
 
-fn detach_buffer(buf: &Buffer, raw_data_ptr: NonNull<u8>) -> Buffer {
-    if buf.data_ptr() != raw_data_ptr {
-        buf.clone()
-    } else if buf.is_empty() {
+fn copy_detached(slice: &[u8]) -> Buffer {
+    if slice.is_empty() {
         Buffer::from(&[] as &[u8])
     } else {
-        Buffer::from_slice_ref(buf.as_slice())
+        Buffer::from_slice_ref(slice)
     }
 }
 
-fn detach_array_data(data: ArrayData, raw_data_ptr: NonNull<u8>) -> Result<ArrayData, ArrowError> {
-    let buffers: Vec<Buffer> = data
-        .buffers()
-        .iter()
-        .map(|buf| detach_buffer(buf, raw_data_ptr))
-        .collect();
+fn detach_buffer(buf: &Buffer, raw_base: usize, raw_end: usize) -> Buffer {
+    if !buffer_references_raw(buf, raw_base, raw_end) {
+        buf.clone()
+    } else {
+        copy_detached(buf.as_slice())
+    }
+}
+
+fn detach_array_data(
+    data: ArrayData,
+    raw_base: usize,
+    raw_end: usize,
+) -> Result<ArrayData, ArrowError> {
     let nulls = data.nulls().map(|nulls| {
-        if nulls.buffer().data_ptr() == raw_data_ptr {
-            let detached = detach_buffer(nulls.buffer(), raw_data_ptr);
-            NullBuffer::new(BooleanBuffer::new(detached, nulls.offset(), nulls.len()))
+        if buffer_references_raw(nulls.buffer(), raw_base, raw_end) {
+            let sliced = nulls.inner().sliced();
+            let detached = copy_detached(sliced.as_slice());
+            NullBuffer::new(BooleanBuffer::new(detached, 0, nulls.len()))
         } else {
             nulls.clone()
         }
@@ -2035,13 +2222,38 @@ fn detach_array_data(data: ArrayData, raw_data_ptr: NonNull<u8>) -> Result<Array
         .child_data()
         .iter()
         .map(|child| {
-            if array_data_references_raw(child, raw_data_ptr) {
-                detach_array_data(child.clone(), raw_data_ptr)
+            if array_data_references_raw(child, raw_base, raw_end) {
+                detach_array_data(child.clone(), raw_base, raw_end)
             } else {
                 Ok(child.clone())
             }
         })
         .collect::<Result<Vec<_>, _>>()?;
+
+    if matches!(data.data_type(), DataType::Boolean)
+        && data.offset() > 0
+        && data
+            .buffers()
+            .first()
+            .is_some_and(|buf| buffer_references_raw(buf, raw_base, raw_end))
+    {
+        let sliced =
+            BooleanBuffer::new(data.buffers()[0].clone(), data.offset(), data.len()).sliced();
+        let detached = copy_detached(sliced.as_slice());
+        return data
+            .into_builder()
+            .offset(0)
+            .buffers(vec![detached])
+            .nulls(nulls)
+            .child_data(children)
+            .build();
+    }
+
+    let buffers: Vec<Buffer> = data
+        .buffers()
+        .iter()
+        .map(|buf| detach_buffer(buf, raw_base, raw_end))
+        .collect();
 
     data.into_builder()
         .buffers(buffers)
@@ -3049,7 +3261,11 @@ pub fn get_forward_reader<T: Read + Seek>(
         .expect("complete_messages requires a schema and record batch");
     reader.rewind()?;
 
-    StreamReader::try_new(BufReader::new(reader.take(complete_len as u64)), None).map_err(|e| {
+    StreamReader::try_new(
+        BufReader::with_capacity(MESSAGE_READ_BUFFER_BYTES, reader.take(complete_len as u64)),
+        None,
+    )
+    .map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("Invalid arrow stream: {e}"),
@@ -3880,6 +4096,390 @@ mod tests {
         assert_eq!(decoded_batches, 8);
 
         Ok(())
+    }
+
+    #[test]
+    fn forward_reader_lanes_preserve_dictionary_replacement_ordering() -> io::Result<()> {
+        let dir = TempDir::new().unwrap();
+        let file_path = dir.path().join("dictionary_replacement.data.arrows");
+        let sample = DictionaryArray::<Int32Type>::from_iter(["dict-0-a", "dict-0-b"]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("name", sample.data_type().clone(), false),
+        ]));
+
+        // Each batch replaces the dictionary with distinct values for keys 0 and 1.
+        let batches: Vec<RecordBatch> = (0..8)
+            .map(|batch_idx| {
+                let first = format!("dict-{batch_idx}-a");
+                let second = format!("dict-{batch_idx}-b");
+                let dict = DictionaryArray::<Int32Type>::from_iter([
+                    first.as_str(),
+                    second.as_str(),
+                    first.as_str(),
+                ]);
+                RecordBatch::try_new(
+                    schema.clone(),
+                    vec![
+                        Arc::new(Int32Array::from(vec![
+                            batch_idx * 10,
+                            batch_idx * 10 + 1,
+                            batch_idx * 10 + 2,
+                        ])),
+                        Arc::new(dict),
+                    ],
+                )
+                .unwrap()
+            })
+            .collect();
+        write_test_batches(&file_path, &schema, &batches)?;
+
+        let plan = MergedForwardRecordReader::try_new(std::slice::from_ref(&file_path))
+            .into_file_plans()
+            .next()
+            .unwrap();
+        assert_eq!(plan.reader_lane_count(4), 1);
+
+        let mut lanes = plan.open_lanes(4)?;
+        assert_eq!(lanes.len(), 1);
+        assert_eq!(lanes[0].record_batches, batches.len());
+
+        let decoded: Vec<RecordBatch> = lanes
+            .pop()
+            .unwrap()
+            .reader
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(decoded, batches);
+
+        Ok(())
+    }
+
+    #[test]
+    fn buffered_reverse_and_forward_reads_coalesce_small_messages() {
+        // Build ~200 small (~7-8 KiB) IPC messages (~1.5 MiB total) mirroring
+        // high-frequency staging ingestion and verify both scan + decode stay
+        // close to 256 KiB per underlying read rather than 1 read per message.
+        let batches: Vec<RecordBatch> = (0..200).map(|i| rb(180 + (i % 13))).collect();
+        let bytes = write_mem(&batches);
+        assert!(bytes.len() > 1024 * 1024, "stream len = {}", bytes.len());
+        let expected_chunks = bytes.len().div_ceil(super::MESSAGE_READ_BUFFER_BYTES);
+
+        // Reverse conversion path (`get_reverse_reader`): scan + reverse decode.
+        let counting = CountingReader {
+            inner: Cursor::new(bytes.as_slice()),
+            reads: 0,
+            seeks: 0,
+        };
+        let mut reader = get_reverse_reader(counting).unwrap();
+        let decoded_rev: Vec<RecordBatch> = (&mut reader).collect::<Result<Vec<_>, _>>().unwrap();
+        let mut expected_rev = batches.clone();
+        expected_rev.reverse();
+        assert_eq!(decoded_rev, expected_rev);
+
+        // Inspect underlying CountingReader counters after full scan + decode.
+        let inner = &reader.get_ref().get_ref().reader;
+        assert!(
+            inner.reads <= 4 * expected_chunks + 10,
+            "reverse path issued {} reads for {} bytes ({expected_chunks} 256 KiB chunks)",
+            inner.reads,
+            bytes.len()
+        );
+
+        // Forward path (`stream_reader_for_ranges` with 256 KiB buffer):
+        // adjacent ranges coalesce into a single continuous 256 KiB-buffered stream.
+        let mut scan_cursor = Cursor::new(bytes.as_slice());
+        let msgs = super::complete_messages(&mut scan_cursor).unwrap();
+        let ranges: Arc<[(u64, usize)]> = msgs
+            .into_iter()
+            .map(|(_, off, size)| (off as u64, size))
+            .collect();
+        let counting_fwd = CountingReader {
+            inner: Cursor::new(bytes.as_slice()),
+            reads: 0,
+            seeks: 0,
+        };
+        let mut fwd_reader = super::stream_reader_for_ranges(
+            counting_fwd,
+            ranges,
+            None,
+            super::MESSAGE_READ_BUFFER_BYTES,
+        )
+        .unwrap();
+        let decoded_fwd: Vec<RecordBatch> =
+            (&mut fwd_reader).collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(decoded_fwd, batches);
+        let inner_fwd = &fwd_reader.get_ref().get_ref().reader;
+        assert!(
+            inner_fwd.reads <= expected_chunks + 3,
+            "forward path issued {} reads for {} bytes ({expected_chunks} 256 KiB chunks)",
+            inner_fwd.reads,
+            bytes.len()
+        );
+        assert!(
+            inner_fwd.seeks <= 3,
+            "forward path issued {} seeks",
+            inner_fwd.seeks
+        );
+    }
+
+    #[test]
+    fn message_range_reader_batches_reverse_contiguous_and_fails_closed_on_truncation() {
+        let data: Vec<u8> = (0u8..=255).collect();
+        // Reverse-contiguous ranges with an intervening empty range:
+        // [200..250], [120..200], [120..120], [50..120], [0..50]
+        let ranges = vec![(200, 50), (120, 80), (120, 0), (50, 70), (0, 50)];
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&data[200..250]);
+        expected.extend_from_slice(&data[120..200]);
+        expected.extend_from_slice(&data[50..120]);
+        expected.extend_from_slice(&data[0..50]);
+
+        let counting = CountingReader {
+            inner: Cursor::new(data.as_slice()),
+            reads: 0,
+            seeks: 0,
+        };
+        let mut reader = MessageRangeReader::new(counting, ranges.clone());
+        let mut out = vec![0u8; 300];
+        let n = reader.read(&mut out).unwrap();
+        assert_eq!(n, expected.len());
+        assert_eq!(&out[..n], expected.as_slice());
+        assert_eq!(reader.read(&mut out).unwrap(), 0);
+        // All 4 non-empty reverse-contiguous ranges served in 1 seek + 1 read.
+        assert_eq!(reader.reader.reads, 1);
+        assert_eq!(reader.reader.seeks, 1);
+
+        // Truncated backing file must fail closed with InvalidData (never EOF).
+        let truncated = &data[..220];
+        let mut trunc_reader = MessageRangeReader::new(Cursor::new(truncated), ranges);
+        let err = trunc_reader.read(&mut out).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn detach_batch_from_raw_releases_sliced_buffers_with_nonzero_offset() {
+        use arrow::{
+            array::{ArrayData, StructArray},
+            buffer::{BooleanBuffer, Buffer, MutableBuffer, NullBuffer},
+        };
+        use arrow_array::{BinaryArray, BooleanArray, make_array};
+
+        let raw_len = 256 * 1024usize;
+        let mut raw_mut = MutableBuffer::from_len_zeroed(raw_len);
+        let bytes = raw_mut.as_slice_mut();
+
+        // Write 8 Int64 values at offset 4096.
+        let int_off = 4096usize;
+        for (i, val) in (100i64..108).enumerate() {
+            bytes[int_off + i * 8..int_off + (i + 1) * 8].copy_from_slice(&val.to_le_bytes());
+        }
+        // Write Utf8 offsets [0, 2, 2, 5, 8, 8, 10, 13, 15] at offset 8192 and values at 12288.
+        let str_offs_off = 8192usize;
+        let str_offs: [i32; 9] = [0, 2, 2, 5, 8, 8, 10, 13, 15];
+        for (i, off) in str_offs.iter().enumerate() {
+            bytes[str_offs_off + i * 4..str_offs_off + (i + 1) * 4]
+                .copy_from_slice(&off.to_le_bytes());
+        }
+        let str_vals_off = 12288usize;
+        bytes[str_vals_off..str_vals_off + 15].copy_from_slice(b"aabbbcccddfffgg");
+        // Write a validity bitmap starting at byte 16384 with non-zero bit offset (13).
+        let null_off = 16384usize;
+        // Set bits 13..21 to: valid, null, valid, valid, null, valid, valid, valid
+        // bit 13 -> byte 1 bit 5; bit 14 (null=0); bit 15 -> byte 1 bit 7;
+        // bit 16 -> byte 2 bit 0; bit 17 (null=0); bit 18..20 -> byte 2 bits 2..4.
+        bytes[null_off + 1] = 0b1010_0000;
+        bytes[null_off + 2] = 0b0001_1101;
+        // Write a BooleanArray bitmap at offset 20480 with non-zero bit offset (11).
+        let bool_off = 20480usize;
+        bytes[bool_off + 1] = 0b1010_1000; // bits 11..15 = 1,0,1,0,1
+        bytes[bool_off + 2] = 0b0000_0101; // bits 16..18 = 1,0,1
+        // Write empty BinaryArray offsets (all 0) at 24576, and empty values slice at 25000.
+        let bin_offs_off = 24576usize;
+        // (Already zeroed: 9 i32 zeros = 36 bytes.)
+        // Write Struct child Int32 values at offset 28672.
+        let child_off = 28672usize;
+        for (i, val) in (10i32..18).enumerate() {
+            bytes[child_off + i * 4..child_off + (i + 1) * 4].copy_from_slice(&val.to_le_bytes());
+        }
+
+        let raw = Buffer::from(raw_mut);
+        let body = raw.slice_with_length(128, raw_len - 128);
+
+        let int_data = ArrayData::builder(DataType::Int64)
+            .len(8)
+            .add_buffer(raw.slice_with_length(int_off, 64))
+            .build()
+            .unwrap();
+        let str_nulls = NullBuffer::new(BooleanBuffer::new(
+            raw.slice_with_length(null_off, 64),
+            13,
+            8,
+        ));
+        let str_data = ArrayData::builder(DataType::Utf8)
+            .len(8)
+            .nulls(Some(str_nulls))
+            .add_buffer(raw.slice_with_length(str_offs_off, 36))
+            .add_buffer(raw.slice_with_length(str_vals_off, 15))
+            .build()
+            .unwrap();
+        let bool_data = ArrayData::builder(DataType::Boolean)
+            .len(8)
+            .offset(11)
+            .add_buffer(raw.slice_with_length(bool_off, 64))
+            .build()
+            .unwrap();
+        let empty_bin_data = ArrayData::builder(DataType::Binary)
+            .len(8)
+            .add_buffer(raw.slice_with_length(bin_offs_off, 36))
+            .add_buffer(raw.slice_with_length(25000, 0))
+            .build()
+            .unwrap();
+        let child_field = Arc::new(Field::new("inner", DataType::Int32, false));
+        let child_data = ArrayData::builder(DataType::Int32)
+            .len(8)
+            .add_buffer(raw.slice_with_length(child_off, 32))
+            .build()
+            .unwrap();
+        let struct_array = StructArray::from(vec![(child_field.clone(), make_array(child_data))]);
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("text", DataType::Utf8, true),
+            Field::new("flag", DataType::Boolean, false),
+            Field::new("empty_bin", DataType::Binary, false),
+            Field::new("nested", DataType::Struct(vec![child_field].into()), false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                make_array(int_data),
+                make_array(str_data),
+                make_array(bool_data),
+                make_array(empty_bin_data),
+                Arc::new(struct_array),
+            ],
+        )
+        .unwrap();
+
+        // Snapshot logical values before detaching (by copying out values).
+        let expected_ids: Vec<i64> = batch
+            .column(0)
+            .as_primitive::<Int64Type>()
+            .values()
+            .to_vec();
+        let expected_strs: Vec<Option<String>> = batch
+            .column(1)
+            .as_string::<i32>()
+            .iter()
+            .map(|v| v.map(str::to_owned))
+            .collect();
+        let expected_bools: Vec<Option<bool>> = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap()
+            .iter()
+            .collect();
+        let expected_bins: Vec<Vec<u8>> = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .unwrap()
+            .iter()
+            .map(|v| v.unwrap().to_vec())
+            .collect();
+        let expected_inner: Vec<i32> = batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap()
+            .column(0)
+            .as_primitive::<Int32Type>()
+            .values()
+            .to_vec();
+
+        assert!(raw.strong_count() > 2, "batch must pin raw before detach");
+        let detached = super::detach_batch_from_raw(batch, &body).unwrap();
+        drop(body);
+
+        // Every single slice (offset > 0, nulls, boolean bitmap, empty slice,
+        // struct child) must have released its reference to `raw`.
+        assert_eq!(
+            raw.strong_count(),
+            1,
+            "detached batch still pins parent raw IPC allocation (strong_count={})",
+            raw.strong_count()
+        );
+
+        fn assert_detached_data(data: &ArrayData, raw: &Buffer) {
+            for buf in data.buffers() {
+                assert_ne!(buf.data_ptr(), raw.data_ptr());
+                assert!(buf.capacity() < raw.capacity() / 4);
+            }
+            if let Some(nulls) = data.nulls() {
+                assert_ne!(nulls.buffer().data_ptr(), raw.data_ptr());
+                assert!(nulls.buffer().capacity() < raw.capacity() / 4);
+            }
+            for child in data.child_data() {
+                assert_detached_data(child, raw);
+            }
+        }
+        for col in detached.columns() {
+            assert_detached_data(&col.to_data(), &raw);
+        }
+
+        // Verify all logical data and nullability were preserved intact.
+        assert_eq!(
+            detached
+                .column(0)
+                .as_primitive::<Int64Type>()
+                .values()
+                .to_vec(),
+            expected_ids
+        );
+        assert_eq!(
+            detached
+                .column(1)
+                .as_string::<i32>()
+                .iter()
+                .map(|v| v.map(str::to_owned))
+                .collect::<Vec<_>>(),
+            expected_strs
+        );
+        assert_eq!(
+            detached
+                .column(2)
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            expected_bools
+        );
+        assert_eq!(
+            detached
+                .column(3)
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .unwrap()
+                .iter()
+                .map(|v| v.unwrap().to_vec())
+                .collect::<Vec<_>>(),
+            expected_bins
+        );
+        assert_eq!(
+            detached
+                .column(4)
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .unwrap()
+                .column(0)
+                .as_primitive::<Int32Type>()
+                .values()
+                .to_vec(),
+            expected_inner
+        );
     }
 
     #[test]
@@ -5587,6 +6187,75 @@ mod tests {
             }
             assert_eq!(budget.in_use(), 0);
             let _ = staging_two_phase_shared_budget_in_use();
+
+            // Also test projecting a trailing nullable column positioned AFTER
+            // the >128 KiB payload (so every buffer has body offset > 128 KiB)
+            // through both TwoPhaseFilteredReader (non-sparse and sparse with a
+            // dropped filter-only column) and RangeBatchReader::Projected.
+            let tail_schema = Arc::new(Schema::new(vec![
+                Field::new("big_payload", DataType::Binary, false),
+                Field::new("tail_id", DataType::Int64, true),
+                Field::new("tail_label", DataType::Utf8, true),
+            ]));
+            let tail_batch = RecordBatch::try_new(
+                Arc::clone(&tail_schema),
+                vec![
+                    Arc::new(BinaryArray::from_iter_values(
+                        (0..rows).map(|_| vec![b'Y'; 9000]),
+                    )),
+                    Arc::new(Int64Array::from_iter(
+                        (0..rows).map(|i| (i % 3 != 0).then_some(i as i64)),
+                    )),
+                    Arc::new(StringArray::from_iter(
+                        (0..rows).map(|i| (i % 4 != 0).then(|| format!("lbl-{i}"))),
+                    )),
+                ],
+            )
+            .unwrap();
+            let tail_bytes =
+                write_ipc_with_options(&tail_schema, &[tail_batch], IpcWriteOptions::default());
+            let tail_ranges = build_ranges(&tail_bytes, false);
+            let tail_raw_len = tail_ranges[1].1;
+            assert!(tail_raw_len > super::super::WIDE_SPARSE_MIN_MESSAGE_BYTES);
+
+            // Sparse path with dropped filter-only column (`big_payload` filtered
+            // in Phase 1, only `tail_id` emitted in output).
+            let mut sparse_reader = two_phase_filtered_reader(
+                Cursor::new(tail_bytes.as_slice()),
+                Arc::clone(&tail_ranges),
+                vec![0, 1],
+                vec![1],
+                |fb| Ok::<_, io::Error>(BooleanArray::from(vec![true; fb.num_rows()])),
+            )
+            .unwrap();
+            let sparse_out = sparse_reader.next().unwrap().unwrap();
+            let sparse_data = sparse_out.column(0).to_data();
+            for buf in sparse_data.buffers() {
+                assert!(buf.capacity() < tail_raw_len / 4);
+            }
+            if let Some(nulls) = sparse_data.nulls() {
+                assert!(nulls.buffer().capacity() < tail_raw_len / 4);
+            }
+
+            // RangeBatchReader::Projected non-sparse path (`min_sparse_bytes` raised
+            // above message size so `full_body` is used).
+            let mut proj_reader = super::super::RangeBatchReader::try_new(
+                Cursor::new(tail_bytes.as_slice()),
+                tail_ranges,
+                Some(vec![1]),
+                MESSAGE_READ_BUFFER_BYTES,
+                Some(tail_schema),
+            )
+            .unwrap()
+            .with_min_sparse_bytes(tail_raw_len + 1);
+            let proj_out = proj_reader.next().unwrap().unwrap();
+            let proj_data = proj_out.column(0).to_data();
+            for buf in proj_data.buffers() {
+                assert!(buf.capacity() < tail_raw_len / 4);
+            }
+            if let Some(nulls) = proj_data.nulls() {
+                assert!(nulls.buffer().capacity() < tail_raw_len / 4);
+            }
         }
 
         #[test]

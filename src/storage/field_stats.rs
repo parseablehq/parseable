@@ -120,7 +120,7 @@ fn field_stats_threads(var: Option<&str>, cpus: usize) -> usize {
         .unwrap_or_else(|| (cpus / 2).clamp(2, 8))
 }
 
-static FIELD_STATS_RAYON_POOL: Lazy<ThreadPool> = Lazy::new(|| {
+pub(crate) static FIELD_STATS_RAYON_POOL: Lazy<ThreadPool> = Lazy::new(|| {
     let threads = field_stats_threads(
         std::env::var(FIELD_STATS_THREADS_VAR).ok().as_deref(),
         num_cpus::get(),
@@ -193,17 +193,16 @@ struct CachedFieldStats {
 /// Heap allocations owned by the finished statistics, including unused capacity.
 fn field_stats_bytes(stats: &Vec<FieldStat>) -> usize {
     stats.capacity() * size_of::<FieldStat>()
-        + stats
+        + stats.iter().map(field_stat_value_bytes).sum::<usize>()
+}
+
+fn field_stat_value_bytes(stat: &FieldStat) -> usize {
+    stat.field_name.capacity()
+        + stat.distinct_stats.capacity() * size_of::<DistinctStat>()
+        + stat
+            .distinct_stats
             .iter()
-            .map(|stat| {
-                stat.field_name.capacity()
-                    + stat.distinct_stats.capacity() * size_of::<DistinctStat>()
-                    + stat
-                        .distinct_stats
-                        .iter()
-                        .map(|value| value.distinct_value.capacity())
-                        .sum::<usize>()
-            })
+            .map(|value| value.distinct_value.capacity())
             .sum::<usize>()
 }
 
@@ -686,25 +685,29 @@ impl FieldStatsAccumulator {
     }
 
     pub fn update(&mut self, batch: &RecordBatch) {
+        self.update_fields(batch, false);
+    }
+
+    /// A conversion can discard this accumulator at the first overflow. Do not
+    /// build a numeric sketch or format its keys just to discard the result.
+    pub(crate) fn update_inline(mut self, batch: &RecordBatch, max_bytes: usize) -> Option<Self> {
+        (self.update_fields(batch, true) && !self.exceeds_inline_budget(max_bytes)).then_some(self)
+    }
+
+    fn update_fields(&mut self, batch: &RecordBatch, exact_only: bool) -> bool {
         if batch.num_rows() == 0 {
-            return;
+            return true;
         }
         run_in_field_stats_pool(|| {
-            self.field_counts.par_iter_mut().for_each_init(
-                BatchScratch::default,
-                |scratch, (name, total)| {
-                    if let Some(array) = batch.column_by_name(name) {
-                        // Retain the old 1,024-row candidate-merge boundaries. Larger
-                        // candidate states lose repeated tail values before they can be
-                        // merged into the total. Update `total.hll` and `total.counts`
-                        // directly using reusable per-worker scratch buffers so steady-state
-                        // high-cardinality scanning performs zero per-chunk HLL/map/String
-                        // allocations.
-                        accumulate_array_chunks(total, array.as_ref(), scratch);
-                    }
-                },
-            );
-        });
+            self.field_counts
+                .par_iter_mut()
+                .map_init(BatchScratch::default, |scratch, (name, total)| {
+                    batch.column_by_name(name).is_none_or(|array| {
+                        accumulate_array_chunks(total, array.as_ref(), scratch, exact_only)
+                    })
+                })
+                .all(|keep| keep)
+        })
     }
 
     /// Whether any field has seen more distinct values than it tracks. Its
@@ -734,10 +737,30 @@ impl FieldStatsAccumulator {
     }
 
     pub fn finish(self) -> Vec<FieldStat> {
+        self.into_field_stats().collect()
+    }
+
+    /// Display strings (especially subnormal floats) can exceed the size of
+    /// the native table. Bound the result as it is built, using the cache's
+    /// own accounting, so an oversized result goes straight to the reread.
+    pub(crate) fn finish_inline(self, max_bytes: usize) -> Option<Vec<FieldStat>> {
+        let mut stats = Vec::new();
+        let mut value_bytes = 0;
+        for stat in self.into_field_stats() {
+            value_bytes += field_stat_value_bytes(&stat);
+            stats.push(stat);
+            if value_bytes + stats.capacity() * size_of::<FieldStat>() > max_bytes {
+                return None;
+            }
+        }
+        Some(stats)
+    }
+
+    fn into_field_stats(self) -> impl Iterator<Item = FieldStat> {
         let max_field_statistics = self.max_field_statistics;
         self.field_counts
             .into_iter()
-            .filter_map(|(field_name, state)| {
+            .filter_map(move |(field_name, state)| {
                 if state.total_count == 0 {
                     return None;
                 }
@@ -748,7 +771,6 @@ impl FieldStatsAccumulator {
                     distinct_stats: state.into_distinct_stats(max_field_statistics),
                 })
             })
-            .collect()
     }
 }
 
@@ -835,11 +857,8 @@ struct BatchScratch<'a> {
     str_counts: FxHashMap<&'a str, i64>,
     /// First-seen string order for rare order-sensitive chunks (transition or eviction).
     str_order: Vec<&'a str>,
-    /// Native-bit dedup map (`Option<u64> -> index in native_values`) for primitive chunks.
-    native_positions: FxHashMap<Option<u64>, usize>,
-    /// Distinct `(row_index, count)` pairs in first-seen order within the current chunk.
-    native_values: Vec<(usize, i64)>,
-    /// Single reusable formatting buffer for numeric/timestamp/date/bool values.
+    /// First-seen order is needed to reproduce the legacy chunk map on eviction.
+    native_counts: IndexMap<Option<u64>, i64, rustc_hash::FxBuildHasher>,
     format_buf: String,
     /// Contiguous formatted-string arena + byte ranges for generic fallback and rare
     /// order-sensitive native chunks (avoids per-value heap `String` allocations).
@@ -949,105 +968,171 @@ fn accumulate_str_chunk<'a>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn accumulate_native_chunk<A, K, F>(
-    total: &mut FieldCountState,
-    scratch: &mut BatchScratch<'_>,
-    arr: &A,
-    offset: usize,
-    chunk_len: usize,
-    has_nulls: bool,
-    mut key_at: K,
-    mut fmt_at: F,
-) where
-    A: Array,
-    K: FnMut(&A, usize) -> u64,
-    F: FnMut(&mut String, &A, usize),
-{
-    if chunk_len == 0 {
-        return;
-    }
-    scratch.native_positions.clear();
-    scratch.native_values.clear();
-    let mut max_chunk_count = 0i64;
-    for i in 0..chunk_len {
-        let row_idx = offset + i;
-        let key = if has_nulls && arr.is_null(row_idx) {
-            None
-        } else {
-            Some(key_at(arr, row_idx))
-        };
-        if let Some(&position) = scratch.native_positions.get(&key) {
-            let count = &mut scratch.native_values[position].1;
-            *count += 1;
-            if *count > max_chunk_count {
-                max_chunk_count = *count;
-            }
-        } else {
-            let position = scratch.native_values.len();
-            scratch.native_positions.insert(key, position);
-            scratch.native_values.push((row_idx, 1));
-            if max_chunk_count == 0 {
-                max_chunk_count = 1;
-            }
+/// Within a field, native keys are equivalent exactly when their legacy display
+/// strings are equal. Null has its own key and NaN payloads share one key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativeKind {
+    Signed,
+    Unsigned,
+    F32,
+    F64,
+    TimestampMillis,
+    Bool,
+}
+
+impl NativeKind {
+    fn format(self, key: Option<u64>, buf: &mut String) -> &str {
+        buf.clear();
+        let Some(bits) = key else { return NULL_VALUE };
+        match self {
+            Self::Signed => write!(buf, "{}", bits as i64).unwrap(),
+            Self::Unsigned => write!(buf, "{bits}").unwrap(),
+            Self::F32 => write!(buf, "{}", f32::from_bits(bits as u32)).unwrap(),
+            Self::F64 => write!(buf, "{}", f64::from_bits(bits)).unwrap(),
+            Self::TimestampMillis => format_timestamp_millis_into(buf, bits as i64),
+            Self::Bool => return if bits == 0 { "false" } else { "true" },
         }
+        buf.as_str()
     }
+}
 
-    total.total_count += chunk_len as i64;
+struct NativeCount {
+    count: i64,
+    // Once the sketch exists, retain the spelling used to seed it. Eviction
+    // breaks ties lexicographically and can then compare labels without formatting.
+    label: Option<Box<str>>,
+}
 
-    let format_row = |buf: &mut String, row_idx: usize, fmt_at: &mut F| {
-        if has_nulls && arr.is_null(row_idx) {
-            buf.push_str(NULL_VALUE);
-        } else {
-            fmt_at(buf, arr, row_idx);
-        }
-    };
+struct NativeCounts {
+    kind: NativeKind,
+    values: FxHashMap<Option<u64>, NativeCount>,
+}
 
-    let needs_legacy_order = if total.counts.len() < total.max_tracked_values {
-        total.counts.len() + scratch.native_values.len() > total.max_tracked_values
-    } else if max_chunk_count > total.min_count_hint {
-        let mut unseen_can_evict = false;
-        for &(row_idx, count) in &scratch.native_values {
-            if count > total.min_count_hint {
-                scratch.format_buf.clear();
-                format_row(&mut scratch.format_buf, row_idx, &mut fmt_at);
-                if !total.counts.contains_key(scratch.format_buf.as_str()) {
-                    unseen_can_evict = true;
-                    break;
+impl NativeCounts {
+    /// Count directly into the per-file map while it is exact. Only the first
+    /// overflowing chunk needs replay: undo its prefix so the approximation
+    /// can admit candidates in the historical string-map iteration order.
+    fn count_exact(
+        &mut self,
+        keys: impl Iterator<Item = Option<u64>> + Clone,
+        limit: usize,
+    ) -> bool {
+        for (row, key) in keys.clone().enumerate() {
+            let full = self.values.len() == limit;
+            match self.values.entry(key) {
+                Entry::Occupied(mut entry) => entry.get_mut().count += 1,
+                Entry::Vacant(entry) if !full => {
+                    entry.insert(NativeCount {
+                        count: 1,
+                        label: None,
+                    });
+                }
+                Entry::Vacant(_) => {
+                    for key in keys.take(row) {
+                        let count = &mut self.values.get_mut(&key).unwrap().count;
+                        *count -= 1;
+                        if *count == 0 {
+                            self.values.remove(&key);
+                        }
+                    }
+                    return false;
                 }
             }
         }
-        unseen_can_evict
-    } else {
-        false
-    };
+        true
+    }
 
+    fn table_bytes(&self) -> usize {
+        // Include empty buckets and control bytes in the inline budget.
+        let buckets = (self.values.capacity() + 1).next_power_of_two();
+        buckets * (size_of::<(Option<u64>, NativeCount)>() + 1)
+    }
+
+    fn into_labels(self, limit: usize) -> impl Iterator<Item = (String, i64)> {
+        // Ties at the cutoff need their strings for lexicographic ordering.
+        // Lower-frequency numeric keys need never be formatted.
+        let minimum = if limit < self.values.len() {
+            let mut counts: Vec<_> = self.values.values().map(|v| v.count).collect();
+            let index = counts.len() - limit;
+            *counts.select_nth_unstable(index).1
+        } else {
+            0
+        };
+        let mut buf = String::new();
+        self.values
+            .into_iter()
+            .filter(move |(_, v)| v.count >= minimum)
+            .map(move |(key, candidate)| {
+                let label = candidate
+                    .label
+                    .map_or_else(|| self.kind.format(key, &mut buf).to_owned(), String::from);
+                (label, candidate.count)
+            })
+    }
+}
+
+fn accumulate_native_chunk(
+    total: &mut FieldCountState,
+    scratch: &mut BatchScratch<'_>,
+    kind: NativeKind,
+    keys: impl ExactSizeIterator<Item = Option<u64>> + Clone,
+    exact_only: bool,
+) -> bool {
+    if total.hll.is_none() {
+        let native = total.native.as_mut().unwrap();
+        if native.count_exact(keys.clone(), total.max_tracked_values) {
+            total.total_count += keys.len() as i64;
+            total.retained_bytes = native.table_bytes();
+            return true;
+        }
+        if exact_only {
+            return false;
+        }
+        total.min_count_hint = native
+            .values
+            .values()
+            .map(|v| v.count)
+            .min()
+            .unwrap_or(i64::MAX);
+    }
+    total.total_count += keys.len() as i64;
+    let chunk = &mut scratch.native_counts;
+    chunk.clear();
+    for key in keys {
+        *chunk.entry(key).or_default() += 1;
+    }
+
+    let values = &total.native.as_ref().unwrap().values;
+    let needs_legacy_order = values.len() < total.max_tracked_values
+        || chunk
+            .iter()
+            .any(|(key, &count)| count > total.min_count_hint && !values.contains_key(key));
     if needs_legacy_order {
+        // Crossing the cap or admitting a stronger candidate can make chunk
+        // iteration order observable. Recreate the original string map in
+        // first-seen order for this chunk only.
         scratch.text_arena.clear();
         scratch.text_ranges.clear();
-        for &(row_idx, _) in &scratch.native_values {
+        for &key in chunk.keys() {
             let start = scratch.text_arena.len();
-            format_row(&mut scratch.text_arena, row_idx, &mut fmt_at);
-            let end = scratch.text_arena.len();
-            scratch.text_ranges.push((start, end));
+            scratch
+                .text_arena
+                .push_str(kind.format(key, &mut scratch.format_buf));
+            scratch.text_ranges.push((start, scratch.text_arena.len()));
         }
-        let mut ordered: FxHashMap<&str, i64> = FxHashMap::default();
-        for (&(start, end), &(_, count)) in
-            scratch.text_ranges.iter().zip(scratch.native_values.iter())
-        {
-            *ordered.entry(&scratch.text_arena[start..end]).or_insert(0) += count;
+        let mut ordered = FxHashMap::default();
+        for ((&key, &count), &(start, end)) in chunk.iter().zip(&scratch.text_ranges) {
+            ordered.insert(&scratch.text_arena[start..end], (key, count));
         }
-        for (value, count) in ordered {
-            total.track_value(Cow::Borrowed(value), count);
+        for (label, (key, count)) in ordered {
+            total.track_native(key, count, || label);
         }
     } else {
-        for &(row_idx, count) in &scratch.native_values {
-            scratch.format_buf.clear();
-            format_row(&mut scratch.format_buf, row_idx, &mut fmt_at);
-            let text = scratch.format_buf.as_str();
-            total.track_value(Cow::Borrowed(text), count);
+        for (&key, &count) in chunk.iter() {
+            total.track_native(key, count, || kind.format(key, &mut scratch.format_buf));
         }
     }
+    true
 }
 
 fn accumulate_generic_chunk(
@@ -1084,122 +1169,59 @@ fn accumulate_array_chunks<'a>(
     total: &mut FieldCountState,
     array: &'a dyn Array,
     scratch: &mut BatchScratch<'a>,
-) {
+    exact_only: bool,
+) -> bool {
     let len = array.len();
     if len == 0 {
-        return;
+        return true;
     }
 
-    // Count by canonical native bits (never float equality: NaNs and signed zero matter),
-    // hashing the exact formatted bytes directly into `total.hll` and probing `total.counts`
-    // via a reusable formatting scratch buffer.
     macro_rules! native_counts {
-        ($ty:ty, $key:expr, $fmt:expr) => {
-            if let Some(arr) = array.as_any().downcast_ref::<$ty>() {
+        ($ty:ty, $kind:ident, $key:expr) => {{
+            let kind = NativeKind::$kind;
+            if let Some(arr) = array.as_any().downcast_ref::<$ty>()
+                && total.use_native(kind)
+            {
                 let has_nulls = arr.null_count() > 0;
                 for offset in (0..len).step_by(MIN_TRACKED_DISTINCT_VALUES_PER_FIELD) {
-                    let chunk_len = (len - offset).min(MIN_TRACKED_DISTINCT_VALUES_PER_FIELD);
-                    accumulate_native_chunk(
-                        total,
-                        scratch,
-                        arr,
-                        offset,
-                        chunk_len,
-                        has_nulls,
-                        |a: &$ty, idx| ($key)(a.value(idx)),
-                        |buf: &mut String, a: &$ty, idx| ($fmt)(buf, a.value(idx)),
-                    );
+                    let end = offset + (len - offset).min(MIN_TRACKED_DISTINCT_VALUES_PER_FIELD);
+                    let keys = (offset..end).map(|idx| {
+                        (!has_nulls || arr.is_valid(idx)).then(|| ($key)(arr.value(idx)))
+                    });
+                    if !accumulate_native_chunk(total, scratch, kind, keys, exact_only) {
+                        return false;
+                    }
                 }
-                return;
+                return true;
             }
-        };
+        }};
     }
 
-    native_counts!(
-        TimestampMillisecondArray,
-        timestamp_millis_key,
-        format_timestamp_millis_into
-    );
-    native_counts!(Int64Array, |v: i64| v as u64, |buf: &mut String, v: i64| {
-        let _ = write!(buf, "{v}");
-    });
-    native_counts!(
-        arrow_array::Int32Array,
-        |v: i32| v as u64,
-        |buf: &mut String, v: i32| {
-            let _ = write!(buf, "{v}");
+    match array.data_type() {
+        DataType::Int64 => native_counts!(Int64Array, Signed, |v| v as u64),
+        DataType::Int32 => native_counts!(arrow_array::Int32Array, Signed, |v| v as u64),
+        DataType::Int16 => native_counts!(arrow_array::Int16Array, Signed, |v| v as u64),
+        DataType::Int8 => native_counts!(arrow_array::Int8Array, Signed, |v| v as u64),
+        DataType::UInt64 => native_counts!(arrow_array::UInt64Array, Unsigned, |v| v),
+        DataType::UInt32 => native_counts!(arrow_array::UInt32Array, Unsigned, u64::from),
+        DataType::UInt16 => native_counts!(arrow_array::UInt16Array, Unsigned, u64::from),
+        DataType::UInt8 => native_counts!(arrow_array::UInt8Array, Unsigned, u64::from),
+        DataType::Float64 => native_counts!(Float64Array, F64, f64_canonical_bits),
+        DataType::Float32 => native_counts!(arrow_array::Float32Array, F32, f32_canonical_bits),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => {
+            native_counts!(
+                TimestampMillisecondArray,
+                TimestampMillis,
+                timestamp_millis_key
+            )
         }
-    );
-    native_counts!(
-        arrow_array::Int16Array,
-        |v: i16| v as u64,
-        |buf: &mut String, v: i16| {
-            let _ = write!(buf, "{v}");
-        }
-    );
-    native_counts!(
-        arrow_array::Int8Array,
-        |v: i8| v as u64,
-        |buf: &mut String, v: i8| {
-            let _ = write!(buf, "{v}");
-        }
-    );
-    native_counts!(
-        arrow_array::UInt64Array,
-        |v: u64| v,
-        |buf: &mut String, v: u64| {
-            let _ = write!(buf, "{v}");
-        }
-    );
-    native_counts!(
-        arrow_array::UInt32Array,
-        |v: u32| v as u64,
-        |buf: &mut String, v: u32| {
-            let _ = write!(buf, "{v}");
-        }
-    );
-    native_counts!(
-        arrow_array::UInt16Array,
-        |v: u16| v as u64,
-        |buf: &mut String, v: u16| {
-            let _ = write!(buf, "{v}");
-        }
-    );
-    native_counts!(
-        arrow_array::UInt8Array,
-        |v: u8| v as u64,
-        |buf: &mut String, v: u8| {
-            let _ = write!(buf, "{v}");
-        }
-    );
-    native_counts!(
-        Float64Array,
-        f64_canonical_bits,
-        |buf: &mut String, v: f64| {
-            let _ = write!(buf, "{v}");
-        }
-    );
-    native_counts!(
-        arrow_array::Float32Array,
-        f32_canonical_bits,
-        |buf: &mut String, v: f32| {
-            let _ = write!(buf, "{v}");
-        }
-    );
-    native_counts!(
-        Date32Array,
-        |v: i32| v as u64,
-        |buf: &mut String, v: i32| {
-            let _ = write!(buf, "{v}");
-        }
-    );
-    native_counts!(
-        BooleanArray,
-        |v: bool| v as u64,
-        |buf: &mut String, v: bool| {
-            buf.push_str(if v { "true" } else { "false" });
-        }
-    );
+        DataType::Date32 => native_counts!(Date32Array, Signed, |v| v as u64),
+        DataType::Boolean => native_counts!(BooleanArray, Bool, u64::from),
+        _ => {}
+    }
+    // Batch schemas can change for a named field. In that case merge by
+    // display string, including e.g. an integer 1 and the string "1".
+    total.materialize_native();
 
     // Fast paths for the string-like types that dominate log payloads. Values are borrowed
     // straight out of the Arrow buffer into `scratch.str_counts`, so a heap `String` is only
@@ -1223,7 +1245,7 @@ fn accumulate_array_chunks<'a>(
                         accumulate_str_chunk(total, scratch, chunk_len, |i| arr.value(offset + i));
                     }
                 }
-                return;
+                return !exact_only || total.hll.is_none();
             }
         }
         DataType::Utf8View => {
@@ -1244,7 +1266,7 @@ fn accumulate_array_chunks<'a>(
                         accumulate_str_chunk(total, scratch, chunk_len, |i| arr.value(offset + i));
                     }
                 }
-                return;
+                return !exact_only || total.hll.is_none();
             }
         }
         DataType::Null => {
@@ -1253,7 +1275,7 @@ fn accumulate_array_chunks<'a>(
                 total.total_count += chunk_len;
                 total.track_value(Cow::Borrowed(NULL_VALUE), chunk_len);
             }
-            return;
+            return !exact_only || total.hll.is_none();
         }
         _ => {}
     }
@@ -1262,6 +1284,7 @@ fn accumulate_array_chunks<'a>(
         let chunk_len = (len - offset).min(MIN_TRACKED_DISTINCT_VALUES_PER_FIELD);
         accumulate_generic_chunk(total, scratch, array, offset, chunk_len);
     }
+    !exact_only || total.hll.is_none()
 }
 
 #[cfg(test)]
@@ -1279,7 +1302,7 @@ fn collect_field_counts(
     );
     let mut scratch = BatchScratch::default();
     if array.len() <= MIN_TRACKED_DISTINCT_VALUES_PER_FIELD {
-        accumulate_array_chunks(&mut field_count, array.as_ref(), &mut scratch);
+        accumulate_array_chunks(&mut field_count, array.as_ref(), &mut scratch, false);
     } else {
         match array.data_type() {
             DataType::Utf8 => {
@@ -1314,6 +1337,7 @@ fn collect_field_counts(
             field_count.record_value(Cow::Borrowed(scratch.format_buf.as_str()));
         }
     }
+    field_count.materialize_native();
     Some((field_name.to_string(), field_count))
 }
 
@@ -1335,6 +1359,7 @@ struct FieldCountState {
     field_name: String,
     total_count: i64,
     counts: FxHashMap<String, i64>,
+    native: Option<NativeCounts>,
     hll: Option<HyperLogLog>,
     max_tracked_values: usize,
     /// Lower bound on the smallest count currently in `counts`. Tracked counts only ever grow, so a
@@ -1342,7 +1367,7 @@ struct FieldCountState {
     /// possibly evict anything without paying for a linear scan of `counts`.
     min_count_hint: i64,
     log_cardinality_cap: bool,
-    /// Approximate heap bytes of the values in `counts`.
+    /// Approximate heap bytes of the active candidate table and its labels.
     retained_bytes: usize,
 }
 
@@ -1367,11 +1392,97 @@ impl FieldCountState {
             field_name,
             total_count: 0,
             counts: FxHashMap::default(),
+            native: None,
             hll: None,
             max_tracked_values: tracked_distinct_value_limit(max_field_statistics),
             min_count_hint: i64::MAX,
             log_cardinality_cap,
             retained_bytes: 0,
+        }
+    }
+
+    fn use_native(&mut self, kind: NativeKind) -> bool {
+        if self.total_count == 0 {
+            self.native = Some(NativeCounts {
+                kind,
+                values: FxHashMap::default(),
+            });
+        }
+        self.native
+            .as_ref()
+            .is_some_and(|native| native.kind == kind)
+    }
+
+    fn materialize_native(&mut self) {
+        let Some(native) = self.native.take() else {
+            return;
+        };
+        self.min_count_hint = native
+            .values
+            .values()
+            .map(|v| v.count)
+            .min()
+            .unwrap_or(i64::MAX);
+        self.retained_bytes = 0;
+        for (label, count) in native.into_labels(usize::MAX) {
+            self.retained_bytes += label.len() + TRACKED_VALUE_OVERHEAD_BYTES;
+            self.counts.insert(label, count);
+        }
+    }
+
+    fn track_native<'a>(&mut self, key: Option<u64>, count: i64, label: impl FnOnce() -> &'a str) {
+        let native = self.native.as_mut().unwrap();
+        if let Some(candidate) = native.values.get_mut(&key) {
+            candidate.count += count;
+            return;
+        }
+        if native.values.len() < self.max_tracked_values {
+            self.min_count_hint = self.min_count_hint.min(count);
+            native
+                .values
+                .insert(key, NativeCount { count, label: None });
+            self.retained_bytes = native.table_bytes();
+            return;
+        }
+
+        // The sketch hashes xxh3_64 of the exact display bytes. Backfill the
+        // bounded candidate set once, before the first unseen key is dropped.
+        let hll = self.hll.get_or_insert_with(|| {
+            let mut hll = HyperLogLog::new();
+            let mut buf = String::new();
+            for (&key, candidate) in &mut native.values {
+                let text = native.kind.format(key, &mut buf);
+                hll.add(text);
+                candidate.label = Some(text.into());
+                self.retained_bytes += text.len();
+            }
+            if self.log_cardinality_cap {
+                debug!(stream = %self.stream_name, field = %self.field_name, "Field stats cardinality cap reached");
+            }
+            hll
+        });
+        let label = label();
+        hll.add(label);
+        if count <= self.min_count_hint {
+            return;
+        }
+        let (&weakest, candidate) = native
+            .values
+            .iter()
+            .min_by(|(_, a), (_, b)| a.count.cmp(&b.count).then_with(|| b.label.cmp(&a.label)))
+            .unwrap();
+        self.min_count_hint = candidate.count;
+        if count > candidate.count {
+            self.retained_bytes -= candidate.label.as_ref().unwrap().len();
+            self.retained_bytes += label.len();
+            native.values.remove(&weakest);
+            native.values.insert(
+                key,
+                NativeCount {
+                    count,
+                    label: Some(label.into()),
+                },
+            );
         }
     }
 
@@ -1470,22 +1581,33 @@ impl FieldCountState {
     }
 
     fn distinct_count(&self) -> i64 {
+        let tracked = self
+            .native
+            .as_ref()
+            .map_or(self.counts.len(), |n| n.values.len()) as i64;
         if let Some(hll) = &self.hll {
-            (hll.estimate().round() as i64).max(self.counts.len() as i64)
+            (hll.estimate().round() as i64).max(tracked)
         } else {
-            self.counts.len() as i64
+            tracked
         }
     }
 
     fn into_distinct_stats(self, max_field_statistics: usize) -> Vec<DistinctStat> {
-        let mut distinct_stats = self
-            .counts
-            .into_iter()
-            .map(|(distinct_value, count)| DistinctStat {
-                distinct_value,
-                count,
-            })
-            .collect::<Vec<_>>();
+        if max_field_statistics == 0 {
+            return Vec::new();
+        }
+        let to_stat = |(distinct_value, count)| DistinctStat {
+            distinct_value,
+            count,
+        };
+        let mut distinct_stats: Vec<_> = if let Some(native) = self.native {
+            native
+                .into_labels(max_field_statistics)
+                .map(to_stat)
+                .collect()
+        } else {
+            self.counts.into_iter().map(to_stat).collect()
+        };
         distinct_stats.sort_by(|left, right| {
             right
                 .count
@@ -3375,6 +3497,206 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn floating_point_zero_signs_and_nan_payloads_keep_their_legacy_counts() {
+        use super::compute_field_stats_from_batches;
+        use arrow_array::Float32Array;
+
+        let floats = Float32Array::from(vec![
+            Some(0.),
+            Some(-0.),
+            Some(-0.),
+            Some(f32::NAN),
+            Some(f32::from_bits(0xff80_0001)),
+            Some(f32::INFINITY),
+            Some(f32::NEG_INFINITY),
+            None,
+        ]);
+        let doubles = Float64Array::from_iter(floats.iter().map(|v| v.map(f64::from)));
+        let batch = RecordBatch::try_from_iter([
+            ("f32", Arc::new(floats) as arrow_array::ArrayRef),
+            ("f64", Arc::new(doubles) as arrow_array::ArrayRef),
+        ])
+        .unwrap();
+        let schema = batch.schema();
+        let stats = compute_field_stats_from_batches(&[batch], "zero", &schema, 8);
+        for field in stats {
+            assert_eq!(field.distinct_count, 6);
+            assert_eq!(
+                field
+                    .distinct_stats
+                    .iter()
+                    .map(|s| (s.distinct_value.as_str(), s.count))
+                    .collect::<Vec<_>>(),
+                [
+                    ("-0", 2),
+                    ("NaN", 2),
+                    ("-inf", 1),
+                    ("0", 1),
+                    ("NULL", 1),
+                    ("inf", 1)
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn native_numeric_counts_and_hll_match_legacy_display_bytes() {
+        use super::{FieldStatsAccumulator, HyperLogLog, format_arrow_value};
+        use arrow_array::{Float32Array, UInt64Array};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("f64", DataType::Float64, true),
+            Field::new("f32", DataType::Float32, true),
+            Field::new("i64", DataType::Int64, true),
+            Field::new("u64", DataType::UInt64, true),
+        ]));
+        let n = 1800;
+        let doubles = [
+            0.,
+            -0.,
+            f64::from_bits(1),
+            -f64::from_bits(1),
+            f64::NAN,
+            f64::from_bits(0xfff0_0000_0000_0001),
+            f64::INFINITY,
+            f64::MAX,
+        ];
+        let singles = [
+            0.,
+            -0.,
+            f32::from_bits(1),
+            -f32::from_bits(1),
+            f32::NAN,
+            f32::from_bits(0xff80_0001),
+            f32::NEG_INFINITY,
+            f32::MAX,
+        ];
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Float64Array::from_iter((0..n).map(|i| {
+                    (i % 29 != 0).then(|| {
+                        if i % 4 == 0 {
+                            doubles[(i / 4) % 8]
+                        } else {
+                            (i as f64) / 7.
+                        }
+                    })
+                }))),
+                Arc::new(Float32Array::from_iter((0..n).map(|i| {
+                    (i % 29 != 0).then(|| {
+                        if i % 4 == 0 {
+                            singles[(i / 4) % 8]
+                        } else {
+                            (i as f32) / 7.
+                        }
+                    })
+                }))),
+                Arc::new(Int64Array::from_iter_values((0..n).map(|i| {
+                    if i % 2 == 0 {
+                        i64::MIN + i as i64
+                    } else {
+                        i64::MAX - i as i64
+                    }
+                }))),
+                Arc::new(UInt64Array::from_iter_values(
+                    (0..n).map(|i| u64::MAX - i as u64),
+                )),
+            ],
+        )
+        .unwrap();
+        let batches = [batch.slice(0, 773), batch.slice(773, n - 773)];
+        let new = || FieldStatsAccumulator::new("numeric", &schema, 64);
+        let mut acc = new();
+        acc.update(&batches[0]);
+        for (_, field) in &acc.field_counts {
+            assert!(field.counts.is_empty());
+            assert!(
+                field
+                    .native
+                    .as_ref()
+                    .unwrap()
+                    .values
+                    .values()
+                    .all(|v| v.label.is_none())
+            );
+        }
+        let exact = legacy_compute_field_stats_from_batches(&batches[..1], "numeric", &schema, 64);
+        let bytes = acc.retained_bytes();
+        assert_eq!(
+            new().update_inline(&batches[0], bytes).unwrap().finish(),
+            exact
+        );
+        assert!(new().update_inline(&batches[0], bytes - 1).is_none());
+        assert!(new().update_inline(&batch, usize::MAX).is_none());
+
+        acc.update(&batches[1]);
+        for ((_, state), column) in acc.field_counts.iter().zip(batch.columns()) {
+            let mut eager = HyperLogLog::new();
+            for row in 0..n {
+                eager.add(&format_arrow_value(column.as_ref(), row));
+            }
+            assert_eq!(state.hll.as_ref(), Some(&eager));
+        }
+        assert_eq!(
+            acc.finish(),
+            legacy_compute_field_stats_from_batches(&batches, "numeric", &schema, 64)
+        );
+    }
+
+    #[test]
+    fn inline_budget_includes_final_float_display_strings() {
+        use super::{FieldStatsAccumulator, field_stats_bytes};
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Float64, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Float64Array::from_iter_values(
+                (1..65).map(f64::from_bits),
+            ))],
+        )
+        .unwrap();
+        let collect = || {
+            FieldStatsAccumulator::new("subnormals", &schema, 64)
+                .update_inline(&batch, usize::MAX)
+                .unwrap()
+        };
+        let native_bytes = collect().retained_bytes();
+        let exact = collect().finish_inline(usize::MAX).unwrap();
+        let bytes = field_stats_bytes(&exact);
+        assert!(bytes > native_bytes);
+        assert_eq!(collect().finish_inline(bytes).unwrap(), exact);
+        assert!(collect().finish_inline(bytes - 1).is_none());
+    }
+
+    #[test]
+    fn changing_numeric_field_type_merges_by_display_value() {
+        use super::compute_field_stats_from_batches;
+        use arrow_array::ArrayRef;
+        let batch = |array: ArrayRef| RecordBatch::try_from_iter([("v", array)]).unwrap();
+        // The same name can reach the accumulator under different batch
+        // schemas. "1" and "NULL" must retain the identities they had as numbers.
+        for rows in [32, 1100] {
+            let batches = [
+                batch(Arc::new(Int64Array::from_iter(
+                    (0..rows).map(|i| (i != 0).then_some(i)),
+                ))),
+                batch(Arc::new(Float64Array::from(vec![
+                    Some(1.),
+                    None,
+                    Some(-0.),
+                    Some(0.),
+                ]))),
+                batch(Arc::new(StringArray::from(vec!["1", "NULL", "-0", "0"]))),
+            ];
+            let schema = batches[0].schema();
+            assert_eq!(
+                compute_field_stats_from_batches(&batches, "mixed", &schema, 20),
+                legacy_compute_field_stats_from_batches(&batches, "mixed", &schema, 20)
+            );
+        }
     }
 
     #[test]

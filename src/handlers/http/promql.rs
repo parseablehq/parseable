@@ -1,14 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Community PromQL HTTP API over existing OTLP metric datasets.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use actix_web::{HttpRequest, HttpResponse, ResponseError, Scope, http::StatusCode, web};
+use arrow::buffer::{Buffer, NullBuffer, ScalarBuffer};
+use arrow_array::{
+    Array, ArrayRef, BinaryViewArray, BooleanArray, Float16Array, Float32Array, Float64Array,
+    GenericByteViewArray, Int8Array, Int16Array, Int32Array, Int64Array, LargeStringArray,
+    RecordBatch, RecordBatchOptions, StringArray, StringViewArray, TimestampMicrosecondArray,
+    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
+    UInt16Array, UInt32Array, UInt64Array, timezone::Tz, types::ByteViewType,
+};
+use arrow_json::writer::{EncoderOptions, NullableEncoder, make_encoder};
+use arrow_schema::{DataType, FieldRef, TimeUnit};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use once_cell::sync::Lazy;
-use serde_json::{Map, Value, json};
+use serde_json::{Number, Value, json};
 use tokio::sync::Semaphore;
 
 use crate::event::format::LogSource;
@@ -19,7 +29,7 @@ use crate::parseable::PARSEABLE;
 use crate::promql::{self, Labels, QueryPlan, Sample, Series};
 use crate::rbac::{Users, role::Action};
 use crate::utils::{
-    actix::extract_session_key_from_req, arrow::record_batches_to_json, get_tenant_id_from_request,
+    actix::extract_session_key_from_req, get_tenant_id_from_request,
     header_parsing::ParseHeaderError, time::ceil_to_minute, user_auth_for_datasets,
 };
 
@@ -355,9 +365,7 @@ async fn metadata(req: HttpRequest, name: Option<String>) -> Result<HttpResponse
             load_batches(&plan, &dataset, &tenant, start, end, BatchPurpose::Metadata).await?;
         let body = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let rows =
-                record_batches_to_json(&batches).map_err(|e| ApiError::execution(e.to_string()))?;
-            let values = discover_labels(rows, &selectors, name.as_deref())?;
+            let values = discover_labels(&batches, &selectors, name.as_deref())?;
             let truncated = limit > 0 && values.len() > limit;
             let values: Vec<_> = values
                 .into_iter()
@@ -385,56 +393,70 @@ async fn metadata(req: HttpRequest, name: Option<String>) -> Result<HttpResponse
 }
 
 fn discover_labels(
-    rows: Vec<Map<String, Value>>,
+    batches: &[RecordBatch],
     selectors: &[QueryPlan],
     name: Option<&str>,
 ) -> Result<BTreeSet<String>, ApiError> {
     let mut result = BTreeSet::new();
     let mut work = 0usize;
-    for row in rows {
-        let metric_type = row.get("metric_type").and_then(Value::as_str);
-        if metric_type != Some("gauge")
-            && !(metric_type == Some("sum")
-                && row.get("aggregation_temporality").and_then(Value::as_f64) == Some(2.0))
-        {
+    let matchers = selectors
+        .iter()
+        .flat_map(QueryPlan::selectors)
+        .map(|s| s.matchers.len() + 1)
+        .sum::<usize>()
+        .max(1);
+    let options = EncoderOptions::default();
+    let mut scratch = Vec::new();
+    for batch in batches {
+        if batch.num_rows() == 0 {
             continue;
         }
-        let labels = metric_labels(&row)?;
-        let bytes = labels
-            .iter()
-            .map(|(k, v)| k.len().saturating_add(v.len()).saturating_add(1))
-            .sum::<usize>();
-        let matchers = selectors
-            .iter()
-            .flat_map(QueryPlan::selectors)
-            .map(|s| s.matchers.len() + 1)
-            .sum::<usize>()
-            .max(1);
-        work = work.saturating_add(bytes.saturating_mul(matchers));
-        if work > 20_000_000 {
-            return Err(ApiError::execution(
-                "metadata work limit exceeded; narrow the time range",
-            ));
-        }
-        if !selectors.is_empty()
-            && !selectors
-                .iter()
-                .flat_map(QueryPlan::selectors)
-                .any(|s| s.matches(&labels))
-        {
-            continue;
-        }
-        if let Some(name) = name {
-            if let Some(value) = labels.get(name) {
-                result.insert(value.clone());
+        let metric_name = find_str_column(batch, "metric_name");
+        let metric_type = find_str_column(batch, "metric_type");
+        let aggregation_temporality = find_numeric_column(batch, "aggregation_temporality");
+        let mut label_cols = collect_label_columns(batch, &options)?;
+        for row in 0..batch.num_rows() {
+            let mt = metric_type.as_ref().and_then(|col| col.value_at(row));
+            if mt != Some("gauge")
+                && !(mt == Some("sum")
+                    && aggregation_temporality
+                        .as_ref()
+                        .and_then(|col| col.value_at(row))
+                        == Some(2.0))
+            {
+                continue;
             }
-        } else {
-            result.extend(labels.into_keys());
-        }
-        if result.len() > promql::MAX_SERIES {
-            return Err(ApiError::execution(
-                "metadata exceeds 10000 distinct values; narrow the query",
-            ));
+            let labels = metric_labels_at(&metric_name, &mut label_cols, row, &mut scratch)?;
+            let bytes = labels
+                .iter()
+                .map(|(k, v)| k.len().saturating_add(v.len()).saturating_add(1))
+                .sum::<usize>();
+            work = work.saturating_add(bytes.saturating_mul(matchers));
+            if work > 20_000_000 {
+                return Err(ApiError::execution(
+                    "metadata work limit exceeded; narrow the time range",
+                ));
+            }
+            if !selectors.is_empty()
+                && !selectors
+                    .iter()
+                    .flat_map(QueryPlan::selectors)
+                    .any(|s| s.matches(&labels))
+            {
+                continue;
+            }
+            if let Some(name) = name {
+                if let Some(value) = labels.get(name) {
+                    result.insert(value.clone());
+                }
+            } else {
+                result.extend(labels.into_keys());
+            }
+            if result.len() > promql::MAX_SERIES {
+                return Err(ApiError::execution(
+                    "metadata exceeds 10000 distinct values; narrow the query",
+                ));
+            }
         }
     }
     Ok(result)
@@ -620,13 +642,11 @@ async fn execute_query<T: Send + 'static>(
     // even if the caller's timeout expires while this worker is running.
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        // Convert one batch at a time so the whole result is never held as
-        // Arrow, a JSON buffer and parsed rows at once.
+        // Read typed columns directly from each Arrow batch without
+        // intermediate JSON serialization or per-row serde_json maps.
         let mut grouped = BTreeMap::new();
         for batch in batches {
-            let rows = record_batches_to_json(std::slice::from_ref(&batch))
-                .map_err(|e| ApiError::execution(e.to_string()))?;
-            group_rows(&plan, &mut grouped, rows)?;
+            group_rows(&plan, &mut grouped, &batch)?;
         }
         let series = finish_series(grouped)?;
         let data = match step {
@@ -918,22 +938,226 @@ async fn load_batches(
             .await
             .map_err(|e| ApiError::execution(e.to_string()))?;
     let batches = batches.unwrap_or_default();
-    if batches.iter().map(|b| b.num_rows()).sum::<usize>() > row_limit {
+    admit_batches(batches, row_limit, MAX_BATCH_BYTES)
+}
+
+/// Enforce PromQL's row and memory admission bounds.
+///
+/// Sliced or filtered `StringViewArray` / `BinaryViewArray` columns retain full
+/// backing data and view buffers from the decoded Parquet row group, so a naive
+/// `get_array_memory_size()` sum can count unselected rows and shared buffers
+/// many times over and falsely trip the 64 MiB limit on selective queries.
+/// When the fast-path raw sum exceeds `max_bytes`, this checks logical bytes
+/// first (rejecting genuinely oversized inputs without copying), compacts
+/// bloated view columns to release dead backing buffers, and verifies the
+/// deduplicated physical memory size remains within `max_bytes`.
+fn admit_batches(
+    mut batches: Vec<RecordBatch>,
+    row_limit: usize,
+    max_bytes: usize,
+) -> Result<Vec<RecordBatch>, ApiError> {
+    if batches.iter().map(RecordBatch::num_rows).sum::<usize>() > row_limit {
         return Err(ApiError::execution(
             "input sample/series limit exceeded; narrow the query or time range",
         ));
     }
-    if batches
-        .iter()
-        .map(|b| b.get_array_memory_size())
-        .sum::<usize>()
-        > MAX_BATCH_BYTES
-    {
+    let raw_bytes: usize = batches.iter().map(RecordBatch::get_array_memory_size).sum();
+    if raw_bytes <= max_bytes {
+        return Ok(batches);
+    }
+
+    let mut logical_bytes = 0usize;
+    for batch in &batches {
+        logical_bytes = logical_bytes.saturating_add(batch_logical_memory_size(batch));
+        if logical_bytes > max_bytes {
+            return Err(ApiError::execution(
+                "input data exceeds 64 MiB; narrow the query",
+            ));
+        }
+    }
+
+    for batch in &mut batches {
+        compact_bloated_view_columns(batch)?;
+    }
+
+    if batches_dedup_memory_size(&batches) > max_bytes {
         return Err(ApiError::execution(
             "input data exceeds 64 MiB; narrow the query",
         ));
     }
     Ok(batches)
+}
+
+fn byte_view_logical_memory_size<T: ByteViewType>(arr: &GenericByteViewArray<T>) -> usize {
+    let live_views = arr.len().saturating_mul(std::mem::size_of::<u128>());
+    let live_data = arr.total_buffer_bytes_used();
+    let live_nulls = if arr.nulls().is_some() {
+        arr.len().div_ceil(8)
+    } else {
+        0
+    };
+    std::mem::size_of::<GenericByteViewArray<T>>()
+        .saturating_add(live_views)
+        .saturating_add(live_data)
+        .saturating_add(live_nulls)
+}
+
+fn batch_logical_memory_size(batch: &RecordBatch) -> usize {
+    batch
+        .columns()
+        .iter()
+        .map(|col| match col.data_type() {
+            DataType::Utf8View => byte_view_logical_memory_size(
+                col.as_any()
+                    .downcast_ref::<StringViewArray>()
+                    .expect("StringViewArray"),
+            ),
+            DataType::BinaryView => byte_view_logical_memory_size(
+                col.as_any()
+                    .downcast_ref::<BinaryViewArray>()
+                    .expect("BinaryViewArray"),
+            ),
+            _ => col.get_array_memory_size(),
+        })
+        .fold(0usize, usize::saturating_add)
+}
+
+fn compact_byte_view_array<T: ByteViewType>(
+    arr: &GenericByteViewArray<T>,
+) -> Result<Option<ArrayRef>, ApiError> {
+    const MIN_COMPACT_BYTES: usize = 4096;
+    let backing_capacity: usize = arr.data_buffers().iter().map(Buffer::capacity).sum();
+    let views_capacity = arr.views().inner().capacity();
+    let nulls_capacity = arr.nulls().map_or(0, |n| n.buffer().capacity());
+    let live_data = arr.total_buffer_bytes_used();
+    let live_views = arr.len().saturating_mul(std::mem::size_of::<u128>());
+    let live_nulls = if arr.nulls().is_some() {
+        arr.len().div_ceil(8)
+    } else {
+        0
+    };
+
+    let data_bloated = backing_capacity > MIN_COMPACT_BYTES && live_data <= backing_capacity / 2;
+    let views_bloated = views_capacity > MIN_COMPACT_BYTES && live_views <= views_capacity / 2;
+    let nulls_bloated = nulls_capacity > MIN_COMPACT_BYTES && live_nulls <= nulls_capacity / 2;
+    if !data_bloated && !views_bloated && !nulls_bloated {
+        return Ok(None);
+    }
+
+    let compact_nulls = || {
+        arr.nulls().map(|n| {
+            if nulls_bloated {
+                NullBuffer::from_iter(n.iter())
+            } else {
+                n.clone()
+            }
+        })
+    };
+
+    let compacted = if live_data > 0 {
+        let gc = arr.gc();
+        if nulls_bloated {
+            GenericByteViewArray::<T>::try_new(
+                gc.views().clone(),
+                gc.data_buffers().to_vec(),
+                compact_nulls(),
+            )
+            .map_err(|e| ApiError::execution(e.to_string()))?
+        } else {
+            gc
+        }
+    } else if views_bloated || nulls_bloated {
+        let views = if views_bloated {
+            ScalarBuffer::from(arr.views().to_vec())
+        } else {
+            arr.views().clone()
+        };
+        GenericByteViewArray::<T>::try_new(views, Vec::new(), compact_nulls())
+            .map_err(|e| ApiError::execution(e.to_string()))?
+    } else {
+        arr.gc()
+    };
+
+    Ok(Some(Arc::new(compacted) as ArrayRef))
+}
+
+fn compact_bloated_view_columns(batch: &mut RecordBatch) -> Result<(), ApiError> {
+    let mut compacted_cols: Option<Vec<ArrayRef>> = None;
+    for (idx, col) in batch.columns().iter().enumerate() {
+        let replacement = match col.data_type() {
+            DataType::Utf8View => compact_byte_view_array(
+                col.as_any()
+                    .downcast_ref::<StringViewArray>()
+                    .expect("StringViewArray"),
+            )?,
+            DataType::BinaryView => compact_byte_view_array(
+                col.as_any()
+                    .downcast_ref::<BinaryViewArray>()
+                    .expect("BinaryViewArray"),
+            )?,
+            _ => None,
+        };
+        if let Some(new_col) = replacement {
+            let cols = compacted_cols.get_or_insert_with(|| batch.columns().to_vec());
+            cols[idx] = new_col;
+        }
+    }
+    if let Some(cols) = compacted_cols {
+        *batch = RecordBatch::try_new_with_options(
+            batch.schema(),
+            cols,
+            &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+        )
+        .map_err(|e| ApiError::execution(e.to_string()))?;
+    }
+    Ok(())
+}
+
+fn byte_view_dedup_memory_size<T: ByteViewType>(
+    arr: &GenericByteViewArray<T>,
+    seen_buffers: &mut HashSet<(usize, usize)>,
+) -> usize {
+    let mut sum = std::mem::size_of::<GenericByteViewArray<T>>();
+    let mut add_buf = |buf: &Buffer| {
+        let cap = buf.capacity();
+        if cap > 0 && seen_buffers.insert((buf.data_ptr().as_ptr() as usize, cap)) {
+            sum = sum.saturating_add(cap);
+        }
+    };
+    for buf in arr.data_buffers() {
+        add_buf(buf);
+    }
+    add_buf(arr.views().inner());
+    if let Some(nulls) = arr.nulls() {
+        add_buf(nulls.buffer());
+    }
+    sum
+}
+
+fn batches_dedup_memory_size(batches: &[RecordBatch]) -> usize {
+    let mut seen_buffers = HashSet::new();
+    let mut total = 0usize;
+    for batch in batches {
+        for col in batch.columns() {
+            let size = match col.data_type() {
+                DataType::Utf8View => byte_view_dedup_memory_size(
+                    col.as_any()
+                        .downcast_ref::<StringViewArray>()
+                        .expect("StringViewArray"),
+                    &mut seen_buffers,
+                ),
+                DataType::BinaryView => byte_view_dedup_memory_size(
+                    col.as_any()
+                        .downcast_ref::<BinaryViewArray>()
+                        .expect("BinaryViewArray"),
+                    &mut seen_buffers,
+                ),
+                _ => col.get_array_memory_size(),
+            };
+            total = total.saturating_add(size);
+        }
+    }
+    total
 }
 
 /// `startTime` and `endTime` of the SQL scan that reads the samples timestamped
@@ -1001,10 +1225,7 @@ fn label_projection(schema: &arrow_schema::Schema, columns: &[&str]) -> String {
         .join(", ")
 }
 
-fn sample_timestamp(value: &Value) -> Result<i64, ApiError> {
-    let text = value
-        .as_str()
-        .ok_or_else(|| ApiError::execution("invalid metric timestamp"))?;
+fn sample_timestamp_str(text: &str) -> Result<i64, ApiError> {
     if let Ok(t) = DateTime::parse_from_rfc3339(text) {
         return Ok(t.timestamp_millis());
     }
@@ -1012,6 +1233,351 @@ fn sample_timestamp(value: &Value) -> Result<i64, ApiError> {
     NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f")
         .map(|t| t.and_utc().timestamp_millis())
         .map_err(|_| ApiError::execution("invalid metric timestamp"))
+}
+
+enum StrColumn<'a> {
+    Utf8(&'a StringArray),
+    LargeUtf8(&'a LargeStringArray),
+    Utf8View(&'a StringViewArray),
+}
+
+impl<'a> StrColumn<'a> {
+    fn from_array(array: &'a dyn Array) -> Option<Self> {
+        match array.data_type() {
+            DataType::Utf8 => array.as_any().downcast_ref::<StringArray>().map(Self::Utf8),
+            DataType::LargeUtf8 => array
+                .as_any()
+                .downcast_ref::<LargeStringArray>()
+                .map(Self::LargeUtf8),
+            DataType::Utf8View => array
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .map(Self::Utf8View),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn value_at(&self, row: usize) -> Option<&'a str> {
+        match self {
+            Self::Utf8(arr) => (!arr.is_null(row)).then(|| arr.value(row)),
+            Self::LargeUtf8(arr) => (!arr.is_null(row)).then(|| arr.value(row)),
+            Self::Utf8View(arr) => (!arr.is_null(row)).then(|| arr.value(row)),
+        }
+    }
+}
+
+fn find_str_column<'a>(batch: &'a RecordBatch, name: &str) -> Option<StrColumn<'a>> {
+    batch
+        .schema_ref()
+        .index_of(name)
+        .ok()
+        .and_then(|idx| StrColumn::from_array(batch.column(idx).as_ref()))
+}
+
+enum NumericColumn<'a> {
+    Float64(&'a Float64Array),
+    Float32(&'a Float32Array),
+    Float16(&'a Float16Array),
+    Int64(&'a Int64Array),
+    Int32(&'a Int32Array),
+    Int16(&'a Int16Array),
+    Int8(&'a Int8Array),
+    UInt64(&'a UInt64Array),
+    UInt32(&'a UInt32Array),
+    UInt16(&'a UInt16Array),
+    UInt8(&'a UInt8Array),
+}
+
+impl<'a> NumericColumn<'a> {
+    fn from_array(array: &'a dyn Array) -> Option<Self> {
+        match array.data_type() {
+            DataType::Float64 => array
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .map(Self::Float64),
+            DataType::Float32 => array
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .map(Self::Float32),
+            DataType::Float16 => array
+                .as_any()
+                .downcast_ref::<Float16Array>()
+                .map(Self::Float16),
+            DataType::Int64 => array.as_any().downcast_ref::<Int64Array>().map(Self::Int64),
+            DataType::Int32 => array.as_any().downcast_ref::<Int32Array>().map(Self::Int32),
+            DataType::Int16 => array.as_any().downcast_ref::<Int16Array>().map(Self::Int16),
+            DataType::Int8 => array.as_any().downcast_ref::<Int8Array>().map(Self::Int8),
+            DataType::UInt64 => array
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .map(Self::UInt64),
+            DataType::UInt32 => array
+                .as_any()
+                .downcast_ref::<UInt32Array>()
+                .map(Self::UInt32),
+            DataType::UInt16 => array
+                .as_any()
+                .downcast_ref::<UInt16Array>()
+                .map(Self::UInt16),
+            DataType::UInt8 => array.as_any().downcast_ref::<UInt8Array>().map(Self::UInt8),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn value_at(&self, row: usize) -> Option<f64> {
+        match self {
+            Self::Float64(arr) => (!arr.is_null(row))
+                .then(|| arr.value(row))
+                .filter(|v| v.is_finite()),
+            Self::Float32(arr) => (!arr.is_null(row))
+                .then(|| f64::from(arr.value(row)))
+                .filter(|v| v.is_finite()),
+            Self::Float16(arr) => (!arr.is_null(row))
+                .then(|| arr.value(row).to_f64())
+                .filter(|v| v.is_finite()),
+            Self::Int64(arr) => (!arr.is_null(row)).then(|| arr.value(row) as f64),
+            Self::Int32(arr) => (!arr.is_null(row)).then(|| f64::from(arr.value(row))),
+            Self::Int16(arr) => (!arr.is_null(row)).then(|| f64::from(arr.value(row))),
+            Self::Int8(arr) => (!arr.is_null(row)).then(|| f64::from(arr.value(row))),
+            Self::UInt64(arr) => (!arr.is_null(row)).then(|| arr.value(row) as f64),
+            Self::UInt32(arr) => (!arr.is_null(row)).then(|| f64::from(arr.value(row))),
+            Self::UInt16(arr) => (!arr.is_null(row)).then(|| f64::from(arr.value(row))),
+            Self::UInt8(arr) => (!arr.is_null(row)).then(|| f64::from(arr.value(row))),
+        }
+    }
+}
+
+fn find_numeric_column<'a>(batch: &'a RecordBatch, name: &str) -> Option<NumericColumn<'a>> {
+    batch
+        .schema_ref()
+        .index_of(name)
+        .ok()
+        .and_then(|idx| NumericColumn::from_array(batch.column(idx).as_ref()))
+}
+
+enum TimestampColumn<'a> {
+    Second(&'a TimestampSecondArray),
+    Millisecond(&'a TimestampMillisecondArray),
+    Microsecond(&'a TimestampMicrosecondArray),
+    Nanosecond(&'a TimestampNanosecondArray),
+    Str(StrColumn<'a>),
+    Invalid(&'a dyn Array),
+}
+
+impl<'a> TimestampColumn<'a> {
+    fn try_from_batch(batch: &'a RecordBatch, name: &str) -> Result<Option<Self>, ApiError> {
+        let Ok(idx) = batch.schema_ref().index_of(name) else {
+            return Ok(None);
+        };
+        let array = batch.column(idx).as_ref();
+        match array.data_type() {
+            DataType::Timestamp(unit, tz) => {
+                if let Some(tz) = tz {
+                    tz.parse::<Tz>()
+                        .map_err(|e| ApiError::execution(e.to_string()))?;
+                }
+                let col = match unit {
+                    TimeUnit::Second => Self::Second(
+                        array
+                            .as_any()
+                            .downcast_ref::<TimestampSecondArray>()
+                            .expect("TimestampSecondArray"),
+                    ),
+                    TimeUnit::Millisecond => Self::Millisecond(
+                        array
+                            .as_any()
+                            .downcast_ref::<TimestampMillisecondArray>()
+                            .expect("TimestampMillisecondArray"),
+                    ),
+                    TimeUnit::Microsecond => Self::Microsecond(
+                        array
+                            .as_any()
+                            .downcast_ref::<TimestampMicrosecondArray>()
+                            .expect("TimestampMicrosecondArray"),
+                    ),
+                    TimeUnit::Nanosecond => Self::Nanosecond(
+                        array
+                            .as_any()
+                            .downcast_ref::<TimestampNanosecondArray>()
+                            .expect("TimestampNanosecondArray"),
+                    ),
+                };
+                Ok(Some(col))
+            }
+            _ => {
+                if let Some(str_col) = StrColumn::from_array(array) {
+                    Ok(Some(Self::Str(str_col)))
+                } else {
+                    Ok(Some(Self::Invalid(array)))
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn value_at(&self, row: usize) -> Result<i64, ApiError> {
+        let missing = || ApiError::execution("missing metric timestamp");
+        let invalid = || ApiError::execution("invalid metric timestamp");
+        match self {
+            Self::Second(arr) => {
+                if arr.is_null(row) {
+                    return Err(missing());
+                }
+                DateTime::from_timestamp(arr.value(row), 0)
+                    .map(|t| t.timestamp_millis())
+                    .ok_or_else(invalid)
+            }
+            Self::Millisecond(arr) => {
+                if arr.is_null(row) {
+                    return Err(missing());
+                }
+                DateTime::from_timestamp_millis(arr.value(row))
+                    .map(|t| t.timestamp_millis())
+                    .ok_or_else(invalid)
+            }
+            Self::Microsecond(arr) => {
+                if arr.is_null(row) {
+                    return Err(missing());
+                }
+                DateTime::from_timestamp_micros(arr.value(row))
+                    .map(|t| t.timestamp_millis())
+                    .ok_or_else(invalid)
+            }
+            Self::Nanosecond(arr) => {
+                if arr.is_null(row) {
+                    return Err(missing());
+                }
+                Ok(DateTime::from_timestamp_nanos(arr.value(row)).timestamp_millis())
+            }
+            Self::Str(col) => sample_timestamp_str(col.value_at(row).ok_or_else(missing)?),
+            Self::Invalid(arr) => {
+                if arr.is_null(row) {
+                    Err(missing())
+                } else {
+                    Err(invalid())
+                }
+            }
+        }
+    }
+}
+
+enum LabelColumn<'a> {
+    Utf8(&'a StringArray),
+    LargeUtf8(&'a LargeStringArray),
+    Utf8View(&'a StringViewArray),
+    Float64(&'a Float64Array),
+    Int64(&'a Int64Array),
+    UInt64(&'a UInt64Array),
+    Int32(&'a Int32Array),
+    UInt32(&'a UInt32Array),
+    Int16(&'a Int16Array),
+    UInt16(&'a UInt16Array),
+    Int8(&'a Int8Array),
+    UInt8(&'a UInt8Array),
+    Boolean(&'a BooleanArray),
+    Json(NullableEncoder<'a>),
+}
+
+impl<'a> LabelColumn<'a> {
+    fn try_new(
+        field: &'a FieldRef,
+        array: &'a dyn Array,
+        options: &'a EncoderOptions,
+    ) -> Result<Self, ApiError> {
+        Ok(match array.data_type() {
+            DataType::Utf8 => Self::Utf8(array.as_any().downcast_ref::<StringArray>().unwrap()),
+            DataType::LargeUtf8 => {
+                Self::LargeUtf8(array.as_any().downcast_ref::<LargeStringArray>().unwrap())
+            }
+            DataType::Utf8View => {
+                Self::Utf8View(array.as_any().downcast_ref::<StringViewArray>().unwrap())
+            }
+            DataType::Float64 => {
+                Self::Float64(array.as_any().downcast_ref::<Float64Array>().unwrap())
+            }
+            DataType::Int64 => Self::Int64(array.as_any().downcast_ref::<Int64Array>().unwrap()),
+            DataType::UInt64 => Self::UInt64(array.as_any().downcast_ref::<UInt64Array>().unwrap()),
+            DataType::Int32 => Self::Int32(array.as_any().downcast_ref::<Int32Array>().unwrap()),
+            DataType::UInt32 => Self::UInt32(array.as_any().downcast_ref::<UInt32Array>().unwrap()),
+            DataType::Int16 => Self::Int16(array.as_any().downcast_ref::<Int16Array>().unwrap()),
+            DataType::UInt16 => Self::UInt16(array.as_any().downcast_ref::<UInt16Array>().unwrap()),
+            DataType::Int8 => Self::Int8(array.as_any().downcast_ref::<Int8Array>().unwrap()),
+            DataType::UInt8 => Self::UInt8(array.as_any().downcast_ref::<UInt8Array>().unwrap()),
+            DataType::Boolean => {
+                Self::Boolean(array.as_any().downcast_ref::<BooleanArray>().unwrap())
+            }
+            _ => Self::Json(
+                make_encoder(field, array, options)
+                    .map_err(|e| ApiError::execution(e.to_string()))?,
+            ),
+        })
+    }
+
+    #[inline]
+    fn value_at(&mut self, row: usize, scratch: &mut Vec<u8>) -> Result<Option<String>, ApiError> {
+        match self {
+            Self::Utf8(arr) => Ok((!arr.is_null(row))
+                .then(|| arr.value(row))
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)),
+            Self::LargeUtf8(arr) => Ok((!arr.is_null(row))
+                .then(|| arr.value(row))
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)),
+            Self::Utf8View(arr) => Ok((!arr.is_null(row))
+                .then(|| arr.value(row))
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)),
+            Self::Float64(arr) => Ok((!arr.is_null(row))
+                .then(|| Number::from_f64(arr.value(row)).map(|n| n.to_string()))
+                .flatten()),
+            Self::Int64(arr) => Ok((!arr.is_null(row)).then(|| arr.value(row).to_string())),
+            Self::UInt64(arr) => Ok((!arr.is_null(row)).then(|| arr.value(row).to_string())),
+            Self::Int32(arr) => Ok((!arr.is_null(row)).then(|| arr.value(row).to_string())),
+            Self::UInt32(arr) => Ok((!arr.is_null(row)).then(|| arr.value(row).to_string())),
+            Self::Int16(arr) => Ok((!arr.is_null(row)).then(|| arr.value(row).to_string())),
+            Self::UInt16(arr) => Ok((!arr.is_null(row)).then(|| arr.value(row).to_string())),
+            Self::Int8(arr) => Ok((!arr.is_null(row)).then(|| arr.value(row).to_string())),
+            Self::UInt8(arr) => Ok((!arr.is_null(row)).then(|| arr.value(row).to_string())),
+            Self::Boolean(arr) => Ok((!arr.is_null(row))
+                .then(|| if arr.value(row) { "true" } else { "false" }.to_owned())),
+            Self::Json(encoder) => {
+                if encoder.is_null(row) {
+                    return Ok(None);
+                }
+                scratch.clear();
+                encoder.encode(row, scratch);
+                let value: Value = serde_json::from_slice(scratch)
+                    .map_err(|e| ApiError::execution(e.to_string()))?;
+                let label = match value {
+                    Value::Null => return Ok(None),
+                    Value::String(s) => s,
+                    other => other.to_string(),
+                };
+                Ok((!label.is_empty()).then_some(label))
+            }
+        }
+    }
+}
+
+fn collect_label_columns<'a>(
+    batch: &'a RecordBatch,
+    options: &'a EncoderOptions,
+) -> Result<Vec<(&'a str, LabelColumn<'a>)>, ApiError> {
+    let schema = batch.schema_ref();
+    let mut cols = Vec::with_capacity(schema.fields().len());
+    for (field, array) in schema.fields().iter().zip(batch.columns()) {
+        if !is_label_field(field.name()) || matches!(field.data_type(), DataType::Null) {
+            continue;
+        }
+        cols.push((
+            field.name().as_str(),
+            LabelColumn::try_new(field, array.as_ref(), options)?,
+        ));
+    }
+    Ok(cols)
 }
 
 fn is_label_field(key: &str) -> bool {
@@ -1029,23 +1595,21 @@ fn is_label_field(key: &str) -> bool {
         )
 }
 
-fn metric_labels(row: &Map<String, Value>) -> Result<Labels, ApiError> {
-    let name = row
-        .get("metric_name")
-        .and_then(Value::as_str)
+fn metric_labels_at(
+    metric_name: &Option<StrColumn<'_>>,
+    label_cols: &mut [(&str, LabelColumn<'_>)],
+    row: usize,
+    scratch: &mut Vec<u8>,
+) -> Result<Labels, ApiError> {
+    let name = metric_name
+        .as_ref()
+        .and_then(|col| col.value_at(row))
         .ok_or_else(|| ApiError::execution("missing metric name"))?;
     let mut labels = Labels::new();
-    for (key, value) in row {
-        if !is_label_field(key) || value.is_null() {
-            continue;
-        }
-        let label = match value {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        };
-        // An absent label and an empty label have the same Prometheus identity.
-        if !label.is_empty() {
-            labels.insert(key.clone(), label);
+    for (key, col) in label_cols {
+        if let Some(label) = col.value_at(row, scratch)? {
+            // An absent label and an empty label have the same Prometheus identity.
+            labels.insert((*key).to_owned(), label);
         }
     }
     labels.insert("__name__".to_owned(), name.to_owned());
@@ -1055,10 +1619,23 @@ fn metric_labels(row: &Map<String, Value>) -> Result<Labels, ApiError> {
 fn group_rows(
     plan: &QueryPlan,
     grouped: &mut BTreeMap<Labels, Vec<Sample>>,
-    rows: Vec<Map<String, Value>>,
+    batch: &RecordBatch,
 ) -> Result<(), ApiError> {
-    for row in rows {
-        let labels = metric_labels(&row)?;
+    if batch.num_rows() == 0 {
+        return Ok(());
+    }
+    let options = EncoderOptions::default();
+    let metric_name = find_str_column(batch, "metric_name");
+    let metric_type = find_str_column(batch, "metric_type");
+    let aggregation_temporality = find_numeric_column(batch, "aggregation_temporality");
+    let data_point_flags = find_numeric_column(batch, "data_point_flags");
+    let time_unix_nano = TimestampColumn::try_from_batch(batch, "time_unix_nano")?;
+    let data_point_value = find_numeric_column(batch, "data_point_value");
+    let mut label_cols = collect_label_columns(batch, &options)?;
+    let mut scratch = Vec::new();
+
+    for row in 0..batch.num_rows() {
+        let labels = metric_labels_at(&metric_name, &mut label_cols, row, &mut scratch)?;
         if !plan
             .selectors()
             .iter()
@@ -1066,22 +1643,28 @@ fn group_rows(
         {
             continue;
         }
-        let metric_type = row.get("metric_type").and_then(Value::as_str).unwrap_or("");
-        if !matches!(metric_type, "gauge" | "sum") {
+        let mt = metric_type
+            .as_ref()
+            .and_then(|col| col.value_at(row))
+            .unwrap_or("");
+        if !matches!(mt, "gauge" | "sum") {
             return Err(ApiError::execution(
                 "only gauge and cumulative sum metrics are supported; histogram/summary translation is not implemented",
             ));
         }
-        if metric_type == "sum"
-            && row.get("aggregation_temporality").and_then(Value::as_f64) != Some(2.0)
+        if mt == "sum"
+            && aggregation_temporality
+                .as_ref()
+                .and_then(|col| col.value_at(row))
+                != Some(2.0)
         {
             return Err(ApiError::execution(
                 "sum metrics require cumulative aggregation temporality",
             ));
         }
-        if row
-            .get("data_point_flags")
-            .and_then(Value::as_f64)
+        if data_point_flags
+            .as_ref()
+            .and_then(|col| col.value_at(row))
             .unwrap_or(0.0) as u32
             & 1
             != 0
@@ -1090,13 +1673,13 @@ fn group_rows(
                 "OTLP no-recorded-value/staleness markers are not supported",
             ));
         }
-        let timestamp_ms = sample_timestamp(
-            row.get("time_unix_nano")
-                .ok_or_else(|| ApiError::execution("missing metric timestamp"))?,
-        )?;
-        let value = row
-            .get("data_point_value")
-            .and_then(Value::as_f64)
+        let timestamp_ms = time_unix_nano
+            .as_ref()
+            .ok_or_else(|| ApiError::execution("missing metric timestamp"))?
+            .value_at(row)?;
+        let value = data_point_value
+            .as_ref()
+            .and_then(|col| col.value_at(row))
             .ok_or_else(|| ApiError::execution("metric is missing its numeric value"))?;
         grouped.entry(labels).or_default().push(Sample {
             timestamp_ms,
@@ -1314,15 +1897,64 @@ mod tests {
             }
         }
     }
+    use crate::utils::arrow::record_batches_to_json;
     use actix_web::test::TestRequest;
+    use arrow_array::NullArray;
+    use serde_json::Map;
 
-    fn rows_to_series(
+    fn batches_to_series(
         plan: &QueryPlan,
-        rows: Vec<Map<String, Value>>,
+        batches: &[RecordBatch],
     ) -> Result<Vec<Series>, ApiError> {
         let mut grouped = BTreeMap::new();
-        group_rows(plan, &mut grouped, rows)?;
+        for batch in batches {
+            group_rows(plan, &mut grouped, batch)?;
+        }
         finish_series(grouped)
+    }
+
+    fn metric_batch(
+        metric_name: &str,
+        metric_type: &str,
+        aggregation_temporality: Option<i64>,
+        time: &str,
+        value: f64,
+    ) -> RecordBatch {
+        let mut cols: Vec<(&str, ArrayRef)> = vec![
+            (
+                "metric_name",
+                Arc::new(StringArray::from(vec![metric_name])) as ArrayRef,
+            ),
+            (
+                "metric_type",
+                Arc::new(StringArray::from(vec![metric_type])) as ArrayRef,
+            ),
+            (
+                "time_unix_nano",
+                Arc::new(StringArray::from(vec![time])) as ArrayRef,
+            ),
+            (
+                "data_point_value",
+                Arc::new(Float64Array::from(vec![value])) as ArrayRef,
+            ),
+            (
+                "p_timestamp",
+                Arc::new(StringArray::from(vec!["ignored"])) as ArrayRef,
+            ),
+            ("job", Arc::new(StringArray::from(vec!["test"])) as ArrayRef),
+            ("empty", Arc::new(StringArray::from(vec![""])) as ArrayRef),
+            (
+                "__series_hash_u64",
+                Arc::new(UInt64Array::from(vec![123])) as ArrayRef,
+            ),
+        ];
+        if let Some(temp) = aggregation_temporality {
+            cols.push((
+                "aggregation_temporality",
+                Arc::new(Int64Array::from(vec![temp])) as ArrayRef,
+            ));
+        }
+        RecordBatch::try_from_iter(cols).unwrap()
     }
 
     #[test]
@@ -1370,21 +2002,19 @@ mod tests {
         let (params, selectors) = metadata_parameters(&req).unwrap();
         assert_eq!(params["limit"], "1000");
         assert_eq!(selectors.len(), 2);
-        let gauge = row("2026-01-01T00:00:00Z", 1.0);
-        let mut histogram = gauge.clone();
-        histogram.insert("metric_type".into(), json!("histogram"));
-        histogram.insert("metric_name".into(), json!("hidden"));
+        let gauge = metric_batch("up", "gauge", None, "2026-01-01T00:00:00Z", 1.0);
+        let histogram = metric_batch("hidden", "histogram", None, "2026-01-01T00:00:00Z", 1.0);
         let names =
-            discover_labels(vec![gauge.clone(), histogram], &selectors, Some("__name__")).unwrap();
+            discover_labels(&[gauge.clone(), histogram], &selectors, Some("__name__")).unwrap();
         assert_eq!(names, BTreeSet::from(["up".to_owned()]));
-        let labels = discover_labels(vec![gauge.clone()], &[], None).unwrap();
+        let labels = discover_labels(std::slice::from_ref(&gauge), &[], None).unwrap();
         assert_eq!(
             labels,
             BTreeSet::from(["__name__".to_owned(), "job".to_owned()])
         );
         let excluded = QueryPlan::parse("up{job=\"other\"}").unwrap();
         assert!(
-            discover_labels(vec![gauge], &[excluded], Some("job"))
+            discover_labels(&[gauge], &[excluded], Some("job"))
                 .unwrap()
                 .is_empty()
         );
@@ -1415,27 +2045,23 @@ mod tests {
         assert_eq!(parameters(&req, Some(b"time=1")).unwrap()["time"], "1");
     }
 
-    fn row(time: &str, value: f64) -> Map<String, Value> {
-        json!({"metric_name":"up", "metric_type":"gauge", "time_unix_nano":time, "data_point_value":value,"p_timestamp":"ignored", "job":"test", "empty":"", "__series_hash_u64":123}).as_object().unwrap().clone()
-    }
-
     #[test]
     fn series_identity_timestamps_and_duplicate_conflicts() {
         let plan = QueryPlan::parse("up").unwrap();
-        let rows = vec![
-            row("2026-01-01T00:00:00.123Z", 1.0),
-            row("2026-01-01T00:00:00.123", 1.0),
+        let batches = vec![
+            metric_batch("up", "gauge", None, "2026-01-01T00:00:00.123Z", 1.0),
+            metric_batch("up", "gauge", None, "2026-01-01T00:00:00.123", 1.0),
         ];
-        let series = rows_to_series(&plan, rows).unwrap();
+        let series = batches_to_series(&plan, &batches).unwrap();
         assert_eq!(series.len(), 1);
         assert_eq!(series[0].samples.len(), 1);
         assert_eq!(series[0].labels.len(), 2);
         assert!(
-            rows_to_series(
+            batches_to_series(
                 &plan,
-                vec![
-                    row("2026-01-01T00:00:00Z", 1.0),
-                    row("2026-01-01T00:00:00Z", 2.0)
+                &[
+                    metric_batch("up", "gauge", None, "2026-01-01T00:00:00Z", 1.0),
+                    metric_batch("up", "gauge", None, "2026-01-01T00:00:00Z", 2.0),
                 ]
             )
             .is_err()
@@ -1445,13 +2071,158 @@ mod tests {
     #[test]
     fn unsupported_metric_types_are_not_silently_skipped() {
         let plan = QueryPlan::parse("up").unwrap();
-        let mut histogram = row("2026-01-01T00:00:00Z", 1.0);
-        histogram.insert("metric_type".into(), json!("histogram"));
-        assert!(rows_to_series(&plan, vec![histogram]).is_err());
-        let mut delta = row("2026-01-01T00:00:00Z", 1.0);
-        delta.insert("metric_type".into(), json!("sum"));
-        delta.insert("aggregation_temporality".into(), json!(1));
-        assert!(rows_to_series(&plan, vec![delta]).is_err());
+        let histogram = metric_batch("up", "histogram", None, "2026-01-01T00:00:00Z", 1.0);
+        assert!(batches_to_series(&plan, &[histogram]).is_err());
+        let delta = metric_batch("up", "sum", Some(1), "2026-01-01T00:00:00Z", 1.0);
+        assert!(batches_to_series(&plan, &[delta]).is_err());
+    }
+
+    fn legacy_metric_labels(row: &Map<String, Value>) -> Labels {
+        let name = row.get("metric_name").and_then(Value::as_str).unwrap();
+        let mut labels = Labels::new();
+        for (key, value) in row {
+            if !is_label_field(key) || value.is_null() {
+                continue;
+            }
+            let label = match value {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            if !label.is_empty() {
+                labels.insert(key.clone(), label);
+            }
+        }
+        labels.insert("__name__".to_owned(), name.to_owned());
+        labels
+    }
+
+    #[test]
+    fn direct_arrow_promql_matches_legacy_label_stringification_and_timestamps() {
+        let batch = RecordBatch::try_from_iter(vec![
+            (
+                "metric_name",
+                Arc::new(StringViewArray::from(vec![
+                    "http_requests",
+                    "http_requests",
+                ])) as ArrayRef,
+            ),
+            (
+                "metric_type",
+                Arc::new(LargeStringArray::from(vec!["sum", "gauge"])) as ArrayRef,
+            ),
+            (
+                "aggregation_temporality",
+                Arc::new(Int64Array::from(vec![Some(2), None])) as ArrayRef,
+            ),
+            (
+                "time_unix_nano",
+                Arc::new(TimestampNanosecondArray::from(vec![
+                    1_767_225_600_123_000_000,
+                    1_767_225_660_456_000_000,
+                ])) as ArrayRef,
+            ),
+            (
+                "data_point_value",
+                Arc::new(Float64Array::from(vec![10.5, 20.0])) as ArrayRef,
+            ),
+            (
+                "lbl_utf8",
+                Arc::new(StringArray::from(vec![Some("api"), Some("")])) as ArrayRef,
+            ),
+            (
+                "lbl_large",
+                Arc::new(LargeStringArray::from(vec![Some("us-east"), None])) as ArrayRef,
+            ),
+            (
+                "lbl_view",
+                Arc::new(StringViewArray::from(vec![
+                    Some("long-string-for-view-column"),
+                    Some("short"),
+                ])) as ArrayRef,
+            ),
+            (
+                "lbl_f64",
+                Arc::new(Float64Array::from(vec![Some(1.0), Some(f64::NAN)])) as ArrayRef,
+            ),
+            (
+                "lbl_neg_zero",
+                Arc::new(Float64Array::from(vec![Some(-0.0), Some(2.5)])) as ArrayRef,
+            ),
+            (
+                "lbl_i64",
+                Arc::new(Int64Array::from(vec![Some(-42), None])) as ArrayRef,
+            ),
+            (
+                "lbl_u64",
+                Arc::new(UInt64Array::from(vec![Some(9001), Some(0)])) as ArrayRef,
+            ),
+            (
+                "lbl_bool",
+                Arc::new(BooleanArray::from(vec![Some(true), Some(false)])) as ArrayRef,
+            ),
+            ("lbl_null", Arc::new(NullArray::new(2)) as ArrayRef),
+            (
+                "lbl_ts",
+                Arc::new(TimestampMillisecondArray::from(vec![
+                    Some(1_767_225_600_000),
+                    None,
+                ])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+
+        let json_rows = record_batches_to_json(std::slice::from_ref(&batch)).unwrap();
+        let expected_labels: Vec<Labels> = json_rows.iter().map(legacy_metric_labels).collect();
+
+        let plan = QueryPlan::parse("http_requests").unwrap();
+        let series = batches_to_series(&plan, std::slice::from_ref(&batch)).unwrap();
+        let actual_labels: Vec<Labels> = series.iter().map(|s| s.labels.clone()).collect();
+        let mut sorted_expected = expected_labels.clone();
+        sorted_expected.sort();
+        assert_eq!(actual_labels, sorted_expected);
+
+        // Verify Float64 label formatting specifically matches serde_json Value::to_string()
+        assert_eq!(
+            expected_labels[0].get("lbl_f64").map(String::as_str),
+            Some("1.0")
+        );
+        assert_eq!(
+            expected_labels[0].get("lbl_neg_zero").map(String::as_str),
+            Some("-0.0")
+        );
+        assert!(!expected_labels[1].contains_key("lbl_f64"));
+
+        // Verify timestamps in milliseconds
+        let mut by_labels: BTreeMap<Labels, Vec<Sample>> = BTreeMap::new();
+        for s in series {
+            by_labels.insert(s.labels, s.samples);
+        }
+        assert_eq!(
+            by_labels[&expected_labels[0]][0].timestamp_ms,
+            1_767_225_600_123
+        );
+        assert_eq!(
+            by_labels[&expected_labels[1]][0].timestamp_ms,
+            1_767_225_660_456
+        );
+
+        // Verify discover_labels agrees with legacy labels
+        let expected_keys: BTreeSet<String> = expected_labels
+            .iter()
+            .flat_map(|l| l.keys().cloned())
+            .collect();
+        assert_eq!(
+            discover_labels(std::slice::from_ref(&batch), &[], None).unwrap(),
+            expected_keys
+        );
+        let expected_u64_vals: BTreeSet<String> = expected_labels
+            .iter()
+            .filter_map(|l| l.get("lbl_u64").cloned())
+            .collect();
+        assert_eq!(
+            discover_labels(&[batch], &[], Some("lbl_u64")).unwrap(),
+            expected_u64_vals
+        );
     }
 
     #[test]
@@ -1480,5 +2251,155 @@ mod tests {
     fn sql_literals_and_identifiers_are_escaped() {
         assert_eq!(sql_string("it's"), "'it''s'");
         assert_eq!(sql_ident("a\"b"), "\"a\"\"b\"");
+    }
+
+    #[test]
+    fn admit_batches_compacts_sliced_view_arrays_and_rejects_oversized_inputs() {
+        const TEST_LIMIT: usize = 64 * 1024; // 64 KiB for fast, deterministic unit tests
+
+        // 1. Multiple selective slices from a single large StringViewArray backing buffer.
+        let large_values: Vec<String> = (0..1024)
+            .map(|i| format!("long-label-value-{i:04}-{}", "x".repeat(64)))
+            .collect();
+        let big_view = Arc::new(StringViewArray::from(large_values)) as ArrayRef;
+        let big_batch = RecordBatch::try_from_iter(vec![("label", big_view)]).unwrap();
+        let shared_slices: Vec<RecordBatch> = (0..20).map(|i| big_batch.slice(i * 10, 2)).collect();
+        let raw_shared: usize = shared_slices
+            .iter()
+            .map(RecordBatch::get_array_memory_size)
+            .sum();
+        assert!(
+            raw_shared > TEST_LIMIT,
+            "fixture raw size {raw_shared} must exceed test limit {TEST_LIMIT}"
+        );
+        let admitted = admit_batches(shared_slices, 1000, TEST_LIMIT).unwrap();
+        assert_eq!(admitted.len(), 20);
+        let compacted_bytes: usize = admitted
+            .iter()
+            .map(RecordBatch::get_array_memory_size)
+            .sum();
+        assert!(
+            compacted_bytes <= TEST_LIMIT,
+            "compacted size {compacted_bytes} should be under {TEST_LIMIT}"
+        );
+        let first_col = admitted[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .unwrap();
+        assert_eq!(
+            first_col.value(0),
+            format!("long-label-value-0000-{}", "x".repeat(64))
+        );
+
+        // 2. Selective slices from distinct large StringViewArray buffers (simulating
+        //    many Parquet row groups where each retains a full backing buffer).
+        let distinct_slices: Vec<RecordBatch> = (0..8)
+            .map(|g| {
+                let vals: Vec<String> = (0..256)
+                    .map(|i| format!("group-{g:02}-row-{i:03}-{}", "y".repeat(64)))
+                    .collect();
+                let batch = RecordBatch::try_from_iter(vec![(
+                    "label",
+                    Arc::new(StringViewArray::from(vals)) as ArrayRef,
+                )])
+                .unwrap();
+                batch.slice(0, 2)
+            })
+            .collect();
+        let raw_distinct: usize = distinct_slices
+            .iter()
+            .map(RecordBatch::get_array_memory_size)
+            .sum();
+        assert!(raw_distinct > TEST_LIMIT);
+        let admitted_distinct = admit_batches(distinct_slices, 1000, TEST_LIMIT).unwrap();
+        assert_eq!(admitted_distinct.len(), 8);
+        assert!(
+            admitted_distinct
+                .iter()
+                .map(RecordBatch::get_array_memory_size)
+                .sum::<usize>()
+                <= TEST_LIMIT
+        );
+
+        // 3. Inline-only sliced StringViewArray with a bloated views buffer.
+        let inline_vals: Vec<&str> = vec!["short"; 4096];
+        let inline_batch = RecordBatch::try_from_iter(vec![(
+            "tag",
+            Arc::new(StringViewArray::from(inline_vals)) as ArrayRef,
+        )])
+        .unwrap();
+        let inline_slices: Vec<RecordBatch> =
+            (0..10).map(|i| inline_batch.slice(i * 10, 2)).collect();
+        assert!(
+            inline_slices
+                .iter()
+                .map(RecordBatch::get_array_memory_size)
+                .sum::<usize>()
+                > TEST_LIMIT
+        );
+        let admitted_inline = admit_batches(inline_slices, 1000, TEST_LIMIT).unwrap();
+        assert!(
+            admitted_inline
+                .iter()
+                .map(RecordBatch::get_array_memory_size)
+                .sum::<usize>()
+                <= TEST_LIMIT
+        );
+
+        // 4. Non-bloated slices sharing one backing buffer (each slice uses >50% of
+        //    a buffer smaller than the limit, so raw sum exceeds limit while unique
+        //    physical & logical bytes stay within the limit).
+        let medium_vals: Vec<String> = (0..200)
+            .map(|i| format!("med-{i:03}-{}", "m".repeat(120)))
+            .collect();
+        let medium_batch = RecordBatch::try_from_iter(vec![(
+            "label",
+            Arc::new(StringViewArray::from(medium_vals)) as ArrayRef,
+        )])
+        .unwrap();
+        // Two overlapping halves that together stay <= TEST_LIMIT logically (~48 KiB)
+        // and share one ~28 KiB physical backing buffer, while raw sum exceeds TEST_LIMIT.
+        let half_a = medium_batch.slice(0, 120);
+        let half_b = medium_batch.slice(80, 120);
+        let medium_limit = medium_batch.get_array_memory_size() + 24 * 1024;
+        assert!(half_a.get_array_memory_size() + half_b.get_array_memory_size() > medium_limit);
+        assert!(admit_batches(vec![half_a, half_b], 1000, medium_limit).is_ok());
+
+        // 5. Sliced BinaryViewArray also compacts cleanly.
+        let bin_vals: Vec<Vec<u8>> = (0..512).map(|_| vec![0xab; 128]).collect();
+        let bin_refs: Vec<&[u8]> = bin_vals.iter().map(Vec::as_slice).collect();
+        let bin_batch = RecordBatch::try_from_iter(vec![(
+            "payload",
+            Arc::new(BinaryViewArray::from(bin_refs)) as ArrayRef,
+        )])
+        .unwrap();
+        let bin_slices: Vec<RecordBatch> = (0..4).map(|i| bin_batch.slice(i * 4, 2)).collect();
+        assert!(
+            bin_slices
+                .iter()
+                .map(RecordBatch::get_array_memory_size)
+                .sum::<usize>()
+                > TEST_LIMIT
+        );
+        assert!(admit_batches(bin_slices, 1000, TEST_LIMIT).is_ok());
+
+        // 6. Genuinely oversized StringViewArray is still rejected.
+        let oversized_vals: Vec<String> = (0..1024)
+            .map(|i| format!("big-{i:04}-{}", "z".repeat(128)))
+            .collect();
+        let oversized_batch = RecordBatch::try_from_iter(vec![(
+            "label",
+            Arc::new(StringViewArray::from(oversized_vals)) as ArrayRef,
+        )])
+        .unwrap();
+        let err = admit_batches(vec![oversized_batch], 10_000, TEST_LIMIT).unwrap_err();
+        assert_eq!(err.message, "input data exceeds 64 MiB; narrow the query");
+
+        // 7. Duplicate-view amplification (many slices referencing the same buffer
+        //    so logical bytes exceed the limit) is still rejected.
+        let repeated_slices: Vec<RecordBatch> = (0..8).map(|_| medium_batch.clone()).collect();
+        let err = admit_batches(repeated_slices, 10_000, TEST_LIMIT).unwrap_err();
+        assert_eq!(err.message, "input data exceeds 64 MiB; narrow the query");
     }
 }

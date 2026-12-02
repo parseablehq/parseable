@@ -203,6 +203,10 @@ impl TypedStatistics {
                     ScalarValue::Float64(Some(stats.max)),
                 )
             }
+            (TypedStatistics::String(stats), DataType::Utf8View) => (
+                ScalarValue::Utf8View(Some(stats.min)),
+                ScalarValue::Utf8View(Some(stats.max)),
+            ),
             (TypedStatistics::String(stats), DataType::Utf8) => (
                 ScalarValue::Utf8(Some(stats.min)),
                 ScalarValue::Utf8(Some(stats.max)),
@@ -409,14 +413,16 @@ impl Column {
                     ),
                 }
             }
-            (TypedStatistics::String(s), DataType::Utf8) => {
+            (TypedStatistics::String(s), DataType::Utf8 | DataType::Utf8View) => {
                 if s.min > s.max {
                     return None;
                 }
-                (
-                    ScalarValue::Utf8(Some(s.min.clone())),
-                    ScalarValue::Utf8(Some(s.max.clone())),
-                )
+                let scalar = if data_type == &DataType::Utf8View {
+                    ScalarValue::Utf8View
+                } else {
+                    ScalarValue::Utf8
+                };
+                (scalar(Some(s.min.clone())), scalar(Some(s.max.clone())))
             }
             (_, DataType::Float32 | DataType::Float64) => return None,
             _ => return None,

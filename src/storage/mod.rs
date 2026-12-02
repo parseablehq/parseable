@@ -43,7 +43,7 @@ mod azure_blob;
 pub mod field_stats;
 mod gcs;
 mod localfs;
-#[cfg(test)]
+#[cfg(any(unix, test))]
 pub(crate) use localfs::LocalFS;
 pub(crate) mod metrics_layer;
 pub use metrics_layer::{StorageMetricDelta, StorageMetricWindow, storage_metrics_provider_label};

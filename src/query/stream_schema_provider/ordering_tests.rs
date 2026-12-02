@@ -145,7 +145,7 @@ impl TableProvider for ManifestTable {
             &self.time_column,
         );
         self.advertised_order.lock().unwrap().push(ordered);
-        parquet_scan_plan(
+        parquet_scan_plan_with_cache_options(
             self.schema.clone(),
             ObjectStoreUrl::local_filesystem(),
             partitions,
@@ -155,6 +155,7 @@ impl TableProvider for ManifestTable {
             limit,
             state,
             EXECUTION_BATCH_SIZE,
+            (0, 0, false),
         )
         .await
     }

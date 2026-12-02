@@ -877,6 +877,14 @@ impl FlatRowSink for FlatBatchSink<'_> {
             .append_known_str(value)
     }
 
+    fn str_raw(&mut self, column: usize, value: &str) -> Option<()> {
+        // Borrowed directly from the JSON slice: serde_json only borrows when
+        // the string had no `\`, `"`, or unescaped control byte (< 0x20), so
+        // its compact JSON representation is always `value.len() + 2` bytes.
+        let len = value.len().checked_add(2)?;
+        self.value(column, len)?.append_known_str(value)
+    }
+
     fn end_row(&mut self) -> Option<()> {
         // `{`, `}` and the commas between the keys
         let keys = self.columns.position;
@@ -937,7 +945,7 @@ impl Event {
             )
         };
         let per_record = |records: Vec<(Value, u64)>, parallel: bool| {
-            let converted: Vec<_> = if parallel {
+            let converted: Vec<_> = if parallel && records.len() >= 1024 {
                 records
                     .into_par_iter()
                     .map(|(json, size)| convert(json, size))

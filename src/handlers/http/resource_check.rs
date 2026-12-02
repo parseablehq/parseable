@@ -988,9 +988,15 @@ pub fn effective_memory_limit_bytes() -> u64 {
         .unwrap_or_else(host_mem_total_bytes)
 }
 
-/// Releases non-essential caches, invokes registered memory-pressure eviction
-/// hooks (such as in-memory staging writers), and purges jemalloc dirty pages.
-fn run_soft_pressure_relief() {
+#[cfg(test)]
+pub(crate) static SOFT_PRESSURE_TEST_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// Releases non-essential caches (including all shards of the small-file body
+/// and bound `ParquetMetaData` cache), invokes registered memory-pressure
+/// eviction hooks (such as in-memory staging writers), and purges jemalloc
+/// dirty pages.
+pub(crate) fn run_soft_pressure_relief() {
     let field_stats_evicted = crate::storage::field_stats::clear_staged_field_stats_cache();
     let metadata_evicted = crate::catalog::manifest::clear_parquet_metadata_cache();
     // Decoded manifests and stream JSONs that are past their TTL. They are
@@ -999,6 +1005,8 @@ fn run_soft_pressure_relief() {
     // expire within seconds, and dropping them would only make those queries
     // fetch and decode them again while memory is short.
     let stream_metadata = crate::metastore::metadata_cache::evict_expired();
+    let decoded_manifests =
+        crate::metastore::decoded_manifest_cache::DECODED_MANIFEST_CACHE.evict_under_pressure();
     let small_file_bytes = crate::query::clear_small_file_cache();
     trigger_memory_pressure_eviction();
     if let Err(err) = crate::utils::allocator::purge_all_arenas() {
@@ -1009,6 +1017,8 @@ fn run_soft_pressure_relief() {
         metadata_evicted,
         stream_metadata_evicted = stream_metadata.entries,
         stream_metadata_bytes = stream_metadata.bytes,
+        decoded_manifests_evicted = decoded_manifests.entries,
+        decoded_manifests_bytes = decoded_manifests.bytes,
         small_file_bytes,
         "Memory soft-pressure relief completed"
     );
@@ -1675,6 +1685,8 @@ mod backpressure_tests {
     #[test]
     fn soft_pressure_relief_invokes_registered_hook_and_clears_caches() {
         use crate::metastore::metadata_cache::METADATA_CACHE;
+
+        let _soft_guard = super::SOFT_PRESSURE_TEST_LOCK.blocking_lock();
 
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_clone = Arc::clone(&hits);

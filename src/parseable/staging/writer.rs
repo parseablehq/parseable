@@ -26,7 +26,7 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -122,23 +122,25 @@ static ZSTD_OPTIONS: Lazy<IpcWriteOptions> = Lazy::new(|| {
 
 pub const STAGING_IPC_COMPRESSION_VAR: &str = "P_STAGING_IPC_COMPRESSION";
 
-/// Codec of the compressed record batch messages in staging files.
+/// Codec of the record batch messages in staging files.
 ///
-/// Every message names its own codec, so files written with either setting,
-/// and files mixing them with the uncompressed small batches, are read by the
-/// same readers. Changing the setting needs no migration.
+/// Every message names its own codec, so files written with any setting, and
+/// files mixing `none`, `lz4`, and `zstd` with uncompressed small batches, are
+/// read by the same readers. Changing the setting needs no migration.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum StagingIpcCompression {
+    None,
     #[default]
     Lz4,
     Zstd,
 }
 
 impl StagingIpcCompression {
-    pub const ALL: [Self; 2] = [Self::Lz4, Self::Zstd];
+    pub const ALL: [Self; 3] = [Self::Lz4, Self::Zstd, Self::None];
 
     fn write_options(self) -> IpcWriteOptions {
         match self {
+            Self::None => staging_options(),
             Self::Lz4 => staging_options()
                 .try_with_compression(Some(CompressionType::LZ4_FRAME))
                 .expect("V5 supports compression"),
@@ -154,14 +156,15 @@ impl FromStr for StagingIpcCompression {
         match value.trim().to_ascii_lowercase().as_str() {
             "" | "lz4" | "lz4_frame" => Ok(Self::Lz4),
             "zstd" => Ok(Self::Zstd),
+            "none" | "uncompressed" => Ok(Self::None),
             other => Err(format!(
-                "unknown staging IPC compression {other:?}: expected \"lz4\" or \"zstd\""
+                "unknown staging IPC compression {other:?}: expected \"none\", \"lz4\", or \"zstd\""
             )),
         }
     }
 }
 
-/// `P_STAGING_IPC_COMPRESSION`: `lz4` (default) or `zstd`.
+/// `P_STAGING_IPC_COMPRESSION`: `lz4` (default), `zstd`, or `none` (`uncompressed`).
 pub static STAGING_IPC_COMPRESSION: Lazy<StagingIpcCompression> =
     Lazy::new(|| match std::env::var(STAGING_IPC_COMPRESSION_VAR) {
         Ok(value) => value.parse().unwrap_or_else(|err| {
@@ -202,6 +205,11 @@ pub struct PreEncodedBatch {
     // into a stream opened with it.
     schema: SchemaRef,
     rows: usize,
+    // Weak handles to the exact column `Arc<dyn Array>` instances encoded into
+    // `bytes`. Weak refs do not pin Arrow data buffers after the batch drops,
+    // keep each `ArcInner` address reserved against ABA allocator reuse, and
+    // prevent `Arc::get_mut` while this `PreEncodedBatch` exists.
+    columns: Vec<Weak<dyn Array>>,
     timestamp: TimestampBounds,
     bytes: Vec<u8>,
 }
@@ -258,6 +266,7 @@ impl PreEncodedBatch {
         Ok(Some(Self {
             schema: rb.schema(),
             rows: rb.num_rows(),
+            columns: rb.columns().iter().map(Arc::downgrade).collect(),
             timestamp: timestamp_bounds(rb),
             bytes,
         }))
@@ -274,7 +283,11 @@ impl PreEncodedBatch {
 
     fn is_for(&self, rb: &RecordBatch) -> bool {
         self.rows == rb.num_rows()
+            && self.columns.len() == rb.num_columns()
             && (Arc::ptr_eq(&self.schema, rb.schema_ref()) || self.schema == *rb.schema_ref())
+            && self.columns.iter().zip(rb.columns()).all(|(encoded, col)| {
+                std::ptr::eq(encoded.as_ptr() as *const (), Arc::as_ptr(col) as *const ())
+            })
     }
 }
 
@@ -1320,8 +1333,8 @@ impl DiskWriter {
     }
 
     /// Whether `preencoded` can be appended to this stream as the bytes of
-    /// `rb`: only when it was encoded from a batch of exactly this stream's
-    /// schema. Schemas with dictionaries are never pre-encoded.
+    /// `rb`: only when it was encoded from `rb` itself and matches this
+    /// stream's exact schema. Schemas with dictionaries are never pre-encoded.
     fn accepts(&self, preencoded: &PreEncodedBatch, rb: &RecordBatch) -> bool {
         self.index.is_some() && preencoded.is_for(rb) && self.has_schema(&preencoded.schema)
     }
@@ -3890,7 +3903,7 @@ mod staged_group_tests {
     }
 
     #[test]
-    fn staging_ipc_compression_parses_lz4_and_zstd() {
+    fn staging_ipc_compression_parses_none_lz4_and_zstd() {
         for (value, expected) in [
             ("lz4", StagingIpcCompression::Lz4),
             (" LZ4 ", StagingIpcCompression::Lz4),
@@ -3898,6 +3911,10 @@ mod staged_group_tests {
             ("", StagingIpcCompression::Lz4),
             ("zstd", StagingIpcCompression::Zstd),
             ("ZSTD", StagingIpcCompression::Zstd),
+            ("none", StagingIpcCompression::None),
+            (" NONE ", StagingIpcCompression::None),
+            ("uncompressed", StagingIpcCompression::None),
+            ("UNCOMPRESSED", StagingIpcCompression::None),
         ] {
             assert_eq!(value.parse::<StagingIpcCompression>().unwrap(), expected);
         }
@@ -4058,19 +4075,24 @@ mod staged_group_tests {
         // The codecs really differ on disk, and each file names its own.
         let (_, lz4) = &sizes[0];
         let (_, zstd) = &sizes[1];
+        let (_, none) = &sizes[2];
         assert_ne!(lz4, zstd);
+        assert_ne!(none, lz4);
+        assert_ne!(none, zstd);
         const LZ4_FRAME_MAGIC: [u8; 4] = [0x04, 0x22, 0x4D, 0x18];
         const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
         let has = |bytes: &[u8], magic: [u8; 4]| bytes.windows(4).any(|window| window == magic);
         assert!(has(lz4, LZ4_FRAME_MAGIC) && !has(lz4, ZSTD_MAGIC));
         assert!(has(zstd, ZSTD_MAGIC) && !has(zstd, LZ4_FRAME_MAGIC));
+        assert!(!has(none, LZ4_FRAME_MAGIC) && !has(none, ZSTD_MAGIC));
+        assert!(none.len() > lz4.len());
     }
 
     #[test]
     fn one_file_may_mix_codecs_and_uncompressed_batches() {
         // A restart with another `P_STAGING_IPC_COMPRESSION` appends to no
-        // old file, but one stream of messages may still carry every codec:
-        // each message names its own.
+        // old file, but one stream of messages may still carry every codec
+        // (`none`, `lz4`, `zstd`): each message names its own.
         let batches = mixed_batches();
         let dir = TempDir::new().unwrap();
         let mut writer = DiskWriter::try_new_with_compression(
@@ -4081,13 +4103,15 @@ mod staged_group_tests {
         )
         .unwrap();
         for (index, batch) in batches.iter().enumerate() {
-            let compression = StagingIpcCompression::ALL[index % 2];
+            let compression = StagingIpcCompression::ALL[index % StagingIpcCompression::ALL.len()];
             let preencoded = PreEncodedBatch::encode_with(batch, compression)
                 .unwrap()
                 .unwrap();
-            if index % 3 == 0 {
+            if index == 3 {
+                // Large 100-row batch via inline Lz4 writer path.
                 writer.write(batch).unwrap();
             } else {
+                // Includes large 1000-row Zstd (index 1) and large 5000-row None (index 5).
                 writer.write_preencoded(batch, Some(&preencoded)).unwrap();
             }
         }
@@ -4101,17 +4125,51 @@ mod staged_group_tests {
                 .unwrap(),
             batches
         );
-        let sealed = writer.seal().unwrap_or_else(|(_, e)| panic!("{e}"));
-        let bytes = std::fs::read(sealed.part).unwrap();
-        assert_eq!(read_all(&bytes), batches);
         let mut reversed = batches.clone();
         reversed.reverse();
+        assert_eq!(
+            source
+                .reader(true)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            reversed
+        );
+        let sealed = writer.seal().unwrap_or_else(|(_, e)| panic!("{e}"));
+        let bytes = std::fs::read(&sealed.part).unwrap();
+        const LZ4_FRAME_MAGIC: [u8; 4] = [0x04, 0x22, 0x4D, 0x18];
+        const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+        assert!(bytes.windows(4).any(|w| w == LZ4_FRAME_MAGIC));
+        assert!(bytes.windows(4).any(|w| w == ZSTD_MAGIC));
+        assert_eq!(read_all(&bytes), batches);
+        assert_eq!(
+            get_forward_reader(Cursor::new(&bytes))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            batches
+        );
         assert_eq!(
             get_reverse_reader(Cursor::new(&bytes))
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap(),
             reversed
+        );
+        std::fs::rename(&sealed.part, &sealed.arrow).unwrap();
+        let plan = MergedForwardRecordReader::try_new(std::slice::from_ref(&sealed.arrow))
+            .into_file_plans()
+            .next()
+            .unwrap();
+        assert_eq!(
+            plan.open_lanes(1)
+                .unwrap()
+                .pop()
+                .unwrap()
+                .reader
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            batches
         );
     }
 
@@ -4154,6 +4212,7 @@ mod staged_group_tests {
         let foreign = PreEncodedBatch {
             schema: dictionary.schema(),
             rows: dictionary.num_rows(),
+            columns: dictionary.columns().iter().map(Arc::downgrade).collect(),
             timestamp: TimestampBounds::Unknown,
             bytes: b"not an IPC message".to_vec(),
         };
@@ -4262,6 +4321,67 @@ mod staged_group_tests {
             vec![ordered.clone(), ordered.clone(), ordered.clone()]
         );
         assert_eq!(read("k-1.date=2020-01-02.data.arrows"), vec![nullable]);
+    }
+
+    #[test]
+    fn preencoded_batch_rejects_same_shape_different_data_batches() {
+        let dir = TempDir::new().unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("msg", DataType::Utf8, false),
+        ]));
+        let make = |start: i32| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int32Array::from_iter_values(start..start + 250)),
+                    Arc::new(StringArray::from_iter_values(
+                        (start..start + 250).map(|i| format!("payload-{i}")),
+                    )),
+                ],
+            )
+            .unwrap()
+        };
+
+        let batch_a = make(0);
+        let batch_b = make(1000);
+        let pre_a = PreEncodedBatch::for_push(&batch_a).unwrap();
+
+        // Exact batch and its clone (sharing the same Arc<dyn Array> columns) match.
+        assert!(pre_a.is_for(&batch_a));
+        assert!(pre_a.is_for(&batch_a.clone()));
+        // Same schema + same row count, different data must be rejected.
+        assert!(!pre_a.is_for(&batch_b));
+
+        // Same-shape slices of one parent batch must not be confused either.
+        let wide = make(0);
+        let slice_0 = wide.slice(0, 120);
+        let slice_1 = wide.slice(60, 120);
+        let pre_slice_0 = PreEncodedBatch::for_push(&slice_0).unwrap();
+        assert!(pre_slice_0.is_for(&slice_0));
+        assert!(!pre_slice_0.is_for(&slice_1));
+
+        // Writing `batch_b` with `pre_a` must ignore `pre_a` and encode `batch_b`.
+        let mut direct = DiskWriter::try_new(
+            dir.path().join("same_shape.data.arrows"),
+            &schema,
+            current(),
+        )
+        .unwrap();
+        direct.write_preencoded(&batch_b, Some(&pre_a)).unwrap();
+        direct
+            .write_preencoded(&slice_1, Some(&pre_slice_0))
+            .unwrap();
+        direct.write_preencoded(&batch_a, Some(&pre_a)).unwrap();
+        let sealed = direct.seal().unwrap_or_else(|(_, e)| panic!("{e}"));
+        let written = read_all(&std::fs::read(sealed.part).unwrap());
+        assert_eq!(written, vec![batch_b, slice_1, batch_a.clone()]);
+
+        // Dropping `batch_a` frees its Arrow buffers while Weak refs prevent
+        // ABA allocator reuse from falsely matching a freshly allocated batch.
+        drop(batch_a);
+        let batch_c = make(2000);
+        assert!(!pre_a.is_for(&batch_c));
     }
 
     #[test]

@@ -413,6 +413,16 @@ pub fn update_field_type_in_schema(
         return updated_schema;
     };
 
+    let needs_rebuild = updated_schema.fields().iter().any(|field| {
+        !field.is_nullable()
+            || (field.name() == time_partition
+                && !existing_field_names.contains(field.name())
+                && field.data_type() == &DataType::Utf8)
+    });
+    if !needs_rebuild {
+        return updated_schema;
+    }
+
     let new_schema: Vec<Field> = updated_schema
         .fields()
         .iter()
@@ -1816,5 +1826,29 @@ mod tests {
             updated.field(0).data_type(),
             &DataType::Timestamp(TimeUnit::Millisecond, None)
         );
+    }
+
+    #[test]
+    fn update_field_type_in_schema_skips_noop_rebuild() {
+        let inferred = Arc::new(Schema::new(vec![
+            Field::new(
+                "ingest_ts",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                true,
+            ),
+            Field::new("msg", DataType::Utf8, true),
+        ]));
+        let time_partition = "ingest_ts".to_string();
+
+        let updated = update_field_type_in_schema(
+            inferred.clone(),
+            None,
+            Some(&time_partition),
+            None,
+            SchemaVersion::V1,
+            false,
+        );
+
+        assert!(Arc::ptr_eq(&updated, &inferred));
     }
 }

@@ -83,8 +83,6 @@ fi
 
 printf 'Latest Parseable version: %s\n' "$release_tag"
 
-download_url="${DOWNLOAD_BASE_URL}/${release_tag}/${PARSEABLE_PREFIX}"
-
 if [ -d "$INSTALL_DIR" ]; then
     printf "A previous version of Parseable already exists. Run 'parseable --version' to check the version,\n"
     printf 'or remove %s before installing a new version.\n' "$INSTALL_DIR"
@@ -106,20 +104,32 @@ trap 'cleanup_install' 0
 trap 'cleanup_install; exit 1' 1 2 15
 
 printf 'Downloading Parseable version %s, for OS: %s, CPU architecture: %s\n' "$release_tag" "$OS" "$CPU_ARCH"
-printf 'Download URL: %s\n\n' "$download_url"
 
 # Download the selected release asset to the temporary installation path.
 download_binary() {
+    printf 'Download URL: %s\n' "$1"
     case "$DOWNLOADER" in
         curl)
-            curl -fL -o "$TEMP_BIN" "$download_url"
+            curl -fL -o "$TEMP_BIN" "$1"
             ;;
         wget)
-            wget -q -O "$TEMP_BIN" "$download_url"
+            wget -q -O "$TEMP_BIN" "$1"
             ;;
     esac
 }
-if ! download_binary; then
+download_for_cpu() {
+    download_url="${DOWNLOAD_BASE_URL}/${release_tag}/${PARSEABLE_PREFIX}"
+    # glibc checks the entire x86-64-v3 level, including OS support for AVX.
+    # If the loader cannot report capabilities, install the portable binary.
+    if [ "$PARSEABLE_PREFIX" = "Parseable_OSS_x86_64-unknown-linux-gnu" ] &&
+        [ "${PARSEABLE_PORTABLE:-0}" != 1 ] &&
+        LC_ALL=C ld.so --help 2>/dev/null | grep -Eq '^[[:space:]]+x86-64-v3 \(supported, searched\)$'; then
+        download_binary "${download_url}-v3" && return 0
+        printf 'Could not download the v3 asset. Trying the portable binary.\n' >&2
+    fi
+    download_binary "$download_url"
+}
+if ! download_for_cpu; then
     printf 'Error: download failed.\n' >&2
     exit 1
 fi

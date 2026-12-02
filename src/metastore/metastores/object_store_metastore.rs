@@ -3,6 +3,26 @@ super::document_metastore::document_metastore!(
     dyn crate::storage::ObjectStorage,
     true,
     {
+        async fn get_manifest_shared(
+            &self,
+            stream: &str,
+            lower: DateTime<Utc>,
+            upper: DateTime<Utc>,
+            url: Option<String>,
+            tenant: &Option<String>,
+        ) -> Result<Option<Arc<Manifest>>, MetastoreError> {
+            let path = url.map(RelativePathBuf::from).unwrap_or_else(|| {
+                manifest_path(partition_path(stream, lower, upper, tenant).as_str())
+            });
+            crate::metastore::decoded_manifest_cache::read_object_manifest(
+                &self.storage,
+                stream,
+                tenant,
+                &path,
+            )
+            .await
+        }
+
         async fn check_health(&self, tenant_id: &Option<String>) -> Result<(), MetastoreError> {
             Ok(self.storage.check(tenant_id).await?)
         }

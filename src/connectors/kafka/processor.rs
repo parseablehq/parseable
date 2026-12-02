@@ -27,12 +27,12 @@
 //! A failed chunk retries in place and holds back later offset commits. A retry
 //! can replay records staged before a storage error in the same chunk.
 
-use super::partition_stream::{PARTITION_BYTES, QueuedRecord};
+use super::partition_stream::{PARTITION_BYTES, QueuePermit, QueuedRecord};
 use crate::{
     LOCK_EXPECT,
     connectors::common::{processor::Processor, shutdown::Shutdown},
     event::{
-        Event, USER_AGENT_KEY,
+        DEFAULT_TIMESTAMP_KEY, Event, USER_AGENT_KEY,
         error::EventError,
         format::{EventFormat, LogSourceEntry, json},
     },
@@ -46,13 +46,15 @@ use arrow_schema::{ArrowError, Field, Schema};
 use async_trait::async_trait;
 use chrono::Utc;
 use futures_util::StreamExt;
+use indexmap::IndexMap;
 use rdkafka::consumer::{CommitMode, Consumer};
+use rustc_hash::FxHashMap;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{debug, error, warn};
 
 use super::{ConsumerRecord, StreamConsumer, TopicPartition, config::BufferConfig};
@@ -61,7 +63,7 @@ use super::{ConsumerRecord, StreamConsumer, TopicPartition, config::BufferConfig
 // worker on revocation, and must hold its permits until its records are dropped.
 struct PartitionBatch {
     records: Vec<ConsumerRecord>,
-    _bytes: tokio::sync::OwnedSemaphorePermit,
+    _bytes: QueuePermit,
 }
 
 #[derive(Clone)]
@@ -142,11 +144,28 @@ fn build_and_process_event(
     tenant_id: Option<String>,
     meta: StreamMeta,
 ) -> anyhow::Result<()> {
-    let mut events = build_events(attempt.records(), &stream_name, &tenant_id, &meta);
-    if !events.is_empty() && (meta.is_partitioned() || events.len() > 1 || attempt.retrying) {
+    let chunk_p_timestamp = Utc::now();
+    let mut events = build_events_at(
+        attempt.records(),
+        &stream_name,
+        &tenant_id,
+        &meta,
+        chunk_p_timestamp,
+    );
+    if events.is_empty() {
+        return Ok(());
+    }
+    let stream = PARSEABLE.get_stream(&stream_name, &tenant_id)?;
+    if meta.is_partitioned() || events.len() > 1 || attempt.retrying {
         // Select schemas in source order, then stage the accepted union once.
-        let stream = PARSEABLE.get_stream(&stream_name, &tenant_id)?;
-        let (accepted, committed) = commit_compatible_events(&stream.metadata, events)?;
+        let (accepted, committed) = commit_events_with_split(
+            &stream.metadata,
+            events,
+            &stream_name,
+            &tenant_id,
+            &meta,
+            chunk_p_timestamp,
+        )?;
         events = accepted;
         // A previous attempt may have published the schema in memory and then
         // failed to stage it. Re-stage the accepted schema before replay.
@@ -157,17 +176,49 @@ fn build_and_process_event(
             Ok(())
         })?;
     }
-    for event in events {
-        event.event.process_without_field_limit()?;
-    }
+    stage_chunk_events(events, |event| {
+        event.process_without_field_limit_on_stream(&stream)
+    })?;
 
+    Ok(())
+}
+
+/// Stages every event group produced from a chunk.
+///
+/// Transient errors (e.g. `ArrowError::IoError` on ENOSPC/EIO, retired-writer
+/// `ArrowError::IpcError`, object-storage/I/O failures) abort the chunk
+/// immediately so the partition worker commits ZERO offsets and retries in
+/// place. Deterministic permanent errors skip only the offending event group so
+/// healthy groups in the same chunk are not dropped.
+fn stage_chunk_events<F>(events: Vec<RecordEvent<'_>>, mut stage: F) -> anyhow::Result<()>
+where
+    F: FnMut(Event) -> Result<(), EventError>,
+{
+    for record_event in events {
+        let records = record_event.records;
+        if let Err(err) = stage(record_event.event) {
+            let any_err = anyhow::Error::from(err);
+            if is_permanent_kafka_chunk_error(&any_err) {
+                if let Some(first) = records.first() {
+                    let _span = record_span(first).entered();
+                    error!(
+                        error = %any_err,
+                        records = records.len(),
+                        "Skipping Kafka event group after permanent validation/schema error"
+                    );
+                }
+                continue;
+            }
+            return Err(any_err);
+        }
+    }
     Ok(())
 }
 
 struct RecordEvent<'a> {
     event: Event,
-    // For the non-partitioned batch path this identifies its first record.
-    record: &'a ConsumerRecord,
+    // Source records represented by `event` in input order.
+    records: Vec<&'a ConsumerRecord>,
 }
 
 fn record_span(record: &ConsumerRecord) -> tracing::Span {
@@ -208,19 +259,35 @@ fn merge_record_schema(
     Ok(changed)
 }
 
+struct CommitOutcome<'a> {
+    accepted: Vec<RecordEvent<'a>>,
+    conflicted_groups: Vec<Vec<&'a ConsumerRecord>>,
+    committed: bool,
+}
+
 /// Selects compatible records in source order under one metadata lock. Clone
 /// the stored index once and publish the accepted union once, including when
 /// some records conflict. Static schemas retain their existing no-growth rule.
+///
+/// Multi-record events that hit a `SchemaError` (for example after a concurrent
+/// worker committed a conflicting column type) are returned in
+/// `conflicted_groups` so the caller can split and re-commit them per record
+/// outside the metadata write lock without dropping healthy neighbor rows.
 fn commit_compatible_events<'a>(
     metadata: &RwLock<LogStreamMetadata>,
     events: Vec<RecordEvent<'a>>,
-) -> Result<(Vec<RecordEvent<'a>>, bool), EventError> {
+) -> Result<CommitOutcome<'a>, EventError> {
     let mut metadata = metadata.write().expect(LOCK_EXPECT);
     if metadata.static_schema_flag {
-        return Ok((events, false));
+        return Ok(CommitOutcome {
+            accepted: events,
+            conflicted_groups: Vec::new(),
+            committed: false,
+        });
     }
     let mut accumulated = metadata.schema.clone();
     let mut accepted = Vec::with_capacity(events.len());
+    let mut conflicted_groups = Vec::new();
     let mut committed = false;
     for event in events {
         match merge_record_schema(
@@ -233,8 +300,12 @@ fn commit_compatible_events<'a>(
                 accepted.push(event);
             }
             Err(err @ ArrowError::SchemaError(_)) => {
-                let _span = record_span(event.record).entered();
-                warn!(error = %err, "Skipping Kafka record with conflicting schema");
+                if event.records.len() > 1 {
+                    conflicted_groups.push(event.records);
+                } else if let Some(record) = event.records.first() {
+                    let _span = record_span(record).entered();
+                    warn!(error = %err, "Skipping Kafka record with conflicting schema");
+                }
             }
             Err(err) => return Err(StagingError::from(err).into()),
         }
@@ -242,6 +313,67 @@ fn commit_compatible_events<'a>(
     if committed {
         *metadata.schema_mut() = accumulated;
     }
+    Ok(CommitOutcome {
+        accepted,
+        conflicted_groups,
+        committed,
+    })
+}
+
+/// Commits schemas for `events`, splitting any multi-record batch that hit a
+/// concurrent schema conflict into per-record events outside the metadata lock
+/// so only the offending record(s) are skipped.
+fn commit_events_with_split<'a>(
+    metadata: &RwLock<LogStreamMetadata>,
+    events: Vec<RecordEvent<'a>>,
+    stream_name: &str,
+    tenant_id: &Option<String>,
+    meta: &StreamMeta,
+    chunk_p_timestamp: chrono::DateTime<Utc>,
+) -> Result<(Vec<RecordEvent<'a>>, bool), EventError> {
+    let CommitOutcome {
+        mut accepted,
+        conflicted_groups,
+        mut committed,
+    } = commit_compatible_events(metadata, events)?;
+    if conflicted_groups.is_empty() {
+        return Ok((accepted, committed));
+    }
+
+    let p_custom_fields = kafka_custom_fields();
+    let mut split_events = Vec::new();
+    for group_records in conflicted_groups {
+        for record in group_records {
+            let Some(payload) = record.payload.as_ref() else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_slice::<Value>(payload) else {
+                continue;
+            };
+            let input = if meta.is_partitioned() {
+                value
+            } else {
+                Value::Array(vec![value])
+            };
+            if let Some(event) = build_single_record_event(
+                record,
+                input,
+                payload.len() as u64,
+                chunk_p_timestamp,
+                stream_name,
+                tenant_id,
+                meta,
+                &p_custom_fields,
+            ) {
+                split_events.push(event);
+            }
+        }
+    }
+
+    let split = commit_compatible_events(metadata, split_events)?;
+    debug_assert!(split.conflicted_groups.is_empty());
+    accepted.extend(split.accepted);
+    committed |= split.committed;
     Ok((accepted, committed))
 }
 
@@ -261,36 +393,217 @@ fn finish_schema_commit(
     Ok(())
 }
 
-/// Builds events without accessing stream state, keeping partition values and
-/// payload sizes attached to their individual records for either partition type.
+fn kafka_custom_fields() -> HashMap<String, String> {
+    let mut p_custom_fields = HashMap::new();
+    p_custom_fields.insert(USER_AGENT_KEY.to_string(), "kafka".to_string());
+    p_custom_fields
+}
+
+fn extract_and_parse_time(
+    json: &Value,
+    time_partition: &str,
+) -> anyhow::Result<chrono::NaiveDateTime> {
+    let current_time = json.get(time_partition).ok_or_else(|| {
+        anyhow::anyhow!("Missing field for time partition in json: {time_partition}")
+    })?;
+    let parsed_time: chrono::DateTime<Utc> = serde_json::from_value(current_time.clone())?;
+    Ok(parsed_time.naive_utc())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PartitionBucketKey {
+    minute: i64,
+    custom_partitions: Vec<(String, String)>,
+}
+
+struct PartitionGroup<'a> {
+    parsed_timestamp: chrono::NaiveDateTime,
+    custom_partition_values: HashMap<String, String>,
+    values: Vec<Value>,
+    records: Vec<&'a ConsumerRecord>,
+    origin_size: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsonScalarKind {
+    Bool,
+    Int,
+    Float,
+    Number,
+    String,
+}
+
+/// Returns `true` only when all rows in a `(partition, minute)` group can be
+/// encoded as one Arrow `RecordBatch` without silently triggering per-record
+/// sibling field renames or hiding a conflicting row.
+fn group_can_batch_safely(values: &[Value], meta: &StreamMeta) -> bool {
+    if values.len() <= 1 {
+        return false;
+    }
+    let initial_cap = values[0].as_object().map_or(0, serde_json::Map::len);
+    let mut seen: FxHashMap<&str, JsonScalarKind> =
+        FxHashMap::with_capacity_and_hasher(initial_cap, Default::default());
+    let distinguish_num = meta.schema_version != SchemaVersion::V1;
+
+    for value in values {
+        let Some(object) = value.as_object() else {
+            return false;
+        };
+        for (key, field_val) in object {
+            if key == DEFAULT_TIMESTAMP_KEY || key.starts_with('@') {
+                return false;
+            }
+            let kind = match field_val {
+                Value::Null => continue,
+                Value::Bool(_) => JsonScalarKind::Bool,
+                Value::Number(num) => {
+                    if distinguish_num {
+                        if num.is_f64() {
+                            JsonScalarKind::Float
+                        } else {
+                            JsonScalarKind::Int
+                        }
+                    } else {
+                        JsonScalarKind::Number
+                    }
+                }
+                Value::String(_) => JsonScalarKind::String,
+                Value::Array(_) | Value::Object(_) => return false,
+            };
+            match seen.entry(key.as_str()) {
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    if *entry.get() != kind {
+                        return false;
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(kind);
+                }
+            }
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_grouped_partition_event(
+    values: Vec<Value>,
+    parsed_timestamp: chrono::NaiveDateTime,
+    custom_partition_values: HashMap<String, String>,
+    origin_size: u64,
+    chunk_p_timestamp: chrono::DateTime<Utc>,
+    stream_name: &str,
+    tenant_id: &Option<String>,
+    meta: &StreamMeta,
+    p_custom_fields: &HashMap<String, String>,
+) -> anyhow::Result<Event> {
+    let (rb, is_first_event) = json::Event::new(Value::Array(values), chunk_p_timestamp)
+        .into_recordbatch(
+            &meta.schema,
+            meta.static_schema_flag,
+            meta.time_partition.as_ref(),
+            meta.schema_version,
+            p_custom_fields,
+            meta.infer_timestamp,
+        )?;
+    crate::utils::arrow::count_custom_fields_not_applied(
+        &rb,
+        p_custom_fields,
+        stream_name,
+        tenant_id,
+    );
+    Ok(Event {
+        rb,
+        stream_name: stream_name.to_owned(),
+        origin_format: "json",
+        origin_size,
+        is_first_event,
+        parsed_timestamp,
+        time_partition: None,
+        custom_partition_values,
+        stream_type: StreamType::UserDefined,
+        telemetry_type: TelemetryType::Logs,
+        tenant_id: tenant_id.to_owned(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_single_record_event<'a>(
+    record: &'a ConsumerRecord,
+    value: Value,
+    origin_size: u64,
+    chunk_p_timestamp: chrono::DateTime<Utc>,
+    stream_name: &str,
+    tenant_id: &Option<String>,
+    meta: &StreamMeta,
+    p_custom_fields: &HashMap<String, String>,
+) -> Option<RecordEvent<'a>> {
+    match json::Event::new(value, chunk_p_timestamp).into_event(
+        stream_name.to_owned(),
+        origin_size,
+        &meta.schema,
+        meta.static_schema_flag,
+        meta.custom_partition.as_ref(),
+        meta.time_partition.as_ref(),
+        meta.schema_version,
+        StreamType::UserDefined,
+        p_custom_fields,
+        TelemetryType::Logs,
+        tenant_id,
+        meta.infer_timestamp,
+    ) {
+        Ok(event) => Some(RecordEvent {
+            event,
+            records: vec![record],
+        }),
+        Err(err) => {
+            let _span = record_span(record).entered();
+            warn!(error = %err, "Skipping Kafka record that failed event conversion");
+            None
+        }
+    }
+}
+
+/// Builds events without accessing stream state, grouping partitioned records
+/// by `(custom_partitions, UTC minute)` into multi-row Arrow batches while
+/// preserving per-record validation, warning identity, and schema conflict
+/// isolation.
+#[cfg(test)]
 fn build_events<'a>(
     records: &'a [ConsumerRecord],
     stream_name: &str,
     tenant_id: &Option<String>,
     meta: &StreamMeta,
 ) -> Vec<RecordEvent<'a>> {
-    let mut p_custom_fields = HashMap::new();
-    p_custom_fields.insert(USER_AGENT_KEY.to_string(), "kafka".to_string());
+    build_events_at(records, stream_name, tenant_id, meta, Utc::now())
+}
 
-    let into_event = |value, origin_size| {
-        json::Event::new(value, Utc::now()).into_event(
-            stream_name.to_owned(),
-            origin_size,
-            &meta.schema,
-            meta.static_schema_flag,
-            meta.custom_partition.as_ref(),
-            meta.time_partition.as_ref(),
-            meta.schema_version,
-            StreamType::UserDefined,
-            &p_custom_fields,
-            TelemetryType::Logs,
-            tenant_id,
-            meta.infer_timestamp,
-        )
-    };
+fn build_events_at<'a>(
+    records: &'a [ConsumerRecord],
+    stream_name: &str,
+    tenant_id: &Option<String>,
+    meta: &StreamMeta,
+    chunk_p_timestamp: chrono::DateTime<Utc>,
+) -> Vec<RecordEvent<'a>> {
+    let p_custom_fields = kafka_custom_fields();
+    let custom_partition_fields: Vec<&str> = meta
+        .custom_partition
+        .as_deref()
+        .map(|s| s.split(',').collect())
+        .unwrap_or_default();
 
     let mut events = Vec::new();
-    let mut json_vec = Vec::with_capacity(records.len());
+    let mut groups: IndexMap<PartitionBucketKey, PartitionGroup<'a>> = IndexMap::new();
+    let mut json_vec = Vec::with_capacity(if meta.is_partitioned() {
+        0
+    } else {
+        records.len()
+    });
+    let mut non_partitioned_records = Vec::with_capacity(if meta.is_partitioned() {
+        0
+    } else {
+        records.len()
+    });
     let mut total_payload_size = 0u64;
 
     for record in records {
@@ -324,27 +637,149 @@ fn build_events<'a>(
                 warn!(error = %err, "Skipping Kafka record with invalid custom partition");
                 continue;
             }
-            // Records are validated and converted individually here, so skip a
-            // record that fails conversion instead of dropping the whole chunk.
-            match into_event(value, payload.len() as u64) {
-                Ok(event) => events.push(RecordEvent { event, record }),
-                Err(err) => {
-                    warn!(error = %err, "Skipping Kafka record that failed event conversion");
-                }
+            if object.contains_key(DEFAULT_TIMESTAMP_KEY) {
+                warn!(
+                    error = format!("field {DEFAULT_TIMESTAMP_KEY} is a reserved field"),
+                    "Skipping Kafka record that failed event conversion"
+                );
+                continue;
             }
+            let custom_partition_values = if meta.custom_partition.is_some() {
+                match json::extract_custom_partition_values(&value, &custom_partition_fields) {
+                    Ok(values) => values,
+                    Err(err) => {
+                        warn!(error = %err, "Skipping Kafka record with invalid custom partition");
+                        continue;
+                    }
+                }
+            } else {
+                HashMap::new()
+            };
+            let parsed_timestamp = if let Some(tp) = meta.time_partition.as_deref() {
+                match extract_and_parse_time(&value, tp) {
+                    Ok(ts) => ts,
+                    Err(err) => {
+                        warn!(error = %err, "Skipping Kafka record with invalid time partition");
+                        continue;
+                    }
+                }
+            } else {
+                chunk_p_timestamp.naive_utc()
+            };
+
+            let minute = parsed_timestamp.and_utc().timestamp().div_euclid(60);
+            let mut custom_partitions: Vec<(String, String)> = custom_partition_values
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            custom_partitions.sort();
+            let key = PartitionBucketKey {
+                minute,
+                custom_partitions,
+            };
+
+            let payload_size = payload.len() as u64;
+            let group = groups.entry(key).or_insert_with(|| PartitionGroup {
+                parsed_timestamp,
+                custom_partition_values,
+                values: Vec::new(),
+                records: Vec::new(),
+                origin_size: 0,
+            });
+            group.values.push(value);
+            group.records.push(record);
+            group.origin_size += payload_size;
         } else {
             json_vec.push(value);
+            non_partitioned_records.push(record);
         }
+    }
+
+    if meta.is_partitioned() {
+        for (_, group) in groups {
+            if group_can_batch_safely(&group.values, meta) {
+                match build_grouped_partition_event(
+                    group.values,
+                    group.parsed_timestamp,
+                    group.custom_partition_values,
+                    group.origin_size,
+                    chunk_p_timestamp,
+                    stream_name,
+                    tenant_id,
+                    meta,
+                    &p_custom_fields,
+                ) {
+                    Ok(event) => events.push(RecordEvent {
+                        event,
+                        records: group.records,
+                    }),
+                    Err(_) => {
+                        // Reparse on the rare group-conversion error path to avoid
+                        // cloning values on the normal batched path.
+                        for record in group.records {
+                            let Some(payload) = record.payload.as_ref() else {
+                                continue;
+                            };
+                            let Ok(value) = serde_json::from_slice::<Value>(payload) else {
+                                continue;
+                            };
+                            if let Some(event) = build_single_record_event(
+                                record,
+                                value,
+                                payload.len() as u64,
+                                chunk_p_timestamp,
+                                stream_name,
+                                tenant_id,
+                                meta,
+                                &p_custom_fields,
+                            ) {
+                                events.push(event);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (value, record) in group.values.into_iter().zip(group.records) {
+                    let origin_size = record.payload.as_ref().map_or(0, Vec::len) as u64;
+                    if let Some(event) = build_single_record_event(
+                        record,
+                        value,
+                        origin_size,
+                        chunk_p_timestamp,
+                        stream_name,
+                        tenant_id,
+                        meta,
+                        &p_custom_fields,
+                    ) {
+                        events.push(event);
+                    }
+                }
+            }
+        }
+        return events;
     }
 
     // Empty chunks (including chunks with only invalid payloads) are a no-op;
     // Arrow's decoder expects at least one record.
-    if !meta.is_partitioned()
-        && !json_vec.is_empty()
-        && let Some(record) = records.first()
-    {
-        match into_event(Value::Array(json_vec), total_payload_size) {
-            Ok(event) => events.push(RecordEvent { event, record }),
+    if !json_vec.is_empty() {
+        match json::Event::new(Value::Array(json_vec), chunk_p_timestamp).into_event(
+            stream_name.to_owned(),
+            total_payload_size,
+            &meta.schema,
+            meta.static_schema_flag,
+            meta.custom_partition.as_ref(),
+            meta.time_partition.as_ref(),
+            meta.schema_version,
+            StreamType::UserDefined,
+            &p_custom_fields,
+            TelemetryType::Logs,
+            tenant_id,
+            meta.infer_timestamp,
+        ) {
+            Ok(event) => events.push(RecordEvent {
+                event,
+                records: non_partitioned_records,
+            }),
             Err(_) => {
                 // Isolate permanently malformed input before retryable staging.
                 // Reparse on this error path to avoid cloning the normal batch.
@@ -355,12 +790,17 @@ fn build_events<'a>(
                     let Ok(value) = serde_json::from_slice(payload) else {
                         continue;
                     };
-                    match into_event(Value::Array(vec![value]), payload.len() as u64) {
-                        Ok(event) => events.push(RecordEvent { event, record }),
-                        Err(err) => {
-                            let _span = record_span(record).entered();
-                            warn!(error = %err, "Skipping Kafka record that failed event conversion");
-                        }
+                    if let Some(event) = build_single_record_event(
+                        record,
+                        Value::Array(vec![value]),
+                        payload.len() as u64,
+                        chunk_p_timestamp,
+                        stream_name,
+                        tenant_id,
+                        meta,
+                        &p_custom_fields,
+                    ) {
+                        events.push(event);
                     }
                 }
             }
@@ -388,7 +828,7 @@ impl Processor<BatchAttempt, ()> for ParseableSinkProcessor {
         let meta = self.prepare_stream(&stream_name, &tenant_id).await?;
 
         let (tx, rx) = tokio::sync::oneshot::channel();
-        rayon::spawn(move || {
+        crate::utils::cpu_pool::spawn_ingest(move || {
             let res = build_and_process_event(attempt, stream_name, tenant_id, meta);
             let _ = tx.send(res);
         });
@@ -433,7 +873,7 @@ where
     pub async fn process_partition(
         &self,
         tp: TopicPartition,
-        record_stream: ReceiverStream<QueuedRecord>,
+        record_stream: UnboundedReceiverStream<QueuedRecord>,
     ) -> anyhow::Result<()> {
         let chunked_stream = partition_chunks(record_stream, &self.buffer_config);
         process_partition_chunks(
@@ -469,7 +909,7 @@ fn chunk_needs_stream(records: &[ConsumerRecord]) -> bool {
 /// Flush by bytes as well as count and time. Otherwise a worker holding the
 /// partition's permits could wait the full batch timeout for the next record.
 fn partition_chunks(
-    receiver: ReceiverStream<QueuedRecord>,
+    receiver: UnboundedReceiverStream<QueuedRecord>,
     config: &BufferConfig,
 ) -> impl futures_util::Stream<Item = PartitionBatch> {
     let max_records = config.buffer_size;
@@ -479,7 +919,7 @@ fn partition_chunks(
         let deadline = tokio::time::Instant::now() + timeout;
         let mut records = vec![first.record];
         let mut bytes = first.permit;
-        while records.len() < max_records && bytes.num_permits() < PARTITION_BYTES as usize / 4 {
+        while records.len() < max_records && bytes.bytes() < PARTITION_BYTES / 4 {
             let Ok(Some(next)) = tokio::time::timeout_at(deadline, receiver.next()).await else {
                 break;
             };
@@ -496,18 +936,46 @@ fn partition_chunks(
     })
 }
 
+/// Returns `true` only for deterministic Arrow data/schema/format errors that
+/// can never succeed on retry. I/O (`ENOSPC`/`EIO`), IPC (retired writer
+/// rotation), memory, and external errors are transient and must retry without
+/// advancing offsets.
+fn is_permanent_arrow_error(err: &ArrowError) -> bool {
+    matches!(
+        err,
+        ArrowError::SchemaError(_)
+            | ArrowError::InvalidArgumentError(_)
+            | ArrowError::CastError(_)
+            | ArrowError::ParseError(_)
+            | ArrowError::JsonError(_)
+            | ArrowError::CsvError(_)
+            | ArrowError::AvroError(_)
+            | ArrowError::DivideByZero
+            | ArrowError::ArithmeticOverflow(_)
+            | ArrowError::DictionaryKeyOverflowError
+            | ArrowError::RunEndIndexOverflowError
+            | ArrowError::OffsetOverflowError(_)
+    )
+}
+
 /// Distinguishes permanent payload/schema/limit rejections (which would never
 /// succeed on retry and would wedge the shared consumer poll loop) from
 /// transient storage, metastore, or I/O failures.
 fn is_permanent_kafka_chunk_error(err: &anyhow::Error) -> bool {
     if let Some(event_err) = err.downcast_ref::<EventError>() {
-        return matches!(
-            event_err,
-            EventError::FieldsCountLimitExceeded(..) | EventError::Staging(StagingError::Arrow(_))
-        );
+        return match event_err {
+            EventError::FieldsCountLimitExceeded(..) => true,
+            EventError::Staging(StagingError::Arrow(arrow_err)) => {
+                is_permanent_arrow_error(arrow_err)
+            }
+            _ => false,
+        };
     }
     if let Some(staging_err) = err.downcast_ref::<StagingError>() {
-        return matches!(staging_err, StagingError::Arrow(_));
+        return matches!(
+            staging_err,
+            StagingError::Arrow(arrow_err) if is_permanent_arrow_error(arrow_err)
+        );
     }
     if let Some(metastore_err) = err.downcast_ref::<crate::metastore::MetastoreError>() {
         return matches!(
@@ -568,6 +1036,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow_array::Array;
     use arrow_schema::DataType;
 
     // Keep first-use tracing callsite registration in these tests from racing
@@ -612,9 +1081,16 @@ mod tests {
         });
         let events = build_events(&records, "test", &None, &meta);
 
-        assert_eq!(events.len(), 2);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event.rb.num_rows(), 2);
+        assert_eq!(events[0].records.len(), 2);
         assert!(events.iter().all(|event| event.event.is_first_event));
-        let (mut events, committed) = commit_compatible_events(&metadata, events).unwrap();
+        let CommitOutcome {
+            accepted: mut events,
+            conflicted_groups: conflicts,
+            committed,
+        } = commit_compatible_events(&metadata, events).unwrap();
+        assert!(conflicts.is_empty());
         let mut stages = 0;
         finish_schema_commit(&mut events, committed, || {
             stages += 1;
@@ -684,12 +1160,28 @@ mod tests {
                 })
                 .collect();
             let events = build_events(&records, "test", &None, &stream_meta(Some("region")));
-            let base_fields = events[0].event.rb.schema().fields().len() - 1;
+            let base_fields = events[0]
+                .event
+                .rb
+                .schema()
+                .fields()
+                .iter()
+                .filter(|field| !field.name().starts_with("field_"))
+                .count();
             let metadata = RwLock::new(LogStreamMetadata::default());
-            let (accepted, committed) = commit_compatible_events(&metadata, events).unwrap();
+            let CommitOutcome {
+                accepted,
+                conflicted_groups: conflicts,
+                committed,
+            } = commit_compatible_events(&metadata, events).unwrap();
+            assert!(conflicts.is_empty());
             let expected = if conflict { 900 } else { 1_000 };
             assert!(committed);
-            assert_eq!(accepted.len(), expected);
+            if !conflict {
+                assert_eq!(accepted.len(), 1);
+            }
+            let total_rows: usize = accepted.iter().map(|e| e.event.rb.num_rows()).sum();
+            assert_eq!(total_rows, expected);
             let stored = metadata.read().unwrap();
             assert_eq!(stored.schema.len(), base_fields + expected);
             assert_eq!(stored.schema["x"].data_type(), &DataType::Float64);
@@ -711,7 +1203,12 @@ mod tests {
             static_schema_flag: true,
             ..Default::default()
         });
-        let (mut accepted, committed) = commit_compatible_events(&metadata, events).unwrap();
+        let CommitOutcome {
+            mut accepted,
+            conflicted_groups: conflicts,
+            committed,
+        } = commit_compatible_events(&metadata, events).unwrap();
+        assert!(conflicts.is_empty());
         finish_schema_commit(&mut accepted, committed, || panic!("static schema staged")).unwrap();
         assert_eq!(accepted.len(), 1);
         assert!(!accepted[0].event.is_first_event);
@@ -729,12 +1226,17 @@ mod tests {
         let meta = stream_meta(Some("region"));
         let metadata = RwLock::new(LogStreamMetadata::default());
         let events = build_events(&records, "test", &None, &meta);
-        let (accepted, committed) = commit_compatible_events(&metadata, events).unwrap();
+        let CommitOutcome {
+            accepted,
+            conflicted_groups: conflicts,
+            committed,
+        } = commit_compatible_events(&metadata, events).unwrap();
 
+        assert!(conflicts.is_empty());
         assert!(committed);
         assert_eq!(accepted.len(), 2);
-        assert!(std::ptr::eq(accepted[0].record, &records[0]));
-        assert!(std::ptr::eq(accepted[1].record, &records[2]));
+        assert!(std::ptr::eq(accepted[0].records[0], &records[0]));
+        assert!(std::ptr::eq(accepted[1].records[0], &records[2]));
         let stored = metadata.read().unwrap();
         assert_eq!(stored.schema["x"].data_type(), &DataType::Float64);
         assert_eq!(
@@ -769,8 +1271,13 @@ mod tests {
         let before = metadata.read().unwrap().schema.clone();
         let events = build_events(&records, "test", &None, &meta);
         assert_eq!(events.len(), 2);
-        let (accepted, committed) = commit_compatible_events(&metadata, events).unwrap();
+        let CommitOutcome {
+            accepted,
+            conflicted_groups: conflicts,
+            committed,
+        } = commit_compatible_events(&metadata, events).unwrap();
 
+        assert!(conflicts.is_empty());
         assert!(accepted.is_empty());
         assert!(!committed);
         assert_eq!(metadata.read().unwrap().schema, before);
@@ -831,7 +1338,12 @@ mod tests {
             let meta = stream_meta(Some("region"));
             let events = build_events(&records, "test", &None, &meta);
             let metadata = RwLock::new(LogStreamMetadata::default());
-            let (accepted, _) = commit_compatible_events(&metadata, events).unwrap();
+            let CommitOutcome {
+                accepted,
+                conflicted_groups: conflicts,
+                ..
+            } = commit_compatible_events(&metadata, events).unwrap();
+            assert!(conflicts.is_empty());
             assert_eq!(accepted.len(), 1);
             let _time_state = crate::utils::json::flatten::time_partition_test_state(1);
             let events = build_events(
@@ -897,7 +1409,7 @@ mod tests {
                     ("status".to_owned(), status.to_owned()),
                 ])
             );
-            assert!(std::ptr::eq(event.record, &records[record_index]));
+            assert!(std::ptr::eq(event.records[0], &records[record_index]));
             assert_eq!(event.event.rb.num_rows(), 1);
             assert_eq!(
                 event.event.origin_size,
@@ -987,7 +1499,7 @@ mod tests {
                 );
                 assert_eq!(event.event.rb.num_rows(), 1);
                 assert!(event.event.custom_partition_values.is_empty());
-                assert!(std::ptr::eq(event.record, &records[index]));
+                assert!(std::ptr::eq(event.records[0], &records[index]));
                 assert_eq!(
                     event.event.origin_size,
                     records[index].payload.as_ref().unwrap().len() as u64
@@ -1014,9 +1526,11 @@ mod tests {
             timed_record(now, "east"),
         ];
         let events = build_events(&records, "test", &None, &time_stream_meta(None, Some(1)));
-        assert_eq!(events.len(), 2);
-        assert!(std::ptr::eq(events[0].record, &records[0]));
-        assert!(std::ptr::eq(events[1].record, &records[9]));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event.rb.num_rows(), 2);
+        assert_eq!(events[0].records.len(), 2);
+        assert!(std::ptr::eq(events[0].records[0], &records[0]));
+        assert!(std::ptr::eq(events[0].records[1], &records[9]));
     }
 
     #[test]
@@ -1032,7 +1546,7 @@ mod tests {
             ];
             let events = build_events(&records, "test", &None, &time_stream_meta(None, limit));
             assert_eq!(events.len(), 1);
-            assert!(std::ptr::eq(events[0].record, &records[1]));
+            assert!(std::ptr::eq(events[0].records[0], &records[1]));
             assert_eq!(events[0].event.parsed_timestamp, accepted.naive_utc());
         }
     }
@@ -1050,8 +1564,8 @@ mod tests {
         ];
         let events = build_events(&records, "test", &None, &time_stream_meta(None, Some(30)));
         assert_eq!(events.len(), 2);
-        assert!(std::ptr::eq(events[0].record, &records[0]));
-        assert!(std::ptr::eq(events[1].record, &records[2]));
+        assert!(std::ptr::eq(events[0].records[0], &records[0]));
+        assert!(std::ptr::eq(events[1].records[0], &records[2]));
     }
 
     #[test]
@@ -1074,12 +1588,17 @@ mod tests {
             (&events[0], 1, now, "west"),
             (&events[1], 4, second, "east"),
         ] {
-            assert!(std::ptr::eq(event.record, &records[index]));
+            assert!(std::ptr::eq(event.records[0], &records[index]));
             assert_eq!(event.event.parsed_timestamp, timestamp.naive_utc());
             assert_eq!(event.event.custom_partition_values["region"], region);
         }
         let metadata = RwLock::new(LogStreamMetadata::default());
-        let (events, committed) = commit_compatible_events(&metadata, events).unwrap();
+        let CommitOutcome {
+            accepted: events,
+            conflicted_groups: conflicts,
+            committed,
+        } = commit_compatible_events(&metadata, events).unwrap();
+        assert!(conflicts.is_empty());
         assert!(committed);
         assert_eq!(events.len(), 2);
     }
@@ -1116,8 +1635,8 @@ mod tests {
         ];
         let events = build_events(&records, "test", &None, &stream_meta(None));
         assert_eq!(events.len(), 2);
-        assert!(std::ptr::eq(events[0].record, &records[0]));
-        assert!(std::ptr::eq(events[1].record, &records[2]));
+        assert!(std::ptr::eq(events[0].records[0], &records[0]));
+        assert!(std::ptr::eq(events[1].records[0], &records[2]));
     }
 
     #[test]
@@ -1131,6 +1650,340 @@ mod tests {
             assert!(build_events(&[], "test", &None, &meta).is_empty());
             assert!(build_events(&invalid_records, "test", &None, &meta).is_empty());
         }
+    }
+
+    #[test]
+    fn partitioned_records_batch_by_custom_partition_and_minute() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let _time_state = crate::utils::json::flatten::time_partition_test_state(1);
+        let now = Utc::now();
+        let base_secs = now.timestamp().div_euclid(60) * 60;
+        let min0_s05 = chrono::DateTime::from_timestamp(base_secs + 5, 0).unwrap();
+        let min0_s10 = chrono::DateTime::from_timestamp(base_secs + 10, 0).unwrap();
+        let min0_s40 = chrono::DateTime::from_timestamp(base_secs + 40, 0).unwrap();
+        let min0_s55 = chrono::DateTime::from_timestamp(base_secs + 55, 0).unwrap();
+        let min1_s02 = chrono::DateTime::from_timestamp(base_secs + 62, 0).unwrap();
+        let min1_s15 = chrono::DateTime::from_timestamp(base_secs + 75, 0).unwrap();
+
+        let records = vec![
+            timed_record(min0_s05, "west"),
+            timed_record(min0_s10, "east"),
+            timed_record(min0_s55, "west"),
+            timed_record(min1_s02, "west"),
+            timed_record(min0_s40, "east"),
+            timed_record(min1_s15, "east"),
+        ];
+        let meta = time_stream_meta(Some("region"), Some(1));
+        let events = build_events(&records, "test", &None, &meta);
+
+        // Deterministic first-seen order: (west, m0), (east, m0), (west, m1), (east, m1).
+        assert_eq!(events.len(), 4);
+
+        assert_eq!(events[0].event.custom_partition_values["region"], "west");
+        assert_eq!(events[0].event.rb.num_rows(), 2);
+        assert_eq!(
+            events[0].event.origin_size,
+            (records[0].payload.as_ref().unwrap().len()
+                + records[2].payload.as_ref().unwrap().len()) as u64
+        );
+        assert_eq!(events[0].event.parsed_timestamp, min0_s05.naive_utc());
+
+        assert_eq!(events[1].event.custom_partition_values["region"], "east");
+        assert_eq!(events[1].event.rb.num_rows(), 2);
+        assert_eq!(
+            events[1].event.origin_size,
+            (records[1].payload.as_ref().unwrap().len()
+                + records[4].payload.as_ref().unwrap().len()) as u64
+        );
+        assert_eq!(events[1].event.parsed_timestamp, min0_s10.naive_utc());
+
+        assert_eq!(events[2].event.custom_partition_values["region"], "west");
+        assert_eq!(events[2].event.rb.num_rows(), 1);
+        assert_eq!(events[2].event.parsed_timestamp, min1_s02.naive_utc());
+
+        assert_eq!(events[3].event.custom_partition_values["region"], "east");
+        assert_eq!(events[3].event.rb.num_rows(), 1);
+        assert_eq!(events[3].event.parsed_timestamp, min1_s15.naive_utc());
+
+        // Per-row timestamps inside the batched RecordBatch preserve exact seconds.
+        let ts_col = events[0]
+            .event
+            .rb
+            .column_by_name("ts")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<arrow_array::TimestampMillisecondArray>()
+            .unwrap();
+        assert_eq!(ts_col.value(0), min0_s05.timestamp_millis());
+        assert_eq!(ts_col.value(1), min0_s55.timestamp_millis());
+    }
+
+    #[test]
+    fn same_partition_group_isolates_single_bad_record_on_conversion_error() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let mut records = vec![
+            record(r#"{"region":"west","n":1}"#),
+            record(r#"{"region":"west","p_timestamp":"reserved"}"#),
+            record(r#"{"region":"west","n":2}"#),
+        ];
+        for (idx, rec) in records.iter_mut().enumerate() {
+            rec.offset = idx as i64 + 50;
+        }
+        let events = build_events(&records, "test", &None, &stream_meta(Some("region")));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event.rb.num_rows(), 2);
+        assert!(std::ptr::eq(events[0].records[0], &records[0]));
+        assert!(std::ptr::eq(events[0].records[1], &records[2]));
+    }
+
+    #[test]
+    fn stale_schema_snapshot_splits_conflicted_multi_row_group_without_dropping_valid_neighbors() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let mut records = vec![
+            record(r#"{"region":"west","y":1}"#),
+            record(r#"{"region":"west","x":"bad","rejected_field":true}"#),
+            record(r#"{"region":"west","y":2,"good_field":true}"#),
+        ];
+        for (idx, rec) in records.iter_mut().enumerate() {
+            rec.offset = idx as i64 + 300;
+        }
+        // Snapshot has empty schema, so all 3 rows batch together (no intra-group
+        // type conflict because `x` only appears in row 1).
+        let meta = stream_meta(Some("region"));
+        let chunk_ts = Utc::now();
+        let events = build_events_at(&records, "test", &None, &meta, chunk_ts);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event.rb.num_rows(), 3);
+
+        // Concurrent worker already committed `x: Float64`.
+        let metadata = RwLock::new(LogStreamMetadata {
+            schema: HashMap::from([(
+                "x".to_owned(),
+                Arc::new(Field::new("x", DataType::Float64, true)),
+            )]),
+            ..Default::default()
+        });
+        let (accepted, committed) =
+            commit_events_with_split(&metadata, events, "test", &None, &meta, chunk_ts).unwrap();
+        assert!(committed);
+        let total_rows: usize = accepted.iter().map(|e| e.event.rb.num_rows()).sum();
+        assert_eq!(total_rows, 2);
+        assert!(std::ptr::eq(accepted[0].records[0], &records[0]));
+        assert!(std::ptr::eq(accepted[1].records[0], &records[2]));
+        let stored = metadata.read().unwrap();
+        assert_eq!(stored.schema["x"].data_type(), &DataType::Float64);
+        assert_eq!(stored.schema["y"].data_type(), &DataType::Float64);
+        assert_eq!(stored.schema["good_field"].data_type(), &DataType::Boolean);
+        assert!(!stored.schema.contains_key("rejected_field"));
+    }
+
+    #[test]
+    fn combined_time_and_custom_partition_groups_by_tuple_key() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let _time_state = crate::utils::json::flatten::time_partition_test_state(1);
+        let now = Utc::now();
+        let base_secs = now.timestamp().div_euclid(60) * 60;
+        let t1 = chrono::DateTime::from_timestamp(base_secs + 1, 0).unwrap();
+        let t2 = chrono::DateTime::from_timestamp(base_secs + 20, 0).unwrap();
+        let records = vec![
+            record(
+                &serde_json::json!({"ts": t1.to_rfc3339(), "region": "west", "status": 200})
+                    .to_string(),
+            ),
+            record(
+                &serde_json::json!({"ts": t2.to_rfc3339(), "region": "west", "status": 500})
+                    .to_string(),
+            ),
+            record(
+                &serde_json::json!({"ts": t2.to_rfc3339(), "region": "west", "status": 200})
+                    .to_string(),
+            ),
+        ];
+        let meta = time_stream_meta(Some("region, status"), Some(1));
+        let events = build_events(&records, "test", &None, &meta);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].event.rb.num_rows(), 2);
+        assert_eq!(
+            events[0].event.custom_partition_values,
+            HashMap::from([
+                ("region".to_owned(), "west".to_owned()),
+                ("status".to_owned(), "200".to_owned()),
+            ])
+        );
+        assert_eq!(
+            events[0].event.origin_size,
+            (records[0].payload.as_ref().unwrap().len()
+                + records[2].payload.as_ref().unwrap().len()) as u64
+        );
+        assert_eq!(events[1].event.rb.num_rows(), 1);
+        assert_eq!(
+            events[1].event.custom_partition_values,
+            HashMap::from([
+                ("region".to_owned(), "west".to_owned()),
+                ("status".to_owned(), "500".to_owned()),
+            ])
+        );
+    }
+
+    #[test]
+    fn arrow_io_and_ipc_errors_are_transient_while_schema_and_limit_errors_are_permanent() {
+        let io_err = anyhow::Error::from(EventError::Staging(StagingError::Arrow(
+            ArrowError::IoError(
+                "disk full".to_owned(),
+                std::io::Error::from_raw_os_error(28),
+            ),
+        )));
+        assert!(
+            !is_permanent_kafka_chunk_error(&io_err),
+            "ArrowError::IoError must be classified transient so offsets are never committed on ENOSPC/EIO"
+        );
+
+        let ipc_err = anyhow::Error::from(EventError::Staging(StagingError::Arrow(
+            ArrowError::IpcError("writer retired".to_owned()),
+        )));
+        assert!(
+            !is_permanent_kafka_chunk_error(&ipc_err),
+            "ArrowError::IpcError must be classified transient"
+        );
+
+        let raw_staging_io = anyhow::Error::from(StagingError::Arrow(ArrowError::IoError(
+            "io failure".to_owned(),
+            std::io::Error::other("EIO"),
+        )));
+        assert!(!is_permanent_kafka_chunk_error(&raw_staging_io));
+
+        let schema_err = anyhow::Error::from(EventError::Staging(StagingError::Arrow(
+            ArrowError::SchemaError("incompatible field".to_owned()),
+        )));
+        assert!(is_permanent_kafka_chunk_error(&schema_err));
+
+        let limit_err = anyhow::Error::from(EventError::FieldsCountLimitExceeded(
+            "logs".to_owned(),
+            1001,
+            1000,
+        ));
+        assert!(is_permanent_kafka_chunk_error(&limit_err));
+    }
+
+    #[test]
+    fn permanent_error_in_one_minute_group_skips_only_bad_group_and_stages_healthy_group() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let _time_state = crate::utils::json::flatten::time_partition_test_state(1);
+        let now = Utc::now();
+        let base_secs = now.timestamp().div_euclid(60) * 60;
+        let min0 = chrono::DateTime::from_timestamp(base_secs + 5, 0).unwrap();
+        let min1 = chrono::DateTime::from_timestamp(base_secs + 65, 0).unwrap();
+        let records = vec![timed_record(min0, "bad"), timed_record(min1, "good")];
+        let events = build_events(
+            &records,
+            "test",
+            &None,
+            &time_stream_meta(Some("region"), Some(1)),
+        );
+        assert_eq!(events.len(), 2);
+
+        let mut staged_regions = Vec::new();
+        stage_chunk_events(events, |event| {
+            if event.custom_partition_values["region"] == "bad" {
+                return Err(EventError::Staging(StagingError::Arrow(
+                    ArrowError::SchemaError("permanent mismatch".to_owned()),
+                )));
+            }
+            staged_regions.push(event.custom_partition_values["region"].clone());
+            Ok(())
+        })
+        .expect("permanent error in one group must skip only that group");
+        assert_eq!(staged_regions, vec!["good"]);
+    }
+
+    #[tokio::test]
+    async fn interleaved_minute_groups_commit_zero_offsets_when_earlier_group_fails_transiently() {
+        struct InterleavedMinuteProcessor {
+            min0: chrono::NaiveDateTime,
+            min1: chrono::NaiveDateTime,
+            fail_earlier_once: std::sync::atomic::AtomicBool,
+            staged_minutes: std::sync::Mutex<Vec<chrono::NaiveDateTime>>,
+        }
+
+        #[async_trait]
+        impl Processor<BatchAttempt, ()> for InterleavedMinuteProcessor {
+            async fn process(&self, attempt: BatchAttempt) -> anyhow::Result<()> {
+                let _time_state = crate::utils::json::flatten::time_partition_test_state(1);
+                let meta = time_stream_meta(Some("region"), Some(1));
+                let events = build_events(attempt.records(), "test", &None, &meta);
+                assert_eq!(events.len(), 2);
+                // First group in input order is min1 (later-minute, includes highest offset 12);
+                // second group is min0 (earlier-minute, includes lower offset 11).
+                assert_eq!(events[0].event.parsed_timestamp, self.min1);
+                assert_eq!(events[1].event.parsed_timestamp, self.min0);
+                stage_chunk_events(events, |event| {
+                    if event.parsed_timestamp == self.min0
+                        && self
+                            .fail_earlier_once
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        return Err(EventError::Staging(StagingError::Arrow(
+                            ArrowError::IoError(
+                                "ENOSPC".to_owned(),
+                                std::io::Error::from_raw_os_error(28),
+                            ),
+                        )));
+                    }
+                    self.staged_minutes
+                        .lock()
+                        .unwrap()
+                        .push(event.parsed_timestamp);
+                    Ok(())
+                })
+            }
+        }
+
+        let now = Utc::now();
+        let base_secs = now.timestamp().div_euclid(60) * 60;
+        let min0 = chrono::DateTime::from_timestamp(base_secs + 5, 0).unwrap();
+        let min1 = chrono::DateTime::from_timestamp(base_secs + 65, 0).unwrap();
+
+        let mut r0 = timed_record(min1, "west");
+        r0.offset = 10;
+        let mut r1 = timed_record(min0, "west");
+        r1.offset = 11;
+        let mut r2 = timed_record(min1, "west");
+        r2.offset = 12;
+
+        let processor = InterleavedMinuteProcessor {
+            min0: min0.naive_utc(),
+            min1: min1.naive_utc(),
+            fail_earlier_once: std::sync::atomic::AtomicBool::new(true),
+            staged_minutes: std::sync::Mutex::new(Vec::new()),
+        };
+        let shutdown = Shutdown::default();
+        shutdown.start();
+        let commits = std::sync::Mutex::new(Vec::new());
+        let batch = PartitionBatch {
+            records: vec![r0, r1, r2],
+            _bytes: QueuePermit::test_permit(1),
+        };
+
+        // Even though the later-offset group (min1, offset 12) staged first,
+        // the transient ArrowError::IoError on the earlier-minute group (min0, offset 11)
+        // must prevent ANY offset commit!
+        let result = process_partition_chunks(
+            &processor,
+            TopicPartition::new("test".into(), 0),
+            &shutdown,
+            futures_util::stream::iter([batch]),
+            |tpl| commits.lock().unwrap().push(tpl.clone()),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(
+            commits.lock().unwrap().is_empty(),
+            "zero offsets may be committed when any interleaved minute group fails transiently"
+        );
+        assert_eq!(
+            *processor.staged_minutes.lock().unwrap(),
+            vec![min1.naive_utc()]
+        );
     }
 }
 
@@ -1146,9 +1999,7 @@ mod offset_marker_tests {
     fn batch(records: Vec<ConsumerRecord>) -> PartitionBatch {
         PartitionBatch {
             records,
-            _bytes: Arc::new(tokio::sync::Semaphore::new(1))
-                .try_acquire_owned()
-                .unwrap(),
+            _bytes: QueuePermit::test_permit(1),
         }
     }
 

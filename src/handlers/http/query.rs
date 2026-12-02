@@ -21,12 +21,18 @@ use crate::handlers::http::fetch_schema;
 use crate::metastore::MetastoreError;
 use crate::option::Mode;
 use crate::rbac::map::SessionKey;
-use crate::utils::arrow::record_batches_to_json;
 use actix_web::http::StatusCode;
 use actix_web::http::header::ContentType;
 use actix_web::web::{self, Json};
 use actix_web::{Either, FromRequest, HttpRequest, HttpResponse, Responder};
-use arrow_array::{ArrayRef, RecordBatch, StringArray, UInt64Array};
+use arrow::util::display::{ArrayFormatter, FormatOptions};
+use arrow_array::{
+    Array, BooleanArray, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+    LargeStringArray, RecordBatch, StringArray, StringViewArray, UInt8Array, UInt16Array,
+    UInt32Array, UInt64Array,
+};
+use arrow_json::writer::{EncoderOptions, NullableEncoder, make_encoder};
+use arrow_schema::DataType;
 use bytes::Bytes;
 use chrono::Utc;
 use datafusion::error::DataFusionError;
@@ -35,15 +41,15 @@ use datafusion::sql::sqlparser::parser::ParserError;
 use futures::stream::once;
 use futures::{Stream, StreamExt, future};
 use futures_util::Future;
-use itertools::Itertools;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Number, Value, json};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::task::JoinSet;
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 
 use crate::event::{DEFAULT_TIMESTAMP_KEY, commit_schema};
 use crate::metrics::{QUERY_EXECUTE_TIME, increment_query_calls_by_date};
@@ -390,6 +396,7 @@ async fn handle_non_streaming_query(
             tenant_id.as_deref().unwrap_or(DEFAULT_TENANT),
         ])
         .observe(time);
+    info!("Returning query results");
     let response = QueryResponse {
         records,
         fields,
@@ -561,70 +568,20 @@ pub async fn get_counts(
         let (records, _) = get_records_and_fields(&query_request, &creds, &tenant_id).await?;
 
         if let Some(records) = records {
-            let json_records = record_batches_to_json(&records)?;
-            let raw_records: Vec<Value> = json_records.into_iter().map(Value::Object).collect_vec();
+            let counts = counts_records_from_batches(&records, &group_by_cols)?;
 
-            // Parse into CountsRecord to normalize timestamps
-            let counts_records: Vec<CountsRecord> =
-                serde_json::from_value(serde_json::to_value(&raw_records)?)?;
-
-            let start_time: ArrayRef = Arc::new(StringArray::from_iter_values(
-                counts_records
-                    .iter()
-                    .map(|v| format!("{}+00:00", v.start_time)),
-            ));
-            let end_time: ArrayRef = Arc::new(StringArray::from_iter_values(
-                counts_records
-                    .iter()
-                    .map(|v| format!("{}+00:00", v.end_time)),
-            ));
-            let count: ArrayRef = Arc::new(UInt64Array::from_iter_values(
-                counts_records.iter().map(|v| v.count),
-            ));
-
-            let batch = RecordBatch::try_from_iter(vec![
-                ("start_time", start_time),
-                ("end_time", end_time),
-                ("count", count),
-            ])
-            .map_err(|e| QueryError::CustomError(e.to_string()))?;
-
-            let json_records = record_batches_to_json(&[batch])?;
-            let counts: Vec<Value> = json_records.into_iter().map(Value::Object).collect_vec();
-
-            // When groupBy is present, enrich counts with group column values
-            let counts = if has_groups {
-                counts
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, mut record)| {
-                        if let (Value::Object(rec), Some(Value::Object(raw_obj))) =
-                            (&mut record, raw_records.get(i))
-                        {
-                            for col in &group_by_cols {
-                                if let Some(val) = raw_obj.get(col) {
-                                    rec.insert(col.clone(), val.clone());
-                                }
-                            }
-                        }
-                        record
-                    })
-                    .collect()
-            } else {
-                counts
-            };
-
-            let mut fields = vec!["start_time", "end_time", "count"];
+            let mut fields = Vec::with_capacity(3 + group_by_cols.len());
+            fields.push("start_time".to_owned());
+            fields.push("end_time".to_owned());
+            fields.push("count".to_owned());
             if has_groups {
-                fields.extend(group_by_cols.iter().map(|s| s.as_str()));
+                fields.extend(group_by_cols);
             }
 
-            let res = json!({
-                "fields": fields,
-                "records": counts,
-            });
-
-            return Ok(web::Json(res));
+            return Ok(web::Json(CountsApiResponse {
+                fields,
+                records: counts,
+            }));
         } else {
             return Err(QueryError::CustomError(
                 "No data returned for counts SQL".into(),
@@ -639,11 +596,401 @@ pub async fn get_counts(
     }
 
     let records = body.get_bin_density(&tenant_id).await?;
-    let res = json!({
-        "fields": vec!["start_time", "end_time", "count"],
-        "records": records,
-    });
-    Ok(web::Json(res))
+    Ok(web::Json(CountsApiResponse {
+        fields: vec![
+            "start_time".to_owned(),
+            "end_time".to_owned(),
+            "count".to_owned(),
+        ],
+        records: CountsApiRecords::Plain(records),
+    }))
+}
+
+#[derive(Debug, Serialize)]
+struct CountsApiResponse {
+    fields: Vec<String>,
+    records: CountsApiRecords,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum CountsApiRecords {
+    Plain(Vec<CountsRecord>),
+    Grouped(Vec<Map<String, Value>>),
+}
+
+enum CountsTimeColumn<'a> {
+    Utf8(&'a StringArray),
+    LargeUtf8(&'a LargeStringArray),
+    Utf8View(&'a StringViewArray),
+    Formatted(&'a dyn Array, ArrayFormatter<'a>),
+}
+
+impl<'a> CountsTimeColumn<'a> {
+    fn try_new(array: &'a dyn Array, col_name: &str) -> Result<Self, QueryError> {
+        match array.data_type() {
+            DataType::Utf8 => Ok(Self::Utf8(
+                array
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .expect("Utf8 array"),
+            )),
+            DataType::LargeUtf8 => Ok(Self::LargeUtf8(
+                array
+                    .as_any()
+                    .downcast_ref::<LargeStringArray>()
+                    .expect("LargeUtf8 array"),
+            )),
+            DataType::Utf8View => Ok(Self::Utf8View(
+                array
+                    .as_any()
+                    .downcast_ref::<StringViewArray>()
+                    .expect("Utf8View array"),
+            )),
+            data_type if data_type.is_temporal() => {
+                let options = FormatOptions::new().with_display_error(true);
+                let formatter = ArrayFormatter::try_new(array, &options)
+                    .map_err(|e| QueryError::CustomError(e.to_string()))?;
+                Ok(Self::Formatted(array, formatter))
+            }
+            data_type => Err(QueryError::CustomError(format!(
+                "Invalid data type {data_type} for counts column '{col_name}'"
+            ))),
+        }
+    }
+
+    fn format_utc_offset(&self, row: usize, col_name: &str) -> Result<String, QueryError> {
+        let missing = || QueryError::CustomError(format!("Null '{col_name}' in counts result"));
+        match self {
+            Self::Utf8(arr) => {
+                if arr.is_null(row) {
+                    return Err(missing());
+                }
+                Ok(append_utc_offset(arr.value(row)))
+            }
+            Self::LargeUtf8(arr) => {
+                if arr.is_null(row) {
+                    return Err(missing());
+                }
+                Ok(append_utc_offset(arr.value(row)))
+            }
+            Self::Utf8View(arr) => {
+                if arr.is_null(row) {
+                    return Err(missing());
+                }
+                Ok(append_utc_offset(arr.value(row)))
+            }
+            Self::Formatted(arr, formatter) => {
+                if arr.is_null(row) {
+                    return Err(missing());
+                }
+                let mut out = String::with_capacity(32);
+                write!(&mut out, "{}+00:00", formatter.value(row))
+                    .map_err(|e| QueryError::CustomError(e.to_string()))?;
+                Ok(out)
+            }
+        }
+    }
+}
+
+#[inline]
+fn append_utc_offset(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 6);
+    out.push_str(value);
+    out.push_str("+00:00");
+    out
+}
+
+enum CountsU64Column<'a> {
+    UInt64(&'a UInt64Array),
+    UInt32(&'a UInt32Array),
+    UInt16(&'a UInt16Array),
+    UInt8(&'a UInt8Array),
+    Int64(&'a Int64Array),
+    Int32(&'a Int32Array),
+    Int16(&'a Int16Array),
+    Int8(&'a Int8Array),
+}
+
+impl<'a> CountsU64Column<'a> {
+    fn try_new(array: &'a dyn Array) -> Result<Self, QueryError> {
+        match array.data_type() {
+            DataType::UInt64 => Ok(Self::UInt64(
+                array
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .expect("UInt64"),
+            )),
+            DataType::UInt32 => Ok(Self::UInt32(
+                array
+                    .as_any()
+                    .downcast_ref::<UInt32Array>()
+                    .expect("UInt32"),
+            )),
+            DataType::UInt16 => Ok(Self::UInt16(
+                array
+                    .as_any()
+                    .downcast_ref::<UInt16Array>()
+                    .expect("UInt16"),
+            )),
+            DataType::UInt8 => Ok(Self::UInt8(
+                array.as_any().downcast_ref::<UInt8Array>().expect("UInt8"),
+            )),
+            DataType::Int64 => Ok(Self::Int64(
+                array.as_any().downcast_ref::<Int64Array>().expect("Int64"),
+            )),
+            DataType::Int32 => Ok(Self::Int32(
+                array.as_any().downcast_ref::<Int32Array>().expect("Int32"),
+            )),
+            DataType::Int16 => Ok(Self::Int16(
+                array.as_any().downcast_ref::<Int16Array>().expect("Int16"),
+            )),
+            DataType::Int8 => Ok(Self::Int8(
+                array.as_any().downcast_ref::<Int8Array>().expect("Int8"),
+            )),
+            data_type => Err(QueryError::CustomError(format!(
+                "Invalid data type {data_type} for counts column 'count'"
+            ))),
+        }
+    }
+
+    fn value_at(&self, row: usize) -> Result<u64, QueryError> {
+        let invalid = || QueryError::CustomError("Invalid 'count' value in counts result".into());
+        match self {
+            Self::UInt64(arr) => (!arr.is_null(row))
+                .then(|| arr.value(row))
+                .ok_or_else(invalid),
+            Self::UInt32(arr) => (!arr.is_null(row))
+                .then(|| u64::from(arr.value(row)))
+                .ok_or_else(invalid),
+            Self::UInt16(arr) => (!arr.is_null(row))
+                .then(|| u64::from(arr.value(row)))
+                .ok_or_else(invalid),
+            Self::UInt8(arr) => (!arr.is_null(row))
+                .then(|| u64::from(arr.value(row)))
+                .ok_or_else(invalid),
+            Self::Int64(arr) => (!arr.is_null(row))
+                .then(|| u64::try_from(arr.value(row)).ok())
+                .flatten()
+                .ok_or_else(invalid),
+            Self::Int32(arr) => (!arr.is_null(row))
+                .then(|| u64::try_from(arr.value(row)).ok())
+                .flatten()
+                .ok_or_else(invalid),
+            Self::Int16(arr) => (!arr.is_null(row))
+                .then(|| u64::try_from(arr.value(row)).ok())
+                .flatten()
+                .ok_or_else(invalid),
+            Self::Int8(arr) => (!arr.is_null(row))
+                .then(|| u64::try_from(arr.value(row)).ok())
+                .flatten()
+                .ok_or_else(invalid),
+        }
+    }
+}
+
+enum CountsGroupColumn<'a> {
+    Null,
+    Utf8(&'a StringArray),
+    LargeUtf8(&'a LargeStringArray),
+    Utf8View(&'a StringViewArray),
+    Boolean(&'a BooleanArray),
+    Int8(&'a Int8Array),
+    Int16(&'a Int16Array),
+    Int32(&'a Int32Array),
+    Int64(&'a Int64Array),
+    UInt8(&'a UInt8Array),
+    UInt16(&'a UInt16Array),
+    UInt32(&'a UInt32Array),
+    UInt64(&'a UInt64Array),
+    Float64(&'a Float64Array),
+    Encoded(NullableEncoder<'a>),
+}
+
+impl<'a> CountsGroupColumn<'a> {
+    fn try_new(
+        field: &'a arrow_schema::FieldRef,
+        array: &'a dyn Array,
+        options: &'a EncoderOptions,
+    ) -> Result<Self, QueryError> {
+        Ok(match array.data_type() {
+            DataType::Null => Self::Null,
+            DataType::Utf8 => Self::Utf8(array.as_any().downcast_ref::<StringArray>().unwrap()),
+            DataType::LargeUtf8 => {
+                Self::LargeUtf8(array.as_any().downcast_ref::<LargeStringArray>().unwrap())
+            }
+            DataType::Utf8View => {
+                Self::Utf8View(array.as_any().downcast_ref::<StringViewArray>().unwrap())
+            }
+            DataType::Boolean => {
+                Self::Boolean(array.as_any().downcast_ref::<BooleanArray>().unwrap())
+            }
+            DataType::Int8 => Self::Int8(array.as_any().downcast_ref::<Int8Array>().unwrap()),
+            DataType::Int16 => Self::Int16(array.as_any().downcast_ref::<Int16Array>().unwrap()),
+            DataType::Int32 => Self::Int32(array.as_any().downcast_ref::<Int32Array>().unwrap()),
+            DataType::Int64 => Self::Int64(array.as_any().downcast_ref::<Int64Array>().unwrap()),
+            DataType::UInt8 => Self::UInt8(array.as_any().downcast_ref::<UInt8Array>().unwrap()),
+            DataType::UInt16 => Self::UInt16(array.as_any().downcast_ref::<UInt16Array>().unwrap()),
+            DataType::UInt32 => Self::UInt32(array.as_any().downcast_ref::<UInt32Array>().unwrap()),
+            DataType::UInt64 => Self::UInt64(array.as_any().downcast_ref::<UInt64Array>().unwrap()),
+            DataType::Float64 => {
+                Self::Float64(array.as_any().downcast_ref::<Float64Array>().unwrap())
+            }
+            _ => Self::Encoded(make_encoder(field, array, options).map_err(anyhow::Error::from)?),
+        })
+    }
+
+    fn value_at(&mut self, row: usize, scratch: &mut Vec<u8>) -> Result<Option<Value>, QueryError> {
+        Ok(match self {
+            Self::Null => None,
+            Self::Utf8(arr) => {
+                (!arr.is_null(row)).then(|| Value::String(arr.value(row).to_owned()))
+            }
+            Self::LargeUtf8(arr) => {
+                (!arr.is_null(row)).then(|| Value::String(arr.value(row).to_owned()))
+            }
+            Self::Utf8View(arr) => {
+                (!arr.is_null(row)).then(|| Value::String(arr.value(row).to_owned()))
+            }
+            Self::Boolean(arr) => (!arr.is_null(row)).then(|| Value::Bool(arr.value(row))),
+            Self::Int8(arr) => {
+                (!arr.is_null(row)).then(|| Value::Number(Number::from(arr.value(row))))
+            }
+            Self::Int16(arr) => {
+                (!arr.is_null(row)).then(|| Value::Number(Number::from(arr.value(row))))
+            }
+            Self::Int32(arr) => {
+                (!arr.is_null(row)).then(|| Value::Number(Number::from(arr.value(row))))
+            }
+            Self::Int64(arr) => {
+                (!arr.is_null(row)).then(|| Value::Number(Number::from(arr.value(row))))
+            }
+            Self::UInt8(arr) => {
+                (!arr.is_null(row)).then(|| Value::Number(Number::from(arr.value(row))))
+            }
+            Self::UInt16(arr) => {
+                (!arr.is_null(row)).then(|| Value::Number(Number::from(arr.value(row))))
+            }
+            Self::UInt32(arr) => {
+                (!arr.is_null(row)).then(|| Value::Number(Number::from(arr.value(row))))
+            }
+            Self::UInt64(arr) => {
+                (!arr.is_null(row)).then(|| Value::Number(Number::from(arr.value(row))))
+            }
+            Self::Float64(arr) => (!arr.is_null(row))
+                .then(|| Number::from_f64(arr.value(row)).map_or(Value::Null, Value::Number)),
+            Self::Encoded(encoder) => {
+                if encoder.is_null(row) {
+                    None
+                } else {
+                    scratch.clear();
+                    encoder.encode(row, scratch);
+                    Some(serde_json::from_slice(scratch)?)
+                }
+            }
+        })
+    }
+}
+
+fn counts_records_from_batches(
+    records: &[RecordBatch],
+    group_by_cols: &[String],
+) -> Result<CountsApiRecords, QueryError> {
+    let total_rows: usize = records.iter().map(RecordBatch::num_rows).sum();
+    if group_by_cols.is_empty() {
+        let mut out = Vec::with_capacity(total_rows);
+        for batch in records {
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            let schema = batch.schema();
+            let start_idx = schema
+                .index_of("_bin_start_time_")
+                .or_else(|_| schema.index_of("start_time"))
+                .map_err(|_| QueryError::CustomError("Missing start_time column".into()))?;
+            let end_idx = schema
+                .index_of("_bin_end_time_")
+                .or_else(|_| schema.index_of("end_time"))
+                .map_err(|_| QueryError::CustomError("Missing end_time column".into()))?;
+            let count_idx = schema
+                .index_of("count")
+                .map_err(|_| QueryError::CustomError("Missing count column".into()))?;
+
+            let start_col =
+                CountsTimeColumn::try_new(batch.column(start_idx).as_ref(), "start_time")?;
+            let end_col = CountsTimeColumn::try_new(batch.column(end_idx).as_ref(), "end_time")?;
+            let count_col = CountsU64Column::try_new(batch.column(count_idx).as_ref())?;
+
+            for row in 0..batch.num_rows() {
+                out.push(CountsRecord {
+                    start_time: start_col.format_utc_offset(row, "start_time")?,
+                    end_time: end_col.format_utc_offset(row, "end_time")?,
+                    count: count_col.value_at(row)?,
+                });
+            }
+        }
+        return Ok(CountsApiRecords::Plain(out));
+    }
+
+    let options = EncoderOptions::default();
+    let mut scratch = Vec::new();
+    let mut out = Vec::with_capacity(total_rows);
+    for batch in records {
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        let schema = batch.schema_ref();
+        let start_idx = schema
+            .index_of("_bin_start_time_")
+            .or_else(|_| schema.index_of("start_time"))
+            .map_err(|_| QueryError::CustomError("Missing start_time column".into()))?;
+        let end_idx = schema
+            .index_of("_bin_end_time_")
+            .or_else(|_| schema.index_of("end_time"))
+            .map_err(|_| QueryError::CustomError("Missing end_time column".into()))?;
+        let count_idx = schema
+            .index_of("count")
+            .map_err(|_| QueryError::CustomError("Missing count column".into()))?;
+
+        let start_col = CountsTimeColumn::try_new(batch.column(start_idx).as_ref(), "start_time")?;
+        let end_col = CountsTimeColumn::try_new(batch.column(end_idx).as_ref(), "end_time")?;
+        let count_col = CountsU64Column::try_new(batch.column(count_idx).as_ref())?;
+
+        let mut group_readers = Vec::with_capacity(group_by_cols.len());
+        for col_name in group_by_cols {
+            if let Ok(idx) = schema.index_of(col_name) {
+                let reader = CountsGroupColumn::try_new(
+                    &schema.fields()[idx],
+                    batch.column(idx).as_ref(),
+                    &options,
+                )?;
+                group_readers.push((col_name.as_str(), reader));
+            }
+        }
+
+        for row in 0..batch.num_rows() {
+            let mut map = Map::with_capacity(3 + group_readers.len());
+            map.insert(
+                "start_time".to_owned(),
+                Value::String(start_col.format_utc_offset(row, "start_time")?),
+            );
+            map.insert(
+                "end_time".to_owned(),
+                Value::String(end_col.format_utc_offset(row, "end_time")?),
+            );
+            map.insert(
+                "count".to_owned(),
+                Value::Number(Number::from(count_col.value_at(row)?)),
+            );
+            for (col_name, reader) in &mut group_readers {
+                if let Some(val) = reader.value_at(row, &mut scratch)? {
+                    map.insert((*col_name).to_owned(), val);
+                }
+            }
+            out.push(map);
+        }
+    }
+    Ok(CountsApiRecords::Grouped(out))
 }
 
 pub async fn update_schema_when_distributed(
@@ -884,8 +1231,9 @@ impl From<reqwest::Error> for QueryError {
 #[cfg(test)]
 mod response_tests {
     use super::*;
+    use crate::utils::arrow::record_batches_to_json;
     use actix_web::{ResponseError, body::to_bytes, http::header::CONTENT_TYPE};
-    use arrow_array::{Float64Array, TimestampMillisecondArray};
+    use arrow_array::{ArrayRef, Float64Array, TimestampMillisecondArray};
 
     #[actix_web::test]
     async fn counts_reject_invalid_num_bins_with_bad_request_before_stream_access() {
@@ -1031,6 +1379,187 @@ mod response_tests {
                 expected.as_bytes()
             );
         }
+    }
+
+    /// Reference implementation reproducing the old 4-hop `/counts` conversion.
+    fn legacy_counts_records(
+        records: &[RecordBatch],
+        group_by_cols: &[String],
+    ) -> Result<Vec<Value>, QueryError> {
+        let json_records = record_batches_to_json(records)?;
+        let raw_records: Vec<Value> = json_records.into_iter().map(Value::Object).collect();
+        let counts_records: Vec<CountsRecord> =
+            serde_json::from_value(serde_json::to_value(&raw_records)?)?;
+        let start_time: ArrayRef = Arc::new(StringArray::from_iter_values(
+            counts_records
+                .iter()
+                .map(|v| format!("{}+00:00", v.start_time)),
+        ));
+        let end_time: ArrayRef = Arc::new(StringArray::from_iter_values(
+            counts_records
+                .iter()
+                .map(|v| format!("{}+00:00", v.end_time)),
+        ));
+        let count: ArrayRef = Arc::new(UInt64Array::from_iter_values(
+            counts_records.iter().map(|v| v.count),
+        ));
+        let batch = RecordBatch::try_from_iter(vec![
+            ("start_time", start_time),
+            ("end_time", end_time),
+            ("count", count),
+        ])
+        .map_err(|e| QueryError::CustomError(e.to_string()))?;
+        let json_records = record_batches_to_json(&[batch])?;
+        let counts: Vec<Value> = json_records.into_iter().map(Value::Object).collect();
+        if !group_by_cols.is_empty() {
+            Ok(counts
+                .into_iter()
+                .enumerate()
+                .map(|(i, mut record)| {
+                    if let (Value::Object(rec), Some(Value::Object(raw_obj))) =
+                        (&mut record, raw_records.get(i))
+                    {
+                        for col in group_by_cols {
+                            if let Some(val) = raw_obj.get(col) {
+                                rec.insert(col.clone(), val.clone());
+                            }
+                        }
+                    }
+                    record
+                })
+                .collect())
+        } else {
+            Ok(counts)
+        }
+    }
+
+    #[test]
+    fn counts_direct_reader_matches_legacy_for_plain_and_grouped_batches() {
+        let batch1 = RecordBatch::try_from_iter(vec![
+            (
+                "_bin_start_time_",
+                Arc::new(StringViewArray::from(vec![
+                    "2024-01-01T00:00:00",
+                    "2024-01-01T00:01:00",
+                ])) as ArrayRef,
+            ),
+            (
+                "_bin_end_time_",
+                Arc::new(TimestampMillisecondArray::from(vec![
+                    1_704_067_260_000,
+                    1_704_067_320_000,
+                ])) as ArrayRef,
+            ),
+            ("count", Arc::new(Int64Array::from(vec![42, 7])) as ArrayRef),
+            (
+                "host",
+                Arc::new(StringArray::from(vec![Some("web-1"), None])) as ArrayRef,
+            ),
+            (
+                "status",
+                Arc::new(Int64Array::from(vec![Some(200), Some(500)])) as ArrayRef,
+            ),
+            (
+                "ratio",
+                Arc::new(Float64Array::from(vec![Some(0.5), Some(f64::NAN)])) as ArrayRef,
+            ),
+            (
+                "ok",
+                Arc::new(BooleanArray::from(vec![Some(true), None])) as ArrayRef,
+            ),
+            (
+                "ts_group",
+                Arc::new(TimestampMillisecondArray::from(vec![
+                    Some(1_704_067_200_000),
+                    None,
+                ])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let batch2 = RecordBatch::try_from_iter(vec![
+            (
+                "_bin_start_time_",
+                Arc::new(LargeStringArray::from(vec!["2024-01-01T00:02:00"])) as ArrayRef,
+            ),
+            (
+                "_bin_end_time_",
+                Arc::new(StringArray::from(vec!["2024-01-01T00:03:00"])) as ArrayRef,
+            ),
+            ("count", Arc::new(UInt64Array::from(vec![99])) as ArrayRef),
+            (
+                "host",
+                Arc::new(StringViewArray::from(vec![Some("web-2")])) as ArrayRef,
+            ),
+            (
+                "status",
+                Arc::new(UInt32Array::from(vec![Some(404)])) as ArrayRef,
+            ),
+            (
+                "ratio",
+                Arc::new(Float64Array::from(vec![None])) as ArrayRef,
+            ),
+            (
+                "ok",
+                Arc::new(BooleanArray::from(vec![Some(false)])) as ArrayRef,
+            ),
+            (
+                "ts_group",
+                Arc::new(TimestampMillisecondArray::from(vec![Some(
+                    1_704_067_320_000,
+                )])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+
+        let batches = vec![batch1.slice(0, 0), batch1, batch2];
+
+        // Plain counts (no groupBy)
+        let actual_plain =
+            serde_json::to_vec(&counts_records_from_batches(&batches, &[]).unwrap()).unwrap();
+        let expected_plain =
+            serde_json::to_vec(&legacy_counts_records(&batches, &[]).unwrap()).unwrap();
+        assert_eq!(actual_plain, expected_plain);
+
+        // Grouped counts including missing/null/float-NaN/temporal columns
+        let groups = vec![
+            "host".to_owned(),
+            "status".to_owned(),
+            "ratio".to_owned(),
+            "ok".to_owned(),
+            "ts_group".to_owned(),
+            "absent".to_owned(),
+        ];
+        let actual_grouped =
+            serde_json::to_vec(&counts_records_from_batches(&batches, &groups).unwrap()).unwrap();
+        let expected_grouped =
+            serde_json::to_vec(&legacy_counts_records(&batches, &groups).unwrap()).unwrap();
+        assert_eq!(actual_grouped, expected_grouped);
+
+        // Empty batches
+        let empty: Vec<RecordBatch> = Vec::new();
+        assert_eq!(
+            serde_json::to_vec(&counts_records_from_batches(&empty, &[]).unwrap()).unwrap(),
+            b"[]"
+        );
+        assert_eq!(
+            serde_json::to_vec(&counts_records_from_batches(&empty, &groups).unwrap()).unwrap(),
+            b"[]"
+        );
+
+        // Negative count must fail
+        let bad = RecordBatch::try_from_iter(vec![
+            (
+                "_bin_start_time_",
+                Arc::new(StringArray::from(vec!["2024-01-01T00:00:00"])) as ArrayRef,
+            ),
+            (
+                "_bin_end_time_",
+                Arc::new(StringArray::from(vec!["2024-01-01T00:01:00"])) as ArrayRef,
+            ),
+            ("count", Arc::new(Int64Array::from(vec![-1])) as ArrayRef),
+        ])
+        .unwrap();
+        assert!(counts_records_from_batches(&[bad], &[]).is_err());
     }
 }
 

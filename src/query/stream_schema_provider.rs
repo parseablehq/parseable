@@ -22,7 +22,7 @@ pub(crate) mod staging_parquet;
 use staging_parquet::{lease_staging_parquet, validate_staging_parquet_with_schema};
 
 use arrow_array::RecordBatch;
-use arrow_schema::{Schema, SchemaRef};
+use arrow_schema::{DataType, Schema, SchemaRef};
 use chrono::{DateTime, NaiveDateTime, TimeDelta, Timelike, Utc};
 use datafusion::{
     catalog::{SchemaProvider, Session, streaming::StreamingTable},
@@ -68,6 +68,11 @@ use rayon::prelude::*;
 /// manifests held decompressed in memory at once.
 pub(super) const MANIFEST_FETCH_CONCURRENCY: usize = 64;
 
+fn cached_num_cpus() -> usize {
+    static CPUS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CPUS.get_or_init(num_cpus::get)
+}
+
 use crate::{
     catalog::{
         ManifestFile, Snapshot as CatalogSnapshot,
@@ -95,6 +100,7 @@ use super::listing_table_builder::ListingTableBuilder;
 pub struct GlobalSchemaProvider {
     pub storage: Arc<dyn ObjectStorage>,
     pub tenant_id: Option<String>,
+    pub schema_force_view_types: bool,
 }
 
 #[async_trait::async_trait]
@@ -108,8 +114,10 @@ impl SchemaProvider for GlobalSchemaProvider {
             let stream = PARSEABLE
                 .get_stream(name, &self.tenant_id)
                 .expect(STREAM_EXISTS);
+            let storage_schema = stream.get_schema();
             Ok(Some(Arc::new(StandardTableProvider {
-                schema: stream.get_schema(),
+                schema: parquet_query_schema(&storage_schema, self.schema_force_view_types),
+                storage_schema,
                 stream: name.to_owned(),
                 tenant_id: self.tenant_id.clone(),
                 time_partition: stream.get_time_partition(),
@@ -129,6 +137,7 @@ impl SchemaProvider for GlobalSchemaProvider {
 #[derive(Clone, Debug)]
 struct StandardTableProvider {
     schema: SchemaRef,
+    storage_schema: SchemaRef,
     // prefix under which to find snapshot
     stream: String,
     tenant_id: Option<String>,
@@ -144,7 +153,7 @@ struct StandardTableProvider {
 #[derive(Debug, Default)]
 struct PlanningCache {
     format: tokio::sync::OnceCell<ObjectStoreFormat>,
-    manifests: tokio::sync::Mutex<HashMap<String, Arc<Option<crate::catalog::manifest::Manifest>>>>,
+    manifests: tokio::sync::Mutex<HashMap<String, Option<Arc<crate::catalog::manifest::Manifest>>>>,
 }
 
 pub(super) fn with_planning_cache(
@@ -192,12 +201,8 @@ pub(super) fn guarded_hot_tier_table_source(
 ) -> Option<Arc<dyn TableSource>> {
     let provider = standard_table_provider(source)?;
     Some(provider_as_source(Arc::new(StandardTableProvider {
-        schema: provider.schema.clone(),
-        stream: provider.stream.clone(),
-        tenant_id: provider.tenant_id.clone(),
-        time_partition: provider.time_partition.clone(),
         hot_tier_guarded: true,
-        planning_cache: provider.planning_cache.clone(),
+        ..provider.clone()
     })))
 }
 
@@ -272,6 +277,34 @@ async fn scan_enforcing_exact_filters(
     Ok(Arc::new(filter))
 }
 
+/// DataFusion's Parquet reader can decode a top-level string directly into
+/// views when its explicit file schema requests them. Use the same fields for
+/// SQL planning, file statistics, and all branches of the table scan.
+pub fn parquet_query_schema(schema: &SchemaRef, force_views: bool) -> SchemaRef {
+    if !force_views
+        || !schema
+            .fields()
+            .iter()
+            .any(|f| f.data_type() == &DataType::Utf8)
+    {
+        return Arc::clone(schema);
+    }
+    let fields = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            if field.data_type() == &DataType::Utf8 {
+                Arc::new(field.as_ref().clone().with_data_type(DataType::Utf8View))
+            } else {
+                Arc::clone(field)
+            }
+        })
+        .collect_vec();
+    Arc::new(Schema::new_with_metadata(fields, schema.metadata.clone()))
+}
+
+/// Pass the schema advertised by the table provider. Call `parquet_query_schema`
+/// at registration to opt both SQL planning and file decoding into string views.
 pub fn build_parquet_scan_components(
     schema: SchemaRef,
     filters: &[Expr],
@@ -305,13 +338,7 @@ fn build_parquet_scan_components_with_filters(
         ParquetSource::new(schema.clone()).with_table_parquet_options(parquet_options);
 
     if let Some(expr) = conjunction(source_filters) {
-        let table_df_schema = schema.as_ref().clone().to_dfschema()?;
-        let predicate = create_physical_expr(
-            &expr,
-            &table_df_schema,
-            state.execution_props(),
-            &PhysicalPlanningContext::default(),
-        )?;
+        let predicate = state.create_physical_expr(expr, &schema.to_dfschema()?)?;
         file_source = file_source.with_predicate(predicate);
     }
 
@@ -344,6 +371,14 @@ fn to_inexact_statistics(statistics: Statistics) -> Statistics {
 }
 
 pub fn balanced_file_groups(manifest_files: Vec<File>, target_partitions: usize) -> Vec<Vec<File>> {
+    balanced_scan_file_groups(manifest_files, target_partitions)
+}
+
+/// [`balanced_file_groups`] over owned or borrowed manifest entries.
+fn balanced_scan_file_groups<T: ScanFile>(
+    manifest_files: Vec<T>,
+    target_partitions: usize,
+) -> Vec<Vec<T>> {
     let group_count = target_partitions.min(manifest_files.len());
     if group_count == 0 {
         return Vec::new();
@@ -353,7 +388,7 @@ pub fn balanced_file_groups(manifest_files: Vec<File>, target_partitions: usize)
     // leaving one scan partition as the tail. Keep each group's original (newest-first manifest)
     // file order after the assignment.
     let mut files = manifest_files.into_iter().enumerate().collect_vec();
-    files.sort_by_key(|(original_index, file)| (Reverse(file.file_size), *original_index));
+    files.sort_by_key(|(original_index, file)| (Reverse(file.file().file_size), *original_index));
 
     let mut groups = Vec::from_iter((0..group_count).map(|_| Vec::new()));
     let mut group_bytes = vec![0_u64; group_count];
@@ -364,7 +399,7 @@ pub fn balanced_file_groups(manifest_files: Vec<File>, target_partitions: usize)
             .min_by_key(|(index, bytes)| (**bytes, *index))
             .map(|(index, _)| index)
             .expect("at least one file group");
-        group_bytes[group] = group_bytes[group].saturating_add(file.file_size);
+        group_bytes[group] = group_bytes[group].saturating_add(file.file().file_size);
         groups[group].push((original_index, file));
     }
 
@@ -375,6 +410,161 @@ pub fn balanced_file_groups(manifest_files: Vec<File>, target_partitions: usize)
             group.into_iter().map(|(_, file)| file).collect()
         })
         .collect()
+}
+
+/// Which planner path produced a Parquet scan. Three of them read `file:///`
+/// URLs with very different lifetimes, so the URL alone cannot decide whether
+/// file bytes may be cached across queries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ParquetScanSource {
+    /// Per-query staging leases (`.query-parquet-*/N.lease`): unique paths
+    /// that are unlinked when the query drops them, so nothing is ever reused.
+    Staging,
+    /// Hot-tier disk copies of manifest files, renamed into place once fully
+    /// downloaded and pinned by `HotTierQueryGuard` while the query runs.
+    HotTier,
+    /// Published manifest files read through the primary storage backend:
+    /// `LocalFS` (`file:///`) or a remote object store.
+    Published,
+}
+
+/// Where an immutable local Parquet file comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LocalParquetOrigin {
+    /// Published by the `LocalFS` storage backend (write-once, hard link or
+    /// temp file + rename).
+    LocalStore,
+    /// Hot-tier disk copy of a remote manifest file.
+    HotTier,
+}
+
+/// Cross-query byte-cache policy for one Parquet scan, decided from where its
+/// files come from rather than from the store URL alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ParquetCachePolicy {
+    /// Never cache: ephemeral staging leases.
+    Bypass,
+    /// Remote object store files, eligible for the small-file cache.
+    Remote,
+    /// Published, immutable local Parquet. Kept apart from [`Self::Bypass`]
+    /// so a local cache can be enabled for these files without ever admitting
+    /// staging leases; see [`local_immutable_cache_enabled`].
+    LocalImmutable(LocalParquetOrigin),
+}
+
+/// Server small-file cache settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SmallFileCacheSettings {
+    /// Cache scope of the primary storage backend.
+    pub storage_scope: usize,
+    pub budget: usize,
+    pub enabled: bool,
+    pub local_validation: super::small_file_cache::LocalValidationMode,
+}
+
+impl SmallFileCacheSettings {
+    fn from_server() -> Self {
+        let mode = PARSEABLE.options.mode;
+        let force_stat = std::env::var("P_LOCAL_PARQUET_CACHE_VALIDATE")
+            .is_ok_and(|value| value.eq_ignore_ascii_case("stat"));
+        let local_validation = if mode == crate::option::Mode::All && !force_stat {
+            super::small_file_cache::LocalValidationMode::InProcessInvalidation
+        } else {
+            super::small_file_cache::LocalValidationMode::Stat
+        };
+        let budget = super::small_file_cache::effective_small_file_cache_budget(
+            PARSEABLE.options.small_file_cache_size,
+            PARSEABLE.options.query_memory_pool_size,
+            mode,
+        );
+        Self {
+            storage_scope: Arc::as_ptr(&PARSEABLE.storage) as *const () as usize,
+            budget,
+            enabled: PARSEABLE.options.small_file_cache_enabled,
+            local_validation,
+        }
+    }
+}
+
+/// Whether immutable local Parquet from `origin` goes through the small-file
+/// cache. Both local published stores and HotTier local copies are now backed
+/// by `small_file_cache`'s sharded `LocalImmutable` cache.
+const fn local_immutable_cache_enabled(origin: LocalParquetOrigin) -> bool {
+    match origin {
+        LocalParquetOrigin::LocalStore | LocalParquetOrigin::HotTier => true,
+    }
+}
+
+/// Small-file cache scope for hot-tier files. Storage scopes are addresses of
+/// the aligned storage provider, so an odd value never collides with them.
+const HOT_TIER_CACHE_SCOPE: usize = 1;
+
+impl ParquetCachePolicy {
+    /// Classifies a scan from its planner path and store URL.
+    pub(super) fn classify(source: ParquetScanSource, object_store_url: &ObjectStoreUrl) -> Self {
+        match source {
+            ParquetScanSource::Staging => Self::Bypass,
+            ParquetScanSource::HotTier => Self::LocalImmutable(LocalParquetOrigin::HotTier),
+            ParquetScanSource::Published if is_local_file_url(object_store_url) => {
+                Self::LocalImmutable(LocalParquetOrigin::LocalStore)
+            }
+            ParquetScanSource::Published => Self::Remote,
+        }
+    }
+
+    /// Converts this planner-level classification into `small_file_cache`'s
+    /// concrete install policy. `settings` is only read for scans that may be
+    /// cached (staging scans never read server settings).
+    pub(super) fn into_small_file_cache_policy(
+        self,
+        settings: impl FnOnce() -> SmallFileCacheSettings,
+    ) -> super::small_file_cache::ParquetCachePolicy {
+        match self {
+            Self::Bypass => super::small_file_cache::ParquetCachePolicy::Bypass,
+            Self::Remote => {
+                let settings = settings();
+                if settings.enabled && settings.budget > 0 {
+                    super::small_file_cache::ParquetCachePolicy::Remote {
+                        scope: settings.storage_scope,
+                        budget: settings.budget,
+                    }
+                } else {
+                    super::small_file_cache::ParquetCachePolicy::Bypass
+                }
+            }
+            Self::LocalImmutable(origin) => {
+                if !local_immutable_cache_enabled(origin) {
+                    return super::small_file_cache::ParquetCachePolicy::Bypass;
+                }
+                let settings = settings();
+                if !settings.enabled || settings.budget == 0 {
+                    return super::small_file_cache::ParquetCachePolicy::Bypass;
+                }
+                match origin {
+                    LocalParquetOrigin::LocalStore => {
+                        super::small_file_cache::ParquetCachePolicy::local_immutable(
+                            settings.storage_scope,
+                            settings.budget,
+                            settings.local_validation,
+                        )
+                    }
+                    // HotTier evicts and re-downloads cached files independently
+                    // of `LocalFS`, so always validate via `stat` (no `ctime`).
+                    LocalParquetOrigin::HotTier => {
+                        super::small_file_cache::ParquetCachePolicy::local_immutable(
+                            HOT_TIER_CACHE_SCOPE,
+                            settings.budget,
+                            super::small_file_cache::LocalValidationMode::Stat,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_local_file_url(object_store_url: &ObjectStoreUrl) -> bool {
+    object_store_url.as_str().starts_with("file:")
 }
 
 /// Builds the Parquet scan over manifest or staging files.
@@ -396,17 +586,11 @@ async fn parquet_scan_plan(
     limit: Option<usize>,
     state: &dyn Session,
     batch_size: usize,
+    source: ParquetScanSource,
 ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
-    let cache_options = if object_store_url.as_str() == "file:///" {
-        (0, 0, false)
-    } else {
-        (
-            Arc::as_ptr(&PARSEABLE.storage) as *const () as usize,
-            PARSEABLE.options.small_file_cache_size,
-            PARSEABLE.options.small_file_cache_enabled,
-        )
-    };
-    parquet_scan_plan_with_cache_options(
+    let small_file_cache = ParquetCachePolicy::classify(source, &object_store_url)
+        .into_small_file_cache_policy(SmallFileCacheSettings::from_server);
+    parquet_scan_plan_with_small_file_cache(
         schema,
         object_store_url,
         partitions,
@@ -416,11 +600,15 @@ async fn parquet_scan_plan(
         limit,
         state,
         batch_size,
-        cache_options,
+        small_file_cache,
     )
     .await
 }
 
+/// Compatibility entry point taking raw `(scope, budget, enabled)` small-file
+/// cache options. The files are treated as published manifest files, so
+/// `file:///` URLs classify as [`ParquetCachePolicy::LocalImmutable`].
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn parquet_scan_plan_with_cache_options(
     schema: SchemaRef,
@@ -433,6 +621,43 @@ pub(super) async fn parquet_scan_plan_with_cache_options(
     state: &dyn Session,
     batch_size: usize,
     cache_options: (usize, usize, bool),
+) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
+    let (storage_scope, budget, enabled) = cache_options;
+    let small_file_cache =
+        ParquetCachePolicy::classify(ParquetScanSource::Published, &object_store_url)
+            .into_small_file_cache_policy(|| SmallFileCacheSettings {
+                storage_scope,
+                budget,
+                enabled,
+                local_validation: super::small_file_cache::LocalValidationMode::Stat,
+            });
+    parquet_scan_plan_with_small_file_cache(
+        schema,
+        object_store_url,
+        partitions,
+        statistics,
+        projection,
+        filters,
+        limit,
+        state,
+        batch_size,
+        small_file_cache,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn parquet_scan_plan_with_small_file_cache(
+    schema: SchemaRef,
+    object_store_url: ObjectStoreUrl,
+    partitions: Vec<Vec<PartitionedFile>>,
+    statistics: Statistics,
+    projection: Option<&Vec<usize>>,
+    filters: &[Expr],
+    limit: Option<usize>,
+    state: &dyn Session,
+    batch_size: usize,
+    small_file_cache: super::small_file_cache::ParquetCachePolicy,
 ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
     let exact_filters = exact_source_filters(filters);
     let statistics = if exact_filters.is_empty() {
@@ -481,13 +706,17 @@ pub(super) async fn parquet_scan_plan_with_cache_options(
 
     let (file_format, file_source) =
         build_parquet_scan_components_with_filters(schema, exact_filters, state)?;
-    let (cache_scope, cache_budget, cache_enabled) = cache_options;
-    let cache_store =
-        if object_store_url.as_str() != "file:///" && cache_enabled && cache_budget > 0 {
-            Some(state.runtime_env().object_store(&object_store_url)?)
-        } else {
-            None
-        };
+    let cache_install = if matches!(
+        small_file_cache,
+        super::small_file_cache::ParquetCachePolicy::Bypass
+    ) {
+        None
+    } else {
+        Some((
+            state.runtime_env().object_store(&object_store_url)?,
+            small_file_cache,
+        ))
+    };
 
     // create file groups from vec file partitions
     let file_groups = partitions.into_iter().map(FileGroup::new).collect_vec();
@@ -520,13 +749,11 @@ pub(super) async fn parquet_scan_plan_with_cache_options(
             conf,
         )
         .await?;
-    let plan = if let Some(store) = cache_store {
-        super::small_file_cache::install(
+    let plan = if let Some((store, cache_policy)) = cache_install {
+        super::small_file_cache::install_with_policy(
             plan,
             store,
-            cache_scope,
-            cache_budget,
-            cache_enabled,
+            cache_policy,
             state
                 .config()
                 .get_extension::<super::small_file_cache::RequestView>()
@@ -606,6 +833,7 @@ impl StandardTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
         state: &dyn Session,
+        source: ParquetScanSource,
     ) -> Result<(), DataFusionError> {
         let plan = parquet_scan_plan(
             self.schema.clone(),
@@ -617,6 +845,7 @@ impl StandardTableProvider {
             limit,
             state,
             PARSEABLE.options.execution_batch_size,
+            source,
         )
         .await?;
 
@@ -626,18 +855,19 @@ impl StandardTableProvider {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn push_manifest_parquet_plans(
+    async fn push_manifest_parquet_plans<T: ScanFile + Send>(
         &self,
         execution_plans: &mut Vec<Arc<dyn ExecutionPlan>>,
         object_store_url: ObjectStoreUrl,
-        files: Vec<File>,
-        is_hot_tier: bool,
+        files: Vec<T>,
+        source: ParquetScanSource,
         time_column: &str,
         projection: Option<&Vec<usize>>,
         exact_filter_plan: &ExactTimeFilterPlan,
         limit: Option<usize>,
         state: &dyn Session,
     ) -> Result<(), DataFusionError> {
+        let is_hot_tier = source == ParquetScanSource::HotTier;
         let (interior_files, boundary_files) = exact_filter_plan.split_files(files, &self.schema);
         if !interior_files.is_empty() {
             let (partitioned_files, statistics, _) = self.partitioned_files(
@@ -658,6 +888,7 @@ impl StandardTableProvider {
                 &[],
                 limit,
                 state,
+                source,
             )
             .await?;
         }
@@ -677,6 +908,7 @@ impl StandardTableProvider {
                 &exact_filter_plan.exact_exprs,
                 limit,
                 state,
+                source,
             )
             .await?;
         }
@@ -735,7 +967,7 @@ impl StandardTableProvider {
             execution_plans,
             ObjectStoreUrl::parse("file:///").unwrap(),
             hot_tier_files,
-            true,
+            ParquetScanSource::HotTier,
             time_partition.as_deref().unwrap_or(DEFAULT_TIMESTAMP_KEY),
             projection,
             exact_filter_plan,
@@ -764,6 +996,7 @@ impl StandardTableProvider {
             state,
             captured,
             PARSEABLE.options.execution_batch_size,
+            self.time_partition.as_deref(),
         )
         .await
     }
@@ -827,9 +1060,9 @@ impl StandardTableProvider {
         Ok(exec)
     }
 
-    fn partitioned_files(
+    fn partitioned_files<T: ScanFile>(
         &self,
-        manifest_files: Vec<File>,
+        manifest_files: Vec<T>,
         target_partitions: usize,
         _is_hot_tier: bool,
         time_column: &str,
@@ -838,7 +1071,7 @@ impl StandardTableProvider {
         datafusion::common::Statistics,
         bool,
     ) {
-        partitioned_files(
+        partitioned_scan_files(
             &self.schema,
             &self.tenant_id,
             manifest_files,
@@ -891,13 +1124,37 @@ pub fn partitioned_files(
     datafusion::common::Statistics,
     bool,
 ) {
+    partitioned_scan_files(
+        schema,
+        tenant_id,
+        manifest_files,
+        target_partitions,
+        _is_hot_tier,
+        time_column,
+    )
+}
+
+/// [`partitioned_files`] over owned or borrowed manifest entries. Borrowed
+/// entries only copy their path; columns and statistics are read in place.
+fn partitioned_scan_files<T: ScanFile>(
+    schema: &SchemaRef,
+    tenant_id: &Option<String>,
+    manifest_files: Vec<T>,
+    target_partitions: usize,
+    _is_hot_tier: bool,
+    time_column: &str,
+) -> (
+    Vec<Vec<PartitionedFile>>,
+    datafusion::common::Statistics,
+    bool,
+) {
     let total_files = manifest_files.len();
     let num_fields = schema.fields().len();
     let within_stats_budget = total_files.saturating_mul(num_fields) <= MAX_PER_FILE_COLUMN_STATS;
     let attach_per_file_stats = within_stats_budget;
     let time_col_idx = schema.index_of(time_column).ok();
 
-    let file_groups = balanced_file_groups(manifest_files, target_partitions);
+    let file_groups = balanced_scan_file_groups(manifest_files, target_partitions);
     let mut partitioned_files = Vec::with_capacity(file_groups.len());
     // Per-schema-field merged certified min/max across ALL files:
     //   None                  => no file processed yet
@@ -917,15 +1174,13 @@ pub fn partitioned_files(
     let mut file_count = 0u64;
     for group in file_groups {
         let mut partition = Vec::with_capacity(group.len());
-        for file in group {
-            #[allow(unused_mut)]
+        for item in group {
             let File {
-                mut file_path,
                 num_rows,
-                columns,
+                ref columns,
                 file_size,
                 ..
-            } = file;
+            } = *item.file();
 
             // Track billing metrics for files scanned in query
             file_count += 1;
@@ -936,20 +1191,10 @@ pub fn partitioned_files(
             // the github issue- https://github.com/parseablehq/parseable/issues/824
             // For some reason, the `from_absolute_path()` doesn't work for macos, hence the ugly solution
             // TODO: figure out an elegant solution to this
-            #[cfg(windows)]
-            {
-                if !_is_hot_tier && PARSEABLE.storage.name() == "drive" {
-                    file_path = object_store::path::Path::from_absolute_path(file_path)
-                        .unwrap()
-                        .to_string();
-                }
-            }
-
-            let mut pf = PartitionedFile::new(file_path, file_size);
-
+            let mut file_stats = None;
             if within_stats_budget {
                 let mut file_cols: HashMap<&str, &Column> = HashMap::with_capacity(columns.len());
-                for col in &columns {
+                for col in columns {
                     file_cols.entry(col.name.as_str()).or_insert(col);
                 }
 
@@ -1012,12 +1257,11 @@ pub fn partitioned_files(
                     // DataFusion never mistakes pre-filter row counts on boundary
                     // scans, while exposing certified per-file min/max/null_count
                     // for ProgressiveTopKExec and pruning.
-                    let file_stats = datafusion::common::Statistics {
+                    file_stats = Some(datafusion::common::Statistics {
                         num_rows: Precision::Absent,
                         total_byte_size: Precision::Absent,
                         column_statistics: file_column_stats,
-                    };
-                    pf = pf.with_statistics(Arc::new(file_stats));
+                    });
                 }
             } else if let Some(idx) = time_col_idx {
                 let field = schema.field(idx);
@@ -1038,6 +1282,21 @@ pub fn partitioned_files(
                     };
             }
 
+            #[allow(unused_mut)]
+            let mut file_path = item.into_file_path();
+            #[cfg(windows)]
+            {
+                if !_is_hot_tier && PARSEABLE.storage.name() == "drive" {
+                    file_path = object_store::path::Path::from_absolute_path(file_path)
+                        .unwrap()
+                        .to_string();
+                }
+            }
+
+            let mut pf = PartitionedFile::new(file_path, file_size);
+            if let Some(file_stats) = file_stats {
+                pf = pf.with_statistics(Arc::new(file_stats));
+            }
             partition.push(pf);
             total_rows = total_rows.and_then(|acc| acc.checked_add(num_rows));
         }
@@ -1098,7 +1357,7 @@ pub async fn collect_from_snapshot(
     stream_name: &str,
     tenant_id: &Option<String>,
 ) -> Result<Vec<File>, DataFusionError> {
-    collect_from_snapshot_cached(
+    Ok(collect_from_snapshot_cached(
         snapshot,
         time_filters,
         filters,
@@ -1109,7 +1368,155 @@ pub async fn collect_from_snapshot(
         SharedManifestPolicy::Bypass,
         None,
     )
-    .await
+    .await?
+    .into_files())
+}
+
+/// A manifest file entry handed to scan planning: owned, or borrowed from a
+/// manifest shared with the metadata or planning cache.
+trait ScanFile {
+    fn file(&self) -> &File;
+    fn into_file_path(self) -> String;
+}
+
+impl ScanFile for File {
+    fn file(&self) -> &File {
+        self
+    }
+
+    fn into_file_path(self) -> String {
+        self.file_path
+    }
+}
+
+impl ScanFile for &File {
+    fn file(&self) -> &File {
+        self
+    }
+
+    fn into_file_path(self) -> String {
+        self.file_path.clone()
+    }
+}
+
+/// Position of one file inside [`SelectedManifestFiles::manifests`]:
+/// `(manifest index, file index)`.
+type ManifestFileIndex = (usize, usize);
+
+/// Manifest files selected for a scan, newest first, after filter pruning and
+/// `LIMIT` truncation.
+///
+/// Holds the loaded manifests (usually shared with `METADATA_CACHE` and the
+/// request's `PlanningCache`) and indexes into them, so selecting files never
+/// clones a `File` or its columns. Planning borrows the entries through
+/// [`Self::files`] and drops the selection before the plan executes.
+struct SelectedManifestFiles {
+    /// Loaded manifests in snapshot order; missing manifests are skipped.
+    manifests: Vec<Arc<crate::catalog::manifest::Manifest>>,
+    /// Selected files, newest first.
+    selected: Vec<ManifestFileIndex>,
+}
+
+impl SelectedManifestFiles {
+    /// Minimum file count, or estimated column count, at which pruning runs on Rayon.
+    const PARALLEL_PRUNE_MIN_FILES: usize = 2_048;
+    const PARALLEL_PRUNE_MIN_COLUMNS: usize = 250_000;
+
+    /// Selects files from `manifests` (snapshot order) newest first: the last
+    /// file of the last manifest comes first. Files that any filter prunes are
+    /// dropped, then the list is truncated for `limit`.
+    fn select(
+        manifests: Vec<Option<Arc<crate::catalog::manifest::Manifest>>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+        exact_filter_plan: Option<(&ExactTimeFilterPlan, &SchemaRef)>,
+    ) -> Self {
+        let manifests: Vec<Arc<crate::catalog::manifest::Manifest>> =
+            manifests.into_iter().flatten().collect();
+        let files_of = |index: usize| -> &[File] { manifests[index].files.as_slice() };
+        let file_at = |(manifest, file): ManifestFileIndex| &files_of(manifest)[file];
+
+        let total_files = (0..manifests.len()).map(|m| files_of(m).len()).sum();
+        let mut selected = Vec::with_capacity(total_files);
+        for manifest in (0..manifests.len()).rev() {
+            selected.extend(
+                (0..files_of(manifest).len())
+                    .rev()
+                    .map(|file| (manifest, file)),
+            );
+        }
+
+        if !filters.is_empty() {
+            let keep = |&index: &ManifestFileIndex| {
+                let file = file_at(index);
+                !filters.iter().any(|filter| file.can_be_pruned(filter))
+            };
+            let est_columns = selected
+                .len()
+                .saturating_mul(selected.first().map_or(0, |&i| file_at(i).columns.len()));
+            if selected.len() < Self::PARALLEL_PRUNE_MIN_FILES
+                && est_columns < Self::PARALLEL_PRUNE_MIN_COLUMNS
+            {
+                selected.retain(keep);
+            } else {
+                // Rayon's ordered collect keeps the newest-first order.
+                selected = selected.into_par_iter().filter(keep).collect();
+            }
+        }
+
+        if let Some(len) = limit_truncation_len(
+            selected.iter().map(|&index| file_at(index)),
+            limit,
+            filters.is_empty(),
+            exact_filter_plan,
+        ) {
+            selected.truncate(len);
+        }
+
+        Self {
+            manifests,
+            selected,
+        }
+    }
+
+    fn file(&self, (manifest, file): ManifestFileIndex) -> &File {
+        &self.manifests[manifest].files[file]
+    }
+
+    /// Borrows the selected files, newest first.
+    fn files(&self) -> impl ExactSizeIterator<Item = &File> + '_ {
+        self.selected.iter().map(|&index| self.file(index))
+    }
+
+    /// Takes the selected files, newest first. Files of manifests held only by
+    /// this selection are moved out; files of shared manifests are cloned, and
+    /// only those that survived pruning and truncation.
+    fn into_files(self) -> Vec<File> {
+        enum Source {
+            Owned(Vec<Option<File>>),
+            Shared(Arc<crate::catalog::manifest::Manifest>),
+        }
+        let Self {
+            manifests,
+            selected,
+        } = self;
+        let mut sources: Vec<Source> = manifests
+            .into_iter()
+            .map(|manifest| match Arc::try_unwrap(manifest) {
+                Ok(manifest) => Source::Owned(manifest.files.into_iter().map(Some).collect()),
+                Err(shared) => Source::Shared(shared),
+            })
+            .collect();
+        selected
+            .into_iter()
+            .map(|(manifest, file)| match &mut sources[manifest] {
+                Source::Owned(files) => files[file]
+                    .take()
+                    .expect("each selected file is taken once"),
+                Source::Shared(shared) => shared.files[file].clone(),
+            })
+            .collect()
+    }
 }
 
 /// Controls which manifests `collect_from_snapshot_cached` may share through
@@ -1185,28 +1592,42 @@ fn shares_manifest(policy: SharedManifestPolicy, item: &ManifestItem) -> bool {
 /// Never truncates when any inexact filter is present, and never counts a
 /// boundary file's rows toward `limit` because a mid-minute bound or nullable /
 /// missing column statistics could discard rows inside that file.
-fn truncate_manifest_files_for_limit(
-    manifest_files: &mut Vec<File>,
+#[cfg(test)]
+fn truncate_manifest_files_for_limit<T: ScanFile>(
+    manifest_files: &mut Vec<T>,
     limit: Option<usize>,
     filters_empty: bool,
     exact_filter_plan: Option<(&ExactTimeFilterPlan, &SchemaRef)>,
 ) {
-    let Some(limit) = limit else {
-        return;
-    };
+    if let Some(len) = limit_truncation_len(
+        manifest_files.iter().map(ScanFile::file),
+        limit,
+        filters_empty,
+        exact_filter_plan,
+    ) {
+        manifest_files.truncate(len);
+    }
+}
+
+/// Length to which newest-first `manifest_files` may be truncated for `limit`,
+/// or `None` to keep every file. See [`truncate_manifest_files_for_limit`].
+fn limit_truncation_len<'a>(
+    manifest_files: impl IntoIterator<Item = &'a File>,
+    limit: Option<usize>,
+    filters_empty: bool,
+    exact_filter_plan: Option<(&ExactTimeFilterPlan, &SchemaRef)>,
+) -> Option<usize> {
+    let limit = limit?;
     if limit == 0 {
-        manifest_files.clear();
-        return;
+        return Some(0);
     }
     if !filters_empty && !exact_filter_plan.is_some_and(|(plan, _)| plan.all_filters_exact) {
-        return;
+        return None;
     }
 
     let limit = limit as u64;
     let mut guaranteed_rows = 0u64;
-    let mut pos = None;
-
-    for (index, file) in manifest_files.iter().enumerate() {
+    for (index, file) in manifest_files.into_iter().enumerate() {
         let fully_matching = if filters_empty {
             true
         } else {
@@ -1215,15 +1636,11 @@ fn truncate_manifest_files_for_limit(
         if fully_matching {
             guaranteed_rows = guaranteed_rows.saturating_add(file.num_rows());
             if guaranteed_rows >= limit {
-                pos = Some(index);
-                break;
+                return Some(index + 1);
             }
         }
     }
-
-    if let Some(pos) = pos {
-        manifest_files.truncate(pos + 1);
-    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1237,7 +1654,7 @@ async fn collect_from_snapshot_cached(
     cache: Option<&PlanningCache>,
     manifest_cache_policy: SharedManifestPolicy,
     exact_filter_plan: Option<(&ExactTimeFilterPlan, &SchemaRef)>,
-) -> Result<Vec<File>, DataFusionError> {
+) -> Result<SelectedManifestFiles, DataFusionError> {
     // Manifest fetches are one object store GET each and are pure round trip
     // latency, so run them concurrently instead of serially. `buffered` keeps
     // the snapshot ordering, which the `rev()` below depends on.
@@ -1273,7 +1690,7 @@ async fn collect_from_snapshot_cached(
     } else {
         PARSEABLE
             .metastore
-            .manifest_batch(&uncached, tenant_id)
+            .manifest_batch_shared(&uncached, tenant_id)
             .await
             .map_err(|e| DataFusionError::Plan(e.to_string()))?
     };
@@ -1283,15 +1700,15 @@ async fn collect_from_snapshot_cached(
     if let Some(batch_map) = batch.as_ref() {
         for (path, lease) in batch_leases {
             if let Some(manifest) = batch_map.get(&path) {
-                lease.fulfill(manifest.clone());
+                lease.fulfill_shared(manifest.clone());
             }
         }
     } else {
         // Object-store metastore does not implement manifest_batch: drop leases
-        // so individual concurrent gets populate the slots via `get_or_load`.
+        // so individual concurrent gets populate the slots via `get_or_load_shared`.
         drop(batch_leases);
     }
-    let manifest_files = futures_util::stream::iter(items)
+    let manifests = futures_util::stream::iter(items)
         .map(|manifest_item| {
             let ManifestItem {
                 time_lower_bound,
@@ -1315,7 +1732,7 @@ async fn collect_from_snapshot_cached(
                         } else {
                             PARSEABLE
                                 .metastore
-                                .get_manifest(
+                                .get_manifest_shared(
                                     stream_name,
                                     time_lower_bound,
                                     time_upper_bound,
@@ -1336,9 +1753,9 @@ async fn collect_from_snapshot_cached(
                     Ok::<_, DataFusionError>(manifest_opt)
                 };
                 let manifest_opt = if let Some(slot) = reserved_slot {
-                    slot.get_or_load(fetch).await?
+                    slot.get_or_load_shared(fetch).await?
                 } else {
-                    Arc::new(fetch().await?)
+                    fetch().await?
                 };
                 if let Some(cache) = cache {
                     cache
@@ -1354,51 +1771,14 @@ async fn collect_from_snapshot_cached(
         .try_collect::<Vec<_>>()
         .await?;
 
-    // Cached manifests are shared with other queries: clone their file lists.
-    let manifest_files: Vec<_> = manifest_files
-        .into_iter()
-        .flat_map(|manifest| match Arc::try_unwrap(manifest) {
-            Ok(manifest) => manifest.map(|m| m.files).unwrap_or_default(),
-            Err(shared) => shared
-                .as_ref()
-                .as_ref()
-                .map(|m| m.files.clone())
-                .unwrap_or_default(),
-        })
-        .rev()
-        .collect();
-
-    // One parallel pass rather than a `retain` per filter. Every
-    // `can_be_pruned` call linearly scans the file's column list (hundreds of
-    // entries on wide streams), so a sequential pass per filter over tens of
-    // thousands of files is hundreds of milliseconds of single threaded work.
-    // `position` matches the sequential chain: a file is dropped by the first
-    // filter that rejects it.
-    let prune_reason: Vec<Option<usize>> = manifest_files
-        .par_iter()
-        .map(|file| filters.iter().position(|filter| file.can_be_pruned(filter)))
-        .collect();
-
-    // Parallel because of the drops, not the filtering. Pruning discards the
-    // overwhelming majority of files, and every discarded `File` owns a `Vec`
-    // of hundreds of `Column`s, each with its own heap allocated name and
-    // stats. Tens of millions of frees on one thread is hundreds of
-    // milliseconds; `into_par_iter` spreads them. Order is preserved — the
-    // `rev()` above establishes the ordering the limit below depends on.
-    let mut manifest_files: Vec<_> = manifest_files
-        .into_par_iter()
-        .zip(prune_reason)
-        .filter_map(|(file, reason)| reason.is_none().then_some(file))
-        .collect();
-
-    truncate_manifest_files_for_limit(
-        &mut manifest_files,
+    // Cached manifests are shared with other queries: select their files by
+    // index instead of cloning them.
+    Ok(SelectedManifestFiles::select(
+        manifests,
+        filters,
         limit,
-        filters.is_empty(),
         exact_filter_plan,
-    );
-
-    Ok(manifest_files)
+    ))
 }
 
 #[async_trait::async_trait]
@@ -1442,7 +1822,7 @@ impl TableProvider for StandardTableProvider {
             match PARSEABLE.get_stream(&self.stream, &self.tenant_id) {
                 Ok(staging) => {
                     let (records, files) = staging
-                        .capture_staging_sources(&self.schema, lease_staging_parquet)
+                        .capture_staging_sources(&self.storage_schema, lease_staging_parquet)
                         .map_err(|error| {
                             DataFusionError::Execution(format!(
                                 "Cannot capture staging record batches: {error}"
@@ -1544,7 +1924,7 @@ impl TableProvider for StandardTableProvider {
             staging_window_cutoff(),
         );
 
-        let mut manifest_files = collect_from_snapshot_cached(
+        let selected_files = collect_from_snapshot_cached(
             &merged_snapshot,
             &time_filters,
             filters,
@@ -1556,6 +1936,8 @@ impl TableProvider for StandardTableProvider {
             Some((&exact_filter_plan, &self.schema)),
         )
         .await?;
+        // Borrow the selected entries from the (usually shared) manifests.
+        let mut manifest_files: Vec<&File> = selected_files.files().collect();
 
         // Compare only with files actually selected for the remote scan, before
         // hot-tier routing mutates that list. Pruned/limit-excluded files must not
@@ -1621,15 +2003,18 @@ impl TableProvider for StandardTableProvider {
             }
         }
 
-        // Hot tier data fetch
+        // Hot tier data fetch. The hot tier classifies owned files, so only
+        // streams with a hot tier copy their selected (post-prune) entries.
+        let hot_tier_remaining: Vec<File>;
         if self.hot_tier_guarded
             && let Some(hot_tier_manager) = GLOBAL_HOTTIER.get()
             && hot_tier_manager.check_stream_hot_tier_exists(&self.stream, &self.tenant_id)
         {
+            let mut owned_files: Vec<File> = manifest_files.drain(..).cloned().collect();
             self.get_hottier_exectuion_plan(
                 &mut execution_plans,
                 hot_tier_manager,
-                &mut manifest_files,
+                &mut owned_files,
                 projection,
                 &exact_filter_plan,
                 limit,
@@ -1637,6 +2022,8 @@ impl TableProvider for StandardTableProvider {
                 time_partition.clone(),
             )
             .await?;
+            hot_tier_remaining = owned_files;
+            manifest_files = hot_tier_remaining.iter().collect();
         }
         if manifest_files.is_empty() {
             QUERY_CACHE_HIT
@@ -1653,7 +2040,7 @@ impl TableProvider for StandardTableProvider {
             &mut execution_plans,
             ObjectStoreUrl::parse(object_store_url).unwrap(),
             manifest_files,
-            false,
+            ParquetScanSource::Published,
             time_partition.as_deref().unwrap_or(DEFAULT_TIMESTAMP_KEY),
             projection,
             &exact_filter_plan,
@@ -2230,45 +2617,6 @@ impl ExecutionPlan for StagingDiskScanExec {
     }
 }
 
-#[derive(Debug)]
-struct BoundedStagingTable {
-    inner: StreamingTable,
-    slices: Vec<(Option<(i64, i64)>, StreamingTable)>,
-}
-
-#[async_trait::async_trait]
-impl TableProvider for BoundedStagingTable {
-    fn schema(&self) -> SchemaRef {
-        self.inner.schema()
-    }
-
-    fn table_type(&self) -> TableType {
-        TableType::Base
-    }
-
-    async fn scan(
-        &self,
-        state: &dyn Session,
-        projection: Option<&Vec<usize>>,
-        filters: &[Expr],
-        limit: Option<usize>,
-    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        let inner = self.inner.scan(state, projection, filters, limit).await?;
-        if limit.is_some()
-            || self.slices.is_empty()
-            || !self.slices.iter().any(|(b, _)| b.is_some())
-        {
-            return Ok(inner);
-        }
-        let mut topk_units = Vec::with_capacity(self.slices.len());
-        for (bounds, slice_table) in &self.slices {
-            let plan = slice_table.scan(state, projection, filters, None).await?;
-            topk_units.push((*bounds, plan));
-        }
-        Ok(Arc::new(StagingDiskScanExec { inner, topk_units }))
-    }
-}
-
 /// Groups newest-first indexed IPC messages into contiguous chronological slices
 /// (starting with small newest slices so `ORDER BY p_timestamp DESC LIMIT N`
 /// satisfies the limit in milliseconds) and computes certified `(min_ms, max_ms)`
@@ -2347,12 +2695,43 @@ struct StagingTimeRange {
     residual_filters: Vec<Expr>,
 }
 
+/// The index or cached Arrow column must certify both extrema and zero NULLs.
+fn staging_range_contains(
+    range: Option<(Option<i64>, Option<i64>)>,
+    bounds: CertifiedTimeBounds,
+) -> bool {
+    matches!((range, bounds), (Some((start, end)), Some((min, max)))
+        if min <= max && start.is_none_or(|s| min >= s) && end.is_none_or(|e| max < e))
+}
+
+impl StagingTimeRange {
+    fn contains_batch(&self, batch: &RecordBatch) -> bool {
+        use arrow_array::{Array, TimestampMillisecondArray};
+
+        let Some(times) = batch
+            .column_by_name(DEFAULT_TIMESTAMP_KEY)
+            .and_then(|column| column.as_any().downcast_ref::<TimestampMillisecondArray>())
+        else {
+            return false;
+        };
+        // Cached batches have no IPC index. Certify the window directly from
+        // the timestamp values, stopping at the first out-of-range row.
+        !times.is_empty()
+            && times.null_count() == 0
+            && times.values().iter().all(|&ms| {
+                self.start_ms.is_none_or(|start| ms >= start)
+                    && self.end_ms.is_none_or(|end| ms < end)
+            })
+    }
+}
+
 /// Extracts an inclusive-start, exclusive-end millisecond range `[start_ms, end_ms)`
 /// on `p_timestamp` from DataFusion filter expressions for indexed staging-batch
 /// pruning, interior time-filter stripping, and zero-decode `COUNT(*)` folding.
 fn extract_staging_timestamp_ms_range(
     schema: &Schema,
     filters: &[Expr],
+    time_partition: Option<&str>,
 ) -> Option<StagingTimeRange> {
     let field = schema.field_with_name(DEFAULT_TIMESTAMP_KEY).ok()?;
     if !matches!(
@@ -2488,11 +2867,15 @@ fn extract_staging_timestamp_ms_range(
     } else {
         (start_ms, end_ms)
     };
+    // The IPC index always describes p_timestamp. Its extrema can still
+    // exclude disjoint batches on a custom-partition stream, but only elide
+    // time filters on the stream's actual partition column.
+    let default_partition = time_partition.is_none_or(|column| column == DEFAULT_TIMESTAMP_KEY);
     saw_bound.then_some(StagingTimeRange {
         start_ms,
         end_ms,
-        all_exact_time_only,
-        has_exact_time_filter,
+        all_exact_time_only: all_exact_time_only && default_partition,
+        has_exact_time_filter: has_exact_time_filter && default_partition,
         residual_filters,
     })
 }
@@ -2559,14 +2942,15 @@ async fn staging_disk_plan(
     projection: Option<&Vec<usize>>,
     filters: &[Expr],
     limit: Option<usize>,
+    time_partition: Option<&str>,
 ) -> DataFusionResult<Option<Arc<dyn ExecutionPlan>>> {
     if sources.is_empty() {
         return Ok(None);
     }
-    let time_range = extract_staging_timestamp_ms_range(&schema, filters);
+    let time_range = extract_staging_timestamp_ms_range(&schema, filters, time_partition);
     let time_bounds = time_range.as_ref().map(|r| (r.start_ms, r.end_ms));
-    let can_fold_counts = projection.is_some_and(|p| p.is_empty())
-        && time_range.as_ref().is_some_and(|r| r.all_exact_time_only);
+    let time_only = time_range.as_ref().is_some_and(|r| r.all_exact_time_only);
+    let can_fold_counts = projection.is_some_and(|p| p.is_empty()) && time_only;
     let needed_proj = needed_column_projection(&schema, projection, filters)?;
     let projected_schema = needed_proj.schema;
     let disk_projection = needed_proj.remapped_projection;
@@ -2634,7 +3018,7 @@ async fn staging_disk_plan(
         .config_options()
         .execution
         .target_partitions
-        .min(num_cpus::get())
+        .min(cached_num_cpus())
         .max(1);
 
     let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2858,12 +3242,14 @@ async fn staging_disk_plan(
                     None
                 };
 
-                let make_work = |chunk: Vec<(u64, usize)>| {
+                let make_work = |chunk: Vec<(u64, usize)>, use_two_phase: bool| {
                     let byte_weight: usize = chunk.iter().map(|(_, size)| *size).sum();
                     let mut ranges = Vec::with_capacity(chunk.len() + 1);
                     ranges.push(plan.schema_range);
                     ranges.extend(chunk);
-                    if let Some((filter_indices, output_indices)) = two_phase_cols.as_ref() {
+                    if let Some((filter_indices, output_indices)) =
+                        two_phase_cols.as_ref().filter(|_| use_two_phase)
+                    {
                         StagingDiskWork::TwoPhaseRanges {
                             source: source.clone(),
                             ranges: Arc::from(ranges),
@@ -2887,11 +3273,13 @@ async fn staging_disk_plan(
                     {
                         for (certified, chunk) in slice_indexed_messages_for_topk(&messages, bounds)
                         {
-                            topk_slices.push((certified, make_work(chunk)));
+                            let time_filter_redundant =
+                                time_only && staging_range_contains(time_bounds, certified);
+                            topk_slices.push((certified, make_work(chunk, !time_filter_redundant)));
                         }
                     } else {
                         let all_ranges = messages.iter().map(|m| (m.offset, m.size)).collect();
-                        topk_slices.push((None, make_work(all_ranges)));
+                        topk_slices.push((None, make_work(all_ranges, true)));
                     }
                 }
 
@@ -2906,7 +3294,7 @@ async fn staging_disk_plan(
                     max_partitions.min(messages.len())
                 };
                 for chunk in split_ipc_messages_by_bytes(&messages, splits) {
-                    units.push(make_work(chunk));
+                    units.push(make_work(chunk, true));
                 }
             }
             (units, interior_units, folded_units, topk_slices)
@@ -2970,8 +3358,16 @@ async fn staging_disk_plan(
             max_partitions,
             batch_size,
         )?;
-        if !topk_work_slices.is_empty() && topk_work_slices.iter().any(|(b, _)| b.is_some()) {
-            let mut slices = Vec::with_capacity(topk_work_slices.len());
+        let inner = scan_enforcing_exact_filters(
+            &inner_table,
+            state,
+            disk_projection.as_ref(),
+            filters,
+            limit,
+        )
+        .await?;
+        if topk_work_slices.iter().any(|(b, _)| b.is_some()) {
+            let mut topk_units = Vec::with_capacity(topk_work_slices.len());
             for (bounds, work) in topk_work_slices {
                 let part = Arc::new(StagingDiskPartition {
                     table_schema: schema.clone(),
@@ -2983,33 +3379,25 @@ async fn staging_disk_plan(
                     time_range: None,
                 }) as Arc<dyn PartitionStream>;
                 let slice_table = StreamingTable::try_new(projected_schema.clone(), vec![part])?;
-                slices.push((bounds, slice_table));
+                let slice_filters = time_range
+                    .as_ref()
+                    .filter(|r| {
+                        r.has_exact_time_filter && staging_range_contains(time_bounds, bounds)
+                    })
+                    .map_or(filters, |r| r.residual_filters.as_slice());
+                let plan = scan_enforcing_exact_filters(
+                    &slice_table,
+                    state,
+                    disk_projection.as_ref(),
+                    slice_filters,
+                    None,
+                )
+                .await?;
+                topk_units.push((bounds, plan));
             }
-            let bounded_table = BoundedStagingTable {
-                inner: inner_table,
-                slices,
-            };
-            sub_plans.push(
-                scan_enforcing_exact_filters(
-                    &bounded_table,
-                    state,
-                    disk_projection.as_ref(),
-                    filters,
-                    limit,
-                )
-                .await?,
-            );
+            sub_plans.push(Arc::new(StagingDiskScanExec { inner, topk_units }));
         } else {
-            sub_plans.push(
-                scan_enforcing_exact_filters(
-                    &inner_table,
-                    state,
-                    disk_projection.as_ref(),
-                    filters,
-                    limit,
-                )
-                .await?,
-            );
+            sub_plans.push(inner);
         }
     }
 
@@ -3378,7 +3766,7 @@ impl PartitionStream for StagingDiskPartition {
 /// staged Parquet files), omitting empty branches so `UnionExec` is never
 /// inflated with empty scans or unknown statistics.
 #[allow(clippy::too_many_arguments)]
-async fn staging_execution_plans(
+pub(super) async fn staging_execution_plans(
     schema: &SchemaRef,
     execution_plans: &mut Vec<Arc<dyn ExecutionPlan>>,
     projection: Option<&Vec<usize>>,
@@ -3387,6 +3775,7 @@ async fn staging_execution_plans(
     state: &dyn Session,
     captured: (StagingCapture, Vec<PartitionedFile>),
     batch_size: usize,
+    time_partition: Option<&str>,
 ) -> Result<(), DataFusionError> {
     // Both sources were captured before the remote snapshot was read.
     let (staged, partitioned_files) = captured;
@@ -3395,13 +3784,17 @@ async fn staging_execution_plans(
         disk: disk_sources,
     } = staged;
 
-    if !records.is_empty() {
+    if let Some(first) = records.first() {
+        // Capture validated these batches against the persisted schema. Build
+        // views only for the rows and columns this scan actually emits; a
+        // LIMIT or COUNT(*) must not convert the entire resident cache.
+        let memory_schema = first.schema();
         let arrow_exec = if limit.is_some() {
             // A scan asked to stop early reads the newest rows first, from one
             // partition, and copies only the rows it emits.
             reversed_staging_memory_plan(
                 records,
-                schema.clone(),
+                memory_schema.clone(),
                 projection,
                 filters,
                 limit,
@@ -3414,10 +3807,15 @@ async fn staging_execution_plans(
                 .config_options()
                 .execution
                 .target_partitions
-                .min(num_cpus::get());
+                .min(cached_num_cpus());
+            let range = extract_staging_timestamp_ms_range(schema, filters, time_partition);
+            let filters = range
+                .as_ref()
+                .filter(|r| r.has_exact_time_filter && records.iter().all(|b| r.contains_batch(b)))
+                .map_or(filters, |r| r.residual_filters.as_slice());
             let (mem_table, mem_projection) = projected_staging_mem_table(
                 records,
-                schema.clone(),
+                memory_schema.clone(),
                 projection,
                 filters,
                 target_partitions,
@@ -3425,6 +3823,12 @@ async fn staging_execution_plans(
             )?;
             scan_enforcing_exact_filters(&mem_table, state, mem_projection.as_ref(), filters, limit)
                 .await?
+        };
+        let arrow_exec = if &memory_schema == schema {
+            arrow_exec
+        } else {
+            let target = datafusion::common::utils::project_schema(schema, projection)?;
+            project_string_views(arrow_exec, &target)?
         };
         execution_plans.push(arrow_exec);
     }
@@ -3438,6 +3842,7 @@ async fn staging_execution_plans(
         projection,
         filters,
         limit,
+        time_partition,
     )
     .await?
     {
@@ -3457,6 +3862,7 @@ async fn staging_execution_plans(
             limit,
             state,
             batch_size,
+            ParquetScanSource::Staging,
         )
         .await?;
         execution_plans.push(plan);
@@ -3465,11 +3871,63 @@ async fn staging_execution_plans(
     Ok(())
 }
 
+fn project_string_views(
+    plan: Arc<dyn ExecutionPlan>,
+    target: &SchemaRef,
+) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+    use datafusion::{
+        physical_expr::{
+            PhysicalExpr,
+            expressions::{CastExpr, Column},
+        },
+        physical_plan::projection::ProjectionExec,
+    };
+    let source = plan.schema();
+    if source == *target {
+        return Ok(plan);
+    }
+    if source.fields().len() != target.fields().len() {
+        return Err(DataFusionError::Plan(
+            "Staging projection has a different number of fields than the table projection".into(),
+        ));
+    }
+    let mut exprs = Vec::with_capacity(target.fields().len());
+    for (index, (input, field)) in source.fields().iter().zip(target.fields()).enumerate() {
+        if input.name() != field.name() {
+            return Err(DataFusionError::Plan(format!(
+                "Expected staging column {} at index {index}, got {}",
+                field.name(),
+                input.name()
+            )));
+        }
+        let mut expr: Arc<dyn PhysicalExpr> = Arc::new(Column::new(input.name(), index));
+        if input.data_type() != field.data_type() {
+            if (input.data_type(), field.data_type()) != (&DataType::Utf8, &DataType::Utf8View) {
+                return Err(DataFusionError::Plan(format!(
+                    "Unexpected staging type for {}: {} (expected {})",
+                    field.name(),
+                    input.data_type(),
+                    field.data_type()
+                )));
+            }
+            expr = Arc::new(CastExpr::new_with_target_field(
+                expr,
+                Arc::clone(field),
+                None,
+            ));
+        }
+        exprs.push((expr, field.name().clone()));
+    }
+    Ok(Arc::new(ProjectionExec::try_new_with_schema_metadata(
+        exprs, plan, target,
+    )?))
+}
+
 /// Sums manifest `num_rows` with checked `u64` arithmetic so corrupt metadata
 /// can never wrap or trigger oversized allocations.
-fn checked_manifest_total_rows(files: &[File]) -> DataFusionResult<u64> {
+fn checked_manifest_total_rows<T: ScanFile>(files: &[T]) -> DataFusionResult<u64> {
     files.iter().try_fold(0u64, |acc, file| {
-        acc.checked_add(file.num_rows).ok_or_else(|| {
+        acc.checked_add(file.file().num_rows).ok_or_else(|| {
             DataFusionError::Execution("manifest interior row count overflowed u64".to_string())
         })
     })
@@ -3629,9 +4087,9 @@ impl datafusion::execution::RecordBatchStream for ManifestRowCountStream {
 /// Builds a lightweight zero-I/O scan over `interior_files`' manifest row
 /// counts for empty-projection queries whose filters are all satisfied by
 /// `interior_files`.
-async fn manifest_row_count_plan(
+async fn manifest_row_count_plan<T: ScanFile>(
     table_schema: &SchemaRef,
-    interior_files: &[File],
+    interior_files: &[T],
     limit: Option<usize>,
     state: &dyn Session,
 ) -> DataFusionResult<Option<Arc<dyn ExecutionPlan>>> {
@@ -4402,14 +4860,14 @@ impl ExactTimeFilterPlan {
         file_satisfies_exact_time_bounds(file, schema, &self.partition_column, &self.exact_bounds)
     }
 
-    fn split_files(&self, files: Vec<File>, schema: &SchemaRef) -> (Vec<File>, Vec<File>) {
+    fn split_files<T: ScanFile>(&self, files: Vec<T>, schema: &SchemaRef) -> (Vec<T>, Vec<T>) {
         if self.exact_bounds.is_empty() {
             return (files, Vec::new());
         }
         let mut interior = Vec::with_capacity(files.len());
         let mut boundary = Vec::new();
         for file in files {
-            if self.file_is_interior(&file, schema) {
+            if self.file_is_interior(file.file(), schema) {
                 interior.push(file);
             } else {
                 boundary.push(file);
@@ -4518,7 +4976,11 @@ pub fn extract_timestamp_bound(
             binexpr.op,
             DateTime::from_timestamp_nanos(*value).naive_utc(),
         )),
-        ScalarValue::Utf8(Some(str_value)) if is_time_partition => {
+        ScalarValue::Utf8(Some(str_value))
+        | ScalarValue::LargeUtf8(Some(str_value))
+        | ScalarValue::Utf8View(Some(str_value))
+            if is_time_partition =>
+        {
             match str_value.parse::<NaiveDateTime>() {
                 Ok(dt) => Some((binexpr.op, dt)),
                 Err(_) => None,
@@ -4667,7 +5129,9 @@ fn cast_or_none(scalar: &ScalarValue) -> Option<CastRes<'_>> {
         ScalarValue::UInt64(val) => val
             .and_then(|val| i64::try_from(val).ok())
             .map(CastRes::Int),
-        ScalarValue::Utf8(val) => val.as_ref().map(|val| CastRes::String(val)),
+        ScalarValue::Utf8(val) | ScalarValue::LargeUtf8(val) | ScalarValue::Utf8View(val) => {
+            val.as_deref().map(CastRes::String)
+        }
         ScalarValue::Date32(val) => val.map(|val| CastRes::Int(val as i64)),
         _ => None,
     }
@@ -4865,6 +5329,7 @@ mod tests {
         use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder};
         use datafusion::prelude::{col, lit};
         let source = provider_as_source(Arc::new(StandardTableProvider {
+            storage_schema: Arc::new(Schema::empty()),
             schema: Arc::new(Schema::new(vec![Field::new(
                 "p_timestamp",
                 DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, None),
@@ -4978,6 +5443,7 @@ mod tests {
     #[test]
     fn guarded_hot_tier_source_preserves_provider_identity() {
         let source = provider_as_source(Arc::new(StandardTableProvider {
+            storage_schema: Arc::new(Schema::empty()),
             schema: Arc::new(Schema::empty()),
             stream: "logs".to_owned(),
             tenant_id: Some("other-tenant".to_owned()),
@@ -5129,6 +5595,36 @@ mod tests {
             assert!(options.global.enable_page_index);
             assert_eq!(options.global.max_predicate_cache_size, Some(987_654));
             assert!(options.global.schema_force_view_types);
+        }
+    }
+
+    #[test]
+    fn explicit_parquet_schema_preserves_nested_fields_and_metadata() {
+        let meta = std::collections::HashMap::from([("key".into(), "value".into())]);
+        let schema = Arc::new(Schema::new_with_metadata(
+            vec![
+                Field::new("label", DataType::Utf8, true).with_metadata(meta.clone()),
+                Field::new("items", DataType::new_list(DataType::Utf8, true), false),
+            ],
+            meta,
+        ));
+        let ctx = SessionContext::new();
+        for views in [false, true] {
+            let declared = super::parquet_query_schema(&schema, views);
+            assert_eq!(declared.metadata(), schema.metadata());
+            assert_eq!(declared.field(0).metadata(), schema.field(0).metadata());
+            assert!(Arc::ptr_eq(&declared.fields()[1], &schema.fields()[1]));
+            let (_, source) =
+                build_parquet_scan_components(declared.clone(), &[], &ctx.state()).unwrap();
+            assert_eq!(source.table_schema().file_schema(), &declared);
+            assert_eq!(
+                declared.field(0).data_type(),
+                if views {
+                    &DataType::Utf8View
+                } else {
+                    &DataType::Utf8
+                }
+            );
         }
     }
 
@@ -5644,24 +6140,20 @@ mod tests {
     #[test]
     fn string_timestamp() {
         let timestamp = "2023-01-01T00:00:00";
-        let binexpr = BinaryExpr {
-            left: Box::new(Expr::Column("timestamp_column".into())),
-            op: Operator::Lt,
-            right: Box::new(Expr::Literal(
-                ScalarValue::Utf8(Some(timestamp.to_owned())),
-                None,
-            )),
-        };
-
-        let time_partition = Some("timestamp_column".to_string());
-        let result = extract_timestamp_bound(&binexpr, &time_partition);
-
-        let expected = Some((
-            Operator::Lt,
-            NaiveDateTime::parse_from_str(timestamp, "%Y-%m-%dT%H:%M:%S").unwrap(),
-        ));
-
-        assert_eq!(result, expected);
+        let time_partition = Some("timestamp_column".to_owned());
+        let expected = Some((Operator::Lt, timestamp.parse::<NaiveDateTime>().unwrap()));
+        for string in [
+            ScalarValue::Utf8,
+            ScalarValue::LargeUtf8,
+            ScalarValue::Utf8View,
+        ] {
+            let binexpr = BinaryExpr {
+                left: Box::new(Expr::Column("timestamp_column".into())),
+                op: Operator::Lt,
+                right: Box::new(Expr::Literal(string(Some(timestamp.to_owned())), None)),
+            };
+            assert_eq!(extract_timestamp_bound(&binexpr, &time_partition), expected);
+        }
     }
 
     #[test]
@@ -6044,6 +6536,7 @@ mod staging_disk_tests {
             None,
             &[],
             None,
+            None,
         )
         .await
         .unwrap()
@@ -6065,6 +6558,7 @@ mod staging_disk_tests {
             Some(&vec![2]),
             &[filter],
             None,
+            None,
         )
         .await
         .unwrap()
@@ -6074,7 +6568,7 @@ mod staging_disk_tests {
         assert_eq!(ids(&filtered), expected);
 
         assert!(
-            staging_disk_plan(table_schema(), vec![], &state, None, &[], None)
+            staging_disk_plan(table_schema(), vec![], &state, None, &[], None, None)
                 .await
                 .unwrap()
                 .is_none()
@@ -6100,6 +6594,7 @@ mod staging_disk_tests {
             None,
             &[],
             None,
+            None,
         )
         .await
         .unwrap()
@@ -6120,7 +6615,7 @@ mod staging_disk_tests {
             .unwrap()
             .set_len(len - 3)
             .unwrap();
-        let plan = staging_disk_plan(table_schema(), capture.disk, &state, None, &[], None)
+        let plan = staging_disk_plan(table_schema(), capture.disk, &state, None, &[], None, None)
             .await
             .unwrap()
             .unwrap();
@@ -6142,6 +6637,7 @@ mod staging_disk_tests {
             Some(&vec![]),
             &[],
             None,
+            None,
         )
         .await
         .unwrap()
@@ -6158,10 +6654,18 @@ mod staging_disk_tests {
             Field::new("id", DataType::Int32, true),
             Field::new("absent_col", DataType::Int64, true),
         ]));
-        let plan = staging_disk_plan(wide_schema, capture.disk, &state, Some(&vec![3]), &[], None)
-            .await
-            .unwrap()
-            .unwrap();
+        let plan = staging_disk_plan(
+            wide_schema,
+            capture.disk,
+            &state,
+            Some(&vec![3]),
+            &[],
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         let batches = collect(plan, ctx.task_ctx()).await.unwrap();
         let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(total_rows, 150);
@@ -6254,6 +6758,7 @@ mod staging_disk_tests {
             Some(&vec![1]),
             &[],
             None,
+            None,
         )
         .await
         .unwrap()
@@ -6266,11 +6771,18 @@ mod staging_disk_tests {
         assert_eq!(ids(&batches), (0..next_id).collect::<Vec<_>>());
 
         // Limited scan keeps a single partition and returns the newest rows first.
-        let limited_plan =
-            staging_disk_plan(schema, capture.disk, &state, Some(&vec![1]), &[], Some(5))
-                .await
-                .unwrap()
-                .unwrap();
+        let limited_plan = staging_disk_plan(
+            schema,
+            capture.disk,
+            &state,
+            Some(&vec![1]),
+            &[],
+            Some(5),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(limited_plan.output_partitioning().partition_count(), 1);
         let limited_batches = collect(limited_plan, ctx.task_ctx()).await.unwrap();
         let limited_ids: Vec<i32> = limited_batches
@@ -6346,10 +6858,18 @@ mod staging_disk_tests {
         let ctx = SessionContext::new_with_config(config);
         let state = ctx.state();
 
-        let plan = staging_disk_plan(schema, capture.disk, &state, Some(&vec![2]), &[], None)
-            .await
-            .unwrap()
-            .unwrap();
+        let plan = staging_disk_plan(
+            schema,
+            capture.disk,
+            &state,
+            Some(&vec![2]),
+            &[],
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         // Dictionary streams must stay in a single partition in forward IPC order.
         assert_eq!(plan.output_partitioning().partition_count(), 1);
         let batches = collect(plan, ctx.task_ctx()).await.unwrap();
@@ -6403,6 +6923,7 @@ mod staging_disk_tests {
                     proj.as_ref(),
                     &[],
                     None,
+                    None,
                 )
                 .await
                 .unwrap()
@@ -6431,6 +6952,7 @@ mod staging_disk_tests {
             Some(&vec![2]),
             &[],
             None,
+            None,
         )
         .await
         .unwrap()
@@ -6441,6 +6963,7 @@ mod staging_disk_tests {
             &state,
             Some(&vec![]),
             &[],
+            None,
             None,
         )
         .await
@@ -6523,6 +7046,25 @@ mod track_q1_tests {
         lit(ScalarValue::TimestampMillisecond(Some(ms), None))
     }
 
+    #[test]
+    fn fractional_timestamp_predicate_remains_a_staging_residual() {
+        let schema = Schema::new(vec![Field::new(
+            DEFAULT_TIMESTAMP_KEY,
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            true,
+        )]);
+        let fractional = col(DEFAULT_TIMESTAMP_KEY)
+            .lt(lit(ScalarValue::TimestampNanosecond(Some(-500_000), None)));
+        let filters = [
+            col(DEFAULT_TIMESTAMP_KEY).gt_eq(ts_lit(-2)),
+            fractional.clone(),
+        ];
+        let range = super::extract_staging_timestamp_ms_range(&schema, &filters, None).unwrap();
+        assert!(range.has_exact_time_filter);
+        assert!(!range.all_exact_time_only);
+        assert_eq!(range.residual_filters, [fractional]);
+    }
+
     fn write_parquet(path: &Path, batch: &RecordBatch) -> File {
         let file = fs::File::create(path).unwrap();
         let mut writer = ArrowWriter::try_new(file, batch.schema(), None).unwrap();
@@ -6539,7 +7081,9 @@ mod track_q1_tests {
         schema: SchemaRef,
         time_partition: Option<String>,
         manifest_files: Vec<File>,
-        staged_memory: Vec<RecordBatch>,
+        published_store: ObjectStoreUrl,
+        staging: StagingCapture,
+        staged_parquet: Vec<PartitionedFile>,
     }
 
     #[async_trait::async_trait]
@@ -6587,25 +7131,24 @@ mod track_q1_tests {
                 Some((&exact_filter_plan, &self.schema)),
             );
 
-            if !self.staged_memory.is_empty() {
-                staging_execution_plans(
-                    &self.schema,
-                    &mut execution_plans,
-                    projection,
-                    filters,
-                    limit,
-                    state,
-                    (
-                        StagingCapture {
-                            memory: self.staged_memory.clone(),
-                            disk: Vec::new(),
-                        },
-                        Vec::new(),
-                    ),
-                    1024,
-                )
-                .await?;
-            }
+            staging_execution_plans(
+                &self.schema,
+                &mut execution_plans,
+                projection,
+                filters,
+                limit,
+                state,
+                (
+                    StagingCapture {
+                        memory: self.staging.memory.clone(),
+                        disk: self.staging.disk.clone(),
+                    },
+                    self.staged_parquet.clone(),
+                ),
+                1024,
+                self.time_partition.as_deref(),
+            )
+            .await?;
 
             if !surviving.is_empty() {
                 let can_use_interior_row_count =
@@ -6636,7 +7179,7 @@ mod track_q1_tests {
                     );
                     let plan = parquet_scan_plan_with_cache_options(
                         self.schema.clone(),
-                        ObjectStoreUrl::local_filesystem(),
+                        self.published_store.clone(),
                         partitions,
                         statistics,
                         projection,
@@ -6661,7 +7204,7 @@ mod track_q1_tests {
                     );
                     let plan = parquet_scan_plan_with_cache_options(
                         self.schema.clone(),
-                        ObjectStoreUrl::local_filesystem(),
+                        self.published_store.clone(),
                         partitions,
                         statistics,
                         projection,
@@ -6686,6 +7229,228 @@ mod track_q1_tests {
                 Ok(execution_plans.pop().unwrap())
             } else {
                 UnionExec::try_new(execution_plans)
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn string_views_match_offset_results_across_staging_and_published_parquet() {
+        use crate::{
+            OBJECT_STORE_DATA_GRANULARITY,
+            parseable::{
+                StagingMemoryBudget,
+                staging::writer::{MemWriter, Writer},
+            },
+            utils::time::TimeRange,
+        };
+        use arrow_array::StringViewArray;
+        use datafusion::{
+            datasource::physical_plan::FileSource, execution::session_state::SessionStateBuilder,
+        };
+        use object_store::{ObjectStoreExt, memory::InMemory};
+
+        let dir = TempDir::new().unwrap();
+        let stored = Arc::new(Schema::new(vec![
+            Field::new(
+                DEFAULT_TIMESTAMP_KEY,
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("app", DataType::Utf8, true),
+        ]));
+        let batch = |source: i64| {
+            RecordBatch::try_new(
+                stored.clone(),
+                vec![
+                    Arc::new(TimestampMillisecondArray::from_iter_values(
+                        (0..48).map(|i| 4 * i + source),
+                    )),
+                    Arc::new(StringArray::from_iter((0..48).map(|i| match i % 4 {
+                        0 => None,
+                        1 => Some("api"),
+                        2 => Some("Api-very-long-label"),
+                        _ => Some("worker"),
+                    }))),
+                ],
+            )
+            .unwrap()
+        };
+        let memory = batch(0);
+        let ipc = batch(1);
+        let staged = write_parquet(&dir.path().join("staging.parquet"), &batch(2));
+        let published_path = dir.path().join("published.parquet");
+        let mut published = write_parquet(&published_path, &batch(3));
+        let store = Arc::new(InMemory::new());
+        published.file_path = "published.parquet".to_owned();
+        store
+            .put(
+                &object_store::path::Path::from(published.file_path.as_str()),
+                fs::read(published_path).unwrap().into(),
+            )
+            .await
+            .unwrap();
+        let published_store = ObjectStoreUrl::parse("memory://archive").unwrap();
+        let mut writer = Writer {
+            mem: Some(MemWriter::with_budget(StagingMemoryBudget::new(0))),
+            disk: Default::default(),
+        };
+        let range = TimeRange::granularity_range(chrono::Utc::now(), OBJECT_STORE_DATA_GRANULARITY);
+        writer
+            .push_disk_and_memory("rows", "key", &ipc, dir.path().join("rows.arrows"), range)
+            .unwrap();
+        let disk = writer.capture(&stored).unwrap().disk;
+        assert_eq!(disk.len(), 1);
+        let mut baseline = Vec::new();
+        for views in [false, true] {
+            let mut config = SessionConfig::new().with_target_partitions(2);
+            let options = config.options_mut();
+            options.execution.parquet.schema_force_view_types = views;
+            options.execution.parquet.pushdown_filters = true;
+            options.optimizer.enable_dynamic_filter_pushdown = true;
+            let schema = super::parquet_query_schema(
+                &stored,
+                options.execution.parquet.schema_force_view_types,
+            );
+            let ctx = SessionContext::new_with_state(
+                SessionStateBuilder::new()
+                    .with_default_features()
+                    .with_config(config)
+                    .with_physical_optimizer_rule(Arc::new(
+                        crate::query::ordered_topk::ProgressiveTopKRule,
+                    ))
+                    .build(),
+            );
+            ctx.runtime_env()
+                .register_object_store(published_store.as_ref(), store.clone());
+            let state = ctx.state();
+            let (_, source) =
+                super::build_parquet_scan_components(schema.clone(), &[], &state).unwrap();
+            let expected = if views {
+                &DataType::Utf8View
+            } else {
+                &DataType::Utf8
+            };
+            assert_eq!(
+                source.table_schema().file_schema().field(1).data_type(),
+                expected
+            );
+            let parquet_file = PartitionedFile::new(staged.file_path.clone(), staged.file_size);
+            let plan = super::parquet_scan_plan(
+                schema.clone(),
+                ObjectStoreUrl::local_filesystem(),
+                vec![vec![parquet_file.clone()]],
+                datafusion::common::Statistics::new_unknown(&schema),
+                Some(&vec![1]),
+                &[],
+                None,
+                &state,
+                1024,
+                super::ParquetScanSource::Staging,
+            )
+            .await
+            .unwrap();
+            let decoded = collect(plan, ctx.task_ctx()).await.unwrap();
+            assert_eq!(decoded[0].column(0).data_type(), expected);
+            assert_eq!(decoded[0].column(0).as_any().is::<StringViewArray>(), views);
+
+            ctx.register_table(
+                "t",
+                Arc::new(InteriorSplitTestTable {
+                    published_store: published_store.clone(),
+                    schema: schema.clone(),
+                    staging: StagingCapture {
+                        memory: vec![memory.clone()],
+                        disk: disk.clone(),
+                    },
+                    staged_parquet: vec![parquet_file],
+                    manifest_files: vec![published.clone()],
+                    time_partition: None,
+                }),
+            )
+            .unwrap();
+            ctx.register_table(
+                "empty_t",
+                Arc::new(InteriorSplitTestTable {
+                    published_store: ObjectStoreUrl::local_filesystem(),
+                    schema,
+                    time_partition: None,
+                    staging: StagingCapture::default(),
+                    staged_parquet: Vec::new(),
+                    manifest_files: Vec::new(),
+                }),
+            )
+            .unwrap();
+            let topk = "SELECT p_timestamp, app FROM t ORDER BY p_timestamp DESC LIMIT 100";
+            let queries = [
+                (
+                    "SELECT app, p_timestamp FROM t WHERE app = 'api' ORDER BY p_timestamp",
+                    48,
+                ),
+                ("SELECT app, count(*) FROM t GROUP BY app ORDER BY app", 4),
+                (
+                    "SELECT app, p_timestamp FROM t WHERE app ILIKE 'api%' ORDER BY p_timestamp",
+                    96,
+                ),
+                (topk, 100),
+                (
+                    "SELECT app, p_timestamp FROM t ORDER BY app DESC NULLS LAST, p_timestamp LIMIT 100",
+                    100,
+                ),
+                ("SELECT app FROM t WHERE app = 'worker' LIMIT 2", 2),
+                (
+                    "SELECT * FROM (SELECT app, p_timestamp FROM t UNION ALL SELECT app, p_timestamp FROM empty_t) ORDER BY p_timestamp",
+                    192,
+                ),
+                (
+                    "SELECT app, p_timestamp FROM (SELECT app, p_timestamp FROM t LIMIT 500) ORDER BY p_timestamp",
+                    192,
+                ),
+                ("SELECT app FROM empty_t", 0),
+                ("SELECT min(app) AS app, max(app) AS last FROM t", 1),
+            ];
+            for (i, (sql, count)) in queries.into_iter().enumerate() {
+                let plan = ctx
+                    .sql(sql)
+                    .await
+                    .unwrap()
+                    .create_physical_plan()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    plan.schema().field_with_name("app").unwrap().data_type(),
+                    expected,
+                    "{sql}"
+                );
+                if sql == topk {
+                    let display = displayable(plan.as_ref()).indent(true).to_string();
+                    assert!(display.contains("ProgressiveTopKExec"), "{display}");
+                    assert!(
+                        display
+                            .lines()
+                            .any(|line| line.contains("file_type=parquet")
+                                && line.contains("DynamicFilter")),
+                        "{display}"
+                    );
+                }
+                let batches = collect(plan, ctx.task_ctx()).await.unwrap();
+                // PromQL and Traces use this row converter. Check the HTTP SQL
+                // response writer independently against the same rows.
+                let rows = crate::utils::arrow::record_batches_to_json(&batches).unwrap();
+                let response = crate::response::QueryResponse {
+                    records: batches,
+                    fields: Vec::new(),
+                    fill_null: false,
+                    with_fields: false,
+                };
+                let json: Vec<serde_json::Map<String, serde_json::Value>> =
+                    serde_json::from_slice(&response.to_json_bytes().unwrap()).unwrap();
+                assert_eq!(json, rows, "{sql}");
+                assert_eq!(rows.len(), count, "{sql}");
+                if views {
+                    assert_eq!(rows, baseline[i], "{sql}");
+                } else {
+                    baseline.push(rows);
+                }
             }
         }
     }
@@ -6824,6 +7589,7 @@ mod track_q1_tests {
             &state,
             (StagingCapture::default(), Vec::new()),
             1024,
+            None,
         )
         .await
         .unwrap();
@@ -6846,6 +7612,7 @@ mod track_q1_tests {
                 Vec::new(),
             ),
             1024,
+            None,
         )
         .await
         .unwrap();
@@ -6883,6 +7650,7 @@ mod track_q1_tests {
                 Vec::new(),
             ),
             1024,
+            None,
         )
         .await
         .unwrap();
@@ -6921,6 +7689,7 @@ mod track_q1_tests {
                 Vec::new(),
             ),
             1024,
+            None,
         )
         .await
         .unwrap();
@@ -6954,6 +7723,7 @@ mod track_q1_tests {
                 vec![PartitionedFile::new(pq_file.file_path, pq_file.file_size)],
             ),
             1024,
+            None,
         )
         .await
         .unwrap();
@@ -7112,10 +7882,15 @@ mod track_q1_tests {
             ctx.register_table(
                 "t",
                 Arc::new(InteriorSplitTestTable {
+                    published_store: ObjectStoreUrl::local_filesystem(),
                     schema: schema.clone(),
                     time_partition: None,
                     manifest_files: manifest_files_oldest_first.clone(),
-                    staged_memory: vec![staged_batch.clone()],
+                    staging: StagingCapture {
+                        memory: vec![staged_batch.clone()],
+                        disk: vec![],
+                    },
+                    staged_parquet: Vec::new(),
                 }),
             )
             .unwrap();
@@ -7345,10 +8120,12 @@ mod track_q1_tests {
         ctx.register_table(
             "t",
             Arc::new(InteriorSplitTestTable {
+                published_store: ObjectStoreUrl::local_filesystem(),
                 schema: schema.clone(),
                 time_partition: None,
                 manifest_files: vec![f_end, f_mid2, f_mid1, f_start],
-                staged_memory: Vec::new(),
+                staging: StagingCapture::default(),
+                staged_parquet: Vec::new(),
             }),
         )
         .unwrap();
@@ -7424,10 +8201,12 @@ mod track_q1_tests {
         ctx.register_table(
             "t",
             Arc::new(InteriorSplitTestTable {
+                published_store: ObjectStoreUrl::local_filesystem(),
                 schema,
                 time_partition: None,
                 manifest_files: vec![f_mid],
-                staged_memory: Vec::new(),
+                staging: StagingCapture::default(),
+                staged_parquet: Vec::new(),
             }),
         )
         .unwrap();
@@ -7626,10 +8405,12 @@ mod track_q1_tests {
         ctx.register_table(
             "t",
             Arc::new(InteriorSplitTestTable {
+                published_store: ObjectStoreUrl::local_filesystem(),
                 schema: nullable_schema,
                 time_partition: None,
                 manifest_files: vec![f_null],
-                staged_memory: Vec::new(),
+                staging: StagingCapture::default(),
+                staged_parquet: Vec::new(),
             }),
         )
         .unwrap();
@@ -7694,10 +8475,12 @@ mod track_q1_tests {
         ctx.register_table(
             "t",
             Arc::new(InteriorSplitTestTable {
+                published_store: ObjectStoreUrl::local_filesystem(),
                 schema: schema.clone(),
                 time_partition: custom_tp.clone(),
                 manifest_files: vec![f],
-                staged_memory: Vec::new(),
+                staging: StagingCapture::default(),
+                staged_parquet: Vec::new(),
             }),
         )
         .unwrap();
@@ -7842,10 +8625,12 @@ mod track_q1_tests {
         ctx.register_table(
             "t",
             Arc::new(InteriorSplitTestTable {
+                published_store: ObjectStoreUrl::local_filesystem(),
                 schema,
                 time_partition: None,
                 manifest_files: vec![f3, f2, f1],
-                staged_memory: Vec::new(),
+                staging: StagingCapture::default(),
+                staged_parquet: Vec::new(),
             }),
         )
         .unwrap();
@@ -8087,6 +8872,7 @@ mod track_q1_tests {
             None,
             &err_filter,
             None,
+            None,
         )
         .await
         .unwrap()
@@ -8117,6 +8903,7 @@ mod track_q1_tests {
             None,
             &none_filter,
             None,
+            None,
         )
         .await
         .unwrap()
@@ -8137,6 +8924,7 @@ mod track_q1_tests {
             None,
             &err_filter,
             Some(3),
+            None,
         )
         .await
         .unwrap()
@@ -8659,10 +9447,12 @@ mod track_q1_tests {
         ctx.register_table(
             "t",
             Arc::new(InteriorSplitTestTable {
+                published_store: ObjectStoreUrl::local_filesystem(),
                 schema,
                 time_partition: None,
                 manifest_files: interior,
-                staged_memory: Vec::new(),
+                staging: StagingCapture::default(),
+                staged_parquet: Vec::new(),
             }),
         )
         .unwrap();
@@ -8820,6 +9610,7 @@ mod track_q1_tests {
             None,
             &[exact_time, cast_pred],
             None,
+            None,
         )
         .await
         .unwrap()
@@ -8924,6 +9715,7 @@ mod track_q1_tests {
             &ctx.state(),
             None,
             &[col("level").eq(lit("error"))],
+            None,
             None,
         )
         .await
@@ -9147,6 +9939,7 @@ mod reversed_staging_memory_tests {
             &ctx.state(),
             staged(records),
             1024,
+            None,
         )
         .await
         .unwrap();
@@ -9319,6 +10112,7 @@ mod reversed_staging_memory_tests {
                         &state,
                         staged(&records),
                         1024,
+                        None,
                     )
                     .await
                     .unwrap();
@@ -9495,6 +10289,7 @@ mod reversed_staging_memory_tests {
                 state,
                 staged(&self.records),
                 1024,
+                None,
             )
             .await?;
             Ok(plans.pop().expect("the staged rows"))
@@ -9583,6 +10378,601 @@ mod reversed_staging_memory_tests {
             if limited {
                 assert!(!display.contains("FilterExec"), "{sql}:\n{display}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod zero_clone_selection_tests {
+    use std::sync::Arc;
+
+    use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
+    use datafusion::{
+        execution::object_store::ObjectStoreUrl,
+        prelude::{Expr, col, lit},
+        scalar::ScalarValue,
+    };
+
+    use datafusion::{
+        common::Statistics,
+        datasource::{
+            listing::PartitionedFile, physical_plan::ParquetSource, source::DataSourceExec,
+        },
+        physical_plan::ExecutionPlan,
+        prelude::SessionContext,
+    };
+    use object_store::memory::InMemory;
+
+    use super::{
+        ExactTimeFilterPlan, HOT_TIER_CACHE_SCOPE, LocalParquetOrigin, ManifestExt,
+        ParquetCachePolicy, ParquetScanSource, SelectedManifestFiles, SmallFileCacheSettings,
+        local_immutable_cache_enabled, parquet_scan_plan, parquet_scan_plan_with_cache_options,
+        partitioned_files, partitioned_scan_files, truncate_manifest_files_for_limit,
+    };
+    use crate::catalog::{
+        column::{Column, Int64Type, ManifestTimeUnit, StatsProvenance, TypedStatistics},
+        manifest::{File, Manifest},
+    };
+    use crate::event::DEFAULT_TIMESTAMP_KEY;
+
+    type SharedManifest = Option<Arc<Manifest>>;
+
+    fn int_column(name: &str, min: i64, max: i64, provenance: Option<StatsProvenance>) -> Column {
+        Column {
+            name: name.to_owned(),
+            stats: Some(TypedStatistics::Int(Int64Type { min, max })),
+            null_count: Some(0),
+            uncompressed_size: 0,
+            compressed_size: 0,
+            stats_provenance: provenance,
+        }
+    }
+
+    /// A file with an `id` column spanning `[id_min, id_max]` and a certified
+    /// millisecond `p_timestamp` column spanning `[ts_min, ts_max]`.
+    fn file(
+        path: &str,
+        rows: u64,
+        (id_min, id_max): (i64, i64),
+        (ts_min, ts_max): (i64, i64),
+    ) -> File {
+        File {
+            file_path: path.to_owned(),
+            num_rows: rows,
+            file_size: rows * 10,
+            columns: vec![
+                int_column(
+                    DEFAULT_TIMESTAMP_KEY,
+                    ts_min,
+                    ts_max,
+                    Some(StatsProvenance {
+                        complete_row_groups: true,
+                        exact_min_max: true,
+                        timestamp_unit: Some(ManifestTimeUnit::Millisecond),
+                    }),
+                ),
+                int_column("id", id_min, id_max, None),
+            ],
+            ..File::default()
+        }
+    }
+
+    fn manifest(files: Vec<File>) -> SharedManifest {
+        Some(Arc::new(Manifest {
+            files,
+            ..Manifest::default()
+        }))
+    }
+
+    fn schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new(
+                DEFAULT_TIMESTAMP_KEY,
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("id", DataType::Int64, false),
+        ]))
+    }
+
+    fn ts_lit(ms: i64) -> Expr {
+        lit(ScalarValue::TimestampMillisecond(Some(ms), None))
+    }
+
+    /// Snapshot of three manifests (plus a missing one) whose `id` and time
+    /// ranges grow with age order: manifest `m`, file `f` covers ids
+    /// `[100m + 10f, 100m + 10f + 9]` and the minute `10m + f`.
+    fn snapshot_manifests() -> Vec<SharedManifest> {
+        let mut manifests = Vec::new();
+        for m in 0..3_i64 {
+            let files = (0..4_i64)
+                .map(|f| {
+                    let id = 100 * m + 10 * f;
+                    let minute = 60_000 * (10 * m + f);
+                    file(
+                        &format!("m{m}/f{f}.parquet"),
+                        5 + f as u64,
+                        (id, id + 9),
+                        (minute, minute + 59_999),
+                    )
+                })
+                .collect();
+            manifests.push(manifest(files));
+            if m == 1 {
+                manifests.push(None);
+            }
+        }
+        manifests
+    }
+
+    /// The pre-zero-clone selection: deep-clone every file, reverse, prune,
+    /// truncate.
+    fn cloned_selection(
+        manifests: &[SharedManifest],
+        filters: &[Expr],
+        limit: Option<usize>,
+        exact_filter_plan: Option<(&ExactTimeFilterPlan, &SchemaRef)>,
+    ) -> Vec<String> {
+        let mut files: Vec<File> = manifests
+            .iter()
+            .flat_map(|manifest| {
+                manifest
+                    .as_ref()
+                    .map(|m| m.files.clone())
+                    .unwrap_or_default()
+            })
+            .rev()
+            .collect();
+        files.retain(|file| !filters.iter().any(|filter| file.can_be_pruned(filter)));
+        truncate_manifest_files_for_limit(&mut files, limit, filters.is_empty(), exact_filter_plan);
+        files.into_iter().map(|file| file.file_path).collect()
+    }
+
+    fn selected_paths(selected: &SelectedManifestFiles) -> Vec<String> {
+        selected
+            .files()
+            .map(|file| file.file_path.clone())
+            .collect()
+    }
+
+    /// Whether `file` is the very entry stored in one of `manifests`.
+    fn borrowed_from(manifests: &[SharedManifest], file: &File) -> bool {
+        manifests.iter().any(|manifest| {
+            manifest
+                .as_ref()
+                .is_some_and(|m| m.files.iter().any(|entry| std::ptr::eq(entry, file)))
+        })
+    }
+
+    #[test]
+    fn selection_borrows_shared_manifests_newest_first_and_releases_them() {
+        let cache = snapshot_manifests();
+        let selected = SelectedManifestFiles::select(cache.clone(), &[], None, None);
+
+        let expected: Vec<String> = (0..3)
+            .rev()
+            .flat_map(|m| (0..4).rev().map(move |f| format!("m{m}/f{f}.parquet")))
+            .collect();
+        assert_eq!(selected_paths(&selected), expected);
+        assert_eq!(
+            selected_paths(&selected),
+            cloned_selection(&cache, &[], None, None)
+        );
+        assert!(selected.files().all(|file| borrowed_from(&cache, file)));
+        // The missing manifest is not retained; present ones are shared, not copied.
+        assert_eq!(selected.manifests.len(), 3);
+        for manifest in cache.iter().flatten() {
+            assert_eq!(Arc::strong_count(manifest), 2);
+        }
+
+        drop(selected);
+        for manifest in cache.iter().flatten() {
+            assert_eq!(Arc::strong_count(manifest), 1);
+        }
+    }
+
+    #[test]
+    fn selection_prunes_across_manifests_like_cloned_selection() {
+        let cache = snapshot_manifests();
+        let filter_sets = [
+            vec![col("id").gt(lit(115_i64))],
+            vec![col("id").lt(lit(25_i64))],
+            vec![col("id").gt_eq(lit(105_i64)), col("id").lt_eq(lit(219_i64))],
+            vec![col("id").gt(lit(10_000_i64))],
+            vec![col("unknown").eq(lit(1_i64))],
+        ];
+        for filters in &filter_sets {
+            let selected = SelectedManifestFiles::select(cache.clone(), filters, None, None);
+            assert_eq!(
+                selected_paths(&selected),
+                cloned_selection(&cache, filters, None, None),
+                "{filters:?}"
+            );
+            assert!(selected.files().all(|file| borrowed_from(&cache, file)));
+        }
+        let pruned = SelectedManifestFiles::select(cache.clone(), &filter_sets[0], None, None);
+        assert_eq!(
+            selected_paths(&pruned),
+            [
+                "m2/f3.parquet",
+                "m2/f2.parquet",
+                "m2/f1.parquet",
+                "m2/f0.parquet",
+                "m1/f3.parquet",
+                "m1/f2.parquet",
+                "m1/f1.parquet"
+            ]
+        );
+    }
+
+    #[test]
+    fn parallel_prune_preserves_newest_first_order() {
+        let per_manifest = SelectedManifestFiles::PARALLEL_PRUNE_MIN_FILES / 2 + 7;
+        let cache: Vec<SharedManifest> = (0..3)
+            .map(|m| {
+                manifest(
+                    (0..per_manifest)
+                        .map(|f| {
+                            let id = (m * per_manifest + f) as i64;
+                            file(&format!("m{m}/f{f}.parquet"), 1, (id, id), (0, 0))
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        // Keep every third file so the parallel path must keep gaps in order.
+        let filters = [col("id").gt(lit(-1_i64))];
+        let keep_all = SelectedManifestFiles::select(cache.clone(), &filters, None, None);
+        assert!(keep_all.selected.len() >= SelectedManifestFiles::PARALLEL_PRUNE_MIN_FILES);
+        assert_eq!(
+            selected_paths(&keep_all),
+            cloned_selection(&cache, &filters, None, None)
+        );
+
+        let upper = (per_manifest * 2) as i64;
+        let filters = [col("id").lt(lit(upper))];
+        let selected = SelectedManifestFiles::select(cache.clone(), &filters, Some(25), None);
+        assert_eq!(
+            selected_paths(&selected),
+            cloned_selection(&cache, &filters, Some(25), None)
+        );
+        assert!(selected.files().all(|file| borrowed_from(&cache, file)));
+    }
+
+    #[test]
+    fn limit_truncation_matches_cloned_selection() {
+        let cache = snapshot_manifests();
+        let total: usize = 12;
+        for limit in [
+            None,
+            Some(0),
+            Some(1),
+            Some(8),
+            Some(9),
+            Some(30),
+            Some(10_000),
+        ] {
+            let selected = SelectedManifestFiles::select(cache.clone(), &[], limit, None);
+            assert_eq!(
+                selected_paths(&selected),
+                cloned_selection(&cache, &[], limit, None),
+                "limit {limit:?}"
+            );
+        }
+        // Newest file holds 8 rows, the next 7: LIMIT 9 needs exactly two files.
+        assert_eq!(
+            SelectedManifestFiles::select(cache.clone(), &[], Some(9), None)
+                .files()
+                .len(),
+            2
+        );
+        assert_eq!(
+            SelectedManifestFiles::select(cache.clone(), &[], None, None)
+                .files()
+                .len(),
+            total
+        );
+
+        // Exact time bounds: interior files count toward the limit; with any
+        // inexact filter nothing is truncated.
+        let schema = schema();
+        let exact = vec![col(DEFAULT_TIMESTAMP_KEY).gt_eq(ts_lit(60_000 * 5))];
+        let exact_plan = ExactTimeFilterPlan::new(&exact, &None);
+        let mixed = vec![exact[0].clone(), col("id").gt(lit(0_i64))];
+        let mixed_plan = ExactTimeFilterPlan::new(&mixed, &None);
+        for (filters, plan) in [(&exact, &exact_plan), (&mixed, &mixed_plan)] {
+            for limit in [Some(1), Some(12), Some(20), None] {
+                let selected = SelectedManifestFiles::select(
+                    cache.clone(),
+                    filters,
+                    limit,
+                    Some((plan, &schema)),
+                );
+                assert_eq!(
+                    selected_paths(&selected),
+                    cloned_selection(&cache, filters, limit, Some((plan, &schema))),
+                    "{filters:?} limit {limit:?}"
+                );
+            }
+        }
+        let truncated = SelectedManifestFiles::select(
+            cache.clone(),
+            &exact,
+            Some(12),
+            Some((&exact_plan, &schema)),
+        );
+        assert_eq!(
+            selected_paths(&truncated),
+            ["m2/f3.parquet", "m2/f2.parquet"]
+        );
+        let untruncated = SelectedManifestFiles::select(
+            cache.clone(),
+            &mixed,
+            Some(12),
+            Some((&mixed_plan, &schema)),
+        );
+        assert!(untruncated.files().len() > 2);
+    }
+
+    #[test]
+    fn into_files_moves_unshared_entries_and_clones_only_shared_survivors() {
+        let cache = snapshot_manifests();
+        let path_ptr = |manifests: &[SharedManifest], path: &str| {
+            manifests
+                .iter()
+                .flatten()
+                .flat_map(|m| &m.files)
+                .find(|file| file.file_path == path)
+                .map(|file| file.file_path.as_ptr())
+                .unwrap()
+        };
+        let newest_ptr = path_ptr(&cache, "m2/f3.parquet");
+        let shared_ptr = path_ptr(&cache, "m0/f0.parquet");
+
+        // Shared with the cache: only the surviving entry is cloned and the
+        // cached manifests are left intact.
+        let filters = [col("id").lt(lit(10_i64))];
+        let files = SelectedManifestFiles::select(cache.clone(), &filters, None, None).into_files();
+        let paths: Vec<&str> = files.iter().map(|f| f.file_path.as_str()).collect();
+        assert_eq!(paths, ["m0/f0.parquet"]);
+        assert_ne!(files[0].file_path.as_ptr(), shared_ptr);
+        assert_eq!(path_ptr(&cache, "m0/f0.parquet"), shared_ptr);
+        for manifest in cache.iter().flatten() {
+            assert_eq!(Arc::strong_count(manifest), 1);
+        }
+
+        // Held only by the selection: entries are moved out, not cloned.
+        let filters = [col("id").gt_eq(lit(220_i64))];
+        let files = SelectedManifestFiles::select(cache, &filters, None, None).into_files();
+        let paths: Vec<&str> = files.iter().map(|f| f.file_path.as_str()).collect();
+        assert_eq!(paths, ["m2/f3.parquet", "m2/f2.parquet"]);
+        assert_eq!(files[0].file_path.as_ptr(), newest_ptr);
+    }
+
+    #[test]
+    fn borrowed_partitioning_matches_owned_partitioning() {
+        let cache = snapshot_manifests();
+        let schema = schema();
+        let selected = SelectedManifestFiles::select(cache.clone(), &[], None, None);
+        let borrowed: Vec<&File> = selected.files().collect();
+        let owned: Vec<File> = borrowed.iter().map(|file| (*file).clone()).collect();
+
+        let (borrowed_groups, borrowed_stats, borrowed_ordered) =
+            partitioned_scan_files(&schema, &None, borrowed, 3, false, DEFAULT_TIMESTAMP_KEY);
+        let (owned_groups, owned_stats, owned_ordered) =
+            partitioned_files(&schema, &None, owned, 3, false, DEFAULT_TIMESTAMP_KEY);
+
+        let describe = |groups: &[Vec<datafusion::datasource::listing::PartitionedFile>]| {
+            groups
+                .iter()
+                .map(|group| {
+                    group
+                        .iter()
+                        .map(|pf| {
+                            (
+                                pf.object_meta.location.to_string(),
+                                pf.object_meta.size,
+                                pf.statistics.as_deref().cloned(),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(describe(&borrowed_groups), describe(&owned_groups));
+        assert_eq!(borrowed_stats, owned_stats);
+        assert_eq!(borrowed_ordered, owned_ordered);
+        assert_eq!(borrowed_stats.num_rows.get_value(), Some(&(12 * 5 + 3 * 6)));
+    }
+
+    fn settings(budget: usize, enabled: bool) -> SmallFileCacheSettings {
+        SmallFileCacheSettings {
+            storage_scope: 0x1000,
+            budget,
+            enabled,
+            local_validation:
+                super::super::small_file_cache::LocalValidationMode::InProcessInvalidation,
+        }
+    }
+
+    #[test]
+    fn parquet_cache_policy_separates_scan_sources() {
+        use super::super::small_file_cache::{
+            LocalValidationMode, ParquetCachePolicy as CachePolicy,
+        };
+
+        let local = ObjectStoreUrl::parse("file:///").unwrap();
+        let s3 = ObjectStoreUrl::parse("s3://bucket").unwrap();
+        let gcs = ObjectStoreUrl::parse("gs://bucket").unwrap();
+        let azure = ObjectStoreUrl::parse("az://container").unwrap();
+        let budget = 64 << 20;
+
+        // Staging leases are never cached, whatever the store URL, and never
+        // consult the server settings.
+        for url in [&local, &s3, &gcs] {
+            let policy = ParquetCachePolicy::classify(ParquetScanSource::Staging, url);
+            assert_eq!(policy, ParquetCachePolicy::Bypass);
+            assert_eq!(
+                policy.into_small_file_cache_policy(|| panic!("staging read cache settings")),
+                CachePolicy::Bypass
+            );
+        }
+
+        // Hot-tier files are immutable local files regardless of the URL.
+        for url in [&local, &s3] {
+            assert_eq!(
+                ParquetCachePolicy::classify(ParquetScanSource::HotTier, url),
+                ParquetCachePolicy::LocalImmutable(LocalParquetOrigin::HotTier)
+            );
+        }
+        assert_eq!(
+            ParquetCachePolicy::classify(ParquetScanSource::Published, &local),
+            ParquetCachePolicy::LocalImmutable(LocalParquetOrigin::LocalStore)
+        );
+        for url in [&s3, &gcs, &azure] {
+            let policy = ParquetCachePolicy::classify(ParquetScanSource::Published, url);
+            assert_eq!(policy, ParquetCachePolicy::Remote);
+            assert_eq!(
+                policy.into_small_file_cache_policy(|| settings(budget, true)),
+                CachePolicy::Remote {
+                    scope: 0x1000,
+                    budget,
+                }
+            );
+            assert_eq!(
+                policy.into_small_file_cache_policy(|| settings(budget, false)),
+                CachePolicy::Bypass
+            );
+            assert_eq!(
+                policy.into_small_file_cache_policy(|| settings(0, true)),
+                CachePolicy::Bypass
+            );
+        }
+
+        // Local immutable files map to `small_file_cache::ParquetCachePolicy::LocalImmutable`
+        // with their own scope and `Stat` validation for HotTier copies.
+        for (origin, scope, validation) in [
+            (
+                LocalParquetOrigin::LocalStore,
+                0x1000,
+                LocalValidationMode::InProcessInvalidation,
+            ),
+            (
+                LocalParquetOrigin::HotTier,
+                HOT_TIER_CACHE_SCOPE,
+                LocalValidationMode::Stat,
+            ),
+        ] {
+            assert!(local_immutable_cache_enabled(origin));
+            let policy = ParquetCachePolicy::LocalImmutable(origin);
+            assert_eq!(
+                policy.into_small_file_cache_policy(|| settings(budget, true)),
+                CachePolicy::local_immutable(scope, budget, validation)
+            );
+            assert_eq!(
+                policy.into_small_file_cache_policy(|| settings(0, true)),
+                CachePolicy::Bypass
+            );
+            assert_eq!(
+                policy.into_small_file_cache_policy(|| settings(budget, false)),
+                CachePolicy::Bypass
+            );
+        }
+        assert_ne!(HOT_TIER_CACHE_SCOPE % std::mem::align_of::<usize>(), 0);
+    }
+
+    #[test]
+    fn cache_options_compat_routes_local_and_remote_policies() {
+        use super::super::small_file_cache::{
+            LocalValidationMode, ParquetCachePolicy as CachePolicy,
+        };
+
+        for url in ["file:///", "s3://bucket", "gs://bucket", "az://container"] {
+            let object_store_url = ObjectStoreUrl::parse(url).unwrap();
+            for (budget, enabled) in [(1 << 20, true), (0, true), (1 << 20, false)] {
+                let policy =
+                    ParquetCachePolicy::classify(ParquetScanSource::Published, &object_store_url)
+                        .into_small_file_cache_policy(|| settings(budget, enabled));
+                let expected = if !enabled || budget == 0 {
+                    CachePolicy::Bypass
+                } else if url == "file:///" {
+                    CachePolicy::local_immutable(
+                        0x1000,
+                        budget,
+                        LocalValidationMode::InProcessInvalidation,
+                    )
+                } else {
+                    CachePolicy::Remote {
+                        scope: 0x1000,
+                        budget,
+                    }
+                };
+                assert_eq!(policy, expected, "{url}");
+            }
+        }
+    }
+
+    fn installs_small_file_cache(plan: &Arc<dyn ExecutionPlan>) -> bool {
+        let exec = plan
+            .downcast_ref::<DataSourceExec>()
+            .expect("parquet scans are DataSourceExec");
+        let (_, source) = exec
+            .downcast_to_file_source::<ParquetSource>()
+            .expect("parquet source");
+        source
+            .parquet_file_reader_factory()
+            .is_some_and(|factory| format!("{factory:?}").starts_with("SmallFileReaderFactory"))
+    }
+
+    #[tokio::test]
+    async fn staging_scans_never_install_the_small_file_cache() {
+        let schema = schema();
+        let url = ObjectStoreUrl::parse("s3://staging-cache-check").unwrap();
+        let ctx = SessionContext::new();
+        ctx.register_object_store(url.as_ref(), Arc::new(InMemory::new()));
+        let state = ctx.state();
+        let files = || {
+            vec![
+                (0..3)
+                    .map(|i| PartitionedFile::new(format!("s/{i}.parquet"), 128))
+                    .collect::<Vec<_>>(),
+            ]
+        };
+
+        // Control: a remote published scan with the cache enabled installs it.
+        let remote = parquet_scan_plan_with_cache_options(
+            schema.clone(),
+            url.clone(),
+            files(),
+            Statistics::new_unknown(&schema),
+            None,
+            &[],
+            None,
+            &state,
+            1024,
+            (0x1000, 1 << 20, true),
+        )
+        .await
+        .unwrap();
+        assert!(installs_small_file_cache(&remote));
+
+        // Staging leases on the same store never do.
+        for url in [url, ObjectStoreUrl::local_filesystem()] {
+            let staging = parquet_scan_plan(
+                schema.clone(),
+                url,
+                files(),
+                Statistics::new_unknown(&schema),
+                None,
+                &[],
+                None,
+                &state,
+                1024,
+                ParquetScanSource::Staging,
+            )
+            .await
+            .unwrap();
+            assert!(!installs_small_file_cache(&staging));
         }
     }
 }

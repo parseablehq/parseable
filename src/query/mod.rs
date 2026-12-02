@@ -183,13 +183,21 @@ fn guarded_hot_tier_table_source(source: &Arc<dyn TableSource>) -> Option<Arc<dy
         .or_else(|| default_guarded_hot_tier_table_source(source))
 }
 
-fn get_schema_provider(tenant_id: &Option<String>) -> Box<dyn SchemaProvider> {
+fn get_schema_provider(
+    tenant_id: &Option<String>,
+    state: &SessionState,
+) -> Box<dyn SchemaProvider> {
     if let Some(provider) = SCHEMA_PROVIDER.get() {
         provider.new_provider(Some(PARSEABLE.storage().get_object_store()), tenant_id)
     } else {
         Box::new(GlobalSchemaProvider {
             storage: PARSEABLE.storage().get_object_store(),
             tenant_id: tenant_id.to_owned(),
+            schema_force_view_types: state
+                .config_options()
+                .execution
+                .parquet
+                .schema_force_view_types,
         })
     }
 }
@@ -230,11 +238,9 @@ impl InMemorySessionContext {
     }
 
     pub fn add_schema(&self, tenant_id: &str) {
-        let schema_provider = get_schema_provider(&Some(tenant_id.to_owned()));
-        self.session_context
-            .write()
-            .expect("SessionContext should be writeable")
-            .catalog("datafusion")
+        let ctx = self.get_ctx();
+        let schema_provider = get_schema_provider(&Some(tenant_id.to_owned()), &ctx.state());
+        ctx.catalog("datafusion")
             .expect("Default catalog should be available")
             .register_schema(tenant_id, schema_provider.into())
             .expect("Should be able to register new schema");
@@ -640,13 +646,13 @@ impl Query {
             // register multiple schemas
             if let Some(tenants) = PARSEABLE.list_tenants() {
                 for t in tenants.iter() {
-                    let schema_provider = get_schema_provider(&Some(t.to_owned()));
+                    let schema_provider = get_schema_provider(&Some(t.to_owned()), &state);
                     let _ = catalog.register_schema(t, schema_provider.into());
                 }
             }
         } else {
             // register just one schema
-            let schema_provider = get_schema_provider(&None);
+            let schema_provider = get_schema_provider(&None, &state);
             let _ = catalog.register_schema(
                 &state.config_options().catalog.default_schema,
                 schema_provider.into(),
@@ -759,6 +765,7 @@ impl Query {
             .with_default_features()
             .with_config(config)
             .with_runtime_env(runtime)
+            .with_optimizer_rule(Arc::new(filter_optimizer::CompiledILikeRule))
             .with_physical_optimizer_rule(Arc::new(ordered_topk::ProgressiveTopKRule));
 
         // Append any additional physical optimizer rules (e.g., enterprise partial agg pushdown)
@@ -2178,6 +2185,12 @@ mod tests {
             let table = GlobalSchemaProvider {
                 storage: PARSEABLE.storage().get_object_store(),
                 tenant_id: None,
+                schema_force_view_types: ctx
+                    .state()
+                    .config_options()
+                    .execution
+                    .parquet
+                    .schema_force_view_types,
             }
             .table(&name)
             .await

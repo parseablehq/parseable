@@ -58,15 +58,12 @@ use crate::{
     tenants::TENANT_METADATA,
     tool_executor::ToolCallHeaderError,
     users::dashboard_runtime,
-    utils::{
-        get_user_and_tenant_from_request, get_user_from_request,
-        header_parsing::{HeaderBuildError, ParseHeaderError, optional_header_str},
-    },
+    utils::header_parsing::{HeaderBuildError, ParseHeaderError, optional_header_str},
 };
 use crate::{
     rbac::Users,
     rbac::{self, role::Action},
-    utils::actix::extract_session_key,
+    utils::actix::{ParsedSessionKey, extract_session_key, shared_session_key},
 };
 
 use serde::{Deserialize, Serialize};
@@ -195,13 +192,18 @@ where
             }
         };
 
-        // an optional error to track the presence of CORRECT tenant header in case of ingestion
+        let mut key = shared_session_key(req.request());
+        // Defer semantic tenant errors until the credential has been selected.
         let mut header_error = None;
-        let user_and_tenant_id =
-            match get_user_and_tenant(&self.action, &mut req, &mut header_error) {
-                Ok(user_and_tenant_id) => user_and_tenant_id,
-                Err(error) => return Box::pin(async move { Err(error) }),
-            };
+        let user_and_tenant_id = match get_user_and_tenant(
+            &self.action,
+            &mut req,
+            key.as_deref().ok(),
+            &mut header_error,
+        ) {
+            Ok(user_and_tenant_id) => user_and_tenant_id,
+            Err(error) => return Box::pin(async move { Err(error) }),
+        };
 
         // If an API key is present in X-API-KEY or as a Bearer token, resolve it to the backing
         // `UserType::ApiKey` user and attach a request-local session whose
@@ -211,7 +213,6 @@ where
         // session lives in the request's extensions only, so it is never
         // entered into SESSIONS and ends with the request.
         let api_key_session = if let Some(api_key) = extract_api_key(&req) {
-            let tenant_id: Option<String> = tenant_id.clone();
             match find_api_key_user(&api_key, &tenant_id) {
                 Some(user) => {
                     let Some(api_key) = user.as_api_key() else {
@@ -230,8 +231,9 @@ where
                         expires_at: api_key.session_expires_at(Utc::now()),
                         permissions: roles_to_permission(user.roles(), tenant),
                     });
-                    req.extensions_mut()
-                        .insert(SessionKey::Ephemeral(Arc::clone(&session)));
+                    let session_key = SessionKey::Ephemeral(Arc::clone(&session));
+                    req.extensions_mut().insert(session_key.clone());
+                    key = Ok(Rc::new(session_key));
                     Some(session)
                 }
                 None => {
@@ -269,7 +271,6 @@ where
         } else {
             None
         };
-        let key: Result<SessionKey, Error> = extract_session_key(&mut req);
 
         // if action is ingestion, the client-supplied tenant header must match
         // the tenant the credential itself belongs to
@@ -282,7 +283,7 @@ where
             // or the request-local one of a forwarded or API-key request)
             // already bound to the tenant it was issued in, so the claimed
             // tenant must be the session's own.
-            let tenant_matches = match &key {
+            let tenant_matches = match key.as_ref() {
                 SessionKey::BasicAuth { username, password } => {
                     Users.validate_basic_user_tenant_id(username, password, tenant)
                 }
@@ -317,7 +318,7 @@ where
             // are supplied. Only the selected tracked session may be refreshed;
             // a request-local one (API key or forwarded) is never renewed.
             let mut refreshed = false;
-            match &key {
+            match key.as_ref() {
                 SessionKey::Ephemeral(session) => {
                     let is_api_key_session = api_key_session
                         .as_ref()
@@ -390,6 +391,7 @@ fn extract_kinesis_headers(req: &mut ServiceRequest) {
         && let Ok(stream_name_key) =
             header::HeaderValue::from_str(&message.common_attributes.x_p_stream)
     {
+        req.extensions_mut().remove::<ParsedSessionKey>();
         req.headers_mut()
             .insert(HeaderName::from_static(AUTHORIZATION_KEY), auth_value);
         req.headers_mut().insert(
@@ -593,11 +595,13 @@ fn remember_api_key_user(hint_key: (String, String), userid: &str) {
 fn get_user_and_tenant(
     action: &Action,
     request: &mut ServiceRequest,
+    key: Option<&SessionKey>,
     header_error: &mut Option<Error>,
 ) -> Result<(Result<String, RBACError>, Option<String>), Error> {
-    if is_multi_tenant() {
+    let identity = key.and_then(|key| Users.get_userid_from_session(key));
+    let tenant = if is_multi_tenant() {
         // if ingestion then tenant MUST be present and should not be DEFAULT_TENANT
-        let tenant = if action.eq(&Action::Ingest) {
+        if action.eq(&Action::Ingest) {
             let tenant = optional_header_str(request.headers(), TENANT_ID)
                 .map_err(|_| PostError::Header(ParseHeaderError::InvalidTenantId))?;
             if let Some(tenant) = tenant {
@@ -618,23 +622,26 @@ fn get_user_and_tenant(
             None
         } else {
             // tenant header should not be present, modify request to add
-            let mut t = None;
-            if let Ok((_, tenant)) = get_user_and_tenant_from_request(request.request())
-                && let Some(tid) = tenant.as_ref()
-            {
+            let tenant = match key {
+                Some(SessionKey::BasicAuth { username, password }) => {
+                    Users.get_user_tenant_from_basic(username, password)
+                }
+                _ => identity
+                    .as_ref()
+                    .map(|(_, tenant)| tenant)
+                    .filter(|tenant| tenant.as_str() != DEFAULT_TENANT)
+                    .cloned(),
+            };
+            if let Some(tid) = &tenant {
                 let value = stored_tenant_header_value(tid)?;
                 request
                     .headers_mut()
                     .insert(HeaderName::from_static(TENANT_ID), value);
-                t = tenant;
             } else {
-                // remove the header if already present
                 request.headers_mut().remove(TENANT_ID);
             }
-            t
-        };
-        let userid = get_user_from_request(request.request());
-        Ok((userid, tenant))
+            tenant
+        }
     } else {
         // not multi-tenant, tenant header should NOT be present
         if request.headers().get(TENANT_ID).is_some() {
@@ -642,9 +649,12 @@ fn get_user_and_tenant(
                 crate::utils::header_parsing::ParseHeaderError::UnexpectedHeader(TENANT_ID.into()),
             )));
         }
-        let userid = get_user_from_request(request.request());
-        Ok((userid, None))
-    }
+        None
+    };
+    let userid = identity
+        .map(|(userid, _)| userid)
+        .ok_or(RBACError::UserDoesNotExist);
+    Ok((userid, tenant))
 }
 
 // Serialize refreshes per (tenant, userid) and reload bearer state after waiting.
@@ -1254,6 +1264,47 @@ mod api_key_header_tests {
     use super::*;
 
     #[test]
+    fn basic_credentials_are_shared_until_kinesis_replaces_authorization() {
+        use crate::utils::actix::extract_session_key_from_req;
+        use base64::{Engine, prelude::BASE64_STANDARD};
+
+        let basic = |pair: &str| format!("Basic {}", BASE64_STANDARD.encode(pair));
+        let attributes = serde_json::json!({
+            "commonAttributes": {"Authorization": basic("firehose:secret"), "X-P-Stream": "logs"}
+        });
+        let mut req = actix_test::TestRequest::default()
+            .insert_header((header::AUTHORIZATION, basic(" client : password ")))
+            .insert_header((KINESIS_COMMON_ATTRIBUTES_KEY, attributes.to_string()))
+            .to_srv_request();
+
+        let key = extract_session_key(&mut req).unwrap();
+        assert_eq!(
+            key,
+            SessionKey::BasicAuth {
+                username: "client".into(),
+                password: "password".into(),
+            }
+        );
+        assert!(req.extensions().contains::<ParsedSessionKey>());
+        let cached = shared_session_key(req.request()).unwrap();
+        req.headers_mut().remove(header::AUTHORIZATION);
+        assert_eq!(extract_session_key_from_req(req.request()).unwrap(), key);
+        assert!(Rc::ptr_eq(
+            &shared_session_key(req.request()).unwrap(),
+            &cached
+        ));
+
+        extract_kinesis_headers(&mut req);
+        assert_eq!(
+            extract_session_key(&mut req).unwrap(),
+            SessionKey::BasicAuth {
+                username: "firehose".into(),
+                password: "secret".into(),
+            }
+        );
+    }
+
+    #[test]
     fn extracts_x_api_key() {
         let req = actix_test::TestRequest::default()
             .insert_header(("x-api-key", "x-api-key-value"))
@@ -1483,6 +1534,7 @@ mod api_key_auth_tests {
         },
         role::model::{DefaultPrivilege, Role},
     };
+    use crate::utils::get_user_and_tenant_from_request;
 
     const ROLE: &str = "api-key-expiry-admin";
     const CLUSTER_TEST_SECRET: &str = "api-key-expiry-cluster-secret";
