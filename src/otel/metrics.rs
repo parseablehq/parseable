@@ -22,24 +22,29 @@ use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value as NumberD
 use opentelemetry_proto::tonic::metrics::v1::{
     Exemplar, ExponentialHistogram, ExponentialHistogramDataPoint, Histogram, HistogramDataPoint,
     Metric, MetricsData, NumberDataPoint, ResourceMetrics, Sum, SummaryDataPoint,
-    exemplar::Value as ExemplarValue, exponential_histogram_data_point::Buckets, metric,
+    exemplar::Value as ExemplarValue, metric,
 };
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use serde_json::{Map, Value};
 
 use itertools::Itertools;
 use rustc_hash::{FxHashSet, FxHasher};
-use std::{borrow::Cow, hash::Hasher};
+use std::{borrow::Cow, hash::Hasher, sync::Arc};
 use tracing::info_span;
 
 use crate::metrics::increment_metrics_collected_by_date;
 use crate::parseable::PARSEABLE;
+use crate::utils::json::flatten::{json_compact_len, string_json_len};
 
+use super::logs::scalar_attributes;
 use super::otel_utils::{
-    attribute_capacity, convert_epoch_nano_to_timestamp, insert_attributes,
+    attribute_capacity, convert_epoch_nano_to_timestamp, flatten_attributes, insert_attributes,
     insert_attributes_fitted, insert_number_if_some,
 };
-use super::sink::RowSink;
+use super::sink::{
+    ENTRY_BYTES, OtelTime, RowSink, VALUE_BYTES, heap_bytes, map_cloned_bytes,
+    value_cloned_heap_bytes, value_heap_bytes,
+};
 
 pub const SERIES_HASH_COLUMN: &str = "__series_hash_u64";
 
@@ -447,25 +452,6 @@ fn histogram_data_point_row(
     data_point_json
 }
 
-/// otel metrics event has json object for buckets
-/// this function flatten the buckets json object
-/// and returns a `Map` of the flattened json
-fn flatten_buckets(bucket: &Buckets) -> Map<String, Value> {
-    let mut bucket_json = Map::with_capacity(2);
-    bucket_json.insert("offset".to_string(), Value::Number(bucket.offset.into()));
-    bucket_json.insert(
-        "bucket_count".to_string(),
-        Value::Array(
-            bucket
-                .bucket_counts
-                .iter()
-                .map(|&count| Value::Number(count.into()))
-                .collect(),
-        ),
-    );
-    bucket_json
-}
-
 /// The own fields of the row of one exponential histogram data point
 fn exp_histogram_data_point_row(
     exp_histogram: &ExponentialHistogram,
@@ -502,16 +488,36 @@ fn exp_histogram_data_point_row(
         Value::Number(data_point.zero_count.into()),
     );
     if let Some(positive) = &data_point.positive {
-        let positive_json = flatten_buckets(positive);
-        for (key, value) in positive_json {
-            data_point_json.insert(format!("positive_{key}"), value);
-        }
+        data_point_json.insert(
+            "positive_offset".to_string(),
+            Value::Number(positive.offset.into()),
+        );
+        data_point_json.insert(
+            "positive_bucket_count".to_string(),
+            Value::Array(
+                positive
+                    .bucket_counts
+                    .iter()
+                    .map(|&count| Value::Number(count.into()))
+                    .collect(),
+            ),
+        );
     }
     if let Some(negative) = &data_point.negative {
-        let negative_json = flatten_buckets(negative);
-        for (key, value) in negative_json {
-            data_point_json.insert(format!("negative_{key}"), value);
-        }
+        data_point_json.insert(
+            "negative_offset".to_string(),
+            Value::Number(negative.offset.into()),
+        );
+        data_point_json.insert(
+            "negative_bucket_count".to_string(),
+            Value::Array(
+                negative
+                    .bucket_counts
+                    .iter()
+                    .map(|&count| Value::Number(count.into()))
+                    .collect(),
+            ),
+        );
     }
     insert_exemplars(
         &mut data_point_json,
@@ -767,16 +773,114 @@ pub fn flatten_metrics_record(
 /// Hash-ready labels keep each key and value in separate writes. FxHasher
 /// incorporates write boundaries, even when concatenation gives the same bytes.
 #[derive(Default)]
+pub struct SharedMetricEnvelope {
+    pub(crate) fields: Map<String, Value>,
+    pub(crate) labels: Vec<(String, String)>,
+    pub(crate) bytes: usize,
+    pub(crate) json_fields_len: u64,
+    pub(crate) arrow_data_bytes: usize,
+    pub(crate) eligible: bool,
+}
+
+#[derive(Default)]
 pub(crate) struct MetricEnvelope {
-    fields: Map<String, Value>,
-    labels: Vec<(String, String)>,
+    shared: Arc<SharedMetricEnvelope>,
+}
+
+fn metric_or_dp_fixed_key(key: &str) -> bool {
+    matches!(
+        key,
+        "metric_name"
+            | "metric_description"
+            | "metric_unit"
+            | "start_time_unix_nano"
+            | "time_unix_nano"
+            | "exemplars"
+            | "exemplar_time_unix_nano"
+            | "exemplar_span_id"
+            | "exemplar_trace_id"
+            | "exemplar_value"
+            | "exemplars_exemplar_time_unix_nano"
+            | "exemplars_exemplar_span_id"
+            | "exemplars_exemplar_trace_id"
+            | "exemplars_exemplar_value"
+            | "data_point_value"
+            | "data_point_count"
+            | "data_point_sum"
+            | "data_point_bucket_counts"
+            | "data_point_explicit_bounds"
+            | "data_point_quantile_values"
+            | "data_point_quantile_values_quantile"
+            | "data_point_quantile_values_value"
+            | "data_point_min"
+            | "data_point_max"
+            | "data_point_scale"
+            | "data_point_zero_count"
+            | "data_point_flags"
+            | "data_point_flags_description"
+            | "positive_offset"
+            | "positive_bucket_count"
+            | "negative_offset"
+            | "negative_bucket_count"
+            | "is_monotonic"
+            | "aggregation_temporality"
+            | "aggregation_temporality_description"
+            | "metric_type"
+            | SERIES_HASH_COLUMN
+    )
+}
+
+#[inline]
+fn scalar_value(value: &Value) -> bool {
+    matches!(value, Value::String(_) | Value::Bool(_) | Value::Number(_))
+}
+
+#[inline]
+fn entry_bytes(key_len: usize, value_cap: usize) -> usize {
+    ENTRY_BYTES + heap_bytes(key_len) + heap_bytes(value_cap)
+}
+
+#[inline]
+fn value_arrow_data_bytes(value: &Value) -> usize {
+    match value {
+        Value::String(s) => s.len(),
+        _ => 0,
+    }
 }
 
 impl From<Map<String, Value>> for MetricEnvelope {
     fn from(fields: Map<String, Value>) -> Self {
+        let labels = sorted_envelope_labels(&fields);
+        let bytes = map_cloned_bytes(&fields);
+        let mut eligible = true;
+        let mut json_fields_len = 0u64;
+        let mut arrow_data_bytes = 0usize;
+        for (k, v) in &fields {
+            if metric_or_dp_fixed_key(k) || !scalar_value(v) {
+                eligible = false;
+                break;
+            }
+            let Some(klen) = string_json_len(k) else {
+                eligible = false;
+                break;
+            };
+            let Some(next) = json_fields_len.checked_add(klen as u64 + 2 + json_compact_len(v))
+            else {
+                eligible = false;
+                break;
+            };
+            json_fields_len = next;
+            arrow_data_bytes += value_arrow_data_bytes(v);
+        }
         Self {
-            labels: sorted_envelope_labels(&fields),
-            fields,
+            shared: Arc::new(SharedMetricEnvelope {
+                fields,
+                labels,
+                bytes,
+                json_fields_len,
+                arrow_data_bytes,
+                eligible,
+            }),
         }
     }
 }
@@ -938,15 +1042,25 @@ impl MetricEnvelope {
         latest: &mut Option<String>,
         sink: &mut S,
     ) -> Result<(), S::Error> {
-        metric_rows_with_labels(
-            metric,
-            &self.fields,
-            &self.labels,
-            flatten_exemplars,
-            latest,
-            sink,
-        )
+        sink.metric(metric, &self.shared, flatten_exemplars, latest)
     }
+}
+
+pub(crate) fn metric_rows_fallback<S: RowSink + ?Sized>(
+    metric: &Metric,
+    envelope: &SharedMetricEnvelope,
+    flatten_exemplars: bool,
+    latest: &mut Option<String>,
+    sink: &mut S,
+) -> Result<(), S::Error> {
+    metric_rows_with_labels(
+        metric,
+        &envelope.fields,
+        &envelope.labels,
+        flatten_exemplars,
+        latest,
+        sink,
+    )
 }
 
 fn metric_rows_with_labels<S: RowSink + ?Sized>(
@@ -962,6 +1076,26 @@ fn metric_rows_with_labels<S: RowSink + ?Sized>(
         return Ok(());
     }
     let metadata = metric_metadata(metric);
+    metric_rows_with_labels_and_metadata(
+        metric,
+        envelope,
+        envelope_labels,
+        metadata,
+        flatten_exemplars,
+        latest,
+        sink,
+    )
+}
+
+fn metric_rows_with_labels_and_metadata<S: RowSink + ?Sized>(
+    metric: &Metric,
+    envelope: &Map<String, Value>,
+    envelope_labels: &[(String, String)],
+    metadata: Map<String, Value>,
+    flatten_exemplars: bool,
+    latest: &mut Option<String>,
+    sink: &mut S,
+) -> Result<(), S::Error> {
     let mut metric_labels = sorted_envelope_labels(&metadata);
     metric_labels.retain(|(key, _)| !envelope.contains_key(key));
     let shared: Vec<_> = envelope_labels
@@ -1017,6 +1151,1071 @@ fn metric_rows_with_labels<S: RowSink + ?Sized>(
         );
         if point { sink.point(dp) } else { sink.row(dp) }
     })?;
+    sink.record_end();
+    Ok(())
+}
+
+/// Metric-level fields shared across every data point of one `Metric`.
+pub(crate) struct SharedMetricMeta {
+    pub(crate) envelope: Arc<SharedMetricEnvelope>,
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) unit: String,
+    pub(crate) metric_type: &'static str,
+    pub(crate) metadata: Vec<(String, Value)>,
+    pub(crate) temporality: Option<(i32, &'static str)>,
+    pub(crate) is_monotonic: Option<bool>,
+    pub(crate) bytes: usize,
+    pub(crate) json_fields_len: u64,
+    pub(crate) arrow_data_bytes: usize,
+}
+
+impl SharedMetricMeta {
+    fn try_new(
+        metric: &Metric,
+        envelope: &Arc<SharedMetricEnvelope>,
+        metadata: &Map<String, Value>,
+    ) -> Option<Self> {
+        if !envelope.eligible || !scalar_attributes(&metric.metadata) {
+            return None;
+        }
+        let data = metric.data.as_ref()?;
+        let (metric_type, temporality, is_monotonic, has_points) = match data {
+            metric::Data::Gauge(g) => ("gauge", None, None, !g.data_points.is_empty()),
+            metric::Data::Sum(s) => (
+                "sum",
+                Some((
+                    s.aggregation_temporality,
+                    aggregation_temporality_description(s.aggregation_temporality),
+                )),
+                Some(s.is_monotonic),
+                !s.data_points.is_empty(),
+            ),
+            metric::Data::Histogram(h) => (
+                "histogram",
+                Some((
+                    h.aggregation_temporality,
+                    aggregation_temporality_description(h.aggregation_temporality),
+                )),
+                None,
+                !h.data_points.is_empty(),
+            ),
+            metric::Data::ExponentialHistogram(e) => (
+                "exponential_histogram",
+                Some((
+                    e.aggregation_temporality,
+                    aggregation_temporality_description(e.aggregation_temporality),
+                )),
+                None,
+                !e.data_points.is_empty(),
+            ),
+            metric::Data::Summary(s) => ("summary", None, None, !s.data_points.is_empty()),
+        };
+        if !has_points {
+            return None;
+        }
+        if metadata.iter().any(|(k, v)| {
+            metric_or_dp_fixed_key(k) || envelope.fields.contains_key(k) || !scalar_value(v)
+        }) {
+            return None;
+        }
+
+        let mut bytes = entry_bytes("metric_name".len(), metric.name.len())
+            + entry_bytes("metric_description".len(), metric.description.len())
+            + entry_bytes("metric_unit".len(), metric.unit.len())
+            + entry_bytes("metric_type".len(), metric_type.len());
+        let mut json_fields_len = (string_json_len("metric_name")? as u64
+            + 2
+            + string_json_len(&metric.name)? as u64)
+            .checked_add(
+                string_json_len("metric_description")? as u64
+                    + 2
+                    + string_json_len(&metric.description)? as u64,
+            )?
+            .checked_add(
+                string_json_len("metric_unit")? as u64 + 2 + string_json_len(&metric.unit)? as u64,
+            )?
+            .checked_add(
+                string_json_len("metric_type")? as u64 + 2 + string_json_len(metric_type)? as u64,
+            )?;
+        let mut arrow_data_bytes =
+            metric.name.len() + metric.description.len() + metric.unit.len() + metric_type.len();
+
+        if let Some((temp, desc)) = temporality {
+            bytes += entry_bytes("aggregation_temporality".len(), 0)
+                + entry_bytes("aggregation_temporality_description".len(), desc.len());
+            json_fields_len = json_fields_len
+                .checked_add(
+                    string_json_len("aggregation_temporality")? as u64
+                        + 2
+                        + json_compact_len(&Value::Number(temp.into())),
+                )?
+                .checked_add(
+                    string_json_len("aggregation_temporality_description")? as u64
+                        + 2
+                        + string_json_len(desc)? as u64,
+                )?;
+            arrow_data_bytes += desc.len();
+        }
+        if let Some(mono) = is_monotonic {
+            bytes += entry_bytes("is_monotonic".len(), 0);
+            json_fields_len = json_fields_len.checked_add(
+                string_json_len("is_monotonic")? as u64 + 2 + if mono { 4 } else { 5 },
+            )?;
+        }
+
+        let mut meta_vec = Vec::with_capacity(metadata.len());
+        for (k, v) in metadata {
+            bytes += ENTRY_BYTES + heap_bytes(k.len()) + value_cloned_heap_bytes(v);
+            json_fields_len = json_fields_len
+                .checked_add(string_json_len(k)? as u64 + 2 + json_compact_len(v))?;
+            arrow_data_bytes += value_arrow_data_bytes(v);
+            meta_vec.push((k.clone(), v.clone()));
+        }
+
+        Some(Self {
+            envelope: Arc::clone(envelope),
+            name: metric.name.clone(),
+            description: metric.description.clone(),
+            unit: metric.unit.clone(),
+            metric_type,
+            metadata: meta_vec,
+            temporality,
+            is_monotonic,
+            bytes,
+            json_fields_len,
+            arrow_data_bytes,
+        })
+    }
+}
+
+pub(crate) enum MetricNumberValue {
+    Float(f64),
+    Int(i64),
+    Null,
+}
+
+pub(crate) struct SimpleExemplar {
+    pub(crate) time: OtelTime,
+    pub(crate) span_id: Vec<u8>,
+    pub(crate) trace_id: Vec<u8>,
+    pub(crate) value: f64,
+}
+
+pub(crate) enum ColumnarExemplars {
+    None,
+    Nested(Vec<SimpleExemplar>),
+    Flat(SimpleExemplar),
+}
+
+pub(crate) enum ColumnarMetricKind {
+    Number {
+        value: Option<MetricNumberValue>,
+    },
+    Histogram {
+        count: u64,
+        sum: Option<f64>,
+        bucket_counts: Vec<u64>,
+        explicit_bounds: Vec<f64>,
+        min: Option<f64>,
+        max: Option<f64>,
+    },
+    ExpHistogram {
+        count: u64,
+        sum: Option<f64>,
+        scale: i32,
+        zero_count: u64,
+        positive: Option<(i32, Vec<u64>)>,
+        negative: Option<(i32, Vec<u64>)>,
+    },
+    Summary {
+        count: u64,
+        sum: Option<f64>,
+        quantiles: Vec<f64>,
+        values: Vec<f64>,
+    },
+}
+
+pub(crate) struct ColumnarMetricPoint {
+    pub(crate) meta: Arc<SharedMetricMeta>,
+    pub(crate) attrs: Vec<(String, Value)>,
+    pub(crate) start_time: OtelTime,
+    pub(crate) time: OtelTime,
+    pub(crate) flags: u32,
+    pub(crate) flags_description: &'static str,
+    pub(crate) kind: ColumnarMetricKind,
+    pub(crate) exemplars: ColumnarExemplars,
+    pub(crate) series_hash: u64,
+}
+
+fn exemplar_finite_f64(value: &ExemplarValue) -> Option<f64> {
+    let f = match value {
+        ExemplarValue::AsDouble(d) => *d,
+        ExemplarValue::AsInt(i) => *i as f64,
+    };
+    f.is_finite().then_some(f)
+}
+
+fn try_simple_exemplars(
+    exemplars: &[Exemplar],
+    flatten_exemplars: bool,
+) -> Option<ColumnarExemplars> {
+    if exemplars.is_empty() {
+        return Some(ColumnarExemplars::None);
+    }
+    if flatten_exemplars {
+        if exemplars.iter().any(|e| !e.filtered_attributes.is_empty()) {
+            return None;
+        }
+        let ex = exemplars.last()?;
+        if !matches!(ex.span_id.len(), 0 | 8) || !matches!(ex.trace_id.len(), 0 | 16) {
+            return None;
+        }
+        let value = exemplar_finite_f64(ex.value.as_ref()?)?;
+        return Some(ColumnarExemplars::Flat(SimpleExemplar {
+            time: OtelTime::new(ex.time_unix_nano),
+            span_id: ex.span_id.clone(),
+            trace_id: ex.trace_id.clone(),
+            value,
+        }));
+    }
+    let mut out = Vec::with_capacity(exemplars.len());
+    for ex in exemplars {
+        if !ex.filtered_attributes.is_empty()
+            || !matches!(ex.span_id.len(), 0 | 8)
+            || !matches!(ex.trace_id.len(), 0 | 16)
+        {
+            return None;
+        }
+        let value = exemplar_finite_f64(ex.value.as_ref()?)?;
+        out.push(SimpleExemplar {
+            time: OtelTime::new(ex.time_unix_nano),
+            span_id: ex.span_id.clone(),
+            trace_id: ex.trace_id.clone(),
+            value,
+        });
+    }
+    Some(ColumnarExemplars::Nested(out))
+}
+
+fn update_latest_timestamp(latest: &mut Option<String>, time: &OtelTime) {
+    time.with_text(|text| {
+        if latest.as_ref().is_none_or(|cur| text > cur.as_str()) {
+            *latest = Some(text.to_owned());
+        }
+    });
+}
+
+fn compute_point_series_hash(
+    metric_name: &str,
+    shared: &[(&str, &str)],
+    shared_hash: &mut Option<u64>,
+    attrs: &[(String, Value)],
+) -> u64 {
+    let mut labels: Vec<(&str, Cow<'_, str>)> = attrs
+        .iter()
+        .filter(|(k, _)| is_series_label(k))
+        .map(|(k, v)| (k.as_str(), label_text(v)))
+        .collect();
+    if labels.is_empty() {
+        *shared_hash
+            .get_or_insert_with(|| hash_sorted_labels(Some(metric_name), shared.iter().copied()))
+    } else {
+        labels.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        let pairs = labels.iter().map(|(k, v)| (*k, v.as_ref()));
+        hash_sorted_labels(
+            Some(metric_name),
+            shared.iter().copied().merge_by(pairs, |a, b| a.0 < b.0),
+        )
+    }
+}
+
+impl ColumnarMetricPoint {
+    pub(crate) fn row_bytes(&self) -> usize {
+        let mut local = entry_bytes("start_time_unix_nano".len(), self.start_time.capacity())
+            + entry_bytes("time_unix_nano".len(), self.time.capacity())
+            + entry_bytes("data_point_flags".len(), 0)
+            + entry_bytes(
+                "data_point_flags_description".len(),
+                self.flags_description.len(),
+            )
+            + entry_bytes(SERIES_HASH_COLUMN.len(), 0);
+        for (k, v) in &self.attrs {
+            local += ENTRY_BYTES + heap_bytes(k.capacity()) + value_heap_bytes(v);
+        }
+        match &self.kind {
+            ColumnarMetricKind::Number { value } => {
+                if value.is_some() {
+                    local += entry_bytes("data_point_value".len(), 0);
+                }
+            }
+            ColumnarMetricKind::Histogram {
+                sum,
+                bucket_counts,
+                explicit_bounds,
+                min,
+                max,
+                ..
+            } => {
+                local += entry_bytes("data_point_count".len(), 0);
+                if sum.is_some() {
+                    local += entry_bytes("data_point_sum".len(), 0);
+                }
+                local += ENTRY_BYTES
+                    + heap_bytes("data_point_bucket_counts".len())
+                    + heap_bytes(bucket_counts.len() * VALUE_BYTES);
+                local += ENTRY_BYTES
+                    + heap_bytes("data_point_explicit_bounds".len())
+                    + heap_bytes(explicit_bounds.len() * VALUE_BYTES);
+                if min.is_some() {
+                    local += entry_bytes("data_point_min".len(), 0);
+                }
+                if max.is_some() {
+                    local += entry_bytes("data_point_max".len(), 0);
+                }
+            }
+            ColumnarMetricKind::ExpHistogram {
+                sum,
+                positive,
+                negative,
+                ..
+            } => {
+                local += entry_bytes("data_point_count".len(), 0);
+                if sum.is_some() {
+                    local += entry_bytes("data_point_sum".len(), 0);
+                }
+                local += entry_bytes("data_point_scale".len(), 0);
+                local += entry_bytes("data_point_zero_count".len(), 0);
+                if let Some((_, counts)) = positive {
+                    local += entry_bytes("positive_offset".len(), 0);
+                    local += ENTRY_BYTES
+                        + heap_bytes("positive_bucket_count".len())
+                        + heap_bytes(counts.len() * VALUE_BYTES);
+                }
+                if let Some((_, counts)) = negative {
+                    local += entry_bytes("negative_offset".len(), 0);
+                    local += ENTRY_BYTES
+                        + heap_bytes("negative_bucket_count".len())
+                        + heap_bytes(counts.len() * VALUE_BYTES);
+                }
+            }
+            ColumnarMetricKind::Summary { quantiles, .. } => {
+                let n = quantiles.len();
+                local += entry_bytes("data_point_count".len(), 0);
+                local += entry_bytes("data_point_sum".len(), 0);
+                let elem_bytes = entry_bytes("quantile".len(), 0) + entry_bytes("value".len(), 0);
+                let array_mem = heap_bytes(n * VALUE_BYTES)
+                    + n * elem_bytes
+                    + 2 * (ENTRY_BYTES + n * VALUE_BYTES);
+                local += ENTRY_BYTES + heap_bytes("data_point_quantile_values".len()) + array_mem;
+            }
+        }
+        match &self.exemplars {
+            ColumnarExemplars::None => {}
+            ColumnarExemplars::Flat(ex) => {
+                local += entry_bytes("exemplar_time_unix_nano".len(), ex.time.capacity())
+                    + entry_bytes("exemplar_span_id".len(), ex.span_id.len() * 2)
+                    + entry_bytes("exemplar_trace_id".len(), ex.trace_id.len() * 2)
+                    + entry_bytes("exemplar_value".len(), 0);
+            }
+            ColumnarExemplars::Nested(list) => {
+                let n = list.len();
+                let mut array_mem = heap_bytes(n * VALUE_BYTES);
+                for ex in list {
+                    array_mem += entry_bytes("exemplar_time_unix_nano".len(), ex.time.capacity())
+                        + entry_bytes("exemplar_span_id".len(), ex.span_id.len() * 2)
+                        + entry_bytes("exemplar_trace_id".len(), ex.trace_id.len() * 2)
+                        + entry_bytes("exemplar_value".len(), 0);
+                }
+                array_mem += 4 * (ENTRY_BYTES + n * VALUE_BYTES);
+                local += ENTRY_BYTES + heap_bytes("exemplars".len()) + array_mem;
+            }
+        }
+        VALUE_BYTES + local + self.meta.bytes + self.meta.envelope.bytes
+    }
+
+    pub(crate) fn arrow_data_bytes(&self) -> usize {
+        let mut bytes = self.start_time.len()
+            + self.time.len()
+            + self.flags_description.len()
+            + self
+                .attrs
+                .iter()
+                .map(|(_, v)| value_arrow_data_bytes(v))
+                .sum::<usize>()
+            + self.meta.arrow_data_bytes
+            + self.meta.envelope.arrow_data_bytes;
+        match &self.kind {
+            ColumnarMetricKind::Number { .. } => {}
+            ColumnarMetricKind::Histogram {
+                bucket_counts,
+                explicit_bounds,
+                ..
+            } => {
+                bytes += bucket_counts.len() * 8 + explicit_bounds.len() * 8;
+            }
+            ColumnarMetricKind::ExpHistogram {
+                positive, negative, ..
+            } => {
+                if let Some((_, counts)) = positive {
+                    bytes += counts.len() * 8;
+                }
+                if let Some((_, counts)) = negative {
+                    bytes += counts.len() * 8;
+                }
+            }
+            ColumnarMetricKind::Summary {
+                quantiles, values, ..
+            } => {
+                bytes += quantiles.len() * 8 + values.len() * 8;
+            }
+        }
+        match &self.exemplars {
+            ColumnarExemplars::None => {}
+            ColumnarExemplars::Flat(ex) => {
+                bytes += ex.time.len() + ex.span_id.len() * 2 + ex.trace_id.len() * 2;
+            }
+            ColumnarExemplars::Nested(list) => {
+                for ex in list {
+                    bytes += ex.time.len() + ex.span_id.len() * 2 + ex.trace_id.len() * 2 + 8;
+                }
+            }
+        }
+        bytes
+    }
+
+    pub(crate) fn into_json(self) -> Value {
+        let mut row = Map::with_capacity(
+            self.attrs.len() + 16 + self.meta.metadata.len() + self.meta.envelope.fields.len(),
+        );
+        for (k, v) in self.attrs {
+            row.insert(k, v);
+        }
+        row.insert(
+            "start_time_unix_nano".to_string(),
+            Value::String(self.start_time.into_string()),
+        );
+        row.insert(
+            "time_unix_nano".to_string(),
+            Value::String(self.time.into_string()),
+        );
+
+        let push_exemplars =
+            |row: &mut Map<String, Value>, exemplars: ColumnarExemplars| match exemplars {
+                ColumnarExemplars::None => {}
+                ColumnarExemplars::Flat(ex) => {
+                    row.insert(
+                        "exemplar_time_unix_nano".to_string(),
+                        Value::String(ex.time.into_string()),
+                    );
+                    row.insert(
+                        "exemplar_span_id".to_string(),
+                        Value::String(hex::encode(&ex.span_id)),
+                    );
+                    row.insert(
+                        "exemplar_trace_id".to_string(),
+                        Value::String(hex::encode(&ex.trace_id)),
+                    );
+                    row.insert(
+                        "exemplar_value".to_string(),
+                        serde_json::Number::from_f64(ex.value)
+                            .map(Value::Number)
+                            .unwrap_or(Value::Null),
+                    );
+                }
+                ColumnarExemplars::Nested(list) => {
+                    let arr = list
+                        .into_iter()
+                        .map(|ex| {
+                            let mut m = Map::with_capacity(4);
+                            m.insert(
+                                "exemplar_time_unix_nano".to_string(),
+                                Value::String(ex.time.into_string()),
+                            );
+                            m.insert(
+                                "exemplar_span_id".to_string(),
+                                Value::String(hex::encode(&ex.span_id)),
+                            );
+                            m.insert(
+                                "exemplar_trace_id".to_string(),
+                                Value::String(hex::encode(&ex.trace_id)),
+                            );
+                            m.insert(
+                                "exemplar_value".to_string(),
+                                serde_json::Number::from_f64(ex.value)
+                                    .map(Value::Number)
+                                    .unwrap_or(Value::Null),
+                            );
+                            Value::Object(m)
+                        })
+                        .collect();
+                    row.insert("exemplars".to_string(), Value::Array(arr));
+                }
+            };
+
+        match self.kind {
+            ColumnarMetricKind::Number { value } => {
+                push_exemplars(&mut row, self.exemplars);
+                row.insert(
+                    "data_point_flags".to_string(),
+                    Value::Number(self.flags.into()),
+                );
+                row.insert(
+                    "data_point_flags_description".to_string(),
+                    Value::String(self.flags_description.to_string()),
+                );
+                if let Some(value) = value {
+                    let json_val = match value {
+                        MetricNumberValue::Float(f) => serde_json::Number::from_f64(f)
+                            .map(Value::Number)
+                            .unwrap_or(Value::Null),
+                        MetricNumberValue::Int(i) => Value::Number(serde_json::Number::from(i)),
+                        MetricNumberValue::Null => Value::Null,
+                    };
+                    row.insert("data_point_value".to_string(), json_val);
+                }
+                if let Some((temp, desc)) = self.meta.temporality {
+                    row.insert(
+                        "aggregation_temporality".to_string(),
+                        Value::Number(temp.into()),
+                    );
+                    row.insert(
+                        "aggregation_temporality_description".to_string(),
+                        Value::String(desc.to_string()),
+                    );
+                }
+                if let Some(mono) = self.meta.is_monotonic {
+                    row.insert("is_monotonic".to_string(), Value::Bool(mono));
+                }
+            }
+            ColumnarMetricKind::Histogram {
+                count,
+                sum,
+                bucket_counts,
+                explicit_bounds,
+                min,
+                max,
+            } => {
+                row.insert("data_point_count".to_string(), Value::Number(count.into()));
+                insert_number_if_some(&mut row, "data_point_sum", &sum);
+                row.insert(
+                    "data_point_bucket_counts".to_string(),
+                    Value::Array(
+                        bucket_counts
+                            .into_iter()
+                            .map(|c| Value::Number(c.into()))
+                            .collect(),
+                    ),
+                );
+                row.insert(
+                    "data_point_explicit_bounds".to_string(),
+                    Value::Array(
+                        explicit_bounds
+                            .into_iter()
+                            .map(|b| {
+                                serde_json::Number::from_f64(b)
+                                    .map(Value::Number)
+                                    .unwrap_or(Value::Null)
+                            })
+                            .collect(),
+                    ),
+                );
+                push_exemplars(&mut row, self.exemplars);
+                row.insert(
+                    "data_point_flags".to_string(),
+                    Value::Number(self.flags.into()),
+                );
+                row.insert(
+                    "data_point_flags_description".to_string(),
+                    Value::String(self.flags_description.to_string()),
+                );
+                insert_number_if_some(&mut row, "data_point_min", &min);
+                insert_number_if_some(&mut row, "data_point_max", &max);
+                if let Some((temp, desc)) = self.meta.temporality {
+                    row.insert(
+                        "aggregation_temporality".to_string(),
+                        Value::Number(temp.into()),
+                    );
+                    row.insert(
+                        "aggregation_temporality_description".to_string(),
+                        Value::String(desc.to_string()),
+                    );
+                }
+            }
+            ColumnarMetricKind::ExpHistogram {
+                count,
+                sum,
+                scale,
+                zero_count,
+                positive,
+                negative,
+            } => {
+                row.insert("data_point_count".to_string(), Value::Number(count.into()));
+                insert_number_if_some(&mut row, "data_point_sum", &sum);
+                row.insert("data_point_scale".to_string(), Value::Number(scale.into()));
+                row.insert(
+                    "data_point_zero_count".to_string(),
+                    Value::Number(zero_count.into()),
+                );
+                if let Some((offset, counts)) = positive {
+                    row.insert("positive_offset".to_string(), Value::Number(offset.into()));
+                    row.insert(
+                        "positive_bucket_count".to_string(),
+                        Value::Array(
+                            counts
+                                .into_iter()
+                                .map(|c| Value::Number(c.into()))
+                                .collect(),
+                        ),
+                    );
+                }
+                if let Some((offset, counts)) = negative {
+                    row.insert("negative_offset".to_string(), Value::Number(offset.into()));
+                    row.insert(
+                        "negative_bucket_count".to_string(),
+                        Value::Array(
+                            counts
+                                .into_iter()
+                                .map(|c| Value::Number(c.into()))
+                                .collect(),
+                        ),
+                    );
+                }
+                push_exemplars(&mut row, self.exemplars);
+                row.insert(
+                    "data_point_flags".to_string(),
+                    Value::Number(self.flags.into()),
+                );
+                row.insert(
+                    "data_point_flags_description".to_string(),
+                    Value::String(self.flags_description.to_string()),
+                );
+                if let Some((temp, desc)) = self.meta.temporality {
+                    row.insert(
+                        "aggregation_temporality".to_string(),
+                        Value::Number(temp.into()),
+                    );
+                    row.insert(
+                        "aggregation_temporality_description".to_string(),
+                        Value::String(desc.to_string()),
+                    );
+                }
+            }
+            ColumnarMetricKind::Summary {
+                count,
+                sum,
+                quantiles,
+                values,
+            } => {
+                row.insert("data_point_count".to_string(), Value::Number(count.into()));
+                row.insert(
+                    "data_point_sum".to_string(),
+                    sum.and_then(serde_json::Number::from_f64)
+                        .map(Value::Number)
+                        .unwrap_or(Value::Null),
+                );
+                row.insert(
+                    "data_point_quantile_values".to_string(),
+                    Value::Array(
+                        quantiles
+                            .into_iter()
+                            .zip(values)
+                            .map(|(q, v)| {
+                                let mut m = Map::with_capacity(2);
+                                m.insert(
+                                    "quantile".to_string(),
+                                    serde_json::Number::from_f64(q)
+                                        .map(Value::Number)
+                                        .unwrap_or(Value::Null),
+                                );
+                                m.insert(
+                                    "value".to_string(),
+                                    serde_json::Number::from_f64(v)
+                                        .map(Value::Number)
+                                        .unwrap_or(Value::Null),
+                                );
+                                Value::Object(m)
+                            })
+                            .collect(),
+                    ),
+                );
+                row.insert(
+                    "data_point_flags".to_string(),
+                    Value::Number(self.flags.into()),
+                );
+                row.insert(
+                    "data_point_flags_description".to_string(),
+                    Value::String(self.flags_description.to_string()),
+                );
+            }
+        }
+
+        row.insert(
+            "metric_name".to_string(),
+            Value::String(self.meta.name.clone()),
+        );
+        row.insert(
+            "metric_description".to_string(),
+            Value::String(self.meta.description.clone()),
+        );
+        row.insert(
+            "metric_unit".to_string(),
+            Value::String(self.meta.unit.clone()),
+        );
+        row.insert(
+            "metric_type".to_string(),
+            Value::String(self.meta.metric_type.to_string()),
+        );
+        for (k, v) in &self.meta.metadata {
+            row.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &self.meta.envelope.fields {
+            row.insert(k.clone(), v.clone());
+        }
+        row.insert(
+            SERIES_HASH_COLUMN.to_string(),
+            Value::Number(self.series_hash.into()),
+        );
+        Value::Object(row)
+    }
+}
+
+/// Emits the data points of `metric` directly as `ColumnarMetricPoint` whenever
+/// the metric and point are scalar/known-shape, falling back per point (or for
+/// the whole metric on envelope/metadata collisions or `NoPoints`) to JSON maps.
+pub(crate) fn emit_columnar_metric<S, E>(
+    metric: &Metric,
+    envelope: &Arc<SharedMetricEnvelope>,
+    flatten_exemplars: bool,
+    latest: &mut Option<String>,
+    sink: &mut S,
+    mut on_point: impl FnMut(&mut S, ColumnarMetricPoint) -> Result<(), E>,
+) -> Result<(), E>
+where
+    S: RowSink<Error = E> + ?Sized,
+{
+    let Some(data) = &metric.data else {
+        sink.record_end();
+        return Ok(());
+    };
+    let metadata = metric_metadata(metric);
+    let Some(meta) = SharedMetricMeta::try_new(metric, envelope, &metadata) else {
+        return metric_rows_with_labels_and_metadata(
+            metric,
+            &envelope.fields,
+            &envelope.labels,
+            metadata,
+            flatten_exemplars,
+            latest,
+            sink,
+        );
+    };
+    let meta = Arc::new(meta);
+    let mut metric_labels = sorted_envelope_labels(&metadata);
+    metric_labels.retain(|(key, _)| !envelope.fields.contains_key(key));
+    let shared: Vec<_> = envelope
+        .labels
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .merge_by(
+            metric_labels.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+            |a, b| a.0 < b.0,
+        )
+        .collect();
+    let mut shared_hash: Option<u64> = None;
+
+    let try_dp_attrs = |attributes: &[opentelemetry_proto::tonic::common::v1::KeyValue]| -> Option<Vec<(String, Value)>> {
+        if !scalar_attributes(attributes) {
+            return None;
+        }
+        let flattened = flatten_attributes(attributes);
+        if flattened.keys().any(|k| {
+            metric_or_dp_fixed_key(k)
+                || envelope.fields.contains_key(k)
+                || metadata.contains_key(k)
+        }) {
+            return None;
+        }
+        Some(flattened.into_iter().collect())
+    };
+
+    let fallback_point = |mut dp: Map<String, Value>,
+                          sink: &mut S,
+                          latest: &mut Option<String>,
+                          shared_hash: &mut Option<u64>|
+     -> Result<(), E> {
+        dp.insert("metric_name".to_string(), Value::String(meta.name.clone()));
+        dp.insert(
+            "metric_description".to_string(),
+            Value::String(meta.description.clone()),
+        );
+        dp.insert("metric_unit".to_string(), Value::String(meta.unit.clone()));
+        dp.insert(
+            "metric_type".to_string(),
+            Value::String(meta.metric_type.to_string()),
+        );
+        for (k, v) in &meta.metadata {
+            dp.insert(k.clone(), v.clone());
+        }
+        if let Some(Value::String(timestamp)) = dp.get("time_unix_nano")
+            && latest.as_ref().is_none_or(|cur| timestamp > cur)
+        {
+            *latest = Some(timestamp.clone());
+        }
+        let name = envelope
+            .fields
+            .get("metric_name")
+            .or_else(|| dp.get("metric_name"))
+            .and_then(Value::as_str);
+        let mut labels: Vec<_> = dp
+            .iter()
+            .filter(|(k, _)| {
+                is_series_label(k)
+                    && !envelope.fields.contains_key(*k)
+                    && metric_labels
+                        .binary_search_by(|(key, _)| key.cmp(k))
+                        .is_err()
+            })
+            .map(|(k, v)| (k.as_str(), label_text(v)))
+            .collect();
+        let series_hash = if labels.is_empty() {
+            *shared_hash.get_or_insert_with(|| hash_sorted_labels(name, shared.iter().copied()))
+        } else {
+            labels.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            let pairs = labels.iter().map(|(k, v)| (*k, v.as_ref()));
+            hash_sorted_labels(
+                name,
+                shared.iter().copied().merge_by(pairs, |a, b| a.0 < b.0),
+            )
+        };
+        for (k, v) in &envelope.fields {
+            dp.insert(k.clone(), v.clone());
+        }
+        dp.insert(
+            SERIES_HASH_COLUMN.to_string(),
+            Value::Number(series_hash.into()),
+        );
+        sink.point(dp)
+    };
+
+    let extra = 4 + metadata.len() + envelope.fields.len();
+    match data {
+        metric::Data::Gauge(gauge) => {
+            for dp in &gauge.data_points {
+                if let Some(attrs) = try_dp_attrs(&dp.attributes)
+                    && let Some(exemplars) = try_simple_exemplars(&dp.exemplars, flatten_exemplars)
+                {
+                    let start_time = OtelTime::new(dp.start_time_unix_nano);
+                    let time = OtelTime::new(dp.time_unix_nano);
+                    update_latest_timestamp(latest, &time);
+                    let series_hash =
+                        compute_point_series_hash(&meta.name, &shared, &mut shared_hash, &attrs);
+                    let value = dp.value.as_ref().map(|v| match v {
+                        NumberDataPointValue::AsDouble(f) if f.is_finite() => {
+                            MetricNumberValue::Float(*f)
+                        }
+                        NumberDataPointValue::AsDouble(_) => MetricNumberValue::Null,
+                        NumberDataPointValue::AsInt(i) => MetricNumberValue::Int(*i),
+                    });
+                    on_point(
+                        sink,
+                        ColumnarMetricPoint {
+                            meta: Arc::clone(&meta),
+                            attrs,
+                            start_time,
+                            time,
+                            flags: dp.flags,
+                            flags_description: data_point_flags_description(dp.flags),
+                            kind: ColumnarMetricKind::Number { value },
+                            exemplars,
+                            series_hash,
+                        },
+                    )?;
+                } else {
+                    fallback_point(
+                        number_data_point_row(dp, flatten_exemplars, extra),
+                        sink,
+                        latest,
+                        &mut shared_hash,
+                    )?;
+                }
+            }
+        }
+        metric::Data::Sum(sum) => {
+            for dp in &sum.data_points {
+                if let Some(attrs) = try_dp_attrs(&dp.attributes)
+                    && let Some(exemplars) = try_simple_exemplars(&dp.exemplars, flatten_exemplars)
+                {
+                    let start_time = OtelTime::new(dp.start_time_unix_nano);
+                    let time = OtelTime::new(dp.time_unix_nano);
+                    update_latest_timestamp(latest, &time);
+                    let series_hash =
+                        compute_point_series_hash(&meta.name, &shared, &mut shared_hash, &attrs);
+                    let value = dp.value.as_ref().map(|v| match v {
+                        NumberDataPointValue::AsDouble(f) if f.is_finite() => {
+                            MetricNumberValue::Float(*f)
+                        }
+                        NumberDataPointValue::AsDouble(_) => MetricNumberValue::Null,
+                        NumberDataPointValue::AsInt(i) => MetricNumberValue::Int(*i),
+                    });
+                    on_point(
+                        sink,
+                        ColumnarMetricPoint {
+                            meta: Arc::clone(&meta),
+                            attrs,
+                            start_time,
+                            time,
+                            flags: dp.flags,
+                            flags_description: data_point_flags_description(dp.flags),
+                            kind: ColumnarMetricKind::Number { value },
+                            exemplars,
+                            series_hash,
+                        },
+                    )?;
+                } else {
+                    fallback_point(
+                        sum_data_point_row(sum, dp, flatten_exemplars, extra),
+                        sink,
+                        latest,
+                        &mut shared_hash,
+                    )?;
+                }
+            }
+        }
+        metric::Data::Histogram(histogram) => {
+            for dp in &histogram.data_points {
+                if let Some(attrs) = try_dp_attrs(&dp.attributes)
+                    && let Some(exemplars) = try_simple_exemplars(&dp.exemplars, flatten_exemplars)
+                {
+                    let start_time = OtelTime::new(dp.start_time_unix_nano);
+                    let time = OtelTime::new(dp.time_unix_nano);
+                    update_latest_timestamp(latest, &time);
+                    let series_hash =
+                        compute_point_series_hash(&meta.name, &shared, &mut shared_hash, &attrs);
+                    on_point(
+                        sink,
+                        ColumnarMetricPoint {
+                            meta: Arc::clone(&meta),
+                            attrs,
+                            start_time,
+                            time,
+                            flags: dp.flags,
+                            flags_description: data_point_flags_description(dp.flags),
+                            kind: ColumnarMetricKind::Histogram {
+                                count: dp.count,
+                                sum: dp.sum.filter(|v| v.is_finite()),
+                                bucket_counts: dp.bucket_counts.clone(),
+                                explicit_bounds: dp.explicit_bounds.clone(),
+                                min: dp.min.filter(|v| v.is_finite()),
+                                max: dp.max.filter(|v| v.is_finite()),
+                            },
+                            exemplars,
+                            series_hash,
+                        },
+                    )?;
+                } else {
+                    fallback_point(
+                        histogram_data_point_row(histogram, dp, flatten_exemplars, extra),
+                        sink,
+                        latest,
+                        &mut shared_hash,
+                    )?;
+                }
+            }
+        }
+        metric::Data::ExponentialHistogram(exp_histogram) => {
+            for dp in &exp_histogram.data_points {
+                if let Some(attrs) = try_dp_attrs(&dp.attributes)
+                    && let Some(exemplars) = try_simple_exemplars(&dp.exemplars, flatten_exemplars)
+                {
+                    let start_time = OtelTime::new(dp.start_time_unix_nano);
+                    let time = OtelTime::new(dp.time_unix_nano);
+                    update_latest_timestamp(latest, &time);
+                    let series_hash =
+                        compute_point_series_hash(&meta.name, &shared, &mut shared_hash, &attrs);
+                    on_point(
+                        sink,
+                        ColumnarMetricPoint {
+                            meta: Arc::clone(&meta),
+                            attrs,
+                            start_time,
+                            time,
+                            flags: dp.flags,
+                            flags_description: data_point_flags_description(dp.flags),
+                            kind: ColumnarMetricKind::ExpHistogram {
+                                count: dp.count,
+                                sum: dp.sum.filter(|v| v.is_finite()),
+                                scale: dp.scale,
+                                zero_count: dp.zero_count,
+                                positive: dp
+                                    .positive
+                                    .as_ref()
+                                    .map(|b| (b.offset, b.bucket_counts.clone())),
+                                negative: dp
+                                    .negative
+                                    .as_ref()
+                                    .map(|b| (b.offset, b.bucket_counts.clone())),
+                            },
+                            exemplars,
+                            series_hash,
+                        },
+                    )?;
+                } else {
+                    fallback_point(
+                        exp_histogram_data_point_row(exp_histogram, dp, flatten_exemplars, extra),
+                        sink,
+                        latest,
+                        &mut shared_hash,
+                    )?;
+                }
+            }
+        }
+        metric::Data::Summary(summary) => {
+            for dp in &summary.data_points {
+                if !dp.quantile_values.is_empty()
+                    && let Some(attrs) = try_dp_attrs(&dp.attributes)
+                {
+                    let start_time = OtelTime::new(dp.start_time_unix_nano);
+                    let time = OtelTime::new(dp.time_unix_nano);
+                    update_latest_timestamp(latest, &time);
+                    let series_hash =
+                        compute_point_series_hash(&meta.name, &shared, &mut shared_hash, &attrs);
+                    let mut quantiles = Vec::with_capacity(dp.quantile_values.len());
+                    let mut values = Vec::with_capacity(dp.quantile_values.len());
+                    for qv in &dp.quantile_values {
+                        quantiles.push(qv.quantile);
+                        values.push(qv.value);
+                    }
+                    on_point(
+                        sink,
+                        ColumnarMetricPoint {
+                            meta: Arc::clone(&meta),
+                            attrs,
+                            start_time,
+                            time,
+                            flags: dp.flags,
+                            flags_description: data_point_flags_description(dp.flags),
+                            kind: ColumnarMetricKind::Summary {
+                                count: dp.count,
+                                sum: dp.sum.is_finite().then_some(dp.sum),
+                                quantiles,
+                                values,
+                            },
+                            exemplars: ColumnarExemplars::None,
+                            series_hash,
+                        },
+                    )?;
+                } else {
+                    fallback_point(
+                        summary_data_point_row(dp, extra),
+                        sink,
+                        latest,
+                        &mut shared_hash,
+                    )?;
+                }
+            }
+        }
+    }
     sink.record_end();
     Ok(())
 }
@@ -1122,33 +2321,39 @@ pub fn flatten_otel_metrics_protobuf_with_options(
     result
 }
 
+fn aggregation_temporality_description(aggregation_temporality: i32) -> &'static str {
+    match aggregation_temporality {
+        0 => "UNSPECIFIED",
+        1 => "DELTA",
+        2 => "CUMULATIVE",
+        _ => "",
+    }
+}
+
 fn insert_aggregation_temporality(map: &mut Map<String, Value>, aggregation_temporality: i32) {
     map.insert(
         "aggregation_temporality".to_string(),
         Value::Number(aggregation_temporality.into()),
     );
-    let description = match aggregation_temporality {
-        0 => "UNSPECIFIED",
-        1 => "DELTA",
-        2 => "CUMULATIVE",
-        _ => "",
-    };
     map.insert(
         "aggregation_temporality_description".to_string(),
-        Value::String(description.to_string()),
+        Value::String(aggregation_temporality_description(aggregation_temporality).to_string()),
     );
+}
+
+fn data_point_flags_description(flags: u32) -> &'static str {
+    match flags {
+        0 => "DO_NOT_USE",
+        1 => "NO_RECORDED_VALUE_MASK",
+        _ => "",
+    }
 }
 
 fn insert_data_point_flags(map: &mut Map<String, Value>, flags: u32) {
     map.insert("data_point_flags".to_string(), Value::Number(flags.into()));
-    let description = match flags {
-        0 => "DO_NOT_USE",
-        1 => "NO_RECORDED_VALUE_MASK",
-        _ => "",
-    };
     map.insert(
         "data_point_flags_description".to_string(),
-        Value::String(description.to_string()),
+        Value::String(data_point_flags_description(flags).to_string()),
     );
 }
 
