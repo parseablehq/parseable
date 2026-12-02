@@ -63,8 +63,10 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use datafusion::arrow::array::Array;
-use datafusion::arrow::compute::{concat_batches, lexsort_to_indices, take_record_batch};
+use arrow_array::cast::AsArray;
+use arrow_array::types::ByteViewType;
+use datafusion::arrow::array::{Array, ArrayRef, GenericByteViewArray};
+use datafusion::arrow::compute::{concat_batches, lexsort_to_indices, take};
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::config::ConfigOptions;
@@ -73,6 +75,7 @@ use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{ColumnStatistics, DataFusionError, Result, ScalarValue, Statistics};
 use datafusion::datasource::listing::PartitionedFile;
+use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::physical_plan::{
     FileGroup, FileScanConfig, FileScanConfigBuilder, ParquetSource,
 };
@@ -97,6 +100,7 @@ use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::streaming::StreamingTableExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
@@ -1210,6 +1214,17 @@ fn rebind_scan(
     )))
 }
 
+fn is_staging_input(mut plan: &Arc<dyn ExecutionPlan>) -> bool {
+    while is_row_preserving(plan) || is_repartitioning(plan) {
+        plan = plan.children()[0];
+    }
+    plan.is::<StreamingTableExec>()
+        || plan.is::<StagingDiskScanExec>()
+        || plan
+            .downcast_ref::<DataSourceExec>()
+            .is_some_and(|scan| scan.data_source().is::<MemorySourceConfig>())
+}
+
 /// A fresh, executable copy of a unit's plan: per-execution node state (such
 /// as a scan's shared work queue) is reset, and the scans use this
 /// execution's dynamic filter (plus an optional unit-local TopK filter).
@@ -1219,10 +1234,17 @@ fn prepare_unit(
     filter: Option<&RunFilter>,
     unit_filter: Option<&Arc<DynamicFilterPhysicalExpr>>,
 ) -> Result<(Arc<dyn ExecutionPlan>, bool)> {
+    let staging = is_staging_input(plan);
     let mut rebound_any = false;
     let prepared = Arc::clone(plan)
         .transform_up(|node| {
             let node = node.reset_state()?;
+            // FilterExec bypasses concatenation for batches larger than half
+            // its target. A target of one forwards every nonempty filtered
+            // batch intact to the staging unit's TopK.
+            if staging && let Some(filter) = node.downcast_ref::<FilterExec>() {
+                return Ok(Transformed::yes(Arc::new(filter.with_batch_size(1)?) as _));
+            }
             let node = match filter {
                 Some(filter) => match rebind_scan(&node, filter, unit_filter)? {
                     Some(rebound) => {
@@ -1639,7 +1661,28 @@ fn merge_topk(
         .collect::<Result<Vec<_>>>()?;
     let indices = lexsort_to_indices(&columns, Some(fetch))?;
     debug_assert!(indices.null_count() == 0);
-    Ok(take_record_batch(&combined, &indices)?)
+    let winners = combined
+        .columns()
+        .iter()
+        .map(|column| {
+            let taken = take(column.as_ref(), &indices, None)?;
+            let compact = match taken.data_type() {
+                DataType::Utf8View => compact_sparse_view(taken.as_string_view()),
+                DataType::BinaryView => compact_sparse_view(taken.as_binary_view()),
+                _ => None,
+            };
+            Ok(compact.unwrap_or(taken))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(RecordBatch::try_new(Arc::clone(schema), winners)?)
+}
+
+/// Arrow's take gathers the view descriptors but shares the original value
+/// buffers. Release discarded rows before charging the winners to the pool.
+fn compact_sparse_view<T: ByteViewType>(view: &GenericByteViewArray<T>) -> Option<ArrayRef> {
+    let backing: usize = view.data_buffers().iter().map(|buf| buf.capacity()).sum();
+    (backing != 0 && backing > view.total_buffer_bytes_used().saturating_mul(2))
+        .then(|| Arc::new(view.gc()) as ArrayRef)
 }
 
 #[cfg(test)]
@@ -1659,7 +1702,6 @@ mod tests {
     use datafusion::catalog::{Session, TableProvider};
     use datafusion::common::ToDFSchema;
     use datafusion::config::TableParquetOptions;
-    use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::datasource::physical_plan::parquet::{
         DefaultParquetFileReaderFactory, ParquetFileReaderFactory,
     };
@@ -2340,6 +2382,279 @@ mod tests {
                 let name = format!("f{i}.parquet");
                 if name != kept {
                     assert_eq!(progressive.opened(&name), 0, "{order}: {name} was opened");
+                }
+            }
+        }
+    }
+
+    fn staging_batch(times: &[Option<i64>], first_id: i64) -> RecordBatch {
+        let ts_type = DataType::Timestamp(TimeUnit::Millisecond, None);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(DEFAULT_TIMESTAMP_KEY, ts_type.clone(), true),
+            Field::new("event_time", ts_type, true),
+            Field::new("payload", DataType::Int64, false),
+            Field::new("message", DataType::Utf8, false),
+        ]));
+        let ids = first_id..first_id + times.len() as i64;
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from_iter_values(ids.clone())),
+                Arc::new(TimestampMillisecondArray::from(times.to_vec())),
+                Arc::new(TimestampMillisecondArray::from_iter_values(ids.clone())),
+                Arc::new(Int64Array::from_iter_values(ids.clone().map(|id| 3 * id))),
+                Arc::new(StringArray::from_iter_values(
+                    ids.map(|id| format!("log {id}")),
+                )),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn staging_captures(
+        dir: &TempDir,
+        batches: &[RecordBatch],
+    ) -> [(&'static str, crate::parseable::StagingCapture); 3] {
+        use crate::parseable::staging::writer::{MemWriter, Writer};
+        use crate::parseable::{StagingCapture, StagingDiskSource, StagingMemoryBudget};
+        use crate::utils::time::TimeRange;
+
+        let mut writer = Writer {
+            mem: Some(MemWriter::with_budget(StagingMemoryBudget::new(0))),
+            disk: Default::default(),
+        };
+        let range =
+            TimeRange::granularity_range(chrono::Utc::now(), crate::OBJECT_STORE_DATA_GRANULARITY);
+        for batch in batches {
+            writer
+                .push_disk_and_memory(
+                    "test.arrows",
+                    "k",
+                    batch,
+                    dir.path().join("test.arrows"),
+                    range.clone(),
+                )
+                .unwrap();
+        }
+        let indexed = writer.capture(&batches[0].schema()).unwrap();
+        let file = &indexed.disk[0];
+        let unindexed =
+            StagingDiskSource::open_first(&[file.path()], file.start(), file.len()).unwrap();
+        [
+            (
+                "memory",
+                StagingCapture {
+                    memory: batches.to_vec(),
+                    disk: vec![],
+                },
+            ),
+            ("indexed", indexed),
+            (
+                "unindexed",
+                StagingCapture {
+                    memory: vec![],
+                    disk: vec![unindexed],
+                },
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn staging_certification_respects_inclusive_and_exclusive_bounds_before_the_epoch() {
+        use crate::parseable::StagingCapture;
+        use crate::query::stream_schema_provider::staging_execution_plans;
+        use datafusion::prelude::{col, lit};
+
+        let ctx = SessionContext::new();
+        let batch = staging_batch(&[Some(-2), Some(-1)], 0);
+        for (predicate, inside) in [
+            (col(DEFAULT_TIMESTAMP_KEY).gt_eq(lit(ts(-2))), true),
+            (col(DEFAULT_TIMESTAMP_KEY).gt_eq(lit(ts(-1))), false),
+            (col(DEFAULT_TIMESTAMP_KEY).gt(lit(ts(-2))), false),
+            (col(DEFAULT_TIMESTAMP_KEY).lt(lit(ts(0))), true),
+            (col(DEFAULT_TIMESTAMP_KEY).lt_eq(lit(ts(-2))), false),
+            (col(DEFAULT_TIMESTAMP_KEY).eq(lit(ts(-2))), false),
+        ] {
+            let mut plans = Vec::new();
+            staging_execution_plans(
+                &batch.schema(),
+                &mut plans,
+                None,
+                std::slice::from_ref(&predicate),
+                None,
+                &ctx.state(),
+                (
+                    StagingCapture {
+                        memory: vec![batch.clone()],
+                        disk: vec![],
+                    },
+                    vec![],
+                ),
+                64,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(!plans[0].is::<FilterExec>(), inside, "{predicate}");
+        }
+    }
+
+    #[tokio::test]
+    async fn staging_topk_matches_vanilla_for_time_bounds_nulls_and_ties() {
+        use crate::query::stream_schema_provider::staging_execution_plans;
+        use datafusion::datasource::MemTable;
+        use datafusion::prelude::{col, lit};
+
+        let dir = TempDir::new().unwrap();
+        // The first and last timestamp in a batch can agree despite a backdated
+        // or NULL row between them. Each source uses the same projected schema.
+        let mut files = Vec::new();
+        let mut persisted = Vec::new();
+        for i in 0..6 {
+            let time = 10 + i;
+            let batch = staging_batch(&[Some(time)], i);
+            let path = dir.path().join(format!("{i}.parquet"));
+            let mut writer =
+                ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), batch.schema(), None)
+                    .unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            let mut stats = Statistics::new_unknown(&batch.schema());
+            stats.column_statistics[1] = ColumnStatistics {
+                min_value: Precision::Exact(ts(time)),
+                max_value: Precision::Exact(ts(time)),
+                null_count: Precision::Exact(0),
+                ..ColumnStatistics::new_unknown()
+            };
+            files.push(
+                PartitionedFile::new(path.to_str().unwrap(), path.metadata().unwrap().len())
+                    .with_statistics(Arc::new(stats)),
+            );
+            persisted.push(batch);
+        }
+
+        for (middle, custom, residual, expect_time_filter) in [
+            (Some(12), false, false, false), // strictly interior
+            (Some(10), false, false, false), // inclusive start
+            (Some(9), false, false, true),   // crosses start
+            (Some(20), false, false, true),  // exclusive end
+            (None, false, false, true),      // no non-NULL certificate
+            (Some(12), true, true, true),    // custom partition
+            (Some(12), false, true, false),  // independent residual
+        ] {
+            let ctx = SessionContext::new_with_config(session_config(1));
+            let batch = staging_batch(&[Some(18), middle, Some(18), Some(15), Some(18)], 100);
+            let staged = vec![batch.slice(0, 3), batch.slice(3, 1), batch.slice(4, 1)];
+            let schema = batch.schema();
+            let raw = persisted.iter().chain(&staged).cloned().collect();
+            ctx.register_table(
+                "raw",
+                Arc::new(MemTable::try_new(schema.clone(), vec![raw]).unwrap()),
+            )
+            .unwrap();
+            let mut filters = vec![
+                col(DEFAULT_TIMESTAMP_KEY).gt_eq(lit(ts(10))),
+                col(DEFAULT_TIMESTAMP_KEY).lt(lit(ts(20))),
+            ];
+            let mut predicate =
+                "p_timestamp >= to_timestamp_millis(10) AND p_timestamp < to_timestamp_millis(20)"
+                    .to_owned();
+            if residual {
+                filters.push(col("event_time").lt(lit(ts(104))));
+                predicate.push_str(" AND event_time < to_timestamp_millis(104)");
+            }
+            let ipc_dir = TempDir::new().unwrap();
+            for (source, capture) in staging_captures(&ipc_dir, &staged) {
+                let mut sources = Vec::new();
+                let projection = vec![3, 1, 0, 4]; // residual event_time is filter-only
+                staging_execution_plans(
+                    &schema,
+                    &mut sources,
+                    Some(&projection),
+                    &filters,
+                    None,
+                    &ctx.state(),
+                    (capture, files.clone()),
+                    64,
+                    custom.then_some("event_time"),
+                )
+                .await
+                .unwrap();
+                let order = LexOrdering::new([
+                    PhysicalSortExpr::new_default(Arc::new(Column::new(DEFAULT_TIMESTAMP_KEY, 1)))
+                        .desc(),
+                    PhysicalSortExpr::new_default(Arc::new(Column::new("id", 2))).desc(),
+                ])
+                .unwrap();
+                let union = UnionExec::try_new(sources).unwrap();
+                for fetch in [2, 4, 8] {
+                    let sort: Arc<dyn ExecutionPlan> = Arc::new(
+                        SortExec::new(order.clone(), Arc::clone(&union)).with_fetch(Some(fetch)),
+                    );
+                    let plan = rewrite_topk(&sort, 1).unwrap().expect("mixed TopK");
+                    let exec = plan.downcast_ref::<ProgressiveTopKExec>().unwrap();
+                    let staging_units: Vec<_> = exec
+                        .units
+                        .iter()
+                        .filter(|unit| is_staging_input(&unit.plan))
+                        .collect();
+                    let n_units = staging_units.len();
+                    assert_eq!(n_units, if source == "indexed" { 2 } else { 1 });
+                    let mut time_filters = 0;
+                    for unit in staging_units {
+                        let (prepared, _) = prepare_unit(&unit.plan, None, None).unwrap();
+                        let mut predicates = Vec::new();
+                        prepared
+                            .apply(|node| {
+                                if let Some(filter) = node.downcast_ref::<FilterExec>() {
+                                    assert_eq!(filter.batch_size(), 1);
+                                    predicates.push(filter.predicate().to_string());
+                                }
+                                Ok(TreeNodeRecursion::Continue)
+                            })
+                            .unwrap();
+                        let predicates = predicates.join(" AND ");
+                        time_filters += usize::from(predicates.contains(DEFAULT_TIMESTAMP_KEY));
+                        assert_eq!(predicates.contains("event_time"), residual);
+                        if source == "memory" && expect_time_filter && !residual && fetch == 2 {
+                            let filtered = collect(prepared, ctx.task_ctx()).await.unwrap();
+                            assert_eq!(filtered.len(), 3, "surviving input batches pass through");
+                            assert!(
+                                filtered[1].column(0).to_data().buffers()[0]
+                                    .ptr_eq(&staged[1].column(3).to_data().buffers()[0])
+                            );
+                        }
+                    }
+                    let expected_filters = if source == "unindexed" || custom {
+                        n_units
+                    } else {
+                        usize::from(expect_time_filter)
+                    };
+                    assert_eq!(
+                        time_filters, expected_filters,
+                        "{source} {middle:?} custom={custom}"
+                    );
+                    let sql = format!(
+                        "SELECT payload, p_timestamp, id, message FROM raw WHERE {predicate} ORDER BY p_timestamp DESC, id DESC LIMIT {fetch}"
+                    );
+                    let expected = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+                    let actual = collect(Arc::clone(&plan), ctx.task_ctx()).await.unwrap();
+                    assert_eq!(
+                        pretty_format_batches(&actual).unwrap().to_string(),
+                        pretty_format_batches(&expected).unwrap().to_string(),
+                        "{sql}"
+                    );
+                    if fetch == 2 {
+                        assert_eq!(
+                            exec.metrics()
+                                .unwrap()
+                                .sum_by_name("units_pruned")
+                                .unwrap()
+                                .as_usize(),
+                            6
+                        );
+                    }
                 }
             }
         }
@@ -3267,6 +3582,64 @@ mod tests {
         })
         .unwrap();
         ids
+    }
+
+    #[test]
+    fn topk_winners_release_discarded_string_and_binary_view_buffers() {
+        use arrow_array::{BinaryViewArray, StringViewArray};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("text", DataType::Utf8View, false),
+            Field::new("bytes", DataType::BinaryView, false),
+        ]));
+        let payload = "x".repeat(512);
+        let batch = |start: i64| {
+            let ids = start..start + 128;
+            let values: Vec<_> = ids.clone().map(|id| format!("{id}/{payload}")).collect();
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(ids)),
+                    Arc::new(StringViewArray::from_iter_values(&values)),
+                    Arc::new(BinaryViewArray::from_iter_values(
+                        values.iter().map(String::as_bytes),
+                    )),
+                ],
+            )
+            .unwrap()
+        };
+        let order =
+            LexOrdering::new([
+                PhysicalSortExpr::new_default(Arc::new(Column::new("id", 0))).desc(),
+            ])
+            .unwrap();
+        let input_size = batch(0).get_array_memory_size();
+        // Enough for one merge and a compact winner set. Retaining even one
+        // discarded input's buffers makes the next merge exceed this budget.
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(3 * input_size));
+        let mut held = HeldRows::new("view winners", schema.clone(), order, 3, &pool);
+        for start in (0..2048).step_by(128) {
+            held.push(batch(start)).unwrap();
+            let winners = held.rows().unwrap();
+            assert!(held.reservation.size() < input_size / 8);
+            for row in 0..3 {
+                let id = start + 127 - row as i64;
+                let expected = format!("{id}/{payload}");
+                assert_eq!(
+                    winners
+                        .column(0)
+                        .as_primitive::<arrow_array::types::Int64Type>()
+                        .value(row),
+                    id
+                );
+                assert_eq!(winners.column(1).as_string_view().value(row), expected);
+                assert_eq!(
+                    winners.column(2).as_binary_view().value(row),
+                    expected.as_bytes()
+                );
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

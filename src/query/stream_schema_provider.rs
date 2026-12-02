@@ -769,6 +769,7 @@ impl StandardTableProvider {
             state,
             captured,
             PARSEABLE.options.execution_batch_size,
+            self.time_partition.as_deref(),
         )
         .await
     }
@@ -2235,45 +2236,6 @@ impl ExecutionPlan for StagingDiskScanExec {
     }
 }
 
-#[derive(Debug)]
-struct BoundedStagingTable {
-    inner: StreamingTable,
-    slices: Vec<(Option<(i64, i64)>, StreamingTable)>,
-}
-
-#[async_trait::async_trait]
-impl TableProvider for BoundedStagingTable {
-    fn schema(&self) -> SchemaRef {
-        self.inner.schema()
-    }
-
-    fn table_type(&self) -> TableType {
-        TableType::Base
-    }
-
-    async fn scan(
-        &self,
-        state: &dyn Session,
-        projection: Option<&Vec<usize>>,
-        filters: &[Expr],
-        limit: Option<usize>,
-    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        let inner = self.inner.scan(state, projection, filters, limit).await?;
-        if limit.is_some()
-            || self.slices.is_empty()
-            || !self.slices.iter().any(|(b, _)| b.is_some())
-        {
-            return Ok(inner);
-        }
-        let mut topk_units = Vec::with_capacity(self.slices.len());
-        for (bounds, slice_table) in &self.slices {
-            let plan = slice_table.scan(state, projection, filters, None).await?;
-            topk_units.push((*bounds, plan));
-        }
-        Ok(Arc::new(StagingDiskScanExec { inner, topk_units }))
-    }
-}
-
 /// Groups newest-first indexed IPC messages into contiguous chronological slices
 /// (starting with small newest slices so `ORDER BY p_timestamp DESC LIMIT N`
 /// satisfies the limit in milliseconds) and computes certified `(min_ms, max_ms)`
@@ -2352,12 +2314,43 @@ struct StagingTimeRange {
     residual_filters: Vec<Expr>,
 }
 
+/// The index or cached Arrow column must certify both extrema and zero NULLs.
+fn staging_range_contains(
+    range: Option<(Option<i64>, Option<i64>)>,
+    bounds: CertifiedTimeBounds,
+) -> bool {
+    matches!((range, bounds), (Some((start, end)), Some((min, max)))
+        if min <= max && start.is_none_or(|s| min >= s) && end.is_none_or(|e| max < e))
+}
+
+impl StagingTimeRange {
+    fn contains_batch(&self, batch: &RecordBatch) -> bool {
+        use arrow_array::{Array, TimestampMillisecondArray};
+
+        let Some(times) = batch
+            .column_by_name(DEFAULT_TIMESTAMP_KEY)
+            .and_then(|column| column.as_any().downcast_ref::<TimestampMillisecondArray>())
+        else {
+            return false;
+        };
+        // Cached batches have no IPC index. Certify the window directly from
+        // the timestamp values, stopping at the first out-of-range row.
+        !times.is_empty()
+            && times.null_count() == 0
+            && times.values().iter().all(|&ms| {
+                self.start_ms.is_none_or(|start| ms >= start)
+                    && self.end_ms.is_none_or(|end| ms < end)
+            })
+    }
+}
+
 /// Extracts an inclusive-start, exclusive-end millisecond range `[start_ms, end_ms)`
 /// on `p_timestamp` from DataFusion filter expressions for indexed staging-batch
 /// pruning, interior time-filter stripping, and zero-decode `COUNT(*)` folding.
 fn extract_staging_timestamp_ms_range(
     schema: &Schema,
     filters: &[Expr],
+    time_partition: Option<&str>,
 ) -> Option<StagingTimeRange> {
     let field = schema.field_with_name(DEFAULT_TIMESTAMP_KEY).ok()?;
     if !matches!(
@@ -2493,11 +2486,15 @@ fn extract_staging_timestamp_ms_range(
     } else {
         (start_ms, end_ms)
     };
+    // The IPC index always describes p_timestamp. Its extrema can still
+    // exclude disjoint batches on a custom-partition stream, but only elide
+    // time filters on the stream's actual partition column.
+    let default_partition = time_partition.is_none_or(|column| column == DEFAULT_TIMESTAMP_KEY);
     saw_bound.then_some(StagingTimeRange {
         start_ms,
         end_ms,
-        all_exact_time_only,
-        has_exact_time_filter,
+        all_exact_time_only: all_exact_time_only && default_partition,
+        has_exact_time_filter: has_exact_time_filter && default_partition,
         residual_filters,
     })
 }
@@ -2564,14 +2561,15 @@ async fn staging_disk_plan(
     projection: Option<&Vec<usize>>,
     filters: &[Expr],
     limit: Option<usize>,
+    time_partition: Option<&str>,
 ) -> DataFusionResult<Option<Arc<dyn ExecutionPlan>>> {
     if sources.is_empty() {
         return Ok(None);
     }
-    let time_range = extract_staging_timestamp_ms_range(&schema, filters);
+    let time_range = extract_staging_timestamp_ms_range(&schema, filters, time_partition);
     let time_bounds = time_range.as_ref().map(|r| (r.start_ms, r.end_ms));
-    let can_fold_counts = projection.is_some_and(|p| p.is_empty())
-        && time_range.as_ref().is_some_and(|r| r.all_exact_time_only);
+    let time_only = time_range.as_ref().is_some_and(|r| r.all_exact_time_only);
+    let can_fold_counts = projection.is_some_and(|p| p.is_empty()) && time_only;
     let needed_proj = needed_column_projection(&schema, projection, filters)?;
     let projected_schema = needed_proj.schema;
     let disk_projection = needed_proj.remapped_projection;
@@ -2863,12 +2861,14 @@ async fn staging_disk_plan(
                     None
                 };
 
-                let make_work = |chunk: Vec<(u64, usize)>| {
+                let make_work = |chunk: Vec<(u64, usize)>, use_two_phase: bool| {
                     let byte_weight: usize = chunk.iter().map(|(_, size)| *size).sum();
                     let mut ranges = Vec::with_capacity(chunk.len() + 1);
                     ranges.push(plan.schema_range);
                     ranges.extend(chunk);
-                    if let Some((filter_indices, output_indices)) = two_phase_cols.as_ref() {
+                    if let Some((filter_indices, output_indices)) =
+                        two_phase_cols.as_ref().filter(|_| use_two_phase)
+                    {
                         StagingDiskWork::TwoPhaseRanges {
                             source: source.clone(),
                             ranges: Arc::from(ranges),
@@ -2892,11 +2892,13 @@ async fn staging_disk_plan(
                     {
                         for (certified, chunk) in slice_indexed_messages_for_topk(&messages, bounds)
                         {
-                            topk_slices.push((certified, make_work(chunk)));
+                            let time_filter_redundant =
+                                time_only && staging_range_contains(time_bounds, certified);
+                            topk_slices.push((certified, make_work(chunk, !time_filter_redundant)));
                         }
                     } else {
                         let all_ranges = messages.iter().map(|m| (m.offset, m.size)).collect();
-                        topk_slices.push((None, make_work(all_ranges)));
+                        topk_slices.push((None, make_work(all_ranges, true)));
                     }
                 }
 
@@ -2911,7 +2913,7 @@ async fn staging_disk_plan(
                     max_partitions.min(messages.len())
                 };
                 for chunk in split_ipc_messages_by_bytes(&messages, splits) {
-                    units.push(make_work(chunk));
+                    units.push(make_work(chunk, true));
                 }
             }
             (units, interior_units, folded_units, topk_slices)
@@ -2975,8 +2977,16 @@ async fn staging_disk_plan(
             max_partitions,
             batch_size,
         )?;
-        if !topk_work_slices.is_empty() && topk_work_slices.iter().any(|(b, _)| b.is_some()) {
-            let mut slices = Vec::with_capacity(topk_work_slices.len());
+        let inner = scan_enforcing_exact_filters(
+            &inner_table,
+            state,
+            disk_projection.as_ref(),
+            filters,
+            limit,
+        )
+        .await?;
+        if topk_work_slices.iter().any(|(b, _)| b.is_some()) {
+            let mut topk_units = Vec::with_capacity(topk_work_slices.len());
             for (bounds, work) in topk_work_slices {
                 let part = Arc::new(StagingDiskPartition {
                     table_schema: schema.clone(),
@@ -2988,33 +2998,25 @@ async fn staging_disk_plan(
                     time_range: None,
                 }) as Arc<dyn PartitionStream>;
                 let slice_table = StreamingTable::try_new(projected_schema.clone(), vec![part])?;
-                slices.push((bounds, slice_table));
+                let slice_filters = time_range
+                    .as_ref()
+                    .filter(|r| {
+                        r.has_exact_time_filter && staging_range_contains(time_bounds, bounds)
+                    })
+                    .map_or(filters, |r| r.residual_filters.as_slice());
+                let plan = scan_enforcing_exact_filters(
+                    &slice_table,
+                    state,
+                    disk_projection.as_ref(),
+                    slice_filters,
+                    None,
+                )
+                .await?;
+                topk_units.push((bounds, plan));
             }
-            let bounded_table = BoundedStagingTable {
-                inner: inner_table,
-                slices,
-            };
-            sub_plans.push(
-                scan_enforcing_exact_filters(
-                    &bounded_table,
-                    state,
-                    disk_projection.as_ref(),
-                    filters,
-                    limit,
-                )
-                .await?,
-            );
+            sub_plans.push(Arc::new(StagingDiskScanExec { inner, topk_units }));
         } else {
-            sub_plans.push(
-                scan_enforcing_exact_filters(
-                    &inner_table,
-                    state,
-                    disk_projection.as_ref(),
-                    filters,
-                    limit,
-                )
-                .await?,
-            );
+            sub_plans.push(inner);
         }
     }
 
@@ -3383,7 +3385,7 @@ impl PartitionStream for StagingDiskPartition {
 /// staged Parquet files), omitting empty branches so `UnionExec` is never
 /// inflated with empty scans or unknown statistics.
 #[allow(clippy::too_many_arguments)]
-async fn staging_execution_plans(
+pub(super) async fn staging_execution_plans(
     schema: &SchemaRef,
     execution_plans: &mut Vec<Arc<dyn ExecutionPlan>>,
     projection: Option<&Vec<usize>>,
@@ -3392,6 +3394,7 @@ async fn staging_execution_plans(
     state: &dyn Session,
     captured: (StagingCapture, Vec<PartitionedFile>),
     batch_size: usize,
+    time_partition: Option<&str>,
 ) -> Result<(), DataFusionError> {
     // Both sources were captured before the remote snapshot was read.
     let (staged, partitioned_files) = captured;
@@ -3420,6 +3423,11 @@ async fn staging_execution_plans(
                 .execution
                 .target_partitions
                 .min(cached_num_cpus());
+            let range = extract_staging_timestamp_ms_range(schema, filters, time_partition);
+            let filters = range
+                .as_ref()
+                .filter(|r| r.has_exact_time_filter && records.iter().all(|b| r.contains_batch(b)))
+                .map_or(filters, |r| r.residual_filters.as_slice());
             let (mem_table, mem_projection) = projected_staging_mem_table(
                 records,
                 schema.clone(),
@@ -3443,6 +3451,7 @@ async fn staging_execution_plans(
         projection,
         filters,
         limit,
+        time_partition,
     )
     .await?
     {
@@ -6049,6 +6058,7 @@ mod staging_disk_tests {
             None,
             &[],
             None,
+            None,
         )
         .await
         .unwrap()
@@ -6070,6 +6080,7 @@ mod staging_disk_tests {
             Some(&vec![2]),
             &[filter],
             None,
+            None,
         )
         .await
         .unwrap()
@@ -6079,7 +6090,7 @@ mod staging_disk_tests {
         assert_eq!(ids(&filtered), expected);
 
         assert!(
-            staging_disk_plan(table_schema(), vec![], &state, None, &[], None)
+            staging_disk_plan(table_schema(), vec![], &state, None, &[], None, None)
                 .await
                 .unwrap()
                 .is_none()
@@ -6105,6 +6116,7 @@ mod staging_disk_tests {
             None,
             &[],
             None,
+            None,
         )
         .await
         .unwrap()
@@ -6125,7 +6137,7 @@ mod staging_disk_tests {
             .unwrap()
             .set_len(len - 3)
             .unwrap();
-        let plan = staging_disk_plan(table_schema(), capture.disk, &state, None, &[], None)
+        let plan = staging_disk_plan(table_schema(), capture.disk, &state, None, &[], None, None)
             .await
             .unwrap()
             .unwrap();
@@ -6147,6 +6159,7 @@ mod staging_disk_tests {
             Some(&vec![]),
             &[],
             None,
+            None,
         )
         .await
         .unwrap()
@@ -6163,10 +6176,18 @@ mod staging_disk_tests {
             Field::new("id", DataType::Int32, true),
             Field::new("absent_col", DataType::Int64, true),
         ]));
-        let plan = staging_disk_plan(wide_schema, capture.disk, &state, Some(&vec![3]), &[], None)
-            .await
-            .unwrap()
-            .unwrap();
+        let plan = staging_disk_plan(
+            wide_schema,
+            capture.disk,
+            &state,
+            Some(&vec![3]),
+            &[],
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         let batches = collect(plan, ctx.task_ctx()).await.unwrap();
         let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(total_rows, 150);
@@ -6259,6 +6280,7 @@ mod staging_disk_tests {
             Some(&vec![1]),
             &[],
             None,
+            None,
         )
         .await
         .unwrap()
@@ -6271,11 +6293,18 @@ mod staging_disk_tests {
         assert_eq!(ids(&batches), (0..next_id).collect::<Vec<_>>());
 
         // Limited scan keeps a single partition and returns the newest rows first.
-        let limited_plan =
-            staging_disk_plan(schema, capture.disk, &state, Some(&vec![1]), &[], Some(5))
-                .await
-                .unwrap()
-                .unwrap();
+        let limited_plan = staging_disk_plan(
+            schema,
+            capture.disk,
+            &state,
+            Some(&vec![1]),
+            &[],
+            Some(5),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(limited_plan.output_partitioning().partition_count(), 1);
         let limited_batches = collect(limited_plan, ctx.task_ctx()).await.unwrap();
         let limited_ids: Vec<i32> = limited_batches
@@ -6351,10 +6380,18 @@ mod staging_disk_tests {
         let ctx = SessionContext::new_with_config(config);
         let state = ctx.state();
 
-        let plan = staging_disk_plan(schema, capture.disk, &state, Some(&vec![2]), &[], None)
-            .await
-            .unwrap()
-            .unwrap();
+        let plan = staging_disk_plan(
+            schema,
+            capture.disk,
+            &state,
+            Some(&vec![2]),
+            &[],
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         // Dictionary streams must stay in a single partition in forward IPC order.
         assert_eq!(plan.output_partitioning().partition_count(), 1);
         let batches = collect(plan, ctx.task_ctx()).await.unwrap();
@@ -6408,6 +6445,7 @@ mod staging_disk_tests {
                     proj.as_ref(),
                     &[],
                     None,
+                    None,
                 )
                 .await
                 .unwrap()
@@ -6436,6 +6474,7 @@ mod staging_disk_tests {
             Some(&vec![2]),
             &[],
             None,
+            None,
         )
         .await
         .unwrap()
@@ -6446,6 +6485,7 @@ mod staging_disk_tests {
             &state,
             Some(&vec![]),
             &[],
+            None,
             None,
         )
         .await
@@ -6528,6 +6568,25 @@ mod track_q1_tests {
         lit(ScalarValue::TimestampMillisecond(Some(ms), None))
     }
 
+    #[test]
+    fn fractional_timestamp_predicate_remains_a_staging_residual() {
+        let schema = Schema::new(vec![Field::new(
+            DEFAULT_TIMESTAMP_KEY,
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            true,
+        )]);
+        let fractional = col(DEFAULT_TIMESTAMP_KEY)
+            .lt(lit(ScalarValue::TimestampNanosecond(Some(-500_000), None)));
+        let filters = [
+            col(DEFAULT_TIMESTAMP_KEY).gt_eq(ts_lit(-2)),
+            fractional.clone(),
+        ];
+        let range = super::extract_staging_timestamp_ms_range(&schema, &filters, None).unwrap();
+        assert!(range.has_exact_time_filter);
+        assert!(!range.all_exact_time_only);
+        assert_eq!(range.residual_filters, [fractional]);
+    }
+
     fn write_parquet(path: &Path, batch: &RecordBatch) -> File {
         let file = fs::File::create(path).unwrap();
         let mut writer = ArrowWriter::try_new(file, batch.schema(), None).unwrap();
@@ -6608,6 +6667,7 @@ mod track_q1_tests {
                         Vec::new(),
                     ),
                     1024,
+                    self.time_partition.as_deref(),
                 )
                 .await?;
             }
@@ -6829,6 +6889,7 @@ mod track_q1_tests {
             &state,
             (StagingCapture::default(), Vec::new()),
             1024,
+            None,
         )
         .await
         .unwrap();
@@ -6851,6 +6912,7 @@ mod track_q1_tests {
                 Vec::new(),
             ),
             1024,
+            None,
         )
         .await
         .unwrap();
@@ -6888,6 +6950,7 @@ mod track_q1_tests {
                 Vec::new(),
             ),
             1024,
+            None,
         )
         .await
         .unwrap();
@@ -6926,6 +6989,7 @@ mod track_q1_tests {
                 Vec::new(),
             ),
             1024,
+            None,
         )
         .await
         .unwrap();
@@ -6959,6 +7023,7 @@ mod track_q1_tests {
                 vec![PartitionedFile::new(pq_file.file_path, pq_file.file_size)],
             ),
             1024,
+            None,
         )
         .await
         .unwrap();
@@ -8092,6 +8157,7 @@ mod track_q1_tests {
             None,
             &err_filter,
             None,
+            None,
         )
         .await
         .unwrap()
@@ -8122,6 +8188,7 @@ mod track_q1_tests {
             None,
             &none_filter,
             None,
+            None,
         )
         .await
         .unwrap()
@@ -8142,6 +8209,7 @@ mod track_q1_tests {
             None,
             &err_filter,
             Some(3),
+            None,
         )
         .await
         .unwrap()
@@ -8825,6 +8893,7 @@ mod track_q1_tests {
             None,
             &[exact_time, cast_pred],
             None,
+            None,
         )
         .await
         .unwrap()
@@ -8929,6 +8998,7 @@ mod track_q1_tests {
             &ctx.state(),
             None,
             &[col("level").eq(lit("error"))],
+            None,
             None,
         )
         .await
@@ -9152,6 +9222,7 @@ mod reversed_staging_memory_tests {
             &ctx.state(),
             staged(records),
             1024,
+            None,
         )
         .await
         .unwrap();
@@ -9324,6 +9395,7 @@ mod reversed_staging_memory_tests {
                         &state,
                         staged(&records),
                         1024,
+                        None,
                     )
                     .await
                     .unwrap();
@@ -9500,6 +9572,7 @@ mod reversed_staging_memory_tests {
                 state,
                 staged(&self.records),
                 1024,
+                None,
             )
             .await?;
             Ok(plans.pop().expect("the staged rows"))
