@@ -21,15 +21,32 @@ use crate::connectors::kafka::{TopicPartition, TopicPartitionList};
 use std::collections::HashMap;
 use tracing::info;
 
+pub(super) enum PartitionEntry {
+    Active(PartitionStreamSender),
+    Failed { generation: u64, reason: String },
+}
+
 pub struct StreamState {
-    partition_senders: HashMap<TopicPartition, PartitionStreamSender>,
+    partitions: HashMap<TopicPartition, PartitionEntry>,
+    next_generation: u64,
 }
 
 impl StreamState {
     pub fn new(capacity: usize) -> Self {
         Self {
-            partition_senders: HashMap::with_capacity(capacity),
+            partitions: HashMap::with_capacity(capacity),
+            next_generation: 1,
         }
+    }
+
+    pub(super) fn allocate_generation(&mut self) -> u64 {
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        generation
+    }
+
+    pub(super) fn get_partition(&self, tp: &TopicPartition) -> Option<&PartitionEntry> {
+        self.partitions.get(tp)
     }
 
     pub fn insert_partition_sender(
@@ -37,24 +54,69 @@ impl StreamState {
         tp: TopicPartition,
         sender: PartitionStreamSender,
     ) -> Option<PartitionStreamSender> {
-        self.partition_senders.insert(tp, sender)
+        match self.partitions.insert(tp, PartitionEntry::Active(sender)) {
+            Some(PartitionEntry::Active(previous)) => Some(previous),
+            _ => None,
+        }
     }
 
     pub fn get_partition_sender(&self, tp: &TopicPartition) -> Option<&PartitionStreamSender> {
-        self.partition_senders.get(tp)
+        match self.partitions.get(tp) {
+            Some(PartitionEntry::Active(sender)) => Some(sender),
+            _ => None,
+        }
+    }
+
+    /// Marks an active partition as failed if its generation matches,
+    /// terminating its sender so the partition is quarantined until revoked.
+    ///
+    /// Returns `true` when the transition occurred and the caller should pause
+    /// the partition on the Kafka consumer.
+    pub(super) fn mark_partition_failed(
+        &mut self,
+        tp: &TopicPartition,
+        generation: u64,
+        reason: String,
+    ) -> bool {
+        let should_fail = matches!(
+            self.partitions.get(tp),
+            Some(PartitionEntry::Active(sender)) if sender.generation() == generation
+        );
+        if !should_fail {
+            return false;
+        }
+        if let Some(PartitionEntry::Active(sender)) = self
+            .partitions
+            .insert(tp.clone(), PartitionEntry::Failed { generation, reason })
+        {
+            sender.terminate();
+            return true;
+        }
+        false
     }
 
     pub async fn terminate_partition_streams(&mut self, tpl: TopicPartitionList) {
         info!("Terminating streams: {:?}", tpl);
 
         for tp in tpl.tpl {
-            if let Some(sender) = self.partition_senders.remove(&tp) {
-                info!("Terminating stream for {:?}", tp);
-                sender.terminate();
-                drop(sender);
-                info!("Stream terminated for {:?}", tp);
-            } else {
-                info!("Stream already completed for {:?}", tp);
+            match self.partitions.remove(&tp) {
+                Some(PartitionEntry::Active(sender)) => {
+                    info!("Terminating stream for {:?}", tp);
+                    sender.terminate();
+                    drop(sender);
+                    info!("Stream terminated for {:?}", tp);
+                }
+                Some(PartitionEntry::Failed { generation, reason }) => {
+                    info!(
+                        ?tp,
+                        generation,
+                        %reason,
+                        "Cleared quarantined failed partition state on rebalance revoke"
+                    );
+                }
+                None => {
+                    info!("Stream already completed for {:?}", tp);
+                }
             }
         }
 
@@ -63,6 +125,11 @@ impl StreamState {
 
     pub fn clear(&mut self) {
         info!("Clearing all stream states...");
-        self.partition_senders.clear();
+        for entry in self.partitions.values() {
+            if let PartitionEntry::Active(sender) = entry {
+                sender.terminate();
+            }
+        }
+        self.partitions.clear();
     }
 }
