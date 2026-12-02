@@ -155,6 +155,7 @@ impl TableProvider for ManifestTable {
             limit,
             state,
             EXECUTION_BATCH_SIZE,
+            ParquetScanSource::Published,
         )
         .await
     }
