@@ -15,11 +15,15 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  *
  */
-use super::otel_utils::attribute_capacity;
+use std::{borrow::Cow, sync::Arc};
+
 use super::otel_utils::collect_json_from_values;
 use super::otel_utils::convert_epoch_nano_to_timestamp;
 use super::otel_utils::insert_attributes_fitted;
-use super::sink::{CHUNK_LIMITS, RowSink, VALUE_BYTES, heap_bytes};
+use super::otel_utils::{TIMESTAMP_LEN, attribute_capacity, flatten_attributes};
+use super::sink::{
+    CHUNK_LIMITS, ENTRY_BYTES, RowSink, VALUE_BYTES, heap_bytes, map_bytes, value_heap_bytes,
+};
 use crate::metrics::increment_logs_collected_by_date;
 use crate::utils::json::flatten::{
     FlattenBudget, FlattenCost, JsonFlattenError, expand_generic_flattening, flatten_pipeline_cost,
@@ -27,6 +31,7 @@ use crate::utils::json::flatten::{
 };
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::InstrumentationScope;
+use opentelemetry_proto::tonic::common::v1::{KeyValue, any_value::Value as OtelValue};
 use opentelemetry_proto::tonic::logs::v1::LogRecord;
 use opentelemetry_proto::tonic::logs::v1::LogsData;
 use opentelemetry_proto::tonic::logs::v1::ResourceLogs;
@@ -146,18 +151,35 @@ const LOG_CATEGORIES: &[(&str, &str)] = &[
     ("verbose", "TRACE"),
 ];
 
-fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+// A single ASCII case-insensitive search reports every matching category. The
+// lowest pattern index wins even when a less severe word occurs earlier.
+static CATEGORY_PATTERNS: std::sync::LazyLock<regex::bytes::RegexSet> =
+    std::sync::LazyLock::new(|| {
+        regex::bytes::RegexSetBuilder::new(LOG_CATEGORIES.iter().map(|(pattern, _)| pattern))
+            .case_insensitive(true)
+            .unicode(false)
+            .build()
+            .expect("literal log category patterns")
+    });
+
+fn body_category_index(text: &str) -> Option<usize> {
+    CATEGORY_PATTERNS.matches(text.as_bytes()).iter().next()
 }
 
-fn category_from_body(body_str: &str) -> &'static str {
-    LOG_CATEGORIES
-        .iter()
-        .find(|(pattern, _)| contains_ignore_ascii_case(body_str, pattern))
-        .map_or("UNSPECIFIED", |(_, label)| *label)
+fn body_category(body: &Map<String, Value>) -> &'static str {
+    // The old search joined these with spaces. No pattern contains a space,
+    // so no match can span two values.
+    body.values()
+        .filter_map(value_category_index)
+        .min()
+        .map_or("UNSPECIFIED", |i| LOG_CATEGORIES[i].1)
+}
+
+fn value_category_index(value: &Value) -> Option<usize> {
+    match value {
+        Value::String(text) => body_category_index(text),
+        other => body_category_index(&other.to_string()),
+    }
 }
 
 /// Most memory the JSON text bodies of one log record may be parsed into: one
@@ -490,15 +512,7 @@ fn flatten_log_record_into(
 
         // Fallback: scan body only when severity_number is unset
         if log_category.is_none() {
-            let body_str: String = body_json
-                .values()
-                .map(|v| match v {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
-            log_category = Some(category_from_body(&body_str));
+            log_category = Some(body_category(&body_json));
         }
     }
 
@@ -597,6 +611,231 @@ pub fn log_record_row(
     Ok(row)
 }
 
+pub(crate) const TIME_KEYS: [&str; 2] = ["time_unix_nano", "observed_time_unix_nano"];
+pub(crate) const ID_KEYS: [&str; 2] = ["span_id", "trace_id"];
+
+pub(crate) fn scalar_attributes(attributes: &[KeyValue]) -> bool {
+    attributes.iter().all(|a| {
+        !matches!(
+            a.value.as_ref().and_then(|v| v.value.as_ref()),
+            Some(OtelValue::KvlistValue(_) | OtelValue::ArrayValue(_))
+        )
+    })
+}
+
+/// Disjoint scope and resource fields in insertion order, shared by a run of
+/// records. The split preserves the original order when a chunk needs replay.
+pub(crate) struct LogEnvelope {
+    pub(crate) fields: Map<String, Value>,
+    scope_len: usize,
+    bytes: usize,
+    pub(crate) json_fields_len: u64,
+}
+
+fn log_record_key(key: &str) -> bool {
+    matches!(
+        key,
+        "time_unix_nano"
+            | "observed_time_unix_nano"
+            | "severity_number"
+            | "severity_text"
+            | "body"
+            | "p_log_category"
+            | "log_record_dropped_attributes_count"
+            | "flags"
+            | "span_id"
+            | "trace_id"
+    )
+}
+
+impl LogEnvelope {
+    pub(crate) fn new(scope: &Map<String, Value>, resource: &Map<String, Value>) -> Option<Self> {
+        if scope.keys().any(|k| resource.contains_key(k))
+            || scope
+                .keys()
+                .chain(resource.keys())
+                .any(|k| log_record_key(k))
+        {
+            return None;
+        }
+        let mut fields = scope.clone();
+        fields.extend(resource.iter().map(|(k, v)| (k.clone(), v.clone())));
+        let bytes = map_bytes(&fields);
+        let json_fields_len = fields
+            .iter()
+            .map(|(k, v)| {
+                // Comma, quoted key, colon, and value (every log also has fixed fields).
+                string_json_len(k).unwrap() as u64
+                    + 2
+                    + crate::utils::json::flatten::json_compact_len(v)
+            })
+            .sum();
+        Some(Self {
+            fields,
+            scope_len: scope.len(),
+            bytes,
+            json_fields_len,
+        })
+    }
+}
+
+pub(crate) enum LogTime {
+    Epoch(i64),
+    // Zero means "now". Capture its text and allocation once at receipt so a
+    // fallback uses exactly the same instant and the same chunk boundary.
+    Now(String),
+}
+
+impl LogTime {
+    fn new(ns: u64) -> Self {
+        if ns == 0 {
+            Self::Now(convert_epoch_nano_to_timestamp(0))
+        } else {
+            Self::Epoch(ns as i64)
+        }
+    }
+
+    pub(crate) fn text(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::Epoch(ns) => convert_epoch_nano_to_timestamp(*ns).into(),
+            Self::Now(s) => s.as_str().into(),
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Epoch(_) => TIMESTAMP_LEN,
+            Self::Now(s) => s.capacity(),
+        }
+    }
+}
+
+/// The record's own fields and a reference to its envelope. IDs and nonzero
+/// timestamps retain their OTLP representation until the chunk schema is known.
+pub(crate) struct ScalarLog {
+    pub(crate) envelope: Arc<LogEnvelope>,
+    pub(crate) fields: Vec<(Cow<'static, str>, Value)>,
+    pub(crate) times: [LogTime; 2],
+    pub(crate) ids: [Vec<u8>; 2],
+}
+
+impl ScalarLog {
+    pub(crate) fn try_new(
+        record: &LogRecord,
+        envelope: &Arc<LogEnvelope>,
+        budget: &mut FlattenBudget,
+    ) -> Result<Option<Self>, JsonFlattenError> {
+        // Only scalar bodies can bypass expansion. BytesValue is decoded as
+        // lossy UTF-8 and can carry JSON object text as well.
+        let body_bytes = match record.body.as_ref().and_then(|v| v.value.as_ref()) {
+            Some(OtelValue::KvlistValue(_) | OtelValue::ArrayValue(_)) => return Ok(None),
+            Some(OtelValue::StringValue(s)) => s.as_bytes(),
+            Some(OtelValue::BytesValue(b)) => b.as_slice(),
+            _ => &[],
+        };
+        if body_bytes.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'{')
+            || !scalar_attributes(&record.attributes)
+            || record.attributes.iter().any(|a| envelope.fields.contains_key(&a.key)
+                || log_record_key(&a.key))
+            // Regular OTLP IDs have exact-sized hex strings. For unusual IDs
+            // keep the original allocation and its row_bytes accounting.
+            || !matches!(record.span_id.len(), 0 | 8)
+            || !matches!(record.trace_id.len(), 0 | 16)
+        {
+            return Ok(None);
+        }
+        let times = [
+            LogTime::new(record.time_unix_nano),
+            LogTime::new(record.observed_time_unix_nano),
+        ];
+        let (severity, text) = normalize_severity(record.severity_number, &record.severity_text);
+        let attributes = flatten_attributes(&record.attributes);
+        let mut fields = Vec::with_capacity(6 + attributes.len());
+        fields.push((Cow::Borrowed("severity_number"), Value::from(severity)));
+        fields.push((Cow::Borrowed("severity_text"), Value::String(text)));
+        let mut category = category_from_severity(severity);
+        if let Some(body) = &record.body {
+            // A scalar body has zero expansion cost, as in flatten_log_record.
+            budget.charge_event(FlattenCost::default())?;
+            let value = match &body.value {
+                Some(OtelValue::StringValue(text)) => Some(Value::String(text.clone())),
+                // The flattener clones the converted body value into the row,
+                // giving even an integer's decimal string exact capacity.
+                _ => collect_json_from_values(&record.body, "body")
+                    .get("body")
+                    .cloned(),
+            };
+            if let Some(value) = value {
+                category =
+                    category.or_else(|| value_category_index(&value).map(|i| LOG_CATEGORIES[i].1));
+                fields.push((Cow::Borrowed("body"), value));
+            }
+        }
+        fields.extend(attributes.into_iter().map(|(k, v)| (Cow::Owned(k), v)));
+        fields.push((
+            Cow::Borrowed("p_log_category"),
+            Value::from(category.unwrap_or("UNSPECIFIED")),
+        ));
+        fields.push((
+            Cow::Borrowed("log_record_dropped_attributes_count"),
+            Value::from(record.dropped_attributes_count),
+        ));
+        fields.push((Cow::Borrowed("flags"), Value::from(record.flags)));
+        Ok(Some(Self {
+            envelope: Arc::clone(envelope),
+            fields,
+            times,
+            ids: [record.span_id.clone(), record.trace_id.clone()],
+        }))
+    }
+
+    pub(crate) fn row_bytes(&self) -> usize {
+        let fixed = TIME_KEYS
+            .into_iter()
+            .zip(self.times.iter().map(LogTime::capacity))
+            .chain(
+                ID_KEYS
+                    .into_iter()
+                    .zip(self.ids.iter().map(|id| id.len() * 2)),
+            )
+            .map(|(k, cap)| ENTRY_BYTES + heap_bytes(k.len()) + heap_bytes(cap))
+            .sum::<usize>();
+        let local = self
+            .fields
+            .iter()
+            .map(|(key, value)| {
+                // Owned attribute names and the static names cloned by the row
+                // flattener both have exact string capacity.
+                ENTRY_BYTES + heap_bytes(key.len()) + value_heap_bytes(value)
+            })
+            .sum::<usize>();
+        VALUE_BYTES + self.envelope.bytes + local + fixed
+    }
+
+    pub(crate) fn into_json(self) -> Value {
+        let mut row = Map::with_capacity(self.envelope.fields.len() + self.fields.len() + 4);
+        let mut envelope = self
+            .envelope
+            .fields
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()));
+        row.extend(envelope.by_ref().take(self.envelope.scope_len));
+        for (key, time) in TIME_KEYS.into_iter().zip(self.times) {
+            let s = match time {
+                LogTime::Epoch(ns) => convert_epoch_nano_to_timestamp(ns),
+                LogTime::Now(s) => s,
+            };
+            row.insert(key.to_owned(), Value::String(s));
+        }
+        row.extend(self.fields.into_iter().map(|(k, v)| (k.into_owned(), v)));
+        for (key, id) in ID_KEYS.into_iter().zip(self.ids) {
+            row.insert(key.to_owned(), Value::String(hex::encode(id)));
+        }
+        row.extend(envelope);
+        Value::Object(row)
+    }
+}
+
 /// Hands the row of every log record of `resource_logs` to `sink`, one at a time.
 /// The JSON bodies of every record are charged to `budget`, which all records of the
 /// request share, before their rows are built.
@@ -608,15 +847,21 @@ pub fn flatten_logs_into<S: RowSink + ?Sized>(
     for resource_log in resource_logs {
         let resource_fields =
             resource_log_fields(resource_log.resource.as_ref(), &resource_log.schema_url);
+        let scalar = resource_log
+            .resource
+            .as_ref()
+            .is_none_or(|r| scalar_attributes(&r.attributes));
         for scope_log in &resource_log.scope_logs {
             let scope_fields = scope_log_fields(scope_log.scope.as_ref(), &scope_log.schema_url);
+            sink.log_scope(
+                scalar
+                    && scope_log
+                        .scope
+                        .as_ref()
+                        .is_none_or(|s| scalar_attributes(&s.attributes)),
+            );
             for log_record in &scope_log.log_records {
-                sink.row(log_record_row(
-                    log_record,
-                    &scope_fields,
-                    &resource_fields,
-                    budget,
-                )?)?;
+                sink.log_record(log_record, &scope_fields, &resource_fields, budget)?;
                 sink.record_end();
             }
         }

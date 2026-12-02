@@ -57,8 +57,8 @@ use prost::{DecodeError, Message};
 use serde_json::Map;
 
 use super::decoded_size::{Leaf, leaf_decoded_size, metric_points, needs_measuring};
-use super::logs::{log_record_row, resource_log_fields, scope_log_fields};
-use super::metrics::{ResourceMetricFields, metric_rows_into};
+use super::logs::{resource_log_fields, scalar_attributes, scope_log_fields};
+use super::metrics::{MetricEnvelope, ResourceMetricFields};
 use super::sink::RowSink;
 use super::traces::{SpanParents, resource_span_fields, scope_span_fields, span_rows};
 use crate::utils::json::flatten::FlattenBudget;
@@ -502,19 +502,28 @@ pub fn flatten_request<S: RowSink + ?Sized>(
     match signal {
         Signal::Logs => {
             let (mut resource_fields, mut scope_fields) = (Map::new(), Map::new());
+            let mut scalar_resource = false;
             walk(body, names, &mut |item| {
                 match item {
                     Item::Resource(resource, url) => {
+                        scalar_resource = resource
+                            .as_ref()
+                            .is_none_or(|r| scalar_attributes(&r.attributes));
                         resource_fields = resource_log_fields(resource.as_ref(), &url)
                     }
                     Item::Scope(scope, url) => {
-                        scope_fields = scope_log_fields(scope.as_ref(), &url)
+                        scope_fields = scope_log_fields(scope.as_ref(), &url);
+                        sink.log_scope(
+                            scalar_resource
+                                && scope
+                                    .as_ref()
+                                    .is_none_or(|s| scalar_attributes(&s.attributes)),
+                        );
                     }
                     Item::Record(child) => {
                         let record: LogRecord = decode_leaf(body, &child, names, max_record)?;
-                        let row = log_record_row(&record, &scope_fields, &resource_fields, budget)
-                            .map_err(|e| StreamError::Consumer(e.into()))?;
-                        sink.row(row).map_err(StreamError::Consumer)?;
+                        sink.log_record(&record, &scope_fields, &resource_fields, budget)
+                            .map_err(StreamError::Consumer)?;
                         sink.record_end();
                     }
                     Item::ResourceEnd => {}
@@ -554,7 +563,7 @@ pub fn flatten_request<S: RowSink + ?Sized>(
         }
         Signal::Metrics => {
             let mut resource: Option<ResourceMetricFields> = None;
-            let mut envelope = Map::new();
+            let mut envelope = MetricEnvelope::default();
             let mut latest: Option<String> = None;
             walk(body, names, &mut |item| {
                 match item {
@@ -566,11 +575,13 @@ pub fn flatten_request<S: RowSink + ?Sized>(
                         envelope = resource
                             .as_ref()
                             .expect("a scope is inside a resource")
-                            .scope_envelope(scope.as_ref(), &url);
+                            .scope_envelope(scope.as_ref(), &url)
+                            .into();
                     }
                     Item::Record(child) => {
                         let metric: Metric = decode_leaf(body, &child, names, max_record)?;
-                        metric_rows_into(&metric, &envelope, flatten_exemplars, &mut latest, sink)
+                        envelope
+                            .emit(&metric, flatten_exemplars, &mut latest, sink)
                             .map_err(StreamError::Consumer)?
                     }
                     Item::ResourceEnd => {

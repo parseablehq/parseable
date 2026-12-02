@@ -67,7 +67,8 @@ use crate::{
         },
         sink::{
             CHUNK_LIMITS, ChunkLimits, Chunker, EXPANSION_CEILING_FACTOR, EXPANSION_FACTOR,
-            MIN_EXPANDED_BYTES, RowSink, Staged, max_expanded_bytes,
+            LogChunker, LogRow, MIN_EXPANDED_BYTES, RowSink, Staged, log_record_batch,
+            max_expanded_bytes,
         },
         traces::flatten_traces_into,
     },
@@ -580,21 +581,42 @@ fn stage_otel_rows(
         &mut FlattenBudget,
         &mut dyn RowSink<Error = PostError>,
     ) -> Result<(), PostError>,
-    mut stage: impl FnMut(Vec<Value>) -> Result<(), PostError>,
+    stage: impl FnMut(Vec<Value>) -> Result<(), PostError>,
 ) -> (Result<(), PostError>, Staged) {
     // The JSON log bodies of every record of the request share one budget
     let mut budget = FlattenBudget::new(limits.flatten);
+    let mut chunker = Chunker::new(limits.chunk, bounded_stage(limits, stage));
+    let result = flatten(&mut budget, &mut chunker).and_then(|()| chunker.finish());
+    let staged = chunker.staged();
+    (result, staged)
+}
+
+fn bounded_stage<R>(
+    limits: StageLimits,
+    mut stage: impl FnMut(Vec<R>) -> Result<(), PostError>,
+) -> impl FnMut(Vec<R>, usize) -> Result<(), PostError> {
     let mut expanded = 0u64;
-    let mut chunker = Chunker::new(limits.chunk, |rows: Vec<Value>, bytes: usize| {
+    move |rows, bytes| {
         expanded = expanded.saturating_add(bytes as u64);
         if expanded > limits.max_expanded {
             return Err(expansion_error(limits.max_expanded));
         }
         stage(rows)
-    });
-    let result = flatten(&mut budget, &mut chunker).and_then(|()| chunker.finish());
-    let staged = chunker.staged();
-    (result, staged)
+    }
+}
+
+fn stage_otel_logs(
+    limits: StageLimits,
+    flatten: impl FnOnce(
+        &mut FlattenBudget,
+        &mut dyn RowSink<Error = PostError>,
+    ) -> Result<(), PostError>,
+    stage: impl FnMut(Vec<LogRow>) -> Result<(), PostError>,
+) -> (Result<(), PostError>, Staged) {
+    let mut budget = FlattenBudget::new(limits.flatten);
+    let mut sink = LogChunker::new(limits.chunk, bounded_stage(limits, stage));
+    let result = flatten(&mut budget, &mut sink).and_then(|()| sink.chunks.finish());
+    (result, sink.chunks.staged())
 }
 
 /// The answer to an OTEL request that `stage_otel_rows` staged as `staged`.
@@ -688,15 +710,19 @@ fn ingest_otel_rows_with_stream(
         Some(stream) => Staging::from_stream(stream, target.tenant_id),
         None => Staging::new(target.stream_name, target.tenant_id)?,
     };
-    let (result, staged) = stage_otel_rows(limits, flatten, |rows| {
-        staging.push(
-            Value::Array(rows),
-            target.log_source,
-            target.p_custom_fields,
-            None,
-            target.telemetry_type,
-        )
-    });
+    let (result, staged) = if signal == Signal::Logs {
+        stage_otel_logs(limits, flatten, |rows| staging.push_log_chunk(rows, target))
+    } else {
+        stage_otel_rows(limits, flatten, |rows| {
+            staging.push(
+                Value::Array(rows),
+                target.log_source,
+                target.p_custom_fields,
+                None,
+                target.telemetry_type,
+            )
+        })
+    };
     if result.is_ok() || staged.chunks > 0 {
         count_collected(signal, staged.records, tenant_str);
     }
@@ -949,17 +975,25 @@ fn stage_otel_protobuf(
     target: &OtelTarget<'_>,
     options: ProtobufOptions,
     limits: StageLimits,
-    stage: impl FnMut(Vec<Value>) -> Result<(), PostError>,
+    mut stage: impl FnMut(Vec<Value>) -> Result<(), PostError>,
 ) -> (Result<OtelIngested, PostError>, Staged) {
     let (signal, outline, options) = match outline_otel_protobuf(&body, target, || options) {
         Ok(read) => read,
         Err(error) => return (Err(error), Staged::default()),
     };
-    let (result, staged) = stage_otel_rows(
-        limits,
-        |budget, sink| flatten_otel_protobuf(&body, signal, &options, target, budget, sink),
-        stage,
-    );
+    let (result, staged) = if signal == Signal::Logs {
+        stage_otel_logs(
+            limits,
+            |budget, sink| flatten_otel_protobuf(&body, signal, &options, target, budget, sink),
+            |rows| stage(rows.into_iter().map(LogRow::into_json).collect()),
+        )
+    } else {
+        stage_otel_rows(
+            limits,
+            |budget, sink| flatten_otel_protobuf(&body, signal, &options, target, budget, sink),
+            stage,
+        )
+    };
     let outcome = otel_outcome(signal, target.stream_name, result, &staged, || {
         protobuf_total(&body, signal, &outline)
     });
@@ -1267,6 +1301,51 @@ impl<'a> Staging<'a> {
         }
     }
 
+    fn push_log_chunk(
+        &mut self,
+        rows: Vec<LogRow>,
+        target: &OtelTarget<'_>,
+    ) -> Result<(), PostError> {
+        let snapshot = self.stream.ingest_snapshot();
+        let into = StageInto {
+            stream: &self.stream,
+            tenant_id: self.tenant_id,
+            grouped: self.grouped,
+            p_timestamp: self.p_timestamp,
+        };
+        if snapshot.custom_partition.is_none()
+            && let Some((batch, origin_size)) =
+                log_record_batch(&rows, &snapshot.schema, snapshot.schema_version)
+            && let Ok(batch) = crate::utils::arrow::add_parseable_fields(
+                batch,
+                self.p_timestamp,
+                target.p_custom_fields,
+                &snapshot.schema,
+            )
+        {
+            return stage_batch(
+                into,
+                batch,
+                origin_size,
+                false,
+                target.p_custom_fields,
+                target.telemetry_type,
+                StageOutput::Sync,
+            );
+        }
+        stage_json_with_snapshot(
+            into,
+            snapshot,
+            Value::Array(rows.into_iter().map(LogRow::into_json).collect()),
+            target.log_source,
+            target.p_custom_fields,
+            None,
+            target.telemetry_type,
+            &mut self.budget,
+            StageOutput::Sync,
+        )
+    }
+
     /// Stages one part of the request, charging its flattening to the budget
     /// all parts share
     pub fn push(
@@ -1368,6 +1447,56 @@ enum StageOutput<'a> {
     PrepareAsync(&'a mut Vec<crate::event::PreparedEventPush>),
 }
 
+fn stage_batch(
+    into: StageInto<'_>,
+    rb: arrow_array::RecordBatch,
+    origin_size: u64,
+    is_first_event: bool,
+    p_custom_fields: &HashMap<String, String>,
+    telemetry_type: TelemetryType,
+    output: StageOutput<'_>,
+) -> Result<(), PostError> {
+    let StageInto {
+        stream,
+        tenant_id,
+        p_timestamp,
+        ..
+    } = into;
+    let stream_name = &stream.stream_name;
+    // This path builds its batch without `into_event`, which counts for
+    // the others.
+    crate::utils::arrow::count_custom_fields_not_applied(
+        &rb,
+        p_custom_fields,
+        stream_name,
+        tenant_id,
+    );
+
+    let event = crate::event::Event {
+        rb,
+        stream_name: stream_name.to_owned(),
+        origin_format: "json",
+        origin_size,
+        is_first_event,
+        parsed_timestamp: p_timestamp.naive_utc(),
+        time_partition: None,
+        custom_partition_values: HashMap::new(),
+        stream_type: StreamType::UserDefined,
+        telemetry_type,
+        tenant_id: tenant_id.to_owned(),
+    };
+    match output {
+        StageOutput::Sync => event.process_on_stream(stream)?,
+        StageOutput::PrepareAsync(prepared) => {
+            prepared.push(event.prepare_for_async_push_on_stream(
+                stream,
+                PARSEABLE.options.dataset_fields_allowed_limit,
+            )?);
+        }
+    }
+    Ok(())
+}
+
 /// Stages one part of a request
 fn stage_json(
     into: StageInto<'_>,
@@ -1457,37 +1586,15 @@ fn stage_json_with_snapshot(
             p_custom_fields,
             infer_timestamp,
         )?;
-        // This path builds its batch without `into_event`, which counts for
-        // the others.
-        crate::utils::arrow::count_custom_fields_not_applied(
-            &rb,
-            p_custom_fields,
-            stream_name,
-            tenant_id,
-        );
-
-        let event = crate::event::Event {
+        stage_batch(
+            into,
             rb,
-            stream_name: stream_name.to_owned(),
-            origin_format: "json",
             origin_size,
             is_first_event,
-            parsed_timestamp: p_timestamp.naive_utc(),
-            time_partition: None,
-            custom_partition_values: HashMap::new(),
-            stream_type: StreamType::UserDefined,
+            p_custom_fields,
             telemetry_type,
-            tenant_id: tenant_id.to_owned(),
-        };
-        match output {
-            StageOutput::Sync => event.process_on_stream(stream)?,
-            StageOutput::PrepareAsync(prepared) => {
-                prepared.push(event.prepare_for_async_push_on_stream(
-                    stream,
-                    PARSEABLE.options.dataset_fields_allowed_limit,
-                )?);
-            }
-        }
+            output,
+        )?;
     } else if !grouped {
         // Per-record path for custom-partitioned streams
         let events: Result<Vec<_>, _> = data
@@ -2006,6 +2113,60 @@ mod tests {
                 "classification of {input:?}"
             );
         }
+    }
+
+    #[test]
+    fn scalar_logs_and_rows_report_the_same_partial_success_at_the_byte_limit() {
+        use crate::otel::sink::row_bytes;
+        use opentelemetry_proto::tonic::logs::v1::{LogRecord, ScopeLogs};
+        let record = LogRecord {
+            time_unix_nano: 1,
+            observed_time_unix_nano: u64::MAX,
+            ..Default::default()
+        };
+        let resources = [ResourceLogs {
+            scope_logs: vec![ScopeLogs {
+                log_records: vec![record; 5],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        let mut rows = vec![];
+        flatten_logs_into(
+            &resources,
+            &mut FlattenBudget::new(FlattenLimits::DEFAULT),
+            &mut rows,
+        )
+        .unwrap();
+        let two_rows = 2 * row_bytes(rows[0].as_object().unwrap());
+        let limits = StageLimits {
+            chunk: ChunkLimits {
+                rows: usize::MAX,
+                bytes: two_rows,
+            },
+            max_expanded: two_rows as u64,
+            flatten: FlattenLimits::DEFAULT,
+        };
+        let old = stage_otel_rows(
+            limits,
+            |b, s| flatten_logs_into(&resources, b, s),
+            |_| Ok(()),
+        );
+        let direct = stage_otel_logs(
+            limits,
+            |b, s| flatten_logs_into(&resources, b, s),
+            |rows| {
+                assert!(rows.iter().all(|r| matches!(r, LogRow::Scalar(_))));
+                Ok(())
+            },
+        );
+        assert_eq!(direct.1, old.1);
+        assert_eq!(direct.1.records, 2);
+        let outcome =
+            |(result, staged)| otel_outcome(Signal::Logs, "logs", result, &staged, || 5).unwrap();
+        let partial = outcome(direct);
+        assert!(matches!(partial, OtelIngested::Partial { rejected: 3, .. }));
+        assert_eq!(partial, outcome(old));
     }
 
     const OTEL_TEST_STREAM: &str = "otel-content-type-test";

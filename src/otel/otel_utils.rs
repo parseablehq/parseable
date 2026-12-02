@@ -420,7 +420,7 @@ fn format_timestamp(timestamp: &chrono::NaiveDateTime) -> String {
 
 /// `YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ`
 const TIMESTAMP_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.9fZ";
-const TIMESTAMP_LEN: usize = 30;
+pub(crate) const TIMESTAMP_LEN: usize = 30;
 
 /// Two-digit decimal pairs `00`..`99`
 const DIGIT_PAIRS: [u8; 200] = {

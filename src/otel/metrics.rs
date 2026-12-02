@@ -27,8 +27,9 @@ use opentelemetry_proto::tonic::metrics::v1::{
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use serde_json::{Map, Value};
 
+use itertools::Itertools;
 use rustc_hash::{FxHashSet, FxHasher};
-use std::hash::Hasher;
+use std::{borrow::Cow, hash::Hasher};
 use tracing::info_span;
 
 use crate::metrics::increment_metrics_collected_by_date;
@@ -618,6 +619,27 @@ pub fn metric_rows<E>(
     metrics_record: &Metric,
     flatten_exemplars: bool,
     merged: usize,
+    emit: impl FnMut(MetricRow) -> Result<(), E>,
+) -> Result<(), E> {
+    if metrics_record.data.is_none() {
+        return Ok(());
+    }
+    let metadata = metric_metadata(metrics_record);
+    metric_rows_with_metadata(metrics_record, flatten_exemplars, merged, metadata, emit)
+}
+
+fn metric_metadata(metric: &Metric) -> Map<String, Value> {
+    let capacity = attribute_capacity(&metric.metadata);
+    let mut metadata = Map::with_capacity(capacity);
+    insert_attributes_fitted(&mut metadata, &metric.metadata, capacity);
+    metadata
+}
+
+fn metric_rows_with_metadata<E>(
+    metrics_record: &Metric,
+    flatten_exemplars: bool,
+    merged: usize,
+    metadata: Map<String, Value>,
     mut emit: impl FnMut(MetricRow) -> Result<(), E>,
 ) -> Result<(), E> {
     let Some(data) = &metrics_record.data else {
@@ -631,10 +653,6 @@ pub fn metric_rows<E>(
         metric::Data::Summary(_) => "summary",
     };
 
-    // Build metric-level fields once
-    let capacity = attribute_capacity(&metrics_record.metadata);
-    let mut metadata = Map::with_capacity(capacity);
-    insert_attributes_fitted(&mut metadata, &metrics_record.metadata, capacity);
     let fields = MetricFields {
         name: Value::String(metrics_record.name.clone()),
         description: Value::String(metrics_record.description.clone()),
@@ -746,6 +764,65 @@ pub fn flatten_metrics_record(
     rows
 }
 
+/// Hash-ready labels keep each key and value in separate writes. FxHasher
+/// incorporates write boundaries, even when concatenation gives the same bytes.
+#[derive(Default)]
+pub(crate) struct MetricEnvelope {
+    fields: Map<String, Value>,
+    labels: Vec<(String, String)>,
+}
+
+impl From<Map<String, Value>> for MetricEnvelope {
+    fn from(fields: Map<String, Value>) -> Self {
+        Self {
+            labels: sorted_envelope_labels(&fields),
+            fields,
+        }
+    }
+}
+
+fn sorted_envelope_labels(envelope: &Map<String, Value>) -> Vec<(String, String)> {
+    let mut labels: Vec<_> = envelope
+        .iter()
+        .filter(|(key, _)| is_series_label(key))
+        .map(|(key, v)| (key.clone(), label_text(v).into_owned()))
+        .collect();
+    labels.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    labels
+}
+
+fn is_series_label(key: &str) -> bool {
+    !OTEL_METRICS_KNOWN_FIELDS.contains(key) && !key.starts_with("exemplars_")
+}
+
+fn label_text(value: &Value) -> Cow<'_, str> {
+    match value {
+        Value::String(s) => Cow::Borrowed(s),
+        Value::Bool(true) => Cow::Borrowed("true"),
+        Value::Bool(false) => Cow::Borrowed("false"),
+        Value::Null => Cow::Borrowed("null"),
+        value => Cow::Owned(value.to_string()),
+    }
+}
+
+fn hash_sorted_labels<'a>(
+    metric_name: Option<&str>,
+    labels: impl Iterator<Item = (&'a str, &'a str)>,
+) -> u64 {
+    let mut hasher = FxHasher::default();
+    if let Some(name) = metric_name {
+        hasher.write(name.as_bytes());
+        hasher.write(b"\0");
+    }
+    for (key, value) in labels {
+        hasher.write(key.as_bytes());
+        hasher.write(b"=");
+        hasher.write(value.as_bytes());
+        hasher.write(b"\0");
+    }
+    hasher.finish()
+}
+
 /// Fields every row of one `ResourceMetrics` gets, and its Prometheus target identity
 pub struct ResourceMetricFields {
     fields: Map<String, Value>,
@@ -843,7 +920,60 @@ pub fn metric_rows_into<S: RowSink + ?Sized>(
     latest: &mut Option<String>,
     sink: &mut S,
 ) -> Result<(), S::Error> {
-    metric_rows(metric, flatten_exemplars, envelope.len(), |row| {
+    metric_rows_with_labels(
+        metric,
+        envelope,
+        &sorted_envelope_labels(envelope),
+        flatten_exemplars,
+        latest,
+        sink,
+    )
+}
+
+impl MetricEnvelope {
+    pub(crate) fn emit<S: RowSink + ?Sized>(
+        &self,
+        metric: &Metric,
+        flatten_exemplars: bool,
+        latest: &mut Option<String>,
+        sink: &mut S,
+    ) -> Result<(), S::Error> {
+        metric_rows_with_labels(
+            metric,
+            &self.fields,
+            &self.labels,
+            flatten_exemplars,
+            latest,
+            sink,
+        )
+    }
+}
+
+fn metric_rows_with_labels<S: RowSink + ?Sized>(
+    metric: &Metric,
+    envelope: &Map<String, Value>,
+    envelope_labels: &[(String, String)],
+    flatten_exemplars: bool,
+    latest: &mut Option<String>,
+    sink: &mut S,
+) -> Result<(), S::Error> {
+    if metric.data.is_none() {
+        sink.record_end();
+        return Ok(());
+    }
+    let metadata = metric_metadata(metric);
+    let mut metric_labels = sorted_envelope_labels(&metadata);
+    metric_labels.retain(|(key, _)| !envelope.contains_key(key));
+    let shared: Vec<_> = envelope_labels
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .merge_by(
+            metric_labels.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+            |a, b| a.0 < b.0,
+        )
+        .collect();
+    let mut shared_hash = None;
+    metric_rows_with_metadata(metric, flatten_exemplars, envelope.len(), metadata, |row| {
         let (mut dp, point) = match row {
             MetricRow::Point(dp) => (dp, true),
             MetricRow::NoPoints(dp) => (dp, false),
@@ -853,15 +983,34 @@ pub fn metric_rows_into<S: RowSink + ?Sized>(
         {
             *latest = Some(timestamp.clone());
         }
+        let name = envelope
+            .get("metric_name")
+            .or_else(|| dp.get("metric_name"))
+            .and_then(Value::as_str);
+        let mut labels: Vec<_> = dp
+            .iter()
+            .filter(|(k, _)| {
+                is_series_label(k)
+                    && !envelope.contains_key(*k)
+                    && metric_labels
+                        .binary_search_by(|(key, _)| key.cmp(k))
+                        .is_err()
+            })
+            .map(|(k, v)| (k.as_str(), label_text(v)))
+            .collect();
+        let series_hash = if labels.is_empty() {
+            *shared_hash.get_or_insert_with(|| hash_sorted_labels(name, shared.iter().copied()))
+        } else {
+            labels.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            let pairs = labels.iter().map(|(k, v)| (*k, v.as_ref()));
+            hash_sorted_labels(
+                name,
+                shared.iter().copied().merge_by(pairs, |a, b| a.0 < b.0),
+            )
+        };
         for (k, v) in envelope {
             dp.insert(k.clone(), v.clone());
         }
-        // Compute the physical-series hash AFTER envelope merge
-        // so resource/scope attributes participate in series
-        // identity (they're labels from the query layer's
-        // perspective). Computed once per data point — O(label
-        // count) per sample, ~200 ns at typical attribute counts.
-        let series_hash = compute_series_hash(&dp);
         dp.insert(
             SERIES_HASH_COLUMN.to_string(),
             Value::Number(series_hash.into()),
@@ -887,16 +1036,11 @@ pub fn flatten_metrics_into<S: RowSink + ?Sized>(
         );
         let mut target_timestamp: Option<String> = None;
         for scope_metric in &resource_metric.scope_metrics {
-            let envelope =
-                resource.scope_envelope(scope_metric.scope.as_ref(), &scope_metric.schema_url);
+            let envelope = MetricEnvelope::from(
+                resource.scope_envelope(scope_metric.scope.as_ref(), &scope_metric.schema_url),
+            );
             for metric in &scope_metric.metrics {
-                metric_rows_into(
-                    metric,
-                    &envelope,
-                    flatten_exemplars,
-                    &mut target_timestamp,
-                    sink,
-                )?;
+                envelope.emit(metric, flatten_exemplars, &mut target_timestamp, sink)?;
             }
         }
         if let Some(target) = resource.target_info(target_timestamp) {
@@ -1307,6 +1451,91 @@ mod tests {
         dp.insert("http.method".to_string(), Value::String("GET".into()));
         dp.insert("request.id".to_string(), Value::String("req-1".into()));
         dp
+    }
+
+    #[test]
+    fn empty_metric_retains_metadata_string_capacity_for_chunk_accounting() {
+        let metric = Metric {
+            data: Some(metric::Data::Gauge(Gauge::default())),
+            metadata: vec![KeyValue {
+                key: "array_label".into(),
+                value: Some(AnyValue {
+                    value: Some(any_value::Value::ArrayValue(Default::default())),
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let metadata = metric_metadata(&metric);
+        let mut rows = vec![];
+        metric_rows_into(&metric, &Map::new(), false, &mut None, &mut rows).unwrap();
+        let (Value::String(input), Value::String(output)) =
+            (&metadata["array_label"], &rows[0]["array_label"])
+        else {
+            unreachable!()
+        };
+        assert_eq!(output.capacity(), input.capacity());
+    }
+
+    #[test]
+    fn merged_hash_matches_completed_rows_with_shadowed_labels() {
+        let resource = Resource {
+            attributes: vec![
+                string_attribute("shadow", "resource"),
+                string_attribute("middle", "resource"),
+            ],
+            ..Default::default()
+        };
+        let scope = InstrumentationScope {
+            attributes: vec![
+                string_attribute("middle", "scope"),
+                string_attribute("last", "scope"),
+            ],
+            ..Default::default()
+        };
+        let env = ResourceMetricFields::new(Some(&resource), "").scope_envelope(Some(&scope), "");
+        let mut metric = gauge_metric("metric", 10, vec![]);
+        metric.metadata = vec![
+            string_attribute("shadow", "metadata"),
+            string_attribute("metric_name", "overridden"),
+            string_attribute("label", "meta"),
+            string_attribute("exemplars_extra", "ignored"),
+        ];
+        let Some(metric::Data::Gauge(gauge)) = &mut metric.data else {
+            unreachable!()
+        };
+        gauge.data_points = (0..8)
+            .map(|i| {
+                let mut dp = NumberDataPoint {
+                    time_unix_nano: i + 1,
+                    ..Default::default()
+                };
+                if i % 2 == 0 {
+                    dp.attributes = vec![
+                        string_attribute("shadow", "point"),
+                        string_attribute("label", "point"),
+                        string_attribute("a", "x\0=y"),
+                        string_attribute("zz", "unicode Ω"),
+                        KeyValue {
+                            key: "m".into(),
+                            value: Some(AnyValue {
+                                value: Some(any_value::Value::DoubleValue(i as f64 - 0.125)),
+                            }),
+                            ..Default::default()
+                        },
+                    ];
+                }
+                dp
+            })
+            .collect();
+        let mut rows = vec![];
+        metric_rows_into(&metric, &env, false, &mut None, &mut rows).unwrap();
+        for row in rows {
+            assert_eq!(
+                row[SERIES_HASH_COLUMN].as_u64(),
+                Some(compute_series_hash(row.as_object().unwrap()))
+            );
+        }
     }
 
     #[test]
