@@ -455,6 +455,12 @@ pub(crate) trait FlatRowSink {
     fn f64(&mut self, column: Self::Column, value: f64) -> Option<()>;
     /// A string, unescaped
     fn str(&mut self, column: Self::Column, value: &str) -> Option<()>;
+    /// A string borrowed directly from the JSON input slice (no escapes,
+    /// quotes, or control bytes `< 0x20`, so its compact JSON length is
+    /// `value.len() + 2`).
+    fn str_raw(&mut self, column: Self::Column, value: &str) -> Option<()> {
+        self.str(column, value)
+    }
     /// The current row is complete
     fn end_row(&mut self) -> Option<()>;
 }
@@ -594,7 +600,7 @@ impl<'de, S: FlatRowSink> DeserializeSeed<'de> for FlatScalar<'_, S> {
     }
 }
 
-impl<S: FlatRowSink> Visitor<'_> for FlatScalar<'_, S> {
+impl<'de, S: FlatRowSink> Visitor<'de> for FlatScalar<'_, S> {
     type Value = ();
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -636,6 +642,13 @@ impl<S: FlatRowSink> Visitor<'_> for FlatScalar<'_, S> {
             return Err(refused());
         }
         self.0.f64(self.1, v).ok_or_else(refused)
+    }
+
+    fn visit_borrowed_str<E>(self, v: &'de str) -> Result<(), E>
+    where
+        E: serde::de::Error,
+    {
+        self.0.str_raw(self.1, v).ok_or_else(refused)
     }
 
     fn visit_str<E>(self, v: &str) -> Result<(), E>
@@ -1320,5 +1333,60 @@ mod tests {
             assert_eq!(new, old, "{entries:?}");
             assert_eq!(new.unwrap_err(), expected, "{entries:?}");
         }
+    }
+
+    #[test]
+    fn flat_rows_routes_unescaped_strings_to_str_raw_and_escaped_to_str() {
+        #[derive(Default)]
+        struct Capture {
+            raw: Vec<(String, String)>,
+            escaped: Vec<(String, String)>,
+            keys: Vec<String>,
+        }
+        impl FlatRowSink for Capture {
+            type Column = usize;
+            fn key(&mut self, key: &str) -> Option<usize> {
+                let id = self.keys.len();
+                self.keys.push(key.to_owned());
+                Some(id)
+            }
+            fn null(&mut self, _: usize) -> Option<()> { Some(()) }
+            fn bool(&mut self, _: usize, _: bool) -> Option<()> { Some(()) }
+            fn u64(&mut self, _: usize, _: u64) -> Option<()> { Some(()) }
+            fn i64(&mut self, _: usize, _: i64) -> Option<()> { Some(()) }
+            fn f64(&mut self, _: usize, _: f64) -> Option<()> { Some(()) }
+            fn str(&mut self, col: usize, value: &str) -> Option<()> {
+                self.escaped.push((self.keys[col].clone(), value.to_owned()));
+                Some(())
+            }
+            fn str_raw(&mut self, col: usize, value: &str) -> Option<()> {
+                // Borrowed strings must have compact JSON length == value.len() + 2
+                assert_eq!(
+                    super::super::flatten::string_json_len(value),
+                    Some(value.len() + 2)
+                );
+                self.raw.push((self.keys[col].clone(), value.to_owned()));
+                Some(())
+            }
+            fn end_row(&mut self) -> Option<()> { Some(()) }
+        }
+        let body = r#"[{"plain":"hello world","utf8":"日本語","esc":"a\nb","quote":"a\"b"}]"#
+            .as_bytes();
+        let mut cap = Capture::default();
+        parse_flat_rows(body, &mut cap).unwrap();
+        assert_eq!(
+            cap.raw,
+            vec![
+                ("plain".to_owned(), "hello world".to_owned()),
+                ("utf8".to_owned(), "日本語".to_owned()),
+            ]
+        );
+        assert_eq!(
+            cap.escaped,
+            vec![
+                ("esc".to_owned(), "a\nb".to_owned()),
+                ("quote".to_owned(), "a\"b".to_owned()),
+            ]
+        );
     }
 }

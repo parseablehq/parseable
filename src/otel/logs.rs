@@ -187,6 +187,16 @@ fn parse_json_object_bodies(body_json: &Map<String, Value>) -> Vec<Option<Value>
             parsed.push(None);
             continue;
         };
+        // Only JSON objects are extracted; skip budget checks and
+        // serde_json::from_str (plus its boxed error allocation) for plain text.
+        if text
+            .bytes()
+            .find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+            != Some(b'{')
+        {
+            parsed.push(None);
+            continue;
+        }
         let most = text.len().saturating_mul(PARSED_BYTES_PER_TEXT_BYTE);
         if held.saturating_add(most) > MAX_PARSED_BODY_BYTES {
             match json_object_text_bytes(text) {

@@ -270,6 +270,13 @@ impl Gcs {
                         ObjectStorageError::Custom(format!("semaphore closed: {e}"))
                     })?;
                     let bytes = self.client.get_range(&src, r.clone()).await?;
+                    let expected = (r.end - r.start) as usize;
+                    if bytes.len() != expected {
+                        return Err(ObjectStorageError::Custom(format!(
+                            "short ranged read for {src}: expected {expected} bytes for {r:?}, got {}",
+                            bytes.len()
+                        )));
+                    }
                     let offset = r.start;
                     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
                         crate::storage::write_all_at(&std_file, &bytes, offset)

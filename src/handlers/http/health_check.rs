@@ -16,7 +16,7 @@
  *
  */
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use actix_web::HttpRequest;
 use actix_web::http::StatusCode;
@@ -28,8 +28,7 @@ use actix_web::{
     error::ErrorServiceUnavailable,
     middleware::Next,
 };
-use once_cell::sync::Lazy;
-use tokio::{sync::Mutex, task::JoinSet};
+use tokio::task::JoinSet;
 use tracing::{error, info};
 
 use crate::option::Mode;
@@ -37,8 +36,8 @@ use crate::sync::shutdown_local_sync_flush_and_convert;
 use crate::utils::get_tenant_id_from_request;
 use crate::{parseable::PARSEABLE, storage::object_storage::sync_all_streams};
 
-// Create a global variable to store signal status
-pub static SIGNAL_RECEIVED: Lazy<Arc<Mutex<bool>>> = Lazy::new(|| Arc::new(Mutex::new(false)));
+// Create a global lock-free flag to store shutdown signal status.
+pub static SIGNAL_RECEIVED: AtomicBool = AtomicBool::new(false);
 
 pub async fn liveness() -> HttpResponse {
     HttpResponse::new(liveness_internal())
@@ -52,8 +51,8 @@ pub async fn check_shutdown_middleware(
     req: ServiceRequest,
     next: Next<impl MessageBody>,
 ) -> Result<ServiceResponse<impl MessageBody>, Error> {
-    // Acquire the shutdown flag to check if the server is shutting down.
-    if *SIGNAL_RECEIVED.lock().await {
+    // Lock-free check of the shutdown flag on every incoming HTTP request.
+    if SIGNAL_RECEIVED.load(Ordering::Acquire) {
         // Return 503 Service Unavailable if the server is shutting down.
         Err(ErrorServiceUnavailable("Server is shutting down"))
     } else {
@@ -65,7 +64,7 @@ pub async fn check_shutdown_middleware(
 // This function is called when the server is shutting down
 pub async fn shutdown() {
     // Set shutdown flag to true
-    set_shutdown_flag().await;
+    set_shutdown_flag();
 
     //sleep for 5 secs to allow any ongoing requests to finish
     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
@@ -79,9 +78,8 @@ pub async fn shutdown() {
     }
 }
 
-async fn set_shutdown_flag() {
-    let mut shutdown_flag = SIGNAL_RECEIVED.lock().await;
-    *shutdown_flag = true;
+fn set_shutdown_flag() {
+    SIGNAL_RECEIVED.store(true, Ordering::Release);
 }
 
 async fn perform_sync_operations() {

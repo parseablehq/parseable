@@ -202,6 +202,9 @@ prost = "0.14.1"
 dashmap = "6.2.1"
 parking_lot = "0.12.5"
 indexmap = { version = "2.14.0", features = ["serde"] }
+# Enable simdutf8's default `std` feature (runtime CPUID dispatch to AVX2/SSE4.2/NEON)
+# so arrow-json and parquet do not compile down to scalar UTF-8 validation on baseline builds.
+simdutf8 = "0.1.5"
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = { version = "0.7.0", features = [

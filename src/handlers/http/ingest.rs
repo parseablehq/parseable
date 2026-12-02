@@ -211,7 +211,17 @@ impl actix_web::FromRequest for JsonBytes {
                 Err(JsonPayloadError::OverflowKnownLength { length: len, limit }.into())
             });
         }
-        let mut stream = payload.take();
+        let is_encoded = req
+            .headers()
+            .get(actix_web::http::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|enc| !enc.trim().is_empty() && !enc.trim().eq_ignore_ascii_case("identity"));
+        let reserve_hint = if is_encoded {
+            declared.map(|len| len.saturating_mul(4).min(limit))
+        } else {
+            declared
+        };
+        let mut stream = actix_web::dev::Decompress::from_headers(payload.take(), req.headers());
         Box::pin(async move {
             use futures_util::StreamExt;
             // A body that arrives in one chunk is that chunk, not a copy of
@@ -234,7 +244,7 @@ impl actix_web::FromRequest for JsonBytes {
                     body = chunk;
                 } else {
                     let mut buf = actix_web::web::BytesMut::with_capacity(body_buffer_capacity(
-                        declared,
+                        reserve_hint,
                         len + chunk.len(),
                     ));
                     buf.extend_from_slice(&body);
@@ -2582,6 +2592,89 @@ mod ingest_body_tests {
                         assert!(bytes.is_ok());
                     }
                 }
+            }
+        }
+    }
+
+    /// `JsonBytes` decompresses `Content-Encoding` bodies (such as `zstd` and
+    /// `gzip`) identically to Actix's `Json<StrictValue>` extractor, including
+    /// rejecting decompressed bodies that exceed the payload limit.
+    #[actix_web::test]
+    async fn json_bytes_decompresses_encoded_bodies_like_actix_json() {
+        const LIMIT: usize = 256;
+
+        fn gzip_stored(data: &[u8]) -> Vec<u8> {
+            assert!(data.len() <= u16::MAX as usize);
+            let mut crc = 0xffff_ffffu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xedb8_8320 & (0u32.wrapping_sub(crc & 1)));
+                }
+            }
+            crc = !crc;
+            let len = data.len() as u16;
+            let nlen = !len;
+            let mut out = Vec::with_capacity(data.len() + 23);
+            out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 0xff]);
+            out.push(0x01); // final stored deflate block
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&nlen.to_le_bytes());
+            out.extend_from_slice(data);
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out
+        }
+
+        let small = br#"[{"level":"info","msg":"hello compressed"}]"#.to_vec();
+        let big = format!(r#"[{{"msg":"{}"}}]"#, "x".repeat(LIMIT + 64)).into_bytes();
+
+        for (encoding, raw, compressed) in [
+            (
+                "zstd",
+                small.as_slice(),
+                zstd::stream::encode_all(small.as_slice(), 3).unwrap(),
+            ),
+            ("gzip", small.as_slice(), gzip_stored(&small)),
+            (
+                "zstd",
+                big.as_slice(),
+                zstd::stream::encode_all(big.as_slice(), 3).unwrap(),
+            ),
+            ("gzip", big.as_slice(), gzip_stored(&big)),
+        ] {
+            let make_req = || {
+                TestRequest::post()
+                    .app_data(web::JsonConfig::default().limit(LIMIT))
+                    .app_data(JsonBytesConfig { limit: LIMIT })
+                    .insert_header((CONTENT_TYPE, "application/json"))
+                    .insert_header(("content-encoding", encoding))
+                    .insert_header(("content-length", compressed.len().to_string()))
+                    .set_payload(compressed.clone())
+            };
+
+            let (req, mut payload) = make_req().to_http_parts();
+            let oracle = match Json::<StrictValue>::from_request(&req, &mut payload).await {
+                Ok(Json(val)) => Ok(val.into_inner()),
+                Err(error) => Err(parts(error.error_response()).await),
+            };
+
+            let (req, mut payload) = make_req().to_http_parts();
+            let actual = match JsonBytes::from_request(&req, &mut payload).await {
+                Ok(JsonBytes(bytes)) => {
+                    assert_eq!(bytes.as_ref(), raw, "encoding={encoding}");
+                    Ok(serde_json::from_slice::<StrictValue>(&bytes)
+                        .unwrap()
+                        .into_inner())
+                }
+                Err(error) => Err(parts(error.error_response()).await),
+            };
+
+            assert_eq!(actual, oracle, "encoding={encoding} raw_len={}", raw.len());
+            if raw.len() > LIMIT {
+                assert_eq!(actual.unwrap_err().0, StatusCode::PAYLOAD_TOO_LARGE);
+            } else {
+                assert!(actual.is_ok());
             }
         }
     }
