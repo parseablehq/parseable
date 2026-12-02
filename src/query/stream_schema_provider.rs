@@ -16,10 +16,13 @@
  *
  */
 
-use std::{any::Any, cmp::Reverse, collections::HashMap, ops::Bound, sync::Arc};
+use std::{
+    any::Any, cmp::Reverse, collections::HashMap, io::BufReader, ops::Bound, path::PathBuf,
+    sync::Arc,
+};
 
-use arrow_array::RecordBatch;
-use arrow_schema::{Schema, SchemaRef, SortOptions};
+use arrow_ipc::reader::StreamReader;
+use arrow_schema::{SchemaRef, SortOptions};
 use chrono::{DateTime, NaiveDateTime, TimeDelta, Timelike, Utc};
 use datafusion::{
     catalog::{SchemaProvider, Session},
@@ -30,7 +33,7 @@ use datafusion::{
     },
     config::ConfigOptions,
     datasource::{
-        DefaultTableSource, MemTable, TableProvider,
+        DefaultTableSource, TableProvider,
         file_format::{FileFormat, parquet::ParquetFormat},
         listing::PartitionedFile,
         physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource},
@@ -53,6 +56,8 @@ use datafusion::{
         filter::FilterExecBuilder,
         filter_pushdown::{FilterDescription, FilterPushdownPhase},
         statistics::{ChildStats, StatisticsArgs},
+        stream::RecordBatchStreamAdapter,
+        streaming::{PartitionStream, StreamingTableExec},
         union::UnionExec,
     },
     prelude::Expr,
@@ -84,6 +89,7 @@ use crate::{
     option::Mode,
     parseable::{DEFAULT_TENANT, PARSEABLE, STREAM_EXISTS},
     storage::{ObjectStorage, ObjectStoreFormat},
+    utils::arrow::batch_adapter::adapt_batch_fallible,
 };
 
 use super::listing_table_builder::ListingTableBuilder;
@@ -562,20 +568,26 @@ impl StandardTableProvider {
             return Ok(());
         };
 
-        // Staging arrow exection plan
-        let records = staging
-            .recordbatches_cloned(&self.schema)
-            .map_err(|e| DataFusionError::Internal(format!("Error during staging exec- {e}")))?;
-        let arrow_exec = staging_mem_scan(
-            records,
-            self.schema.clone(),
-            projection,
-            filters,
-            limit,
-            state,
-        )
-        .await?;
-        execution_plans.push(arrow_exec);
+        // Staging arrow files (finished and in-progress).
+        let arrow_files = staging.all_arrow_files();
+        if !arrow_files.is_empty() {
+            let predicate = match conjunction(staging_filters(filters)) {
+                Some(expr) => Some(create_physical_expr(
+                    &expr,
+                    &self.schema.as_ref().clone().to_dfschema()?,
+                    state.execution_props(),
+                    &PhysicalPlanningContext::default(),
+                )?),
+                None => None,
+            };
+            execution_plans.push(staging_arrow_exec(
+                arrow_files,
+                self.schema.clone(),
+                predicate,
+                projection,
+                limit,
+            )?);
+        }
 
         // Get a list of parquet files still in staging, order by filename
         let mut parquet_files = staging.parquet_files();
@@ -922,7 +934,7 @@ impl TableProvider for StandardTableProvider {
 
         let time_partition = object_store_format.time_partition;
         let mut time_filters = extract_primary_filter(filters, &time_partition);
-        // Only standalone reads staging (through the mem buffer); distributed nodes don't.
+        // Only standalone reads local staging; distributed nodes don't.
         if PARSEABLE.options.mode == Mode::All && is_within_staging_window(&time_filters) {
             self.get_staging_execution_plan(
                 &mut execution_plans,
@@ -1068,46 +1080,107 @@ impl TableProvider for StandardTableProvider {
     }
 }
 
-#[inline(always)]
-/// Scan of the in-memory staging batches. `MemTable` ignores scan filters, and time
-/// bounds are reported `Exact`, so nothing above re-applies them: apply those here
-/// (end rounded up, see [`staging_filters`]), before projection so their columns are
-/// available. `Inexact` filters stay above.
-async fn staging_mem_scan(
-    records: Vec<RecordBatch>,
+/// Streams one staging arrow file, adapted to the table schema. Stops at a torn
+/// tail (file still being written), skips batches that don't fit the schema, and
+/// yields nothing if the file was renamed or converted since listing.
+#[derive(Debug)]
+struct StagingArrowPartition {
+    path: PathBuf,
     schema: SchemaRef,
+}
+
+impl PartitionStream for StagingArrowPartition {
+    fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let schema = self.schema.clone();
+        let path = self.path.clone();
+
+        let reader = std::fs::File::open(&path)
+            .map_err(Into::into)
+            .and_then(|file| StreamReader::try_new(BufReader::new(file), None));
+        let batches: Box<dyn Iterator<Item = _> + Send> = match reader {
+            Ok(reader) => {
+                let tail_path = path.clone();
+                Box::new(
+                    reader
+                        .map_while(move |batch| {
+                            batch
+                                .inspect_err(|e| {
+                                    tracing::debug!(path = ?tail_path, "stopping staging read: {e}")
+                                })
+                                .ok()
+                        })
+                        .filter_map(move |batch| {
+                            adapt_batch_fallible(schema.clone(), &batch)
+                                .inspect_err(|e| {
+                                    tracing::warn!(?path, "skipping staging batch: {e}")
+                                })
+                                .ok()
+                        })
+                        .map(Ok),
+                )
+            }
+            Err(e) => {
+                tracing::debug!(?path, "skipping staging file: {e}");
+                Box::new(std::iter::empty())
+            }
+        };
+
+        Box::pin(RecordBatchStreamAdapter::new(
+            self.schema.clone(),
+            futures_util::stream::iter(batches),
+        ))
+    }
+}
+
+/// Scan of staging arrow files (`.arrows` and in-progress `.arrows.part`), one
+/// partition per file. `predicate` is applied before `projection`, so it may
+/// reference columns outside the projection. `limit` is only pushed when there is
+/// no predicate.
+pub fn staging_arrow_exec(
+    files: Vec<PathBuf>,
+    schema: SchemaRef,
+    predicate: Option<Arc<dyn PhysicalExpr>>,
     projection: Option<&Vec<usize>>,
-    filters: &[Expr],
     limit: Option<usize>,
-    state: &dyn Session,
 ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
-    let mem_table = reversed_mem_table(records, schema.clone())?;
-    let Some(expr) = conjunction(staging_filters(&exact_source_filters(filters))) else {
-        return mem_table.scan(state, projection, filters, limit).await;
+    let partitions = files
+        .into_iter()
+        .map(|path| {
+            Arc::new(StagingArrowPartition {
+                path,
+                schema: schema.clone(),
+            }) as Arc<dyn PartitionStream>
+        })
+        .collect();
+
+    let Some(predicate) = predicate else {
+        return Ok(Arc::new(StreamingTableExec::try_new(
+            schema,
+            partitions,
+            projection,
+            [],
+            false,
+            limit,
+        )?));
     };
-    let predicate = create_physical_expr(
-        &expr,
-        &schema.as_ref().clone().to_dfschema()?,
-        state.execution_props(),
-        &PhysicalPlanningContext::default(),
-    )?;
-    let scan = mem_table.scan(state, None, filters, None).await?;
+
+    let scan = Arc::new(StreamingTableExec::try_new(
+        schema,
+        partitions,
+        None,
+        [],
+        false,
+        None,
+    )?);
     Ok(Arc::new(
         FilterExecBuilder::new(predicate, scan)
             .apply_projection(projection.cloned())?
             .build()?,
     ))
-}
-
-pub fn reversed_mem_table(
-    mut records: Vec<RecordBatch>,
-    schema: Arc<Schema>,
-) -> Result<MemTable, DataFusionError> {
-    records[..].reverse();
-    records
-        .iter_mut()
-        .for_each(|batch| *batch = crate::utils::arrow::reverse(batch));
-    MemTable::try_new(schema, vec![records])
 }
 
 #[derive(Debug, Clone)]
@@ -2329,44 +2402,6 @@ mod tests {
         assert_eq!(result, expected);
     }
 
-    #[tokio::test]
-    async fn staging_mem_scan_applies_time_bounds_before_projection() {
-        use arrow_array::{Int64Array, RecordBatch, TimestampMillisecondArray};
-        use datafusion::{logical_expr::col, physical_plan::collect, prelude::lit};
-
-        let schema = Arc::new(Schema::new(vec![
-            Field::new(
-                "p_timestamp",
-                DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, None),
-                true,
-            ),
-            Field::new("a", DataType::Int64, true),
-        ]));
-        let batch = RecordBatch::try_new(
-            schema.clone(),
-            vec![
-                Arc::new(TimestampMillisecondArray::from(vec![0, 60_000, 120_000])),
-                Arc::new(Int64Array::from(vec![1, 2, 3])),
-            ],
-        )
-        .unwrap();
-
-        // Minute-aligned (Exact) bound p_timestamp < 1m (far from now, so not rounded up),
-        // projected to `a` only.
-        let filters =
-            vec![col("p_timestamp").lt(lit(ScalarValue::TimestampMillisecond(Some(60_000), None)))];
-        let ctx = SessionContext::new();
-        let state = ctx.state();
-        let plan =
-            super::staging_mem_scan(vec![batch], schema, Some(&vec![1]), &filters, None, &state)
-                .await
-                .unwrap();
-        let batches = collect(plan, ctx.task_ctx()).await.unwrap();
-
-        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
-        assert!(batches.iter().all(|b| b.num_columns() == 1));
-    }
-
     #[test]
     fn staging_filters_round_only_near_now() {
         use super::staging_filters_at;
@@ -2397,5 +2432,108 @@ mod tests {
             staging_filters_at(&[bound(minute(58))], now),
             vec![bound(minute(58))]
         );
+    }
+}
+
+#[cfg(test)]
+mod staging_arrow_tests {
+    use std::{
+        fs::{self, File, OpenOptions},
+        path::Path,
+        sync::Arc,
+    };
+
+    use arrow_array::{Int64Array, RecordBatch, StringArray};
+    use arrow_ipc::writer::StreamWriter;
+    use arrow_schema::{DataType, Field, Schema, SchemaRef};
+    use datafusion::{
+        logical_expr::Operator,
+        physical_expr::expressions::{BinaryExpr, Column, Literal},
+        physical_plan::collect,
+        prelude::SessionContext,
+        scalar::ScalarValue,
+    };
+
+    use super::staging_arrow_exec;
+
+    fn write_stream(path: &Path, batches: &[RecordBatch]) -> usize {
+        let file = File::create(path).unwrap();
+        let mut writer = StreamWriter::try_new(file, &batches[0].schema()).unwrap();
+        for batch in batches {
+            writer.write(batch).unwrap();
+        }
+        writer.finish().unwrap();
+        fs::metadata(path).unwrap().len() as usize
+    }
+
+    fn table_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Utf8, true),
+        ]))
+    }
+
+    fn batch_a(values: Vec<i64>) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
+        RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(values))]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn reads_torn_tail_missing_file_and_skips_bad_batch() {
+        let dir = std::env::temp_dir().join(format!("staging_arrow_{}", ulid::Ulid::new()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Finished file with only column `a`: adapted, `b` filled with nulls.
+        let done = dir.join("x.data.arrows");
+        write_stream(&done, &[batch_a(vec![1, 2])]);
+
+        // In-progress file: two batches, then cut mid-way through the second.
+        let part = dir.join("y.data.arrows.part");
+        let full = write_stream(&part, &[batch_a(vec![3]), batch_a(vec![4, 5, 6])]);
+        let first_only = dir.join("first");
+        let first_len = write_stream(&first_only, &[batch_a(vec![3])]) - 8; // drop EOS marker
+        OpenOptions::new()
+            .write(true)
+            .open(&part)
+            .unwrap()
+            .set_len(((first_len + full) / 2) as u64)
+            .unwrap();
+        fs::remove_file(&first_only).unwrap();
+
+        // File whose `a` is Utf8: batch can't be adapted, skipped.
+        let bad = dir.join("z.data.arrows");
+        let bad_schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Utf8, true)]));
+        let bad_batch =
+            RecordBatch::try_new(bad_schema, vec![Arc::new(StringArray::from(vec!["nope"]))])
+                .unwrap();
+        write_stream(&bad, &[bad_batch]);
+
+        let missing = dir.join("gone.data.arrows");
+
+        let ctx = SessionContext::new().task_ctx();
+        let files = vec![done, part, bad, missing];
+
+        let plan = staging_arrow_exec(files.clone(), table_schema(), None, None, None).unwrap();
+        let rows: usize = collect(plan, ctx.clone())
+            .await
+            .unwrap()
+            .iter()
+            .map(|b| b.num_rows())
+            .sum();
+        assert_eq!(rows, 3); // 1, 2 from done; 3 from the intact part of part
+
+        // a > 1, projected to `b` only: predicate column is outside the projection.
+        let predicate = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("a", 0)),
+            Operator::Gt,
+            Arc::new(Literal::new(ScalarValue::Int64(Some(1)))),
+        ));
+        let plan = staging_arrow_exec(files, table_schema(), Some(predicate), Some(&vec![1]), None)
+            .unwrap();
+        let batches = collect(plan, ctx).await.unwrap();
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
+        assert!(batches.iter().all(|b| b.num_columns() == 1));
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

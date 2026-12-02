@@ -790,13 +790,7 @@ impl Stream {
                 metadata.schema.insert(field.name().clone(), field);
             }
         }
-        // The in-memory staging buffer only serves standalone queries, and it cannot
-        // merge batches across a resolved type change.
-        let writer = if resolving || options.mode != Mode::All {
-            Writer::without_memory()
-        } else {
-            Writer::default()
-        };
+        let writer = Writer::default();
 
         Arc::new(Self {
             stream_name: stream_name.clone(),
@@ -1010,9 +1004,6 @@ impl Stream {
                             disk.file_path.clone(),
                             disk.range.clone(),
                         )?;
-                    }
-                    if let Some(mem) = writer.mem.as_mut() {
-                        mem.push(&group[0].schema_key, &record)?;
                     }
                     Ok(())
                 })
@@ -1611,42 +1602,6 @@ impl Stream {
         Ok(())
     }
 
-    pub fn recordbatches_cloned(
-        &self,
-        schema: &Arc<Schema>,
-    ) -> Result<Vec<RecordBatch>, StagingError> {
-        let mut writer = self.writer.lock().map_err(|poisoned| {
-            StagingError::PoisonError(PoisonError::new(format!(
-                "Writer lock poisoned while cloning record batches for stream {} - {}",
-                self.stream_name, poisoned
-            )))
-        })?;
-
-        if let Some(mem) = writer.mem.as_mut() {
-            mem.recordbatch_cloned(schema)
-        } else {
-            Ok(Vec::new())
-        }
-    }
-
-    pub fn clear(&self) -> Result<(), StagingError> {
-        if let Some(m) = self
-            .writer
-            .lock()
-            .map_err(|poisoned| {
-                StagingError::PoisonError(PoisonError::new(format!(
-                    "Writer lock poisoned while clearing stream {} - {}",
-                    self.stream_name, poisoned
-                )))
-            })?
-            .mem
-            .as_mut()
-        {
-            m.clear()
-        }
-        Ok(())
-    }
-
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub fn flush(&self, forced: bool) -> Result<(), StagingError> {
         let _span = info_span!("flush", stream_name = %self.stream_name, forced).entered();
@@ -1673,10 +1628,6 @@ impl Stream {
                 self.stream_name, poisoned
             )))
         })?;
-
-        if let Some(mem) = writer.mem.as_mut() {
-            mem.clear();
-        }
 
         // Finalize and rename files while holding the writer lock so staging
         // deletion cannot remove them before DiskWriter::drop completes.
