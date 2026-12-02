@@ -45,7 +45,7 @@ def validate_result(item):
         stats = item['ingestion'][1]
         assert isinstance(stats, dict) and stats.get('count') == stats.get('lifetime_count') == count, item
     if name == 'partitiontypes':
-        assert item['responses'] == [[500, PARTITIONTYPES_ERROR]], item
+        assert [list(r) for r in item['responses']] == [[500, PARTITIONTYPES_ERROR]], item
         assert item['schema'][1] == {'fields': [], 'metadata': {}}, item
         assert item['rows'][1] == [], item
         assert item['ingestion'][1] == {

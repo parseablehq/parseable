@@ -161,7 +161,7 @@ fn pop_next_job(shared: &SharedPool) -> Option<Job> {
 }
 
 fn default_ingest_workers(avail_cpus: usize) -> usize {
-    (avail_cpus / 2).clamp(2, 8)
+    avail_cpus.clamp(2, 16)
 }
 
 fn resolve_ingest_workers() -> usize {
@@ -197,10 +197,10 @@ mod tests {
     fn default_worker_sizing_matches_core_bounds() {
         assert_eq!(default_ingest_workers(1), 2);
         assert_eq!(default_ingest_workers(2), 2);
-        assert_eq!(default_ingest_workers(4), 2);
-        assert_eq!(default_ingest_workers(8), 4);
-        assert_eq!(default_ingest_workers(16), 8);
-        assert_eq!(default_ingest_workers(64), 8);
+        assert_eq!(default_ingest_workers(4), 4);
+        assert_eq!(default_ingest_workers(8), 8);
+        assert_eq!(default_ingest_workers(16), 16);
+        assert_eq!(default_ingest_workers(64), 16);
     }
 
     #[test]
