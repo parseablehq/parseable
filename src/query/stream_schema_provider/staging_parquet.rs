@@ -239,10 +239,8 @@ fn certified_timestamp_statistics(
     let parquet_col_idx = descr.columns().iter().position(|col| {
         let is_millis = matches!(
             col.logical_type_ref(),
-            Some(parquet::basic::LogicalType::Timestamp {
-                unit: parquet::basic::TimeUnit::MILLIS,
-                ..
-            })
+            Some(parquet::basic::LogicalType::Timestamp(ts))
+                if matches!(ts.unit, parquet::basic::TimeUnit::MILLIS)
         ) || col.converted_type()
             == parquet::basic::ConvertedType::TIMESTAMP_MILLIS;
         col.path().parts() == [DEFAULT_TIMESTAMP_KEY]

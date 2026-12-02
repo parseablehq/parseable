@@ -2224,10 +2224,6 @@ impl ExecutionPlan for StagingDiskScanExec {
     ) -> DataFusionResult<SendableRecordBatchStream> {
         self.inner.execute(partition, context)
     }
-
-    fn partition_statistics(&self, partition: Option<usize>) -> DataFusionResult<Arc<Statistics>> {
-        self.inner.partition_statistics(partition)
-    }
 }
 
 #[derive(Debug)]
