@@ -33,7 +33,8 @@ WORKDIR /parseable
 COPY . .
 COPY --from=frontend /frontend/dist /parseable/frontend/dist
 ENV NEXT_ASSETS_PATH=/parseable/frontend/dist
-RUN cargo build --release
+ARG PARSEABLE_TARGET_CPU=portable
+RUN ./scripts/build-release.sh
 
 # final stage
 FROM gcr.io/distroless/cc-debian12:latest
@@ -41,6 +42,6 @@ FROM gcr.io/distroless/cc-debian12:latest
 WORKDIR /parseable
 
 # Copy the static shell into base image.
-COPY --from=builder /parseable/target/release/parseable /usr/bin/parseable
+COPY --from=builder /parseable/target/*-unknown-linux-gnu/release-lto/parseable /usr/bin/parseable
 
 CMD ["/usr/bin/parseable"]

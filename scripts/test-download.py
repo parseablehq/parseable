@@ -30,7 +30,7 @@ class InstallerTests(unittest.TestCase):
             (self.tools / name).symlink_to(shutil.which(name))
         self.env = dict(os.environ, HOME=str(self.home), PATH=str(self.tools),
                         SHELL='/bin/bash', MOCK_OS='Linux', MOCK_ARCH='x86_64',
-                        MOCK_LIBC='glibc', MOCK_FAILURE='',
+                        MOCK_LIBC='glibc', MOCK_FAILURE='', PARSEABLE_PORTABLE='',
                         MOCK_LOG=str(self.root / 'requests'))
         self.mock('uname', '''case "$1" in
 -m) printf '%s\\n' "$MOCK_ARCH" ;;
@@ -64,6 +64,9 @@ case "$url" in
         fi
         ;;
     https://github.com/VibeEngineeringAI/parseable/releases/download/v1.2.3/*)
+        case "$url/$MOCK_FAILURE" in
+            *-v3/missing_v3) printf 'partial' > "$output"; exit 22 ;;
+        esac
         printf 'mock binary, never execute\\n' > "$output"
         [ "$MOCK_FAILURE" = download ] && exit 22
         ;;
@@ -99,6 +102,25 @@ exit 0''')
                     self.assertTrue(os.access(binary, os.X_OK))
                     shutil.rmtree(self.home / '.parseable')
             (self.tools / downloader).unlink()
+
+    def test_v3_selection_and_fallback(self):
+        self.downloader()
+        self.mock('ld.so', 'printf "%s\\n" "  x86-64-v3$MOCK_HWCAPS"')
+        supported = ' (supported, searched)'
+        baseline = f'https://github.com/{REPO}/releases/download/v1.2.3/Parseable_OSS_x86_64-unknown-linux-gnu'
+        for hwcaps, portable, failure, assets in [
+            (supported, '', '', [baseline + '-v3']),
+            ('', '', '', [baseline]),
+            (supported, '1', '', [baseline]),
+            (supported, '', 'missing_v3', [baseline + '-v3', baseline]),
+        ]:
+            with self.subTest(hwcaps=hwcaps, portable=portable, failure=failure):
+                result = self.run_installer(MOCK_HWCAPS=hwcaps, PARSEABLE_PORTABLE=portable, MOCK_FAILURE=failure)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.requests()[1:], assets)
+                self.assertEqual((self.home / '.parseable/bin/parseable').read_text(), 'mock binary, never execute\n')
+                Path(self.env['MOCK_LOG']).unlink()
+                shutil.rmtree(self.home / '.parseable')
 
     def test_no_downloader_fails_without_installation(self):
         result = self.run_installer()
