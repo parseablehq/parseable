@@ -7,10 +7,18 @@ use std::{
     sync::Arc,
 };
 
+use arrow_schema::{DataType, SchemaRef, TimeUnit};
 use datafusion::{
+    common::{ColumnStatistics, ScalarValue, Statistics, stats::Precision},
     datasource::listing::PartitionedFile,
     error::{DataFusionError, Result},
 };
+use parquet::{
+    basic::Type as PhysicalType,
+    file::{metadata::ParquetMetaData, statistics::Statistics as ParquetStatistics},
+};
+
+use crate::event::DEFAULT_TIMESTAMP_KEY;
 
 /// Keep the original name for canonical upload-path comparison; scans use only
 /// the leased path. Published `.parquet` files must never be rewritten in place.
@@ -213,7 +221,87 @@ fn capture_paths(directory: &Path, paths: Vec<PathBuf>) -> Result<Vec<LeasedFile
     Ok(files)
 }
 
+/// Extracts certified `p_timestamp` min/max/null-free statistics from a staged
+/// Parquet footer when every row group reports exact `INT64` bounds and zero
+/// nulls. Returns `None` if any row group lacks exact stats, keeping the unit
+/// conservatively unbounded.
+fn certified_timestamp_statistics(
+    metadata: &ParquetMetaData,
+    table_schema: &SchemaRef,
+) -> Option<Statistics> {
+    let ts_idx = table_schema.index_of(DEFAULT_TIMESTAMP_KEY).ok()?;
+    let DataType::Timestamp(TimeUnit::Millisecond, tz) =
+        table_schema.field(ts_idx).data_type().clone()
+    else {
+        return None;
+    };
+    let descr = metadata.file_metadata().schema_descr();
+    let parquet_col_idx = descr.columns().iter().position(|col| {
+        let is_millis = matches!(
+            col.logical_type_ref(),
+            Some(parquet::basic::LogicalType::Timestamp {
+                unit: parquet::basic::TimeUnit::MILLIS,
+                ..
+            })
+        ) || col.converted_type()
+            == parquet::basic::ConvertedType::TIMESTAMP_MILLIS;
+        col.path().parts() == [DEFAULT_TIMESTAMP_KEY]
+            && col.physical_type() == PhysicalType::INT64
+            && is_millis
+    })?;
+    let row_groups = metadata.row_groups();
+    if row_groups.is_empty() {
+        return None;
+    }
+    let mut min_ms = i64::MAX;
+    let mut max_ms = i64::MIN;
+    let mut total_rows = 0usize;
+    for rg in row_groups {
+        let rg_rows = usize::try_from(rg.num_rows()).ok()?;
+        if rg_rows == 0 {
+            continue;
+        }
+        total_rows = total_rows.checked_add(rg_rows)?;
+        let stats = rg.column(parquet_col_idx).statistics()?;
+        if !stats.min_is_exact() || !stats.max_is_exact() || stats.null_count_opt() != Some(0) {
+            return None;
+        }
+        let ParquetStatistics::Int64(int_stats) = stats else {
+            return None;
+        };
+        let lo = *int_stats.min_opt()?;
+        let hi = *int_stats.max_opt()?;
+        min_ms = min_ms.min(lo);
+        max_ms = max_ms.max(hi);
+    }
+    if min_ms > max_ms || total_rows == 0 {
+        return None;
+    }
+    let mut column_statistics = vec![ColumnStatistics::new_unknown(); table_schema.fields().len()];
+    column_statistics[ts_idx] = ColumnStatistics {
+        null_count: Precision::Exact(0),
+        max_value: Precision::Exact(ScalarValue::TimestampMillisecond(Some(max_ms), tz.clone())),
+        min_value: Precision::Exact(ScalarValue::TimestampMillisecond(Some(min_ms), tz)),
+        sum_value: Precision::Absent,
+        distinct_count: Precision::Absent,
+        byte_size: Precision::Absent,
+    };
+    Some(Statistics {
+        num_rows: Precision::Exact(total_rows),
+        total_byte_size: Precision::Absent,
+        column_statistics,
+    })
+}
+
+#[cfg(test)]
 pub(super) fn validate_staging_parquet(files: Vec<LeasedFile>) -> Result<Vec<CapturedFile>> {
+    validate_staging_parquet_with_schema(files, None)
+}
+
+pub(super) fn validate_staging_parquet_with_schema(
+    files: Vec<LeasedFile>,
+    table_schema: Option<&SchemaRef>,
+) -> Result<Vec<CapturedFile>> {
     let mut captured = Vec::with_capacity(files.len());
     for LeasedFile {
         original,
@@ -225,15 +313,21 @@ pub(super) fn validate_staging_parquet(files: Vec<LeasedFile>) -> Result<Vec<Cap
         // Validate only the retained immutable inode. The uploader uses the
         // same predicate: corrupt footers and zero-row files remain excluded,
         // while stat/open/read failures fail the query clearly.
-        if !crate::parseable::Stream::validate_parquet_file(&leased, "query staging")
-            .map_err(|error| capture_error(&original, error))?
-        {
+        let Some(metadata) =
+            crate::parseable::Stream::validate_parquet_file_metadata(&leased, "query staging")
+                .map_err(|error| capture_error(&original, error))?
+        else {
             fs::remove_file(&leased).map_err(|error| capture_error(&original, error))?;
             continue;
-        }
+        };
         let location = object_store::path::Path::from_absolute_path(&leased)
             .map_err(|error| capture_error(&original, error))?;
-        let file = PartitionedFile::new(location.to_string(), size).with_extension(lease);
+        let mut file = PartitionedFile::new(location.to_string(), size).with_extension(lease);
+        if let Some(stats) =
+            table_schema.and_then(|schema| certified_timestamp_statistics(&metadata, schema))
+        {
+            file = file.with_statistics(Arc::new(stats));
+        }
         captured.push(CapturedFile { original, file });
     }
     // FileScanConfig and ParquetFileReader retain PartitionedFile extensions.
@@ -730,5 +824,57 @@ mod tests {
         assert_eq!(retained.len(), 1);
         drop(retained);
         assert!(lease_directories(directory.path()).is_empty());
+    }
+
+    #[test]
+    fn validate_staging_parquet_attaches_certified_timestamp_statistics() {
+        use arrow_array::{RecordBatch, TimestampMillisecondArray};
+        use arrow_schema::{DataType, Field, Schema, TimeUnit};
+
+        let directory = tempfile::tempdir().unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            DEFAULT_TIMESTAMP_KEY,
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(TimestampMillisecondArray::from(vec![
+                1_700_000_000_000_i64,
+                1_700_000_060_000_i64,
+                1_700_000_030_000_i64,
+            ]))],
+        )
+        .unwrap();
+        let path = directory.path().join("ts.parquet");
+        let file = fs::File::create(&path).unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(file, schema.clone(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let leases = lease_staging_parquet(directory.path()).unwrap();
+        let captured = validate_staging_parquet_with_schema(leases, Some(&schema)).unwrap();
+        assert_eq!(captured.len(), 1);
+        let stats = captured[0]
+            .file
+            .statistics
+            .as_ref()
+            .expect("certified p_timestamp stats attached");
+        assert_eq!(stats.num_rows, Precision::Exact(3));
+        assert_eq!(stats.column_statistics[0].null_count, Precision::Exact(0));
+        assert_eq!(
+            stats.column_statistics[0].min_value,
+            Precision::Exact(ScalarValue::TimestampMillisecond(
+                Some(1_700_000_000_000),
+                None
+            ))
+        );
+        assert_eq!(
+            stats.column_statistics[0].max_value,
+            Precision::Exact(ScalarValue::TimestampMillisecond(
+                Some(1_700_000_060_000),
+                None
+            ))
+        );
     }
 }

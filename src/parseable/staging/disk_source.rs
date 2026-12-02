@@ -328,31 +328,32 @@ impl StagingDiskSource {
     /// Set `fold_counts` only for a row count with no other residual predicate.
     /// Folded rows are excluded from the returned messages. All remaining
     /// messages still need the caller's ordinary predicate evaluation.
+    #[cfg(test)]
     pub(crate) fn plan_prefix_for_time_range(
         &self,
         start_ms: i64,
         end_ms: i64,
         fold_counts: bool,
     ) -> Result<(ValidatedPrefixPlan, u64), StagingError> {
-        self.plan_indexed_or_scan(Some(start_ms..end_ms), fold_counts)
+        self.plan_indexed_or_scan(Some((Some(start_ms), Some(end_ms))), fold_counts)
             .map(|(plan, folded, _)| (plan, folded))
     }
 
-    /// Plans the prefix with optional time-range pruning/count folding and
-    /// returns certified per-message `p_timestamp` bounds when the source carries
-    /// an in-memory IPC index (so `ProgressiveTopKExec` can prune older slices
-    /// of large disk-backed staging files unopened).
+    /// Plans the prefix with optional half-open `[start_ms, end_ms)` time-range
+    /// pruning/count folding (`None` means unbounded on that side) and returns
+    /// certified per-message `p_timestamp` bounds when the source carries an
+    /// in-memory IPC index.
     pub(crate) fn plan_prefix_with_bounds(
         &self,
-        time: Option<(i64, i64)>,
+        time: Option<(Option<i64>, Option<i64>)>,
         fold_counts: bool,
     ) -> Result<(ValidatedPrefixPlan, u64, Option<Vec<TimestampBounds>>), StagingError> {
-        self.plan_indexed_or_scan(time.map(|(s, e)| s..e), fold_counts)
+        self.plan_indexed_or_scan(time, fold_counts)
     }
 
     fn plan_indexed_or_scan(
         &self,
-        time: Option<std::ops::Range<i64>>,
+        time: Option<(Option<i64>, Option<i64>)>,
         fold_counts: bool,
     ) -> Result<(ValidatedPrefixPlan, u64, Option<Vec<TimestampBounds>>), StagingError> {
         if let Some(snap) = &self.index {
@@ -362,13 +363,19 @@ impl StagingDiskSource {
             let mut bounds = Vec::with_capacity(batches.len());
             let mut folded = 0u64;
             for batch in batches {
-                if let (Some(time), TimestampBounds::NonNull { min, max }) =
-                    (&time, batch.timestamp)
+                if let (Some((start_ms, end_ms)), TimestampBounds::NonNull { min, max }) =
+                    (time, batch.timestamp)
                 {
-                    if max < time.start || min >= time.end || time.is_empty() {
+                    let empty_range = matches!((start_ms, end_ms), (Some(s), Some(e)) if s >= e);
+                    let outside = empty_range
+                        || start_ms.is_some_and(|s| max < s)
+                        || end_ms.is_some_and(|e| min >= e);
+                    if outside {
                         continue;
                     }
-                    if fold_counts && time.contains(&min) && time.contains(&max) {
+                    let fully_inside =
+                        start_ms.is_none_or(|s| min >= s) && end_ms.is_none_or(|e| max < e);
+                    if fold_counts && fully_inside {
                         folded =
                             folded
                                 .checked_add(u64::from(batch.num_rows))

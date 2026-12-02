@@ -19,7 +19,7 @@
 use std::{any::Any, cmp::Reverse, collections::HashMap, ops::Bound, sync::Arc};
 
 pub(crate) mod staging_parquet;
-use staging_parquet::{lease_staging_parquet, validate_staging_parquet};
+use staging_parquet::{lease_staging_parquet, validate_staging_parquet_with_schema};
 
 use arrow_array::RecordBatch;
 use arrow_schema::{Schema, SchemaRef};
@@ -894,7 +894,7 @@ pub fn partitioned_files(
     let total_files = manifest_files.len();
     let num_fields = schema.fields().len();
     let within_stats_budget = total_files.saturating_mul(num_fields) <= MAX_PER_FILE_COLUMN_STATS;
-    let attach_per_file_stats = total_files >= 2 && within_stats_budget;
+    let attach_per_file_stats = within_stats_budget;
     let time_col_idx = schema.index_of(time_column).ok();
 
     let file_groups = balanced_file_groups(manifest_files, target_partitions);
@@ -1450,7 +1450,10 @@ impl TableProvider for StandardTableProvider {
                         })?;
                     // The hard links retain the captured inodes after the
                     // publication lock is released.
-                    Ok((records, validate_staging_parquet(files?)?))
+                    Ok((
+                        records,
+                        validate_staging_parquet_with_schema(files?, Some(&self.schema))?,
+                    ))
                 }
                 Err(_) => Ok((StagingCapture::default(), Vec::new())),
             }
@@ -2235,10 +2238,6 @@ struct BoundedStagingTable {
 
 #[async_trait::async_trait]
 impl TableProvider for BoundedStagingTable {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn schema(&self) -> SchemaRef {
         self.inner.schema()
     }
@@ -2255,7 +2254,9 @@ impl TableProvider for BoundedStagingTable {
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         let inner = self.inner.scan(state, projection, filters, limit).await?;
-        if limit.is_some() || self.slices.len() < 2 || !self.slices.iter().any(|(b, _)| b.is_some())
+        if limit.is_some()
+            || self.slices.is_empty()
+            || !self.slices.iter().any(|(b, _)| b.is_some())
         {
             return Ok(inner);
         }
@@ -2274,17 +2275,21 @@ impl TableProvider for BoundedStagingTable {
 /// bounds for each slice whose batches are all `TimestampBounds::NonNull`.
 fn slice_indexed_messages_for_topk(
     messages: &[crate::parseable::staging::reader::ValidatedIpcMessage],
-    bounds: &[crate::parseable::staging::TimestampBounds],
+    bounds: &[crate::parseable::staging::disk_source::TimestampBounds],
 ) -> Vec<(Option<(i64, i64)>, Vec<(u64, usize)>)> {
-    use crate::parseable::staging::TimestampBounds;
+    use crate::parseable::staging::disk_source::TimestampBounds;
 
     let n = messages.len();
-    if n == 0 || n != bounds.len() {
+    if n == 0 {
         return Vec::new();
+    }
+    if n != bounds.len() {
+        // Fail closed: keep all messages in one unbounded slice rather than dropping rows.
+        return vec![(None, messages.iter().map(|m| (m.offset, m.size)).collect())];
     }
     let mut slices = Vec::new();
     let mut cursor = 0usize;
-    let initial_sizes = [16usize, 32, 64, 128];
+    let initial_sizes = [2usize, 4, 8, 16, 32, 64, 128];
     for &step in &initial_sizes {
         if cursor >= n {
             break;
@@ -2332,13 +2337,23 @@ fn slice_indexed_messages_for_topk(
     out
 }
 
+/// Extracted `p_timestamp` millisecond range `[start_ms, end_ms)` (`None` means
+/// unbounded on that side) plus residual filters not absorbed by the range.
+struct StagingTimeRange {
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
+    all_exact_time_only: bool,
+    has_exact_time_filter: bool,
+    residual_filters: Vec<Expr>,
+}
+
 /// Extracts an inclusive-start, exclusive-end millisecond range `[start_ms, end_ms)`
 /// on `p_timestamp` from DataFusion filter expressions for indexed staging-batch
-/// pruning and (when `all_exact_time_only` is true) zero-decode `COUNT(*)` folding.
+/// pruning, interior time-filter stripping, and zero-decode `COUNT(*)` folding.
 fn extract_staging_timestamp_ms_range(
     schema: &Schema,
     filters: &[Expr],
-) -> Option<(i64, i64, bool)> {
+) -> Option<StagingTimeRange> {
     let field = schema.field_with_name(DEFAULT_TIMESTAMP_KEY).ok()?;
     if !matches!(
         field.data_type(),
@@ -2348,10 +2363,20 @@ fn extract_staging_timestamp_ms_range(
     }
 
     let mut stack: Vec<&Expr> = filters.iter().collect();
-    let mut start_ms = i64::MIN;
-    let mut end_ms = i64::MAX;
+    let mut start_ms: Option<i64> = None;
+    let mut end_ms: Option<i64> = None;
+    let mut impossible = false;
     let mut saw_bound = false;
+    let mut has_exact_time_filter = false;
     let mut all_exact_time_only = !filters.is_empty();
+    let mut residual_filters = Vec::new();
+
+    let tighten_start = |slot: &mut Option<i64>, v: i64| {
+        *slot = Some(slot.map_or(v, |cur| cur.max(v)));
+    };
+    let tighten_end = |slot: &mut Option<i64>, v: i64| {
+        *slot = Some(slot.map_or(v, |cur| cur.min(v)));
+    };
 
     while let Some(expr) = stack.pop() {
         if let Expr::BinaryExpr(bin) = expr
@@ -2363,6 +2388,7 @@ fn extract_staging_timestamp_ms_range(
         }
         let Some(bound) = PartialTimeFilter::try_from_expr(expr, &None) else {
             all_exact_time_only = false;
+            residual_filters.push(expr.clone());
             continue;
         };
         saw_bound = true;
@@ -2370,36 +2396,44 @@ fn extract_staging_timestamp_ms_range(
             PartialTimeFilter::Low(Bound::Included(t)) => {
                 let utc = t.and_utc();
                 let ms = utc.timestamp_millis();
+                tighten_start(&mut start_ms, ms);
                 if utc.timestamp_subsec_nanos().is_multiple_of(1_000_000) {
-                    start_ms = start_ms.max(ms);
+                    has_exact_time_filter = true;
                 } else {
                     all_exact_time_only = false;
-                    start_ms = start_ms.max(ms);
+                    residual_filters.push(expr.clone());
                 }
             }
             PartialTimeFilter::Low(Bound::Excluded(t)) => {
                 let utc = t.and_utc();
                 let ms = utc.timestamp_millis();
                 if utc.timestamp_subsec_nanos().is_multiple_of(1_000_000) {
+                    has_exact_time_filter = true;
                     if let Some(next) = ms.checked_add(1) {
-                        start_ms = start_ms.max(next);
+                        tighten_start(&mut start_ms, next);
                     } else {
                         // `p_timestamp > i64::MAX` matches nothing.
-                        return Some((1, 0, all_exact_time_only));
+                        impossible = true;
+                        residual_filters.push(expr.clone());
                     }
                 } else {
                     all_exact_time_only = false;
-                    start_ms = start_ms.max(ms);
+                    tighten_start(&mut start_ms, ms);
+                    residual_filters.push(expr.clone());
                 }
             }
             PartialTimeFilter::High(Bound::Excluded(t)) => {
                 let utc = t.and_utc();
                 let ms = utc.timestamp_millis();
                 if utc.timestamp_subsec_nanos().is_multiple_of(1_000_000) {
-                    end_ms = end_ms.min(ms);
+                    tighten_end(&mut end_ms, ms);
+                    has_exact_time_filter = true;
                 } else {
                     all_exact_time_only = false;
-                    end_ms = end_ms.min(ms.saturating_add(1));
+                    if let Some(next) = ms.checked_add(1) {
+                        tighten_end(&mut end_ms, next);
+                    }
+                    residual_filters.push(expr.clone());
                 }
             }
             PartialTimeFilter::High(Bound::Included(t)) => {
@@ -2407,39 +2441,111 @@ fn extract_staging_timestamp_ms_range(
                 let ms = utc.timestamp_millis();
                 if utc.timestamp_subsec_nanos().is_multiple_of(1_000_000) {
                     if let Some(next) = ms.checked_add(1) {
-                        end_ms = end_ms.min(next);
+                        tighten_end(&mut end_ms, next);
+                        has_exact_time_filter = true;
                     } else {
                         all_exact_time_only = false;
+                        residual_filters.push(expr.clone());
                     }
                 } else {
                     all_exact_time_only = false;
-                    end_ms = end_ms.min(ms.saturating_add(1));
+                    if let Some(next) = ms.checked_add(1) {
+                        tighten_end(&mut end_ms, next);
+                    }
+                    residual_filters.push(expr.clone());
                 }
             }
             PartialTimeFilter::Eq(t) => {
                 let utc = t.and_utc();
                 let ms = utc.timestamp_millis();
+                tighten_start(&mut start_ms, ms);
                 if utc.timestamp_subsec_nanos().is_multiple_of(1_000_000) {
-                    start_ms = start_ms.max(ms);
                     if let Some(next) = ms.checked_add(1) {
-                        end_ms = end_ms.min(next);
+                        tighten_end(&mut end_ms, next);
+                        has_exact_time_filter = true;
                     } else {
                         all_exact_time_only = false;
+                        residual_filters.push(expr.clone());
                     }
                 } else {
                     all_exact_time_only = false;
-                    start_ms = start_ms.max(ms);
-                    end_ms = end_ms.min(ms.saturating_add(1));
+                    if let Some(next) = ms.checked_add(1) {
+                        tighten_end(&mut end_ms, next);
+                    }
+                    residual_filters.push(expr.clone());
                 }
             }
             PartialTimeFilter::Low(Bound::Unbounded)
             | PartialTimeFilter::High(Bound::Unbounded) => {
                 all_exact_time_only = false;
+                residual_filters.push(expr.clone());
             }
         }
     }
 
-    saw_bound.then_some((start_ms, end_ms, all_exact_time_only))
+    let (start_ms, end_ms) = if impossible {
+        (Some(1), Some(0))
+    } else {
+        (start_ms, end_ms)
+    };
+    saw_bound.then_some(StagingTimeRange {
+        start_ms,
+        end_ms,
+        all_exact_time_only,
+        has_exact_time_filter,
+        residual_filters,
+    })
+}
+
+fn build_parallel_staging_table(
+    work_units: Vec<StagingDiskWork>,
+    table_schema: SchemaRef,
+    projected_schema: SchemaRef,
+    two_phase_filter: Option<StagingTwoPhaseFilter>,
+    max_partitions: usize,
+    batch_size: usize,
+) -> DataFusionResult<StreamingTable> {
+    let num_buckets = work_units.len().min(max_partitions).max(1);
+    let mut buckets: Vec<Vec<StagingDiskWork>> = (0..num_buckets).map(|_| Vec::new()).collect();
+    if num_buckets == 1 {
+        buckets[0] = work_units;
+    } else {
+        let mut indexed: Vec<(usize, StagingDiskWork)> =
+            work_units.into_iter().enumerate().collect();
+        // Balance total bytes across partitions using largest-first bin packing.
+        indexed.sort_by(|a, b| {
+            b.1.byte_weight()
+                .cmp(&a.1.byte_weight())
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let mut loads = vec![0usize; num_buckets];
+        for (_, unit) in indexed {
+            let target = loads
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, load)| **load)
+                .map(|(idx, _)| idx)
+                .unwrap_or(0);
+            loads[target] = loads[target].saturating_add(unit.byte_weight());
+            buckets[target].push(unit);
+        }
+    }
+    let partitions = buckets
+        .into_iter()
+        .filter(|b| !b.is_empty())
+        .map(|work| {
+            Arc::new(StagingDiskPartition {
+                table_schema: table_schema.clone(),
+                schema: projected_schema.clone(),
+                work,
+                reverse_rows: false,
+                batch_size,
+                two_phase_filter: two_phase_filter.clone(),
+                time_range: None,
+            }) as Arc<dyn PartitionStream>
+        })
+        .collect();
+    StreamingTable::try_new(projected_schema, partitions)
 }
 
 /// A scan over staging files whose rows the memory cache does not hold,
@@ -2458,8 +2564,9 @@ async fn staging_disk_plan(
         return Ok(None);
     }
     let time_range = extract_staging_timestamp_ms_range(&schema, filters);
-    let can_fold_counts =
-        projection.is_some_and(|p| p.is_empty()) && time_range.is_some_and(|(_, _, exact)| exact);
+    let time_bounds = time_range.as_ref().map(|r| (r.start_ms, r.end_ms));
+    let can_fold_counts = projection.is_some_and(|p| p.is_empty())
+        && time_range.as_ref().is_some_and(|r| r.all_exact_time_only);
     let needed_proj = needed_column_projection(&schema, projection, filters)?;
     let projected_schema = needed_proj.schema;
     let disk_projection = needed_proj.remapped_projection;
@@ -2481,7 +2588,7 @@ async fn staging_disk_plan(
             reverse_rows: true,
             batch_size,
             two_phase_filter,
-            time_range: time_range.map(|(s, e, _)| (s, e)),
+            time_range: time_bounds,
         }) as Arc<dyn PartitionStream>;
         let table = StreamingTable::try_new(projected_schema, vec![partition])?;
         return scan_enforcing_exact_filters(
@@ -2495,6 +2602,34 @@ async fn staging_disk_plan(
         .map(Some);
     }
 
+    let output_has_timestamp = schema
+        .index_of(DEFAULT_TIMESTAMP_KEY)
+        .ok()
+        .is_some_and(|ts_idx| projection.is_none_or(|p| p.contains(&ts_idx)));
+    // For unlimited aggregates/scans that do not project `p_timestamp` (e.g.,
+    // `GROUP BY app` or filtered `COUNT(*)`), batches certified completely
+    // inside `[start_ms, end_ms)` skip decoding `p_timestamp` and evaluating
+    // the absorbed time filters.
+    let interior_plan = if !can_fold_counts
+        && !output_has_timestamp
+        && time_range.as_ref().is_some_and(|r| r.has_exact_time_filter)
+    {
+        let residual_filters = time_range
+            .as_ref()
+            .map(|r| r.residual_filters.clone())
+            .unwrap_or_default();
+        let interior_needed = needed_column_projection(&schema, projection, &residual_filters)?;
+        if interior_needed.schema.fields().len() < projected_schema.fields().len() {
+            let interior_two_phase =
+                build_staging_two_phase_filter(&interior_needed.schema, &residual_filters, state);
+            Some((interior_needed, residual_filters, interior_two_phase))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let max_partitions = state
         .config_options()
         .execution
@@ -2507,150 +2642,285 @@ async fn staging_disk_plan(
     let table_schema_for_plan = schema.clone();
     let projected_for_plan = projected_schema.clone();
     let filter_schema_for_plan = two_phase_filter.as_ref().map(|f| f.filter_schema.clone());
-    let (work_units, folded_units, topk_work_slices) = tokio::task::spawn_blocking(move || {
-        let mut units = Vec::with_capacity(sources.len());
-        let mut folded_units = Vec::new();
-        let mut topk_slices: Vec<(Option<(i64, i64)>, StagingDiskWork)> = Vec::new();
-        let time_bounds = time_range.map(|(s, e, _)| (s, e));
-        for source in sources {
-            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                break;
-            }
-            let (plan, folded_rows, batch_bounds) =
-                match source.plan_prefix_with_bounds(time_bounds, can_fold_counts) {
-                    Ok(res) => res,
-                    Err(err) => {
-                        let failed =
-                            StagingDiskWork::Failed(format!("Cannot read staging rows: {err}"));
-                        units.push(failed.clone());
-                        topk_slices.push((None, failed));
-                        continue;
+    let interior_schema_for_plan = interior_plan.as_ref().map(|(n, _, _)| n.schema.clone());
+    let interior_filter_schema_for_plan = interior_plan
+        .as_ref()
+        .and_then(|(_, _, tp)| tp.as_ref().map(|f| f.filter_schema.clone()));
+    let (work_units, interior_units, folded_units, topk_work_slices) =
+        tokio::task::spawn_blocking(move || {
+            use crate::parseable::staging::disk_source::TimestampBounds;
+
+            let mut units = Vec::with_capacity(sources.len());
+            let mut interior_units = Vec::new();
+            let mut folded_units = Vec::new();
+            let mut topk_slices: Vec<(Option<(i64, i64)>, StagingDiskWork)> = Vec::new();
+            let push_split_work =
+                |target: &mut Vec<StagingDiskWork>,
+                 source: &StagingDiskSource,
+                 plan_schema: &SchemaRef,
+                 schema_range: (u64, usize),
+                 has_dictionaries: bool,
+                 messages: &[crate::parseable::staging::reader::ValidatedIpcMessage],
+                 target_schema: &SchemaRef,
+                 target_filter_schema: Option<&SchemaRef>| {
+                    let ipc_projection = match ipc_projection_for_file(plan_schema, target_schema) {
+                        IpcProjection::Empty => {
+                            match checked_total_rows(messages, source.path()) {
+                                Ok(total_rows) if total_rows > 0 => {
+                                    target.push(StagingDiskWork::RowCounts {
+                                        source: source.clone(),
+                                        total_rows,
+                                    });
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    target.push(StagingDiskWork::Failed(err));
+                                }
+                            }
+                            return;
+                        }
+                        IpcProjection::Full => None,
+                        IpcProjection::Columns(cols) => Some(cols),
+                    };
+                    let two_phase_cols = if !has_dictionaries {
+                        target_filter_schema.and_then(|filter_schema| {
+                            two_phase_file_indices(plan_schema, filter_schema, target_schema)
+                        })
+                    } else {
+                        None
+                    };
+                    let total_bytes: usize = messages.iter().map(|m| m.size).sum();
+                    let splits = if max_partitions <= 1
+                        || has_dictionaries
+                        || messages.len() <= 1
+                        || total_bytes < STAGING_DISK_MIN_SPLIT_BYTES
+                    {
+                        1
+                    } else {
+                        max_partitions.min(messages.len())
+                    };
+                    for chunk in split_ipc_messages_by_bytes(messages, splits) {
+                        let byte_weight: usize = chunk.iter().map(|(_, size)| *size).sum();
+                        let mut ranges = Vec::with_capacity(chunk.len() + 1);
+                        ranges.push(schema_range);
+                        ranges.extend(chunk);
+                        if let Some((filter_indices, output_indices)) = two_phase_cols.as_ref() {
+                            target.push(StagingDiskWork::TwoPhaseRanges {
+                                source: source.clone(),
+                                ranges: Arc::from(ranges),
+                                filter_indices: filter_indices.clone(),
+                                output_indices: output_indices.clone(),
+                                byte_weight,
+                            });
+                        } else {
+                            target.push(StagingDiskWork::Ranges {
+                                source: source.clone(),
+                                ranges: Arc::from(ranges),
+                                ipc_projection: ipc_projection.clone(),
+                                byte_weight,
+                            });
+                        }
                     }
                 };
-            let has_messages = plan.messages.iter().any(|m| m.rows.is_some());
-            if !has_messages && folded_rows == 0 {
-                continue;
-            }
-            let has_rows =
-                folded_rows > 0 || plan.messages.iter().any(|m| m.rows.is_some_and(|r| r > 0));
-            if let Err(err) = validate_file_schema_for_table(
-                &table_schema_for_plan,
-                &plan.schema,
-                has_rows,
-                source.path(),
-            ) {
-                let failed = StagingDiskWork::Failed(err);
-                units.push(failed.clone());
-                topk_slices.push((None, failed));
-                continue;
-            }
-            if folded_rows > 0 {
-                folded_units.push(StagingDiskWork::RowCounts {
-                    source: source.clone(),
-                    total_rows: folded_rows,
-                });
-            }
-            if !has_messages {
-                continue;
-            }
-            let ipc_projection = match ipc_projection_for_file(&plan.schema, &projected_for_plan) {
-                IpcProjection::Empty => {
-                    match checked_total_rows(&plan.messages, source.path()) {
-                        Ok(total_rows) if total_rows > 0 => {
-                            let rc = StagingDiskWork::RowCounts { source, total_rows };
-                            units.push(rc.clone());
-                            topk_slices.push((None, rc));
-                        }
-                        Ok(_) => {}
+
+            for source in sources {
+                if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let (plan, folded_rows, batch_bounds) =
+                    match source.plan_prefix_with_bounds(time_bounds, can_fold_counts) {
+                        Ok(res) => res,
                         Err(err) => {
-                            let failed = StagingDiskWork::Failed(err);
+                            let failed =
+                                StagingDiskWork::Failed(format!("Cannot read staging rows: {err}"));
                             units.push(failed.clone());
-                            topk_slices.push((None, failed));
+                            if output_has_timestamp {
+                                topk_slices.push((None, failed));
+                            }
+                            continue;
                         }
+                    };
+                let has_messages = plan.messages.iter().any(|m| m.rows.is_some());
+                if !has_messages && folded_rows == 0 {
+                    continue;
+                }
+                let has_rows =
+                    folded_rows > 0 || plan.messages.iter().any(|m| m.rows.is_some_and(|r| r > 0));
+                if let Err(err) = validate_file_schema_for_table(
+                    &table_schema_for_plan,
+                    &plan.schema,
+                    has_rows,
+                    source.path(),
+                ) {
+                    let failed = StagingDiskWork::Failed(err);
+                    units.push(failed.clone());
+                    if output_has_timestamp {
+                        topk_slices.push((None, failed));
                     }
                     continue;
                 }
-                IpcProjection::Full => None,
-                IpcProjection::Columns(cols) => Some(cols),
-            };
-
-            let two_phase_cols = if !plan.has_dictionaries {
-                filter_schema_for_plan.as_ref().and_then(|filter_schema| {
-                    two_phase_file_indices(&plan.schema, filter_schema, &projected_for_plan)
-                })
-            } else {
-                None
-            };
-
-            let mut messages = plan.messages;
-            let mut batch_bounds = batch_bounds;
-            // Dictionary-encoded streams keep forward IPC order so dictionary
-            // definitions precede the batches referencing them.
-            if !plan.has_dictionaries {
-                messages.reverse();
-                if let Some(bounds) = batch_bounds.as_mut() {
-                    bounds.reverse();
-                }
-            }
-
-            let make_work = |chunk: Vec<(u64, usize)>| {
-                let byte_weight: usize = chunk.iter().map(|(_, size)| *size).sum();
-                let mut ranges = Vec::with_capacity(chunk.len() + 1);
-                ranges.push(plan.schema_range);
-                ranges.extend(chunk);
-                if let Some((filter_indices, output_indices)) = two_phase_cols.as_ref() {
-                    StagingDiskWork::TwoPhaseRanges {
+                if folded_rows > 0 {
+                    folded_units.push(StagingDiskWork::RowCounts {
                         source: source.clone(),
-                        ranges: Arc::from(ranges),
-                        filter_indices: filter_indices.clone(),
-                        output_indices: output_indices.clone(),
-                        byte_weight,
+                        total_rows: folded_rows,
+                    });
+                }
+                if !has_messages {
+                    continue;
+                }
+
+                let mut messages = plan.messages;
+                let mut batch_bounds = batch_bounds;
+                // Dictionary-encoded streams keep forward IPC order so dictionary
+                // definitions precede the batches referencing them.
+                if !plan.has_dictionaries {
+                    messages.reverse();
+                    if let Some(bounds) = batch_bounds.as_mut() {
+                        bounds.reverse();
                     }
+                }
+
+                if let (Some(interior_schema), Some((start_ms, end_ms)), Some(bounds)) = (
+                    interior_schema_for_plan.as_ref(),
+                    time_bounds,
+                    batch_bounds.as_deref(),
+                ) && !plan.has_dictionaries
+                    && bounds.len() == messages.len()
+                {
+                    let empty_range = matches!((start_ms, end_ms), (Some(s), Some(e)) if s >= e);
+                    if !empty_range {
+                        let mut interior_msgs = Vec::new();
+                        let mut boundary_msgs = Vec::new();
+                        for (msg, bound) in messages.into_iter().zip(bounds.iter().copied()) {
+                            let inside = matches!(
+                                bound,
+                                TimestampBounds::NonNull { min, max }
+                                    if start_ms.is_none_or(|s| min >= s)
+                                        && end_ms.is_none_or(|e| max < e)
+                            );
+                            if inside {
+                                interior_msgs.push(msg);
+                            } else {
+                                boundary_msgs.push(msg);
+                            }
+                        }
+                        if !interior_msgs.is_empty() {
+                            push_split_work(
+                                &mut interior_units,
+                                &source,
+                                &plan.schema,
+                                plan.schema_range,
+                                false,
+                                &interior_msgs,
+                                interior_schema,
+                                interior_filter_schema_for_plan.as_ref(),
+                            );
+                        }
+                        if boundary_msgs.is_empty() {
+                            continue;
+                        }
+                        messages = boundary_msgs;
+                        batch_bounds = None;
+                    }
+                }
+
+                let ipc_projection =
+                    match ipc_projection_for_file(&plan.schema, &projected_for_plan) {
+                        IpcProjection::Empty => {
+                            match checked_total_rows(&messages, source.path()) {
+                                Ok(total_rows) if total_rows > 0 => {
+                                    let rc = StagingDiskWork::RowCounts { source, total_rows };
+                                    units.push(rc.clone());
+                                    if output_has_timestamp {
+                                        topk_slices.push((None, rc));
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    let failed = StagingDiskWork::Failed(err);
+                                    units.push(failed.clone());
+                                    if output_has_timestamp {
+                                        topk_slices.push((None, failed));
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        IpcProjection::Full => None,
+                        IpcProjection::Columns(cols) => Some(cols),
+                    };
+
+                let two_phase_cols = if !plan.has_dictionaries {
+                    filter_schema_for_plan.as_ref().and_then(|filter_schema| {
+                        two_phase_file_indices(&plan.schema, filter_schema, &projected_for_plan)
+                    })
                 } else {
-                    StagingDiskWork::Ranges {
-                        source: source.clone(),
-                        ranges: Arc::from(ranges),
-                        ipc_projection: ipc_projection.clone(),
-                        byte_weight,
+                    None
+                };
+
+                let make_work = |chunk: Vec<(u64, usize)>| {
+                    let byte_weight: usize = chunk.iter().map(|(_, size)| *size).sum();
+                    let mut ranges = Vec::with_capacity(chunk.len() + 1);
+                    ranges.push(plan.schema_range);
+                    ranges.extend(chunk);
+                    if let Some((filter_indices, output_indices)) = two_phase_cols.as_ref() {
+                        StagingDiskWork::TwoPhaseRanges {
+                            source: source.clone(),
+                            ranges: Arc::from(ranges),
+                            filter_indices: filter_indices.clone(),
+                            output_indices: output_indices.clone(),
+                            byte_weight,
+                        }
+                    } else {
+                        StagingDiskWork::Ranges {
+                            source: source.clone(),
+                            ranges: Arc::from(ranges),
+                            ipc_projection: ipc_projection.clone(),
+                            byte_weight,
+                        }
+                    }
+                };
+
+                if output_has_timestamp {
+                    if let Some(bounds) = batch_bounds.as_deref()
+                        && !plan.has_dictionaries
+                    {
+                        for (certified, chunk) in slice_indexed_messages_for_topk(&messages, bounds)
+                        {
+                            topk_slices.push((certified, make_work(chunk)));
+                        }
+                    } else {
+                        let all_ranges = messages.iter().map(|m| (m.offset, m.size)).collect();
+                        topk_slices.push((None, make_work(all_ranges)));
                     }
                 }
-            };
 
-            if let Some(bounds) = batch_bounds.as_deref()
-                && !plan.has_dictionaries
-            {
-                for (certified, chunk) in slice_indexed_messages_for_topk(&messages, bounds) {
-                    topk_slices.push((certified, make_work(chunk)));
+                let total_bytes: usize = messages.iter().map(|m| m.size).sum();
+                let splits = if max_partitions <= 1
+                    || plan.has_dictionaries
+                    || messages.len() <= 1
+                    || total_bytes < STAGING_DISK_MIN_SPLIT_BYTES
+                {
+                    1
+                } else {
+                    max_partitions.min(messages.len())
+                };
+                for chunk in split_ipc_messages_by_bytes(&messages, splits) {
+                    units.push(make_work(chunk));
                 }
-            } else {
-                let all_ranges = messages.iter().map(|m| (m.offset, m.size)).collect();
-                topk_slices.push((None, make_work(all_ranges)));
             }
+            (units, interior_units, folded_units, topk_slices)
+        })
+        .await
+        .map_err(|err| {
+            DataFusionError::Execution(format!("Staging disk planning failed: {err}"))
+        })?;
 
-            let total_bytes: usize = messages.iter().map(|m| m.size).sum();
-            let splits = if max_partitions <= 1
-                || plan.has_dictionaries
-                || messages.len() <= 1
-                || total_bytes < STAGING_DISK_MIN_SPLIT_BYTES
-            {
-                1
-            } else {
-                max_partitions.min(messages.len())
-            };
-            for chunk in split_ipc_messages_by_bytes(&messages, splits) {
-                units.push(make_work(chunk));
-            }
-        }
-        (units, folded_units, topk_slices)
-    })
-    .await
-    .map_err(|err| DataFusionError::Execution(format!("Staging disk planning failed: {err}")))?;
-
-    if work_units.is_empty() && folded_units.is_empty() {
+    if work_units.is_empty() && interior_units.is_empty() && folded_units.is_empty() {
         return Ok(None);
     }
 
-    let mut sub_plans: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(2);
+    let mut sub_plans: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(3);
     if !folded_units.is_empty() {
         // Folded batches are already certified to satisfy all time predicates
         // and carry zero projected columns, so emit them directly without FilterExec.
@@ -2668,50 +2938,39 @@ async fn staging_disk_plan(
         sub_plans.push(table.scan(state, None, &[], limit).await?);
     }
 
-    if !work_units.is_empty() {
-        let num_buckets = work_units.len().min(max_partitions).max(1);
-        let mut buckets: Vec<Vec<StagingDiskWork>> = (0..num_buckets).map(|_| Vec::new()).collect();
-        if num_buckets == 1 {
-            buckets[0] = work_units;
-        } else {
-            let mut indexed: Vec<(usize, StagingDiskWork)> =
-                work_units.into_iter().enumerate().collect();
-            // Balance total bytes across partitions using largest-first bin packing.
-            indexed.sort_by(|a, b| {
-                b.1.byte_weight()
-                    .cmp(&a.1.byte_weight())
-                    .then_with(|| a.0.cmp(&b.0))
-            });
-            let mut loads = vec![0usize; num_buckets];
-            for (_, unit) in indexed {
-                let target = loads
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, load)| **load)
-                    .map(|(idx, _)| idx)
-                    .unwrap_or(0);
-                loads[target] = loads[target].saturating_add(unit.byte_weight());
-                buckets[target].push(unit);
-            }
-        }
+    if !interior_units.is_empty()
+        && let Some((interior_needed, residual_filters, interior_two_phase)) = interior_plan
+    {
+        let interior_table = build_parallel_staging_table(
+            interior_units,
+            schema.clone(),
+            interior_needed.schema,
+            interior_two_phase,
+            max_partitions,
+            batch_size,
+        )?;
+        sub_plans.push(
+            scan_enforcing_exact_filters(
+                &interior_table,
+                state,
+                interior_needed.remapped_projection.as_ref(),
+                &residual_filters,
+                limit,
+            )
+            .await?,
+        );
+    }
 
-        let partitions = buckets
-            .into_iter()
-            .filter(|b| !b.is_empty())
-            .map(|work| {
-                Arc::new(StagingDiskPartition {
-                    table_schema: schema.clone(),
-                    schema: projected_schema.clone(),
-                    work,
-                    reverse_rows: false,
-                    batch_size,
-                    two_phase_filter: two_phase_filter.clone(),
-                    time_range: None,
-                }) as Arc<dyn PartitionStream>
-            })
-            .collect();
-        let inner_table = StreamingTable::try_new(projected_schema.clone(), partitions)?;
-        if topk_work_slices.len() >= 2 && topk_work_slices.iter().any(|(b, _)| b.is_some()) {
+    if !work_units.is_empty() {
+        let inner_table = build_parallel_staging_table(
+            work_units,
+            schema.clone(),
+            projected_schema.clone(),
+            two_phase_filter.clone(),
+            max_partitions,
+            batch_size,
+        )?;
+        if !topk_work_slices.is_empty() && topk_work_slices.iter().any(|(b, _)| b.is_some()) {
             let mut slices = Vec::with_capacity(topk_work_slices.len());
             for (bounds, work) in topk_work_slices {
                 let part = Arc::new(StagingDiskPartition {
@@ -2941,7 +3200,7 @@ struct StagingDiskPartition {
     reverse_rows: bool,
     batch_size: usize,
     two_phase_filter: Option<StagingTwoPhaseFilter>,
-    time_range: Option<(i64, i64)>,
+    time_range: Option<(Option<i64>, Option<i64>)>,
 }
 
 impl PartitionStream for StagingDiskPartition {
@@ -2972,9 +3231,9 @@ impl PartitionStream for StagingDiskPartition {
                     }
                     StagingDiskWork::LazySource(source) => {
                         let plan = match time_range {
-                            Some((start_ms, end_ms)) => source
-                                .plan_prefix_for_time_range(start_ms, end_ms, false)
-                                .map(|(plan, _)| plan),
+                            Some(bounds) => source
+                                .plan_prefix_with_bounds(Some(bounds), false)
+                                .map(|(plan, _, _)| plan),
                             None => source.plan_prefix(),
                         }
                         .map_err(|err| {

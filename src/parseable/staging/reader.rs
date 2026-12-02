@@ -778,9 +778,11 @@ fn ipc_decode_error(err: ArrowError) -> ArrowError {
     }
 }
 
-/// Below this IPC message size, reading the whole message in a single buffered
-/// read and projecting in memory beats issuing multiple sparse seeks and reads.
-const SPARSE_PROJECTION_MIN_MESSAGE_BYTES: usize = 256 * 1024;
+/// Narrow single-phase projections (`<= 50%` of columns) benefit from sparse
+/// buffer reads above 64 KiB, whereas wide two-phase scans (`SELECT *`) use a
+/// higher 256 KiB threshold to avoid per-column syscall overhead when batches match.
+const NARROW_SPARSE_MIN_MESSAGE_BYTES: usize = 64 * 1024;
+const WIDE_SPARSE_MIN_MESSAGE_BYTES: usize = 256 * 1024;
 
 /// Framing and layout are validated against the original message before
 /// reading body buffers. Nested schemas keep the full body for both phases.
@@ -999,7 +1001,7 @@ impl<R: Read + Seek> RangeBatchReader<R> {
                     layout,
                     projection: columns.clone(),
                     file_len,
-                    min_sparse_bytes: SPARSE_PROJECTION_MIN_MESSAGE_BYTES,
+                    min_sparse_bytes: NARROW_SPARSE_MIN_MESSAGE_BYTES,
                 });
             }
         }
@@ -1648,7 +1650,7 @@ where
                     offset,
                     size,
                     &self.file_schema,
-                    size >= SPARSE_PROJECTION_MIN_MESSAGE_BYTES
+                    size >= WIDE_SPARSE_MIN_MESSAGE_BYTES
                         && self.flat_layout.is_some()
                         && self.filter_indices.len() < self.file_schema.fields().len()
                         && (self.output_indices.len().saturating_mul(2)

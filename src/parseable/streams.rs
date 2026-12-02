@@ -4740,21 +4740,32 @@ impl Stream {
     /// The query calls this on its immutable lease, propagating access/metadata
     /// failures while retaining the uploader's corrupt/empty-file skip policy.
     pub(crate) fn validate_parquet_file(path: &Path, stream_name: &str) -> std::io::Result<bool> {
+        Ok(Self::validate_parquet_file_metadata(path, stream_name)?.is_some())
+    }
+
+    /// Validates a staged Parquet file and returns its parsed footer metadata
+    /// when non-empty, allowing callers to reuse certified column statistics
+    /// without reopening the file.
+    pub(crate) fn validate_parquet_file_metadata(
+        path: &Path,
+        stream_name: &str,
+    ) -> std::io::Result<Option<Arc<parquet::file::metadata::ParquetMetaData>>> {
         let file = std::fs::File::open(path)?;
         let size = file.metadata()?.len();
         if size < FOOTER_SIZE as u64 {
             error!(
                 "Invalid parquet file {path:?} detected for stream {stream_name}, size: {size} bytes"
             );
-            return Ok(false);
+            return Ok(None);
         }
         match SerializedFileReader::new(file) {
             Ok(reader) => {
-                let valid = reader.metadata().file_metadata().num_rows() != 0;
-                if !valid {
+                let metadata = reader.metadata();
+                if metadata.file_metadata().num_rows() == 0 {
                     error!("Invalid parquet file {path:?} for stream {stream_name}: no rows");
+                    return Ok(None);
                 }
-                Ok(valid)
+                Ok(Some(Arc::new(metadata.clone())))
             }
             Err(parquet::errors::ParquetError::External(error)) => {
                 // Actual filesystem read errors are capture failures too.
@@ -4764,13 +4775,13 @@ impl Stream {
                         error!(
                             "Failed to read parquet file {path:?} for stream {stream_name}: {error}"
                         );
-                        Ok(false)
+                        Ok(None)
                     }
                 }
             }
             Err(error) => {
                 error!("Failed to read parquet file {path:?} for stream {stream_name}: {error}");
-                Ok(false)
+                Ok(None)
             }
         }
     }
