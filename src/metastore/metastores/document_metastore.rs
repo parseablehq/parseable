@@ -1173,21 +1173,8 @@ impl Metastore for $name {
         manifest_url: Option<String>,
         tenant_id: &Option<String>,
     ) -> Result<Option<Manifest>, MetastoreError> {
-        let path = match manifest_url {
-            Some(url) => RelativePathBuf::from(url),
-            None => {
-                let path = partition_path(stream_name, lower_bound, upper_bound, tenant_id);
-                manifest_path(path.as_str())
-            }
-        };
-        match self.storage.get_object(&path, tenant_id).await {
-            Ok(bytes) => {
-                let manifest = decode_manifest_blocking(bytes).await?;
-                Ok(Some(manifest))
-            }
-            Err(ObjectStorageError::NoSuchKey(_)) => Ok(None),
-            Err(err) => Err(MetastoreError::ObjectStorageError(err)),
-        }
+        Ok(self.get_manifest_shared(stream_name, lower_bound, upper_bound, manifest_url, tenant_id)
+            .await?.map(Arc::unwrap_or_clone))
     }
 
     /// Get the path for a specific `Manifest` file

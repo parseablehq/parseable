@@ -8,16 +8,37 @@ super::document_metastore::document_metastore!(
             paths: &[String],
             tenant: &Option<String>,
         ) -> Result<Option<HashMap<String, Option<Manifest>>>, MetastoreError> {
-            let mut result: HashMap<String, Option<Manifest>> =
-                paths.iter().map(|p| (p.clone(), None)).collect();
-            let chunks = self.storage.manifest_chunks(paths, tenant);
-            futures::pin_mut!(chunks);
-            while let Some(rows) = chunks.try_next().await? {
-                for (key, body) in rows {
-                    result.insert(key, Some(decode_manifest_blocking(body).await?));
-                }
-            }
-            Ok(Some(result))
+            Ok(Some(
+                self.read_manifest_batch(paths, tenant)
+                    .await?
+                    .into_iter()
+                    .map(|(path, manifest)| (path, manifest.map(Arc::unwrap_or_clone)))
+                    .collect(),
+            ))
+        }
+        async fn manifest_batch_shared(
+            &self,
+            paths: &[String],
+            tenant: &Option<String>,
+        ) -> Result<Option<HashMap<String, Option<Arc<Manifest>>>>, MetastoreError> {
+            Ok(Some(self.read_manifest_batch(paths, tenant).await?))
+        }
+        async fn get_manifest_shared(
+            &self,
+            stream: &str,
+            lower: DateTime<Utc>,
+            upper: DateTime<Utc>,
+            url: Option<String>,
+            tenant: &Option<String>,
+        ) -> Result<Option<Arc<Manifest>>, MetastoreError> {
+            let path = url.unwrap_or_else(|| {
+                manifest_path(partition_path(stream, lower, upper, tenant).as_str()).to_string()
+            });
+            Ok(self
+                .read_manifest_batch(std::slice::from_ref(&path), tenant)
+                .await?
+                .remove(&path)
+                .flatten())
         }
         async fn metadata_dates(
             &self,
@@ -86,6 +107,64 @@ super::document_metastore::document_metastore!(
 );
 
 impl PostgresMetastore {
+    async fn read_manifest_batch(
+        &self,
+        paths: &[String],
+        tenant: &Option<String>,
+    ) -> Result<HashMap<String, Option<Arc<Manifest>>>, MetastoreError> {
+        use crate::metastore::decoded_manifest_cache::{
+            DECODED_MANIFEST_CACHE, ManifestValidator, Scope,
+        };
+        let scope = Scope::new(self.storage.clone());
+        let mut results = HashMap::with_capacity(paths.len());
+        // Pin candidates only for the current group. SQL can elide a body
+        // even if pressure evicts its decoded value while the query runs.
+        for group in paths.chunks(32) {
+            let mut distinct = Vec::new();
+            let mut lookups = HashMap::new();
+            let mut versions = HashMap::new();
+            for path in group {
+                if results.contains_key(path) {
+                    continue;
+                }
+                distinct.push(path.clone());
+                results.insert(path.clone(), None);
+                let stream = path.rsplit('/').nth(2).unwrap_or("");
+                let lookup = DECODED_MANIFEST_CACHE.lookup(&scope, stream, tenant, path);
+                if let Some(ManifestValidator::PostgresVersion(v)) = lookup.validator() {
+                    versions.insert(path.clone(), *v);
+                }
+                lookups.insert(path.as_str(), lookup);
+            }
+            let chunks = self
+                .storage
+                .validated_manifest_chunks(&distinct, tenant, &versions);
+            futures::pin_mut!(chunks);
+            while let Some(rows) = chunks.try_next().await? {
+                for row in rows {
+                    let lookup = &lookups[row.path.as_str()];
+                    let validator = ManifestValidator::PostgresVersion(row.version);
+                    let manifest = match row.body {
+                        None => lookup.validated(&validator).ok_or_else(|| {
+                            ObjectStorageError::MetastoreUnavailable(format!(
+                                "manifest {} returned version {} without a matching body",
+                                row.path, row.version
+                            ))
+                        })?,
+                        Some(body) => lookup.decode(Some(validator), body).await?,
+                    };
+                    results.insert(row.path, Some(manifest));
+                }
+            }
+            for (path, lookup) in lookups {
+                if results[path].is_none() {
+                    lookup.forget();
+                }
+            }
+        }
+        Ok(results)
+    }
+
     /// A hot-tier inventory uses at most one pooled connection at a time.
     /// Each manifest chunk releases its connection before decoding begins.
     pub(crate) async fn get_manifest_files_for_dates_streaming(
@@ -1227,25 +1306,51 @@ mod contract_tests {
                     documents.put_object(RelativePath::new(key), manifest.clone(), &None).await.unwrap();
                 }
                 assert_eq!(documents.manifest_batch(&paths, &None).await.unwrap().len(), 70);
+                // A matching SQL version returns no body and both read APIs share
+                // the same allocation, including repeated input paths.
+                let path = &paths[0];
+                let duplicate = [path.clone(), path.clone()];
+                let read = || store.manifest_batch_shared(&duplicate, &None);
+                let first = read().await.unwrap().unwrap()[path].clone().unwrap();
+                let hit = store.get_manifest_shared("batch", Utc::now(), Utc::now(), Some(path.clone()), &None).await.unwrap().unwrap();
+                assert!(Arc::ptr_eq(&first, &hit));
+                let known_version: i64 = documents.client().await.unwrap().query_one(
+                    "SELECT version FROM parseable_documents WHERE tenant='' AND key=$1", &[path]).await.unwrap().get(0);
+                let known = HashMap::from([(path.clone(), known_version)]);
+                let checked = documents.validated_manifest_chunks(&duplicate, &None, &known);
+                futures::pin_mut!(checked);
+                assert!(checked.try_next().await.unwrap().unwrap().iter().all(|row| row.body.is_none()));
+                let fresh_body = Manifest { version: "external".into(), ..Manifest::default() };
+                documents.put_object(RelativePath::new(path), crate::catalog::manifest::encode_manifest(&fresh_body).unwrap(), &None).await.unwrap();
+                let updated = read().await.unwrap().unwrap()[path].clone().unwrap();
+                assert_eq!(updated.version, "external");
+                assert!(!Arc::ptr_eq(&first, &updated));
                 let dates = ["date=2026-01-01".to_owned(), "date=2026-01-02".to_owned()];
                 let inventory = store.get_manifest_files_for_dates("batch", &None, &dates).await.unwrap();
                 assert_eq!(inventory[&dates[0]].len(), 70);
                 assert!(!inventory.contains_key(&dates[1]));
                 let large_paths: Vec<_> = (0..3).map(|i| format!("large/date=2026-01-01/{i}.manifest.json")).collect();
-                for key in &large_paths { documents.put_object(RelativePath::new(key), Bytes::from(vec![b'x'; 5 * 1024 * 1024]), &None).await.unwrap(); }
-                // Model growth between the size lookup and the body read:
-                // only sizing queries see one byte; body queries see real data.
-                documents.client().await.unwrap().batch_execute("ALTER TABLE parseable_documents RENAME TO batch_documents; CREATE VIEW parseable_documents AS SELECT tenant,kind,key,CASE WHEN current_query() LIKE 'SELECT key,octet_length%' THEN substring(body from 1 for 1) ELSE body END AS body,version,created_at,updated_at FROM batch_documents;").await.unwrap();
+                for (i, key) in large_paths.iter().enumerate() {
+                    let size = if i == 2 { 1 } else { 5 * 1024 * 1024 };
+                    documents.put_object(RelativePath::new(key), Bytes::from(vec![b'x'; size]), &None).await.unwrap();
+                }
+                // Each statement sizes and retrieves from one snapshot. After
+                // the first chunk, grow the last pending row so it no longer
+                // fits with the second. The next statement must recheck it.
                 let chunks = documents.manifest_chunks(&large_paths, &None);
                 futures::pin_mut!(chunks);
                 use futures::TryStreamExt;
                 let mut chunks_seen = 0;
                 while let Some(rows) = chunks.try_next().await.unwrap() {
-                    assert!(rows.iter().map(|(_, body)| body.len()).sum::<usize>() <= 8 * 1024 * 1024);
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0].0, large_paths[chunks_seen]);
+                    assert_eq!(rows[0].1.len(), 5 * 1024 * 1024);
                     chunks_seen += 1;
+                    if chunks_seen == 1 {
+                        documents.put_object(RelativePath::new(&large_paths[2]), Bytes::from(vec![b'y'; 5 * 1024 * 1024]), &None).await.unwrap();
+                    }
                 }
                 assert_eq!(chunks_seen, 3);
-                documents.client().await.unwrap().batch_execute("DROP VIEW parseable_documents; ALTER TABLE batch_documents RENAME TO parseable_documents;").await.unwrap();
                 documents.client().await.unwrap().batch_execute(include_str!("../migrations/002_review_fixes.sql")).await.unwrap();
                 let restart_a = super::super::postgres_documents::PostgresDocuments::new(&options, database.clone(), Arc::new(LocalFS::new(dir.path().to_owned()))).unwrap();
                 let restart_b = super::super::postgres_documents::PostgresDocuments::new(&options, database.clone(), Arc::new(LocalFS::new(dir.path().to_owned()))).unwrap();

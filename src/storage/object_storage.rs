@@ -891,7 +891,7 @@ pub(crate) async fn put_cloud_metadata(
 }
 
 #[async_trait]
-pub trait ObjectStorage: Debug + Send + Sync + 'static {
+pub trait ObjectStorage: std::any::Any + Debug + Send + Sync {
     /// Paths already contain the trusted tenant prefix; tenant_id is metrics context.
     async fn get_metadata_versioned(
         &self,

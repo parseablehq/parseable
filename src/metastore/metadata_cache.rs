@@ -191,13 +191,13 @@ impl CacheWeight for HashSet<String> {
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct StreamKey {
+pub(super) struct StreamKey {
     tenant: Option<String>,
     stream: String,
 }
 
 impl StreamKey {
-    fn new(stream: &str, tenant: &Option<String>) -> Self {
+    pub(super) fn new(stream: &str, tenant: &Option<String>) -> Self {
         Self {
             // `None`, "" and the default tenant all address the same root.
             tenant: tenant
@@ -233,6 +233,39 @@ impl<T> Slot<T> {
     }
 }
 
+// Preserve the ownership contract of existing callers. Shared readers keep
+// the same Manifest allocation in both tiers; neither cache retains a copy.
+#[derive(Debug)]
+enum CachedManifest {
+    Owned(Arc<Option<Manifest>>),
+    Shared(Option<Arc<Manifest>>),
+}
+
+impl CachedManifest {
+    fn owned(&self) -> Arc<Option<Manifest>> {
+        match self {
+            Self::Owned(m) => m.clone(),
+            Self::Shared(m) => Arc::new(m.as_deref().cloned()),
+        }
+    }
+
+    fn shared(&self) -> Option<Arc<Manifest>> {
+        match self {
+            Self::Owned(m) => m.as_ref().as_ref().cloned().map(Arc::new),
+            Self::Shared(m) => m.clone(),
+        }
+    }
+}
+
+impl CacheWeight for CachedManifest {
+    fn cache_weight(&self) -> usize {
+        match self {
+            Self::Owned(m) => m.cache_weight(),
+            Self::Shared(m) => m.as_deref().map_or(0, Manifest::memory_size),
+        }
+    }
+}
+
 /// The cache a manifest slot was reserved in, and its key there: where the
 /// manifest is charged once the slot is filled.
 #[derive(Clone)]
@@ -252,7 +285,7 @@ impl std::fmt::Debug for ManifestHome {
 }
 
 impl ManifestHome {
-    fn charge(&self, slot: &Arc<Slot<Option<Manifest>>>, bytes: usize) {
+    fn charge(&self, slot: &Arc<Slot<CachedManifest>>, bytes: usize) {
         let evicted =
             lock(&self.inner)
                 .manifests
@@ -265,7 +298,7 @@ impl ManifestHome {
 /// Handle to a reserved manifest slot in [`MetadataCache`].
 #[derive(Clone, Debug)]
 pub struct ManifestSlot {
-    slot: Arc<Slot<Option<Manifest>>>,
+    slot: Arc<Slot<CachedManifest>>,
     home: ManifestHome,
 }
 
@@ -276,6 +309,26 @@ impl ManifestSlot {
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Option<Manifest>, E>>,
+    {
+        self.load(|| async { Ok(CachedManifest::Owned(Arc::new(load().await?))) })
+            .await
+            .map(|v| v.owned())
+    }
+
+    pub async fn get_or_load_shared<E, F, Fut>(&self, load: F) -> Result<Option<Arc<Manifest>>, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Option<Arc<Manifest>>, E>>,
+    {
+        self.load(|| async { load().await.map(CachedManifest::Shared) })
+            .await
+            .map(|v| v.shared())
+    }
+
+    async fn load<E, F, Fut>(&self, load: F) -> Result<Arc<CachedManifest>, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<CachedManifest, E>>,
     {
         if let Some((_, value)) = self.slot.cell.get() {
             return Ok(value.clone());
@@ -314,13 +367,21 @@ impl ManifestSlot {
 /// back cleanly to a single fetch.
 #[derive(Debug)]
 pub struct ManifestBatchLease {
-    slot: Arc<Slot<Option<Manifest>>>,
+    slot: Arc<Slot<CachedManifest>>,
     home: ManifestHome,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl ManifestBatchLease {
     pub fn fulfill(self, value: Option<Manifest>) {
+        self.fill(CachedManifest::Owned(Arc::new(value)));
+    }
+
+    pub fn fulfill_shared(self, value: Option<Arc<Manifest>>) {
+        self.fill(CachedManifest::Shared(value));
+    }
+
+    fn fill(self, value: CachedManifest) {
         let value = Arc::new(value);
         let bytes = value.cache_weight();
         if self.slot.cell.set((Instant::now(), value)).is_ok() {
@@ -603,7 +664,7 @@ struct Inner {
     formats: SlotMap<StreamKey, ObjectStoreFormat>,
     all_stream_jsons: SlotMap<StreamKey, Vec<Bytes>>,
     stream_dates: SlotMap<StreamKey, Vec<String>>,
-    manifests: SlotMap<ManifestKey, Option<Manifest>, ManifestIndex>,
+    manifests: SlotMap<ManifestKey, CachedManifest, ManifestIndex>,
     listings: SlotMap<Option<String>, HashSet<String>>,
 }
 
@@ -883,7 +944,7 @@ impl MetadataCache {
         let inner = lock(&self.inner);
         let slot = inner.manifests.get(&key)?;
         let (filled, value) = slot.cell.get()?;
-        (Instant::now().duration_since(*filled) < self.ttl).then(|| value.clone())
+        (Instant::now().duration_since(*filled) < self.ttl).then(|| value.owned())
     }
 
     /// Whether a slot for the manifest is held, be it loading, live or expired.
@@ -913,6 +974,9 @@ impl MetadataCache {
     /// when it might not contain the stream (stream creation) or is still loading.
     pub fn invalidate_stream(&self, stream: &str, tenant: &Option<String>) {
         let key = StreamKey::new(stream, tenant);
+        if LazyLock::get(&METADATA_CACHE).is_some_and(|global| std::ptr::eq(self, global)) {
+            super::decoded_manifest_cache::DECODED_MANIFEST_CACHE.invalidate_stream(&key);
+        }
         let (old_format, old_jsons, old_dates, old_manifests, old_listing) = {
             let mut inner = lock(&self.inner);
             let old_format = inner.formats.remove(&key);
