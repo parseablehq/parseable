@@ -23,6 +23,7 @@ use chrono::TimeDelta;
 use datafusion::{
     catalog::Session,
     common::Statistics,
+    config::TableParquetOptions,
     datasource::{
         file_format::{
             FileFormat, FileMeta, file_compression_type::FileCompressionType,
@@ -54,6 +55,7 @@ const LEGACY_LISTING_CONCURRENCY: usize = 16;
 pub struct ListingTableBuilder {
     stream: String,
     listing: Vec<String>,
+    parquet_options: Option<TableParquetOptions>,
 }
 
 impl ListingTableBuilder {
@@ -62,6 +64,11 @@ impl ListingTableBuilder {
             stream,
             ..Self::default()
         }
+    }
+
+    pub fn with_parquet_options(mut self, options: TableParquetOptions) -> Self {
+        self.parquet_options = Some(options);
+        self
     }
 
     #[cfg(test)]
@@ -113,8 +120,8 @@ impl ListingTableBuilder {
         let effective_start = if start_excluded {
             let Some(next) = start_ts.checked_add_signed(TimeDelta::nanoseconds(1)) else {
                 return Ok(Self {
-                    stream: self.stream,
                     listing: Vec::new(),
+                    ..self
                 });
             };
             next
@@ -132,8 +139,8 @@ impl ListingTableBuilder {
         };
         if is_empty {
             return Ok(Self {
-                stream: self.stream,
                 listing: Vec::new(),
+                ..self
             });
         }
 
@@ -155,8 +162,8 @@ impl ListingTableBuilder {
 
         if prefixes.is_empty() {
             return Ok(Self {
-                stream: self.stream,
                 listing: Vec::new(),
+                ..self
             });
         }
 
@@ -200,8 +207,8 @@ impl ListingTableBuilder {
 
         if prefixes.is_empty() {
             return Ok(Self {
-                stream: self.stream,
                 listing: Vec::new(),
+                ..self
             });
         }
 
@@ -232,10 +239,7 @@ impl ListingTableBuilder {
             .rev()
             .collect_vec();
 
-        Ok(Self {
-            stream: self.stream,
-            listing,
-        })
+        Ok(Self { listing, ..self })
     }
 
     pub fn build(
@@ -247,8 +251,12 @@ impl ListingTableBuilder {
             return Ok(None);
         }
 
-        let file_format =
-            UnorderedParquetFormat(ParquetFormat::default().with_enable_pruning(true));
+        let parquet_format = match self.parquet_options {
+            Some(options) => ParquetFormat::default().with_options(options),
+            None => ParquetFormat::default(),
+        }
+        .with_enable_pruning(true);
+        let file_format = UnorderedParquetFormat(parquet_format);
         let listing_options =
             ListingOptions::new(Arc::new(file_format)).with_file_extension(".parquet");
         let config = ListingTableConfig::new_with_multi_paths(map(self.listing))

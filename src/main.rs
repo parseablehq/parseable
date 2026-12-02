@@ -62,11 +62,23 @@ unsafe impl Sync for MallocConf {}
 /// `tikv-jemallocator` already builds jemalloc with this as its default; it
 /// is repeated here so that this list is the whole configuration and stays in
 /// force if that feature is ever dropped.
+///
+/// `cache_oblivious:false` stops jemalloc from padding every large allocation
+/// (anything above its 14 KiB small-class limit) with one extra page to
+/// randomise where the allocation starts within its first page. Arrow buffers,
+/// IPC messages and request bodies are mostly such allocations, so the padding
+/// was a 4 KiB tax on each of them: up to a quarter of a 16 KiB buffer. Note
+/// that disabling `cache_oblivious` trades away CPU-cache set randomization
+/// for lower page-rounding overhead.
+///
+/// `dirty_decay_ms` and `narenas` are deliberately not tightened: profiling
+/// under load showed lower values trade the memory for `madvise` and arena
+/// contention (far more CPU, several times slower SQL).
 #[cfg(all(not(target_env = "msvc"), not(feature = "hotpath")))]
 #[used]
 #[unsafe(export_name = "_rjem_malloc_conf")]
 pub static MALLOC_CONF: MallocConf = MallocConf(
-    c"dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:16,tcache_max:16384,background_thread:true"
+    c"dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:16,tcache_max:16384,background_thread:true,cache_oblivious:false"
         .as_ptr(),
 );
 
@@ -262,6 +274,15 @@ mod jemalloc_conf_tests {
         assert_eq!(muzzy_decay_ms, 0);
         assert_eq!(narenas, 16);
         assert_eq!(tcache_max, 16384);
+
+        // SAFETY: `opt.cache_oblivious` is a `bool` in jemalloc.
+        let cache_oblivious: bool =
+            unsafe { tikv_jemalloc_ctl::raw::read(b"opt.cache_oblivious\0") }
+                .expect("opt.cache_oblivious readable");
+        assert!(
+            !cache_oblivious,
+            "compiled-in cache_oblivious:false was not applied"
+        );
 
         // Checked on Linux, where jemalloc always has background threads.
         // Other platforms may be built without them; there is then nothing

@@ -16,10 +16,11 @@
  *
  */
 
-use datafusion::arrow::array::ArrayRef;
-use datafusion::arrow::array::new_null_array;
+use datafusion::arrow::array::{
+    Array, ArrayRef, AsArray, GenericListArray, OffsetSizeTrait, StructArray, new_null_array,
+};
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema};
 use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::record_batch::RecordBatch;
 
@@ -45,7 +46,59 @@ struct AdaptationPlan {
 
 enum ColumnMapping {
     Identity,
-    Indices(Vec<Option<usize>>),
+    Indices {
+        sources: Vec<ColumnSource>,
+        nulls: NullColumns,
+    },
+}
+
+/// Where the column of one table field comes from.
+#[derive(Clone, Copy)]
+enum ColumnSource {
+    /// This column of the batch.
+    Batch(usize),
+    /// The batch has no column of that name: this entry of `NullColumns`.
+    Null(usize),
+}
+
+/// The all-null columns standing for the table fields a source layout lacks.
+///
+/// A wide table read through a narrow layout lacks most fields, and a query
+/// usually projects the columns it asked for and drops the rest right after.
+/// One array per distinct type therefore stands for every missing field of
+/// that type, and is kept for the next batch when that has the same row
+/// count, as consecutive staged batches do. A batch then costs one buffer per
+/// missing type instead of one per missing field, and a run of equally long
+/// batches costs that once. The arrays are immutable, so sharing them changes
+/// no value, and each column reports the size it would have had alone.
+struct NullColumns {
+    /// The distinct types of the missing fields, in the order first seen.
+    types: Vec<DataType>,
+    /// One array per type, of `rows` rows; empty until a batch needs them.
+    arrays: Vec<ArrayRef>,
+    rows: usize,
+}
+
+impl NullColumns {
+    fn new(types: Vec<DataType>) -> Self {
+        Self {
+            types,
+            arrays: Vec::new(),
+            rows: 0,
+        }
+    }
+
+    /// Makes `arrays` hold `rows` rows for every type.
+    fn resize(&mut self, rows: usize) {
+        if self.arrays.len() != self.types.len() || self.rows != rows {
+            self.arrays = self
+                .types
+                .iter()
+                .map(|data_type| new_null_array(data_type, rows))
+                .collect();
+            self.rows = rows;
+        }
+    }
 }
 
 impl BatchAdapter {
@@ -97,41 +150,60 @@ impl BatchAdapter {
             for (index, field) in source_schema.fields().iter().enumerate() {
                 first_index.entry(field.name().as_str()).or_insert(index);
             }
-            let indices: Vec<_> = self
+            let mut null_types = Vec::new();
+            let mut null_index = HashMap::new();
+            let sources: Vec<_> = self
                 .table_schema
                 .fields()
                 .iter()
-                .map(|field| first_index.get(field.name().as_str()).copied())
+                .map(|field| match first_index.get(field.name().as_str()) {
+                    Some(index) => ColumnSource::Batch(*index),
+                    None => ColumnSource::Null(
+                        *null_index.entry(field.data_type()).or_insert_with(|| {
+                            null_types.push(field.data_type().clone());
+                            null_types.len() - 1
+                        }),
+                    ),
+                })
                 .collect();
             // Prove positional equivalence from first-occurrence resolution.
             // Schema pointer/value equality alone is insufficient for duplicates.
-            let identity = indices.len() == source_schema.fields().len()
-                && indices.iter().enumerate().all(|(i, idx)| *idx == Some(i));
+            let identity = sources.len() == source_schema.fields().len()
+                && sources
+                    .iter()
+                    .enumerate()
+                    .all(|(i, source)| matches!(source, ColumnSource::Batch(index) if *index == i));
             self.last_plan = Some(AdaptationPlan {
                 source_schema: Arc::clone(source_schema),
                 columns: if identity {
                     ColumnMapping::Identity
                 } else {
-                    ColumnMapping::Indices(indices)
+                    ColumnMapping::Indices {
+                        sources,
+                        nulls: NullColumns::new(null_types),
+                    }
                 },
             });
         }
 
         let table_schema = &self.table_schema;
-        let mapping = &self.last_plan.as_ref().unwrap().columns;
+        let plan = self.last_plan.as_mut().unwrap();
+        // Cache only the mapping: every batch still validates its actual arrays
+        // and receives typed null arrays sized for its own row count.
+        if let ColumnMapping::Indices { nulls, .. } = &mut plan.columns {
+            nulls.resize(batch.num_rows());
+        }
+        let mapping = &plan.columns;
         let select = || match mapping {
             ColumnMapping::Identity => batch.columns().to_vec(),
-            ColumnMapping::Indices(indices) => indices
+            ColumnMapping::Indices { sources, nulls } => sources
                 .iter()
-                .zip(table_schema.fields())
-                .map(|(index, field)| match index {
-                    Some(index) => Arc::clone(batch.column(*index)),
-                    None => new_null_array(field.data_type(), batch.num_rows()),
+                .map(|source| match source {
+                    ColumnSource::Batch(index) => Arc::clone(batch.column(*index)),
+                    ColumnSource::Null(index) => Arc::clone(&nulls.arrays[*index]),
                 })
                 .collect(),
         };
-        // Cache only the mapping: every batch still validates its actual arrays
-        // and receives fresh typed null arrays sized for its own row count.
         present(table_schema, select, batch)
     }
 }
@@ -169,7 +241,12 @@ fn present(
         .zip(table_schema.fields())
         .map(|(column, field)| {
             if widens(&column, field) {
-                cast(&column, field.data_type())
+                // What `relabel` does not present is left to `cast`, as all
+                // of it was before, with the error `cast` reports.
+                match relabel(&column, field.data_type()) {
+                    Some(relabelled) => Ok(relabelled),
+                    None => cast(&column, field.data_type()),
+                }
             } else {
                 Ok(column)
             }
@@ -178,6 +255,68 @@ fn present(
         .map_err(|error| mismatch_error(table_schema, source, error))?;
     RecordBatch::try_new(Arc::clone(table_schema), columns)
         .map_err(|error| mismatch_error(table_schema, source, error))
+}
+
+/// Presents `column` under the type `to` that its own type widens into
+/// (`widens_losslessly`) without copying a buffer or converting a value.
+///
+/// Such a column already holds the values a column of type `to` would: the
+/// types differ only in what a list or struct says about its nested fields.
+/// So the offsets, validity and leaf values are shared as they are, and only
+/// the list and struct arrays whose nested fields differ are rebuilt around
+/// them, through the constructors that check a nested field against its
+/// values. `None` when the array is not of the shape `to` describes, or one of
+/// those checks refuses it.
+fn relabel(column: &ArrayRef, to: &DataType) -> Option<ArrayRef> {
+    if column.data_type() == to {
+        return Some(Arc::clone(column));
+    }
+    match to {
+        DataType::List(item) => relabel_list::<i32>(column, item),
+        DataType::LargeList(item) => relabel_list::<i64>(column, item),
+        DataType::Struct(fields) => {
+            let strukt = column.as_struct_opt()?;
+            // Children are paired by position, which stands for the same
+            // child only when the names agree in order.
+            let same_names = strukt.fields().len() == fields.len()
+                && strukt
+                    .fields()
+                    .iter()
+                    .zip(fields.iter())
+                    .all(|(own, field)| own.name() == field.name());
+            if !same_names {
+                return None;
+            }
+            let children = strukt
+                .columns()
+                .iter()
+                .zip(fields.iter())
+                .map(|(child, field)| relabel(child, field.data_type()))
+                .collect::<Option<Vec<_>>>()?;
+            StructArray::try_new_with_length(
+                fields.clone(),
+                children,
+                strukt.nulls().cloned(),
+                strukt.len(),
+            )
+            .ok()
+            .map(|strukt| Arc::new(strukt) as ArrayRef)
+        }
+        _ => None,
+    }
+}
+
+fn relabel_list<O: OffsetSizeTrait>(column: &ArrayRef, item: &FieldRef) -> Option<ArrayRef> {
+    let list = column.as_list_opt::<O>()?;
+    let values = relabel(list.values(), item.data_type())?;
+    GenericListArray::<O>::try_new(
+        Arc::clone(item),
+        list.offsets().clone(),
+        values,
+        list.nulls().cloned(),
+    )
+    .ok()
+    .map(|list| Arc::new(list) as ArrayRef)
 }
 
 /// Whether an array of type `from` holds exactly the values a column of type
@@ -286,13 +425,18 @@ pub fn try_adapt_batch(
     }
 
     let select = || {
+        // One all-null array stands for every missing field of its type (see
+        // `NullColumns`). Nothing is allocated for a batch that lacks none.
+        let mut nulls: HashMap<&DataType, ArrayRef> = HashMap::new();
         table_schema
             .fields()
             .iter()
             .map(
                 |table_field| match first_index.get(table_field.name().as_str()) {
                     Some(&batch_idx) => Arc::clone(batch.column(batch_idx)),
-                    None => new_null_array(table_field.data_type(), batch.num_rows()),
+                    None => Arc::clone(nulls.entry(table_field.data_type()).or_insert_with(|| {
+                        new_null_array(table_field.data_type(), batch.num_rows())
+                    })),
                 },
             )
             .collect::<Vec<ArrayRef>>()
@@ -589,6 +733,269 @@ mod tests {
         );
         let error = try_adapt_batch(wider, &batch).unwrap_err().to_string();
         assert!(error.contains("field s"), "{error}");
+    }
+
+    /// A column that only widens into the table's type is presented without
+    /// copying a buffer: the result's offsets, validity and leaf values are
+    /// those of the staged column, at every level of nesting, and the values
+    /// are the ones Arrow's own cast yields.
+    #[test]
+    fn nested_widening_relabel_shares_every_buffer() {
+        use datafusion::arrow::array::{LargeListArray, ListArray};
+        use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
+        use datafusion::arrow::datatypes::Fields;
+
+        const ROWS: usize = 4096;
+        const ITEMS: usize = 16;
+        let item = |name: &str, nullable| Arc::new(Field::new(name, DataType::Utf8, nullable));
+        let strings: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..ROWS * ITEMS).map(|i| format!("tag-{i}")),
+        ));
+        // `tags`: lists of strings that may not be null; every seventh list is.
+        let tags: ArrayRef = Arc::new(ListArray::new(
+            item("item", false),
+            OffsetBuffer::<i32>::from_lengths(std::iter::repeat_n(ITEMS, ROWS)),
+            strings.clone(),
+            Some(NullBuffer::from_iter((0..ROWS).map(|row| row % 7 != 0))),
+        ));
+        // `event`: a struct of a count and the same strings as large lists.
+        let counts: ArrayRef = Arc::new(Int64Array::from_iter_values(0..ROWS as i64));
+        let large_tags: ArrayRef = Arc::new(LargeListArray::new(
+            item("item", false),
+            OffsetBuffer::<i64>::from_lengths(std::iter::repeat_n(ITEMS, ROWS)),
+            strings.clone(),
+            None,
+        ));
+        let event_fields = |item_name: &str, nullable: bool| {
+            Fields::from(vec![
+                Field::new("count", DataType::Int64, nullable),
+                Field::new(
+                    "tags",
+                    DataType::LargeList(item(item_name, nullable)),
+                    nullable,
+                ),
+            ])
+        };
+        let event: ArrayRef = Arc::new(StructArray::new(
+            event_fields("item", false),
+            vec![counts.clone(), large_tags.clone()],
+            None,
+        ));
+
+        // The table allows nulls at every level and names list items otherwise.
+        let wide_tags = DataType::List(item("element", true));
+        let wide_event = DataType::Struct(event_fields("element", true));
+        let table = Arc::new(Schema::new(vec![
+            Field::new("tags", wide_tags.clone(), true),
+            Field::new("event", wide_event.clone(), true),
+        ]));
+        let batch = batch_of(
+            vec![
+                Field::new("tags", tags.data_type().clone(), true),
+                Field::new("event", event.data_type().clone(), true),
+            ],
+            vec![tags.clone(), event.clone()],
+        );
+        assert!(widens_losslessly(tags.data_type(), &wide_tags));
+        assert!(widens_losslessly(event.data_type(), &wide_event));
+
+        let assert_shared = |adapted: &RecordBatch, source: &RecordBatch| {
+            assert_eq!(adapted.schema(), table);
+            for (index, wide) in [&wide_tags, &wide_event].into_iter().enumerate() {
+                assert_eq!(
+                    adapted.column(index).as_ref(),
+                    cast(source.column(index), wide).unwrap().as_ref()
+                );
+            }
+            let list = adapted.column(0).as_list::<i32>();
+            let own = source.column(0).as_list::<i32>();
+            assert!(list.offsets().ptr_eq(own.offsets()));
+            assert!(
+                list.nulls()
+                    .unwrap()
+                    .buffer()
+                    .ptr_eq(own.nulls().unwrap().buffer())
+            );
+            assert!(Arc::ptr_eq(list.values(), &strings));
+
+            let strukt = adapted.column(1).as_struct();
+            let own = source.column(1).as_struct();
+            assert!(Arc::ptr_eq(strukt.column(0), own.column(0)));
+            let list = strukt.column(1).as_list::<i64>();
+            assert!(
+                list.offsets()
+                    .ptr_eq(own.column(1).as_list::<i64>().offsets())
+            );
+            assert!(Arc::ptr_eq(list.values(), &strings));
+        };
+        for adapted in [
+            try_adapt_batch(table.clone(), &batch).unwrap(),
+            BatchAdapter::new(table.clone()).adapt(&batch).unwrap(),
+        ] {
+            assert_shared(&adapted, &batch);
+            assert!(Arc::ptr_eq(
+                adapted.column(1).as_struct().column(0),
+                &counts
+            ));
+        }
+        // A slice is relabelled within its own bounds.
+        let sliced = batch.slice(5, 100);
+        let adapted = try_adapt_batch(table.clone(), &sliced).unwrap();
+        assert_eq!(adapted.num_rows(), 100);
+        assert_shared(&adapted, &sliced);
+
+        // Relabelling allocates the few list and struct arrays it rebuilds,
+        // never a buffer: the strings alone are hundreds of kilobytes.
+        assert!(strings.get_array_memory_size() > 256 * 1024);
+        for (column, wide) in [(&tags, &wide_tags), (&event, &wide_event)] {
+            let (relabelled, allocated) = crate::test_alloc::measure(|| relabel(column, wide));
+            assert_eq!(relabelled.unwrap().data_type(), wide);
+            assert!(allocated.peak < 4096, "{allocated:?}");
+        }
+    }
+
+    /// What is not a relabelling is left to the caller: another leaf type,
+    /// another container, other children, and a nested field that may not be
+    /// null over values that are.
+    #[test]
+    fn relabel_refuses_what_only_a_conversion_presents() {
+        use datafusion::arrow::array::ListArray;
+        use datafusion::arrow::datatypes::Int32Type;
+
+        let list_of = |item: DataType, nullable: bool| {
+            DataType::List(Arc::new(Field::new("item", item, nullable)))
+        };
+        let ints = int_col(&[Some(1), None]);
+        assert!(Arc::ptr_eq(
+            &relabel(&ints, &DataType::Int32).unwrap(),
+            &ints
+        ));
+        assert!(relabel(&ints, &DataType::Int64).is_none());
+
+        let list: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>([Some([
+            Some(1),
+            None,
+        ])]));
+        assert_eq!(list.data_type(), &list_of(DataType::Int32, true));
+        assert!(relabel(&list, &list_of(DataType::Int64, true)).is_none());
+        assert!(relabel(&list, &list_of(DataType::Int32, false)).is_none());
+        assert!(
+            relabel(
+                &list,
+                &DataType::LargeList(Arc::new(Field::new("item", DataType::Int32, true)))
+            )
+            .is_none()
+        );
+        assert!(relabel(&ints, &list_of(DataType::Int32, true)).is_none());
+
+        let child = |name: &str, nullable: bool| Field::new(name, DataType::Int32, nullable);
+        let strukt: ArrayRef = Arc::new(StructArray::from(vec![(
+            Arc::new(child("a", true)),
+            int_col(&[Some(1), None]),
+        )]));
+        let relabelled = relabel(
+            &strukt,
+            &DataType::Struct(
+                vec![
+                    child("a", true)
+                        .with_metadata(HashMap::from([("k".to_string(), "v".to_string())])),
+                ]
+                .into(),
+            ),
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(
+            relabelled.as_struct().column(0),
+            strukt.as_struct().column(0)
+        ));
+        for other in [
+            vec![child("b", true)],
+            vec![child("a", false)],
+            vec![child("a", true), child("b", true)],
+            vec![Field::new("a", DataType::Int64, true)],
+        ] {
+            assert!(relabel(&strukt, &DataType::Struct(other.into())).is_none());
+        }
+    }
+
+    /// The fields a batch lacks are all null whatever array stands for them,
+    /// so one array stands for every missing field of a type, and for the
+    /// next batch as long as it has as many rows. A wide table read through a
+    /// narrow layout then costs a buffer per missing type, not per field.
+    #[test]
+    fn missing_fields_share_one_null_array_per_type_and_row_count() {
+        const TEXT_FIELDS: usize = 200;
+        const NUMBER_FIELDS: usize = 100;
+        let mut fields = vec![int_field("a", true)];
+        fields
+            .extend((0..TEXT_FIELDS).map(|i| Field::new(format!("text{i}"), DataType::Utf8, true)));
+        fields.extend(
+            (0..NUMBER_FIELDS).map(|i| Field::new(format!("number{i}"), DataType::Int64, true)),
+        );
+        let table = Arc::new(Schema::new(fields));
+        let source = Arc::new(Schema::new(vec![int_field("a", true)]));
+        let rows = |count: i32| {
+            RecordBatch::try_new(
+                source.clone(),
+                vec![Arc::new(Int32Array::from_iter_values(0..count))],
+            )
+            .unwrap()
+        };
+        let batch = rows(4096);
+        let (text, number) = (1, 1 + TEXT_FIELDS);
+
+        let assert_adapted = |adapted: &RecordBatch, batch: &RecordBatch| {
+            assert!(Arc::ptr_eq(&adapted.schema(), &table));
+            assert!(Arc::ptr_eq(adapted.column(0), batch.column(0)));
+            for (column, field) in adapted.columns().iter().zip(table.fields()).skip(1) {
+                assert_eq!(column.data_type(), field.data_type());
+                assert_eq!(column.len(), batch.num_rows());
+                assert_eq!(column.null_count(), batch.num_rows());
+            }
+            // One array per type, and never one for two types.
+            for column in &adapted.columns()[text..number] {
+                assert!(Arc::ptr_eq(column, adapted.column(text)));
+            }
+            for column in &adapted.columns()[number..] {
+                assert!(Arc::ptr_eq(column, adapted.column(number)));
+            }
+            assert!(!Arc::ptr_eq(adapted.column(text), adapted.column(number)));
+        };
+
+        let (legacy, separate) =
+            crate::test_alloc::measure(|| legacy_adapt_batch(table.clone(), &batch));
+        let mut adapter = BatchAdapter::new(table.clone());
+        let (first, shared) = crate::test_alloc::measure(|| adapter.adapt(&batch).unwrap());
+        assert_adapted(&first, &batch);
+        // The same batch as before, and each column reports the size it had.
+        assert_eq!(first, legacy);
+        assert_eq!(
+            first.get_array_memory_size(),
+            legacy.get_array_memory_size()
+        );
+        assert!(shared.peak * 20 < separate.peak, "{shared:?} {separate:?}");
+
+        // As many rows again: the arrays of the batch before stand for these.
+        let (second, reused) = crate::test_alloc::measure(|| adapter.adapt(&batch).unwrap());
+        assert_adapted(&second, &batch);
+        assert!(Arc::ptr_eq(second.column(text), first.column(text)));
+        assert!(Arc::ptr_eq(second.column(number), first.column(number)));
+        assert!(reused.peak * 4 < shared.peak, "{reused:?} {shared:?}");
+
+        // Another row count gets arrays of its own length.
+        let shorter = rows(100);
+        let third = adapter.adapt(&shorter).unwrap();
+        assert_adapted(&third, &shorter);
+        assert!(!Arc::ptr_eq(third.column(text), first.column(text)));
+        assert_eq!(third, legacy_adapt_batch(table.clone(), &shorter));
+        assert_eq!(adapter.plan_builds(), 1);
+
+        // The adapter of a single batch shares within that batch.
+        let (single, once) =
+            crate::test_alloc::measure(|| try_adapt_batch(table.clone(), &batch).unwrap());
+        assert_adapted(&single, &batch);
+        assert_eq!(single, legacy);
+        assert!(once.peak * 20 < separate.peak, "{once:?} {separate:?}");
     }
 
     #[test]

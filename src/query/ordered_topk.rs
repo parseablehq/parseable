@@ -104,6 +104,9 @@ use datafusion::physical_plan::{
 };
 use futures::{StreamExt, TryStreamExt};
 
+use crate::event::DEFAULT_TIMESTAMP_KEY;
+use crate::query::stream_schema_provider::StagingDiskScanExec;
+
 /// Largest `fetch` (LIMIT + OFFSET) the progressive TopK handles. It holds at
 /// most `fetch` rows plus one in-flight batch per running unit. Above 1,000 rows,
 /// stock parallel `SortExec` outperforms sequential progressive waves.
@@ -384,7 +387,7 @@ fn trace_primary(source: &Arc<dyn ExecutionPlan>, mut index: usize) -> Option<Tr
     let mut node = Arc::clone(source);
     loop {
         path.push(Arc::clone(&node));
-        if node.is::<DataSourceExec>() {
+        if node.is::<DataSourceExec>() || node.is::<StagingDiskScanExec>() {
             return Some(Traced {
                 path,
                 leaf_index: index,
@@ -516,6 +519,23 @@ fn rebuild_path(
     Ok(plan)
 }
 
+/// Rebuilds `path` over a single-partition staging slice, dropping any
+/// intermediate `RepartitionExec`/`CoalescePartitionsExec` so each slice stays
+/// single-partition and never consumes the whole concurrency budget.
+fn rebuild_staging_path(
+    path: &[Arc<dyn ExecutionPlan>],
+    leaf: Arc<dyn ExecutionPlan>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let mut plan = leaf;
+    for node in path.iter().rev().skip(1) {
+        if is_repartitioning(node) {
+            continue;
+        }
+        plan = replace_children_if_necessary(Arc::clone(node), vec![plan])?;
+    }
+    Ok(plan)
+}
+
 /// Size used to balance file pieces across groups.
 fn piece_size(file: &PartitionedFile) -> u64 {
     match &file.range {
@@ -569,6 +589,39 @@ fn analyze_source(
         return Ok(unbounded());
     };
     let leaf = traced.path.last().expect("path ends at the scan");
+    if let Some(staging_exec) = leaf.downcast_ref::<StagingDiskScanExec>() {
+        let output_schema = leaf.schema();
+        let Some(output_field) = output_schema.fields().get(traced.leaf_index) else {
+            return Ok(unbounded());
+        };
+        if output_field.name() != DEFAULT_TIMESTAMP_KEY {
+            return Ok(unbounded());
+        }
+        let DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Millisecond, tz) =
+            output_field.data_type()
+        else {
+            return Ok(unbounded());
+        };
+        let topk_units = staging_exec.topk_units();
+        if topk_units.is_empty() || !topk_units.iter().any(|(b, _)| b.is_some()) {
+            return Ok(unbounded());
+        }
+        let mut units = Vec::with_capacity(topk_units.len());
+        for (bounds, slice_plan) in topk_units {
+            let bound = bounds.map(|(min_ms, max_ms)| UnitBound {
+                value: ScalarValue::TimestampMillisecond(
+                    Some(if key.descending { max_ms } else { min_ms }),
+                    tz.clone(),
+                ),
+                no_nulls: true,
+            });
+            units.push(Unit {
+                plan: rebuild_staging_path(&traced.path, Arc::clone(slice_plan))?,
+                bound,
+            });
+        }
+        return Ok(units);
+    }
     let exec = leaf
         .downcast_ref::<DataSourceExec>()
         .expect("trace ends at DataSourceExec");
@@ -652,6 +705,14 @@ fn analyze_source(
             no_nulls: path_no_nulls || no_nulls,
         })
     };
+    if locations.len() == 1
+        && let Some(bound) = file_bound(&locations[0].1)
+    {
+        return Ok(vec![Unit {
+            plan: Arc::clone(source),
+            bound: Some(bound),
+        }]);
+    }
     let split = locations.len() >= 2
         && locations
             .iter()
@@ -1075,20 +1136,44 @@ impl Drop for CompleteOnDrop {
     }
 }
 
+/// Marks a unit-local dynamic filter complete however the unit ends.
+struct MarkCompleteOnDrop(Option<Arc<DynamicFilterPhysicalExpr>>);
+
+impl Drop for MarkCompleteOnDrop {
+    fn drop(&mut self) {
+        if let Some(filter) = &self.0 {
+            filter.mark_complete();
+        }
+    }
+}
+
 /// Rebinds every copy of the template dynamic filter in `predicate` to the
-/// execution's filter, keeping each copy's column remapping.
+/// execution's filter (and, when supplied, conjoins a unit-local TopK filter so
+/// each Parquet scan also prunes its own row groups from its local `SortExec`).
 fn rebind_predicate(
     predicate: &Arc<dyn PhysicalExpr>,
     filter: &RunFilter,
+    unit_filter: Option<&Arc<DynamicFilterPhysicalExpr>>,
 ) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
     let fresh: Arc<dyn PhysicalExpr> = Arc::clone(&filter.filter) as Arc<dyn PhysicalExpr>;
+    let unit_fresh: Option<Arc<dyn PhysicalExpr>> =
+        unit_filter.map(|f| Arc::clone(f) as Arc<dyn PhysicalExpr>);
     Arc::clone(predicate).transform_down(|node| {
         if node.downcast_ref::<DynamicFilterPhysicalExpr>().is_some()
             && node.expression_id() == Some(filter.template_id)
         {
-            let children = node.children().into_iter().cloned().collect();
-            let rebound = Arc::clone(&fresh).with_new_children(children)?;
-            Ok(Transformed::new(rebound, true, TreeNodeRecursion::Jump))
+            let children: Vec<Arc<dyn PhysicalExpr>> =
+                node.children().into_iter().cloned().collect();
+            let rebound = Arc::clone(&fresh).with_new_children(children.clone())?;
+            let combined = match &unit_fresh {
+                Some(unit) => {
+                    let unit_rebound = Arc::clone(unit).with_new_children(children)?;
+                    Arc::new(BinaryExpr::new(rebound, Operator::And, unit_rebound))
+                        as Arc<dyn PhysicalExpr>
+                }
+                None => rebound,
+            };
+            Ok(Transformed::new(combined, true, TreeNodeRecursion::Jump))
         } else {
             Ok(Transformed::no(node))
         }
@@ -1099,6 +1184,7 @@ fn rebind_predicate(
 fn rebind_scan(
     node: &Arc<dyn ExecutionPlan>,
     filter: &RunFilter,
+    unit_filter: Option<&Arc<DynamicFilterPhysicalExpr>>,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let Some(exec) = node.downcast_ref::<DataSourceExec>() else {
         return Ok(None);
@@ -1112,7 +1198,7 @@ fn rebind_scan(
     let Some(predicate) = config.file_source().filter() else {
         return Ok(None);
     };
-    let rebound = rebind_predicate(&predicate, filter)?;
+    let rebound = rebind_predicate(&predicate, filter, unit_filter)?;
     if !rebound.transformed {
         return Ok(None);
     }
@@ -1126,21 +1212,31 @@ fn rebind_scan(
 
 /// A fresh, executable copy of a unit's plan: per-execution node state (such
 /// as a scan's shared work queue) is reset, and the scans use this
-/// execution's dynamic filter.
+/// execution's dynamic filter (plus an optional unit-local TopK filter).
+/// Returns `(prepared_plan, rebound_any_scan)`.
 fn prepare_unit(
     plan: &Arc<dyn ExecutionPlan>,
     filter: Option<&RunFilter>,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    Arc::clone(plan)
+    unit_filter: Option<&Arc<DynamicFilterPhysicalExpr>>,
+) -> Result<(Arc<dyn ExecutionPlan>, bool)> {
+    let mut rebound_any = false;
+    let prepared = Arc::clone(plan)
         .transform_up(|node| {
             let node = node.reset_state()?;
             let node = match filter {
-                Some(filter) => rebind_scan(&node, filter)?.unwrap_or(node),
+                Some(filter) => match rebind_scan(&node, filter, unit_filter)? {
+                    Some(rebound) => {
+                        rebound_any = true;
+                        rebound
+                    }
+                    None => node,
+                },
                 None => node,
             };
             Ok(Transformed::yes(node))
-        })
-        .map(|transformed| transformed.data)
+        })?
+        .data;
+    Ok((prepared, rebound_any))
 }
 
 /// At most `fetch` sorted rows, with their memory (and the merge buffers
@@ -1316,13 +1412,22 @@ impl ProgressiveRun {
                      index: usize|
          -> Result<()> {
             self.executed.add(1);
-            let plan = prepare_unit(&self.units[index].plan, self.filter.0.as_ref())?;
+            let unit_filter = self.filter.0.as_ref().map(|run| {
+                let children = run.filter.children().into_iter().cloned().collect();
+                Arc::new(DynamicFilterPhysicalExpr::new(children, lit(true)))
+            });
+            let (plan, rebound_any) = prepare_unit(
+                &self.units[index].plan,
+                self.filter.0.as_ref(),
+                unit_filter.as_ref(),
+            )?;
             let handle = tasks.spawn(run_unit(
                 plan,
                 self.expr.clone(),
                 self.fetch,
                 Arc::clone(&self.schema),
                 Arc::clone(&context),
+                rebound_any.then_some(unit_filter).flatten(),
             ));
             running.insert(handle.id(), (index, handle));
             Ok(())
@@ -1481,13 +1586,17 @@ async fn run_unit(
     fetch: usize,
     schema: SchemaRef,
     context: Arc<TaskContext>,
+    unit_filter: Option<Arc<DynamicFilterPhysicalExpr>>,
 ) -> Result<Option<RecordBatch>> {
+    let _complete_guard = MarkCompleteOnDrop(unit_filter.clone());
     let partitions = plan.output_partitioning().partition_count();
-    let sort: Arc<dyn ExecutionPlan> = Arc::new(
-        SortExec::new(expr.clone(), plan)
-            .with_fetch(Some(fetch))
-            .with_preserve_partitioning(true),
-    );
+    let mut sort_exec = SortExec::new(expr.clone(), plan)
+        .with_fetch(Some(fetch))
+        .with_preserve_partitioning(true);
+    if let Some(filter) = unit_filter {
+        sort_exec = sort_exec.with_dynamic_filter_expr(filter)?;
+    }
+    let sort: Arc<dyn ExecutionPlan> = Arc::new(sort_exec);
     let top: Arc<dyn ExecutionPlan> = if partitions > 1 {
         Arc::new(CoalescePartitionsExec::new(sort))
     } else {
@@ -3233,14 +3342,54 @@ mod tests {
             filter: Arc::clone(&filters[0]),
         };
         let fresh = filters[0].expression_id().unwrap();
+        let unit_local = Arc::new(DynamicFilterPhysicalExpr::new(
+            filters[0].children().into_iter().cloned().collect(),
+            lit(true),
+        ));
+        let unit_local_id = unit_local.expression_id().unwrap();
         for unit in exec.units.iter() {
             let before = scan_filter_ids(&unit.plan);
-            let after = scan_filter_ids(&prepare_unit(&unit.plan, Some(&run)).unwrap());
+            let expected_count = before.iter().filter(|id| **id == template_id).count();
+            let (prepared_global, rebound_global) =
+                prepare_unit(&unit.plan, Some(&run), None).unwrap();
+            let after = scan_filter_ids(&prepared_global);
+            assert_eq!(rebound_global, expected_count > 0);
             assert!(!after.contains(&template_id));
             assert_eq!(
                 after.iter().filter(|id| **id == fresh).count(),
-                before.iter().filter(|id| **id == template_id).count()
+                expected_count
+            );
+
+            let (prepared_both, rebound_both) =
+                prepare_unit(&unit.plan, Some(&run), Some(&unit_local)).unwrap();
+            let after_both = scan_filter_ids(&prepared_both);
+            assert_eq!(rebound_both, expected_count > 0);
+            assert!(!after_both.contains(&template_id));
+            assert_eq!(
+                after_both.iter().filter(|id| **id == fresh).count(),
+                expected_count
+            );
+            assert_eq!(
+                after_both.iter().filter(|id| **id == unit_local_id).count(),
+                expected_count
             );
         }
+    }
+
+    #[test]
+    fn single_file_scan_with_per_file_stats_is_certified_bounded() {
+        let file = fake_file(0, Some(ts_stats(100, 200, 0)));
+        let scan = fake_scan(vec![vec![file]], None);
+        let units = analyze_source(&scan, DESC_NULLS_LAST, 4).unwrap();
+        assert_eq!(units.len(), 1);
+        let bound = units[0]
+            .bound
+            .as_ref()
+            .expect("single file with exact per-file stats must be bounded");
+        assert_eq!(
+            bound.value,
+            ScalarValue::TimestampMillisecond(Some(200), None)
+        );
+        assert!(bound.no_nulls);
     }
 }

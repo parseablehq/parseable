@@ -19,7 +19,7 @@
 use std::{any::Any, cmp::Reverse, collections::HashMap, ops::Bound, sync::Arc};
 
 pub(crate) mod staging_parquet;
-use staging_parquet::{lease_staging_parquet, validate_staging_parquet};
+use staging_parquet::{lease_staging_parquet, validate_staging_parquet_with_schema};
 
 use arrow_array::RecordBatch;
 use arrow_schema::{Schema, SchemaRef};
@@ -780,6 +780,7 @@ impl StandardTableProvider {
         limit: Option<usize>,
     ) -> Result<(), DataFusionError> {
         ListingTableBuilder::new(self.stream.to_owned())
+            .with_parquet_options(state.default_table_options().parquet)
             .populate_via_listing_with_cache(
                 glob_storage.clone(),
                 time_filters,
@@ -893,7 +894,7 @@ pub fn partitioned_files(
     let total_files = manifest_files.len();
     let num_fields = schema.fields().len();
     let within_stats_budget = total_files.saturating_mul(num_fields) <= MAX_PER_FILE_COLUMN_STATS;
-    let attach_per_file_stats = total_files >= 2 && within_stats_budget;
+    let attach_per_file_stats = within_stats_budget;
     let time_col_idx = schema.index_of(time_column).ok();
 
     let file_groups = balanced_file_groups(manifest_files, target_partitions);
@@ -1449,7 +1450,10 @@ impl TableProvider for StandardTableProvider {
                         })?;
                     // The hard links retain the captured inodes after the
                     // publication lock is released.
-                    Ok((records, validate_staging_parquet(files?)?))
+                    Ok((
+                        records,
+                        validate_staging_parquet_with_schema(files?, Some(&self.schema))?,
+                    ))
                 }
                 Err(_) => Ok((StagingCapture::default(), Vec::new())),
             }
@@ -2152,166 +2156,355 @@ fn split_ipc_messages_by_bytes(
     chunks
 }
 
-/// A scan over staging files whose rows the memory cache does not hold,
-/// pushing column projections down into Arrow IPC decoding, counting rows from
-/// validated IPC headers when no columns are needed, and splitting large files
-/// across DataFusion partitions when unlimited.
-async fn staging_disk_plan(
-    schema: SchemaRef,
-    sources: Vec<StagingDiskSource>,
-    state: &dyn Session,
-    projection: Option<&Vec<usize>>,
-    filters: &[Expr],
-    limit: Option<usize>,
-) -> DataFusionResult<Option<Arc<dyn ExecutionPlan>>> {
-    if sources.is_empty() {
-        return Ok(None);
-    }
-    let needed_proj = needed_column_projection(&schema, projection, filters)?;
-    let projected_schema = needed_proj.schema;
-    let disk_projection = needed_proj.remapped_projection;
-    let reverse_rows = limit.is_some();
-    let batch_size = usize::from(state.config_options().execution.batch_size).clamp(1, 65_536);
-    let two_phase_filter = build_staging_two_phase_filter(&projected_schema, filters, state);
+pub(crate) type CertifiedTimeBounds = Option<(i64, i64)>;
+pub(crate) type StagingTopKUnit = (CertifiedTimeBounds, Arc<dyn ExecutionPlan>);
+type StagingTopKMessageSlice = (CertifiedTimeBounds, Vec<(u64, usize)>);
 
-    // Limited queries stay single-partition and plan each file lazily during
-    // execution so `LIMIT N` stops as soon as the newest files satisfy the
-    // fetch without indexing trailing cold files upfront.
-    if reverse_rows {
-        let partition = Arc::new(StagingDiskPartition {
-            table_schema: schema,
-            schema: projected_schema.clone(),
-            work: sources
-                .into_iter()
-                .map(StagingDiskWork::LazySource)
-                .collect(),
-            reverse_rows: true,
-            batch_size,
-            two_phase_filter,
-        }) as Arc<dyn PartitionStream>;
-        let table = StreamingTable::try_new(projected_schema, vec![partition])?;
-        return scan_enforcing_exact_filters(
-            &table,
-            state,
-            disk_projection.as_ref(),
-            filters,
-            limit,
+/// Leaf wrapper over a parallel `StreamingTable` staging-disk scan that also
+/// exposes chronologically sliced, `p_timestamp`-bounded single-partition plans
+/// to `ProgressiveTopKRule`. Non-TopK queries execute `inner` directly with zero
+/// overhead; `ORDER BY p_timestamp DESC/ASC LIMIT N` splits into bounded slices
+/// so the newest slice fills the TopK threshold and prunes older slices unopened.
+#[derive(Debug)]
+pub(crate) struct StagingDiskScanExec {
+    inner: Arc<dyn ExecutionPlan>,
+    topk_units: Vec<StagingTopKUnit>,
+}
+
+impl StagingDiskScanExec {
+    pub(crate) fn topk_units(&self) -> &[StagingTopKUnit] {
+        &self.topk_units
+    }
+}
+
+impl DisplayAs for StagingDiskScanExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "StagingDiskScanExec: topk_units={}",
+            self.topk_units.len()
         )
-        .await
-        .map(Some);
+    }
+}
+
+impl ExecutionPlan for StagingDiskScanExec {
+    fn name(&self) -> &str {
+        "StagingDiskScanExec"
     }
 
-    let max_partitions = state
-        .config_options()
-        .execution
-        .target_partitions
-        .min(num_cpus::get())
-        .max(1);
+    fn properties(&self) -> &Arc<PlanProperties> {
+        self.inner.properties()
+    }
 
-    let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel_flag));
-    let table_schema_for_plan = schema.clone();
-    let projected_for_plan = projected_schema.clone();
-    let filter_schema_for_plan = two_phase_filter.as_ref().map(|f| f.filter_schema.clone());
-    let work_units = tokio::task::spawn_blocking(move || {
-        let mut units = Vec::with_capacity(sources.len());
-        for source in sources {
-            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                break;
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(
+            &Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+        ) -> DataFusionResult<TreeNodeRecursion>,
+    ) -> DataFusionResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        if !children.is_empty() {
+            return Err(DataFusionError::Internal(
+                "StagingDiskScanExec does not accept children".to_string(),
+            ));
+        }
+        Ok(self)
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> DataFusionResult<SendableRecordBatchStream> {
+        self.inner.execute(partition, context)
+    }
+}
+
+#[derive(Debug)]
+struct BoundedStagingTable {
+    inner: StreamingTable,
+    slices: Vec<(Option<(i64, i64)>, StreamingTable)>,
+}
+
+#[async_trait::async_trait]
+impl TableProvider for BoundedStagingTable {
+    fn schema(&self) -> SchemaRef {
+        self.inner.schema()
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::Base
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        let inner = self.inner.scan(state, projection, filters, limit).await?;
+        if limit.is_some()
+            || self.slices.is_empty()
+            || !self.slices.iter().any(|(b, _)| b.is_some())
+        {
+            return Ok(inner);
+        }
+        let mut topk_units = Vec::with_capacity(self.slices.len());
+        for (bounds, slice_table) in &self.slices {
+            let plan = slice_table.scan(state, projection, filters, None).await?;
+            topk_units.push((*bounds, plan));
+        }
+        Ok(Arc::new(StagingDiskScanExec { inner, topk_units }))
+    }
+}
+
+/// Groups newest-first indexed IPC messages into contiguous chronological slices
+/// (starting with small newest slices so `ORDER BY p_timestamp DESC LIMIT N`
+/// satisfies the limit in milliseconds) and computes certified `(min_ms, max_ms)`
+/// bounds for each slice whose batches are all `TimestampBounds::NonNull`.
+fn slice_indexed_messages_for_topk(
+    messages: &[crate::parseable::staging::reader::ValidatedIpcMessage],
+    bounds: &[crate::parseable::staging::disk_source::TimestampBounds],
+) -> Vec<StagingTopKMessageSlice> {
+    use crate::parseable::staging::disk_source::TimestampBounds;
+
+    let n = messages.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n != bounds.len() {
+        // Fail closed: keep all messages in one unbounded slice rather than dropping rows.
+        return vec![(None, messages.iter().map(|m| (m.offset, m.size)).collect())];
+    }
+    let mut slices = Vec::new();
+    let mut cursor = 0usize;
+    let initial_sizes = [2usize, 4, 8, 16, 32, 64, 128];
+    for &step in &initial_sizes {
+        if cursor >= n {
+            break;
+        }
+        let end = (cursor + step).min(n);
+        slices.push(cursor..end);
+        cursor = end;
+    }
+    if cursor < n {
+        let remaining = n - cursor;
+        let tail_chunks = 12usize.min(remaining);
+        let base = remaining / tail_chunks;
+        let extra = remaining % tail_chunks;
+        for i in 0..tail_chunks {
+            let len = base + usize::from(i < extra);
+            if len > 0 {
+                slices.push(cursor..cursor + len);
+                cursor += len;
             }
-            let plan = match source.plan_prefix() {
-                Ok(plan) => plan,
-                Err(err) => {
-                    units.push(StagingDiskWork::Failed(format!(
-                        "Cannot read staging rows: {err}"
-                    )));
-                    continue;
+        }
+    }
+
+    let mut out = Vec::with_capacity(slices.len());
+    for range in slices {
+        let mut min_ms = i64::MAX;
+        let mut max_ms = i64::MIN;
+        let mut all_non_null = true;
+        let mut chunk = Vec::with_capacity(range.len());
+        for idx in range {
+            let msg = &messages[idx];
+            chunk.push((msg.offset, msg.size));
+            match bounds[idx] {
+                TimestampBounds::NonNull { min, max } => {
+                    min_ms = min_ms.min(min);
+                    max_ms = max_ms.max(max);
                 }
-            };
-            if !plan.messages.iter().any(|m| m.rows.is_some()) {
-                continue;
-            }
-            let has_rows = plan.messages.iter().any(|m| m.rows.is_some_and(|r| r > 0));
-            if let Err(err) = validate_file_schema_for_table(
-                &table_schema_for_plan,
-                &plan.schema,
-                has_rows,
-                source.path(),
-            ) {
-                units.push(StagingDiskWork::Failed(err));
-                continue;
-            }
-            let ipc_projection = match ipc_projection_for_file(&plan.schema, &projected_for_plan) {
-                IpcProjection::Empty => {
-                    match checked_total_rows(&plan.messages, source.path()) {
-                        Ok(total_rows) if total_rows > 0 => {
-                            units.push(StagingDiskWork::RowCounts { source, total_rows });
-                        }
-                        Ok(_) => {}
-                        Err(err) => units.push(StagingDiskWork::Failed(err)),
-                    }
-                    continue;
-                }
-                IpcProjection::Full => None,
-                IpcProjection::Columns(cols) => Some(cols),
-            };
-
-            let two_phase_cols = if !plan.has_dictionaries {
-                filter_schema_for_plan.as_ref().and_then(|filter_schema| {
-                    two_phase_file_indices(&plan.schema, filter_schema, &projected_for_plan)
-                })
-            } else {
-                None
-            };
-
-            let mut messages = plan.messages;
-            // Dictionary-encoded streams keep forward IPC order so dictionary
-            // definitions precede the batches referencing them.
-            if !plan.has_dictionaries {
-                messages.reverse();
-            }
-            let total_bytes: usize = messages.iter().map(|m| m.size).sum();
-            let splits = if max_partitions <= 1
-                || plan.has_dictionaries
-                || messages.len() <= 1
-                || total_bytes < STAGING_DISK_MIN_SPLIT_BYTES
-            {
-                1
-            } else {
-                max_partitions.min(messages.len())
-            };
-            for chunk in split_ipc_messages_by_bytes(&messages, splits) {
-                let byte_weight: usize = chunk.iter().map(|(_, size)| *size).sum();
-                let mut ranges = Vec::with_capacity(chunk.len() + 1);
-                ranges.push(plan.schema_range);
-                ranges.extend(chunk);
-                if let Some((filter_indices, output_indices)) = two_phase_cols.as_ref() {
-                    units.push(StagingDiskWork::TwoPhaseRanges {
-                        source: source.clone(),
-                        ranges: Arc::from(ranges),
-                        filter_indices: filter_indices.clone(),
-                        output_indices: output_indices.clone(),
-                        byte_weight,
-                    });
-                } else {
-                    units.push(StagingDiskWork::Ranges {
-                        source: source.clone(),
-                        ranges: Arc::from(ranges),
-                        ipc_projection: ipc_projection.clone(),
-                        byte_weight,
-                    });
+                TimestampBounds::HasNulls | TimestampBounds::Unknown => {
+                    all_non_null = false;
                 }
             }
         }
-        units
-    })
-    .await
-    .map_err(|err| DataFusionError::Execution(format!("Staging disk planning failed: {err}")))?;
+        let certified = (all_non_null && min_ms <= max_ms).then_some((min_ms, max_ms));
+        out.push((certified, chunk));
+    }
+    out
+}
 
-    if work_units.is_empty() {
-        return Ok(None);
+/// Extracted `p_timestamp` millisecond range `[start_ms, end_ms)` (`None` means
+/// unbounded on that side) plus residual filters not absorbed by the range.
+struct StagingTimeRange {
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
+    all_exact_time_only: bool,
+    has_exact_time_filter: bool,
+    residual_filters: Vec<Expr>,
+}
+
+/// Extracts an inclusive-start, exclusive-end millisecond range `[start_ms, end_ms)`
+/// on `p_timestamp` from DataFusion filter expressions for indexed staging-batch
+/// pruning, interior time-filter stripping, and zero-decode `COUNT(*)` folding.
+fn extract_staging_timestamp_ms_range(
+    schema: &Schema,
+    filters: &[Expr],
+) -> Option<StagingTimeRange> {
+    let field = schema.field_with_name(DEFAULT_TIMESTAMP_KEY).ok()?;
+    if !matches!(
+        field.data_type(),
+        arrow_schema::DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, _)
+    ) {
+        return None;
     }
 
+    let mut stack: Vec<&Expr> = filters.iter().collect();
+    let mut start_ms: Option<i64> = None;
+    let mut end_ms: Option<i64> = None;
+    let mut impossible = false;
+    let mut saw_bound = false;
+    let mut has_exact_time_filter = false;
+    let mut all_exact_time_only = !filters.is_empty();
+    let mut residual_filters = Vec::new();
+
+    let tighten_start = |slot: &mut Option<i64>, v: i64| {
+        *slot = Some(slot.map_or(v, |cur| cur.max(v)));
+    };
+    let tighten_end = |slot: &mut Option<i64>, v: i64| {
+        *slot = Some(slot.map_or(v, |cur| cur.min(v)));
+    };
+
+    while let Some(expr) = stack.pop() {
+        if let Expr::BinaryExpr(bin) = expr
+            && bin.op == Operator::And
+        {
+            stack.push(bin.right.as_ref());
+            stack.push(bin.left.as_ref());
+            continue;
+        }
+        let Some(bound) = PartialTimeFilter::try_from_expr(expr, &None) else {
+            all_exact_time_only = false;
+            residual_filters.push(expr.clone());
+            continue;
+        };
+        saw_bound = true;
+        match bound {
+            PartialTimeFilter::Low(Bound::Included(t)) => {
+                let utc = t.and_utc();
+                let ms = utc.timestamp_millis();
+                tighten_start(&mut start_ms, ms);
+                if utc.timestamp_subsec_nanos().is_multiple_of(1_000_000) {
+                    has_exact_time_filter = true;
+                } else {
+                    all_exact_time_only = false;
+                    residual_filters.push(expr.clone());
+                }
+            }
+            PartialTimeFilter::Low(Bound::Excluded(t)) => {
+                let utc = t.and_utc();
+                let ms = utc.timestamp_millis();
+                if utc.timestamp_subsec_nanos().is_multiple_of(1_000_000) {
+                    has_exact_time_filter = true;
+                    if let Some(next) = ms.checked_add(1) {
+                        tighten_start(&mut start_ms, next);
+                    } else {
+                        // `p_timestamp > i64::MAX` matches nothing.
+                        impossible = true;
+                        residual_filters.push(expr.clone());
+                    }
+                } else {
+                    all_exact_time_only = false;
+                    tighten_start(&mut start_ms, ms);
+                    residual_filters.push(expr.clone());
+                }
+            }
+            PartialTimeFilter::High(Bound::Excluded(t)) => {
+                let utc = t.and_utc();
+                let ms = utc.timestamp_millis();
+                if utc.timestamp_subsec_nanos().is_multiple_of(1_000_000) {
+                    tighten_end(&mut end_ms, ms);
+                    has_exact_time_filter = true;
+                } else {
+                    all_exact_time_only = false;
+                    if let Some(next) = ms.checked_add(1) {
+                        tighten_end(&mut end_ms, next);
+                    }
+                    residual_filters.push(expr.clone());
+                }
+            }
+            PartialTimeFilter::High(Bound::Included(t)) => {
+                let utc = t.and_utc();
+                let ms = utc.timestamp_millis();
+                if utc.timestamp_subsec_nanos().is_multiple_of(1_000_000) {
+                    if let Some(next) = ms.checked_add(1) {
+                        tighten_end(&mut end_ms, next);
+                        has_exact_time_filter = true;
+                    } else {
+                        all_exact_time_only = false;
+                        residual_filters.push(expr.clone());
+                    }
+                } else {
+                    all_exact_time_only = false;
+                    if let Some(next) = ms.checked_add(1) {
+                        tighten_end(&mut end_ms, next);
+                    }
+                    residual_filters.push(expr.clone());
+                }
+            }
+            PartialTimeFilter::Eq(t) => {
+                let utc = t.and_utc();
+                let ms = utc.timestamp_millis();
+                tighten_start(&mut start_ms, ms);
+                if utc.timestamp_subsec_nanos().is_multiple_of(1_000_000) {
+                    if let Some(next) = ms.checked_add(1) {
+                        tighten_end(&mut end_ms, next);
+                        has_exact_time_filter = true;
+                    } else {
+                        all_exact_time_only = false;
+                        residual_filters.push(expr.clone());
+                    }
+                } else {
+                    all_exact_time_only = false;
+                    if let Some(next) = ms.checked_add(1) {
+                        tighten_end(&mut end_ms, next);
+                    }
+                    residual_filters.push(expr.clone());
+                }
+            }
+            PartialTimeFilter::Low(Bound::Unbounded)
+            | PartialTimeFilter::High(Bound::Unbounded) => {
+                all_exact_time_only = false;
+                residual_filters.push(expr.clone());
+            }
+        }
+    }
+
+    let (start_ms, end_ms) = if impossible {
+        (Some(1), Some(0))
+    } else {
+        (start_ms, end_ms)
+    };
+    saw_bound.then_some(StagingTimeRange {
+        start_ms,
+        end_ms,
+        all_exact_time_only,
+        has_exact_time_filter,
+        residual_filters,
+    })
+}
+
+fn build_parallel_staging_table(
+    work_units: Vec<StagingDiskWork>,
+    table_schema: SchemaRef,
+    projected_schema: SchemaRef,
+    two_phase_filter: Option<StagingTwoPhaseFilter>,
+    max_partitions: usize,
+    batch_size: usize,
+) -> DataFusionResult<StreamingTable> {
     let num_buckets = work_units.len().min(max_partitions).max(1);
     let mut buckets: Vec<Vec<StagingDiskWork>> = (0..num_buckets).map(|_| Vec::new()).collect();
     if num_buckets == 1 {
@@ -2337,25 +2530,494 @@ async fn staging_disk_plan(
             buckets[target].push(unit);
         }
     }
-
     let partitions = buckets
         .into_iter()
         .filter(|b| !b.is_empty())
         .map(|work| {
             Arc::new(StagingDiskPartition {
-                table_schema: schema.clone(),
+                table_schema: table_schema.clone(),
                 schema: projected_schema.clone(),
                 work,
                 reverse_rows: false,
                 batch_size,
                 two_phase_filter: two_phase_filter.clone(),
+                time_range: None,
             }) as Arc<dyn PartitionStream>
         })
         .collect();
-    let table = StreamingTable::try_new(projected_schema, partitions)?;
-    scan_enforcing_exact_filters(&table, state, disk_projection.as_ref(), filters, limit)
+    StreamingTable::try_new(projected_schema, partitions)
+}
+
+/// A scan over staging files whose rows the memory cache does not hold,
+/// pushing column projections down into Arrow IPC decoding, counting rows from
+/// validated IPC headers when no columns are needed, and splitting large files
+/// across DataFusion partitions when unlimited.
+async fn staging_disk_plan(
+    schema: SchemaRef,
+    sources: Vec<StagingDiskSource>,
+    state: &dyn Session,
+    projection: Option<&Vec<usize>>,
+    filters: &[Expr],
+    limit: Option<usize>,
+) -> DataFusionResult<Option<Arc<dyn ExecutionPlan>>> {
+    if sources.is_empty() {
+        return Ok(None);
+    }
+    let time_range = extract_staging_timestamp_ms_range(&schema, filters);
+    let time_bounds = time_range.as_ref().map(|r| (r.start_ms, r.end_ms));
+    let can_fold_counts = projection.is_some_and(|p| p.is_empty())
+        && time_range.as_ref().is_some_and(|r| r.all_exact_time_only);
+    let needed_proj = needed_column_projection(&schema, projection, filters)?;
+    let projected_schema = needed_proj.schema;
+    let disk_projection = needed_proj.remapped_projection;
+    let reverse_rows = limit.is_some();
+    let batch_size = usize::from(state.config_options().execution.batch_size).clamp(1, 65_536);
+    let two_phase_filter = build_staging_two_phase_filter(&projected_schema, filters, state);
+
+    // Limited queries stay single-partition and plan each file lazily during
+    // execution so `LIMIT N` stops as soon as the newest files satisfy the
+    // fetch without indexing trailing cold files upfront.
+    if reverse_rows {
+        let partition = Arc::new(StagingDiskPartition {
+            table_schema: schema,
+            schema: projected_schema.clone(),
+            work: sources
+                .into_iter()
+                .map(StagingDiskWork::LazySource)
+                .collect(),
+            reverse_rows: true,
+            batch_size,
+            two_phase_filter,
+            time_range: time_bounds,
+        }) as Arc<dyn PartitionStream>;
+        let table = StreamingTable::try_new(projected_schema, vec![partition])?;
+        return scan_enforcing_exact_filters(
+            &table,
+            state,
+            disk_projection.as_ref(),
+            filters,
+            limit,
+        )
         .await
-        .map(Some)
+        .map(Some);
+    }
+
+    let output_has_timestamp = schema
+        .index_of(DEFAULT_TIMESTAMP_KEY)
+        .ok()
+        .is_some_and(|ts_idx| projection.is_none_or(|p| p.contains(&ts_idx)));
+    // For unlimited aggregates/scans that do not project `p_timestamp` (e.g.,
+    // `GROUP BY app` or filtered `COUNT(*)`), batches certified completely
+    // inside `[start_ms, end_ms)` skip decoding `p_timestamp` and evaluating
+    // the absorbed time filters.
+    let interior_plan = if !can_fold_counts
+        && !output_has_timestamp
+        && time_range.as_ref().is_some_and(|r| r.has_exact_time_filter)
+    {
+        let residual_filters = time_range
+            .as_ref()
+            .map(|r| r.residual_filters.clone())
+            .unwrap_or_default();
+        let interior_needed = needed_column_projection(&schema, projection, &residual_filters)?;
+        if interior_needed.schema.fields().len() < projected_schema.fields().len() {
+            let interior_two_phase =
+                build_staging_two_phase_filter(&interior_needed.schema, &residual_filters, state);
+            Some((interior_needed, residual_filters, interior_two_phase))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let max_partitions = state
+        .config_options()
+        .execution
+        .target_partitions
+        .min(num_cpus::get())
+        .max(1);
+
+    let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel_flag));
+    let table_schema_for_plan = schema.clone();
+    let projected_for_plan = projected_schema.clone();
+    let filter_schema_for_plan = two_phase_filter.as_ref().map(|f| f.filter_schema.clone());
+    let interior_schema_for_plan = interior_plan.as_ref().map(|(n, _, _)| n.schema.clone());
+    let interior_filter_schema_for_plan = interior_plan
+        .as_ref()
+        .and_then(|(_, _, tp)| tp.as_ref().map(|f| f.filter_schema.clone()));
+    let (work_units, interior_units, folded_units, topk_work_slices) =
+        tokio::task::spawn_blocking(move || {
+            use crate::parseable::staging::disk_source::TimestampBounds;
+
+            let mut units = Vec::with_capacity(sources.len());
+            let mut interior_units = Vec::new();
+            let mut folded_units = Vec::new();
+            let mut topk_slices: Vec<(Option<(i64, i64)>, StagingDiskWork)> = Vec::new();
+            let push_split_work =
+                |target: &mut Vec<StagingDiskWork>,
+                 source: &StagingDiskSource,
+                 plan_schema: &SchemaRef,
+                 schema_range: (u64, usize),
+                 has_dictionaries: bool,
+                 messages: &[crate::parseable::staging::reader::ValidatedIpcMessage],
+                 target_schema: &SchemaRef,
+                 target_filter_schema: Option<&SchemaRef>| {
+                    let ipc_projection = match ipc_projection_for_file(plan_schema, target_schema) {
+                        IpcProjection::Empty => {
+                            match checked_total_rows(messages, source.path()) {
+                                Ok(total_rows) if total_rows > 0 => {
+                                    target.push(StagingDiskWork::RowCounts {
+                                        source: source.clone(),
+                                        total_rows,
+                                    });
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    target.push(StagingDiskWork::Failed(err));
+                                }
+                            }
+                            return;
+                        }
+                        IpcProjection::Full => None,
+                        IpcProjection::Columns(cols) => Some(cols),
+                    };
+                    let two_phase_cols = if !has_dictionaries {
+                        target_filter_schema.and_then(|filter_schema| {
+                            two_phase_file_indices(plan_schema, filter_schema, target_schema)
+                        })
+                    } else {
+                        None
+                    };
+                    let total_bytes: usize = messages.iter().map(|m| m.size).sum();
+                    let splits = if max_partitions <= 1
+                        || has_dictionaries
+                        || messages.len() <= 1
+                        || total_bytes < STAGING_DISK_MIN_SPLIT_BYTES
+                    {
+                        1
+                    } else {
+                        max_partitions.min(messages.len())
+                    };
+                    for chunk in split_ipc_messages_by_bytes(messages, splits) {
+                        let byte_weight: usize = chunk.iter().map(|(_, size)| *size).sum();
+                        let mut ranges = Vec::with_capacity(chunk.len() + 1);
+                        ranges.push(schema_range);
+                        ranges.extend(chunk);
+                        if let Some((filter_indices, output_indices)) = two_phase_cols.as_ref() {
+                            target.push(StagingDiskWork::TwoPhaseRanges {
+                                source: source.clone(),
+                                ranges: Arc::from(ranges),
+                                filter_indices: filter_indices.clone(),
+                                output_indices: output_indices.clone(),
+                                byte_weight,
+                            });
+                        } else {
+                            target.push(StagingDiskWork::Ranges {
+                                source: source.clone(),
+                                ranges: Arc::from(ranges),
+                                ipc_projection: ipc_projection.clone(),
+                                byte_weight,
+                            });
+                        }
+                    }
+                };
+
+            for source in sources {
+                if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let (plan, folded_rows, batch_bounds) =
+                    match source.plan_prefix_with_bounds(time_bounds, can_fold_counts) {
+                        Ok(res) => res,
+                        Err(err) => {
+                            let failed =
+                                StagingDiskWork::Failed(format!("Cannot read staging rows: {err}"));
+                            units.push(failed.clone());
+                            if output_has_timestamp {
+                                topk_slices.push((None, failed));
+                            }
+                            continue;
+                        }
+                    };
+                let has_messages = plan.messages.iter().any(|m| m.rows.is_some());
+                if !has_messages && folded_rows == 0 {
+                    continue;
+                }
+                let has_rows =
+                    folded_rows > 0 || plan.messages.iter().any(|m| m.rows.is_some_and(|r| r > 0));
+                if let Err(err) = validate_file_schema_for_table(
+                    &table_schema_for_plan,
+                    &plan.schema,
+                    has_rows,
+                    source.path(),
+                ) {
+                    let failed = StagingDiskWork::Failed(err);
+                    units.push(failed.clone());
+                    if output_has_timestamp {
+                        topk_slices.push((None, failed));
+                    }
+                    continue;
+                }
+                if folded_rows > 0 {
+                    folded_units.push(StagingDiskWork::RowCounts {
+                        source: source.clone(),
+                        total_rows: folded_rows,
+                    });
+                }
+                if !has_messages {
+                    continue;
+                }
+
+                let mut messages = plan.messages;
+                let mut batch_bounds = batch_bounds;
+                // Dictionary-encoded streams keep forward IPC order so dictionary
+                // definitions precede the batches referencing them.
+                if !plan.has_dictionaries {
+                    messages.reverse();
+                    if let Some(bounds) = batch_bounds.as_mut() {
+                        bounds.reverse();
+                    }
+                }
+
+                if let (Some(interior_schema), Some((start_ms, end_ms)), Some(bounds)) = (
+                    interior_schema_for_plan.as_ref(),
+                    time_bounds,
+                    batch_bounds.as_deref(),
+                ) && !plan.has_dictionaries
+                    && bounds.len() == messages.len()
+                {
+                    let empty_range = matches!((start_ms, end_ms), (Some(s), Some(e)) if s >= e);
+                    if !empty_range {
+                        let mut interior_msgs = Vec::new();
+                        let mut boundary_msgs = Vec::new();
+                        for (msg, bound) in messages.into_iter().zip(bounds.iter().copied()) {
+                            let inside = matches!(
+                                bound,
+                                TimestampBounds::NonNull { min, max }
+                                    if start_ms.is_none_or(|s| min >= s)
+                                        && end_ms.is_none_or(|e| max < e)
+                            );
+                            if inside {
+                                interior_msgs.push(msg);
+                            } else {
+                                boundary_msgs.push(msg);
+                            }
+                        }
+                        if !interior_msgs.is_empty() {
+                            push_split_work(
+                                &mut interior_units,
+                                &source,
+                                &plan.schema,
+                                plan.schema_range,
+                                false,
+                                &interior_msgs,
+                                interior_schema,
+                                interior_filter_schema_for_plan.as_ref(),
+                            );
+                        }
+                        if boundary_msgs.is_empty() {
+                            continue;
+                        }
+                        messages = boundary_msgs;
+                        batch_bounds = None;
+                    }
+                }
+
+                let ipc_projection =
+                    match ipc_projection_for_file(&plan.schema, &projected_for_plan) {
+                        IpcProjection::Empty => {
+                            match checked_total_rows(&messages, source.path()) {
+                                Ok(total_rows) if total_rows > 0 => {
+                                    let rc = StagingDiskWork::RowCounts { source, total_rows };
+                                    units.push(rc.clone());
+                                    if output_has_timestamp {
+                                        topk_slices.push((None, rc));
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    let failed = StagingDiskWork::Failed(err);
+                                    units.push(failed.clone());
+                                    if output_has_timestamp {
+                                        topk_slices.push((None, failed));
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        IpcProjection::Full => None,
+                        IpcProjection::Columns(cols) => Some(cols),
+                    };
+
+                let two_phase_cols = if !plan.has_dictionaries {
+                    filter_schema_for_plan.as_ref().and_then(|filter_schema| {
+                        two_phase_file_indices(&plan.schema, filter_schema, &projected_for_plan)
+                    })
+                } else {
+                    None
+                };
+
+                let make_work = |chunk: Vec<(u64, usize)>| {
+                    let byte_weight: usize = chunk.iter().map(|(_, size)| *size).sum();
+                    let mut ranges = Vec::with_capacity(chunk.len() + 1);
+                    ranges.push(plan.schema_range);
+                    ranges.extend(chunk);
+                    if let Some((filter_indices, output_indices)) = two_phase_cols.as_ref() {
+                        StagingDiskWork::TwoPhaseRanges {
+                            source: source.clone(),
+                            ranges: Arc::from(ranges),
+                            filter_indices: filter_indices.clone(),
+                            output_indices: output_indices.clone(),
+                            byte_weight,
+                        }
+                    } else {
+                        StagingDiskWork::Ranges {
+                            source: source.clone(),
+                            ranges: Arc::from(ranges),
+                            ipc_projection: ipc_projection.clone(),
+                            byte_weight,
+                        }
+                    }
+                };
+
+                if output_has_timestamp {
+                    if let Some(bounds) = batch_bounds.as_deref()
+                        && !plan.has_dictionaries
+                    {
+                        for (certified, chunk) in slice_indexed_messages_for_topk(&messages, bounds)
+                        {
+                            topk_slices.push((certified, make_work(chunk)));
+                        }
+                    } else {
+                        let all_ranges = messages.iter().map(|m| (m.offset, m.size)).collect();
+                        topk_slices.push((None, make_work(all_ranges)));
+                    }
+                }
+
+                let total_bytes: usize = messages.iter().map(|m| m.size).sum();
+                let splits = if max_partitions <= 1
+                    || plan.has_dictionaries
+                    || messages.len() <= 1
+                    || total_bytes < STAGING_DISK_MIN_SPLIT_BYTES
+                {
+                    1
+                } else {
+                    max_partitions.min(messages.len())
+                };
+                for chunk in split_ipc_messages_by_bytes(&messages, splits) {
+                    units.push(make_work(chunk));
+                }
+            }
+            (units, interior_units, folded_units, topk_slices)
+        })
+        .await
+        .map_err(|err| {
+            DataFusionError::Execution(format!("Staging disk planning failed: {err}"))
+        })?;
+
+    if work_units.is_empty() && interior_units.is_empty() && folded_units.is_empty() {
+        return Ok(None);
+    }
+
+    let mut sub_plans: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(3);
+    if !folded_units.is_empty() {
+        // Folded batches are already certified to satisfy all time predicates
+        // and carry zero projected columns, so emit them directly without FilterExec.
+        let empty_schema = Arc::new(Schema::empty());
+        let partition = Arc::new(StagingDiskPartition {
+            table_schema: schema.clone(),
+            schema: empty_schema.clone(),
+            work: folded_units,
+            reverse_rows: false,
+            batch_size,
+            two_phase_filter: None,
+            time_range: None,
+        }) as Arc<dyn PartitionStream>;
+        let table = StreamingTable::try_new(empty_schema, vec![partition])?;
+        sub_plans.push(table.scan(state, None, &[], limit).await?);
+    }
+
+    if !interior_units.is_empty()
+        && let Some((interior_needed, residual_filters, interior_two_phase)) = interior_plan
+    {
+        let interior_table = build_parallel_staging_table(
+            interior_units,
+            schema.clone(),
+            interior_needed.schema,
+            interior_two_phase,
+            max_partitions,
+            batch_size,
+        )?;
+        sub_plans.push(
+            scan_enforcing_exact_filters(
+                &interior_table,
+                state,
+                interior_needed.remapped_projection.as_ref(),
+                &residual_filters,
+                limit,
+            )
+            .await?,
+        );
+    }
+
+    if !work_units.is_empty() {
+        let inner_table = build_parallel_staging_table(
+            work_units,
+            schema.clone(),
+            projected_schema.clone(),
+            two_phase_filter.clone(),
+            max_partitions,
+            batch_size,
+        )?;
+        if !topk_work_slices.is_empty() && topk_work_slices.iter().any(|(b, _)| b.is_some()) {
+            let mut slices = Vec::with_capacity(topk_work_slices.len());
+            for (bounds, work) in topk_work_slices {
+                let part = Arc::new(StagingDiskPartition {
+                    table_schema: schema.clone(),
+                    schema: projected_schema.clone(),
+                    work: vec![work],
+                    reverse_rows: false,
+                    batch_size,
+                    two_phase_filter: two_phase_filter.clone(),
+                    time_range: None,
+                }) as Arc<dyn PartitionStream>;
+                let slice_table = StreamingTable::try_new(projected_schema.clone(), vec![part])?;
+                slices.push((bounds, slice_table));
+            }
+            let bounded_table = BoundedStagingTable {
+                inner: inner_table,
+                slices,
+            };
+            sub_plans.push(
+                scan_enforcing_exact_filters(
+                    &bounded_table,
+                    state,
+                    disk_projection.as_ref(),
+                    filters,
+                    limit,
+                )
+                .await?,
+            );
+        } else {
+            sub_plans.push(
+                scan_enforcing_exact_filters(
+                    &inner_table,
+                    state,
+                    disk_projection.as_ref(),
+                    filters,
+                    limit,
+                )
+                .await?,
+            );
+        }
+    }
+
+    if sub_plans.len() == 1 {
+        Ok(sub_plans.pop())
+    } else {
+        Ok(Some(UnionExec::try_new(sub_plans)?))
+    }
 }
 
 /// Emits lazy row-count-only batches (for `COUNT(*)` or all-missing nullable
@@ -2538,6 +3200,7 @@ struct StagingDiskPartition {
     reverse_rows: bool,
     batch_size: usize,
     two_phase_filter: Option<StagingTwoPhaseFilter>,
+    time_range: Option<(Option<i64>, Option<i64>)>,
 }
 
 impl PartitionStream for StagingDiskPartition {
@@ -2554,6 +3217,7 @@ impl PartitionStream for StagingDiskPartition {
         let reverse_rows = self.reverse_rows;
         let batch_size = self.batch_size;
         let two_phase_filter = self.two_phase_filter.clone();
+        let time_range = self.time_range;
         builder.spawn_blocking(move || {
             let empty_schema = Arc::new(Schema::empty());
             let mut adapter = BatchAdapter::new(schema.clone());
@@ -2566,7 +3230,13 @@ impl PartitionStream for StagingDiskPartition {
                         return Err(DataFusionError::Execution(err));
                     }
                     StagingDiskWork::LazySource(source) => {
-                        let plan = source.plan_prefix().map_err(|err| {
+                        let plan = match time_range {
+                            Some(bounds) => source
+                                .plan_prefix_with_bounds(Some(bounds), false)
+                                .map(|(plan, _, _)| plan),
+                            None => source.plan_prefix(),
+                        }
+                        .map_err(|err| {
                             DataFusionError::Execution(format!("Cannot read staging rows: {err}"))
                         })?;
                         if !plan.messages.iter().any(|m| m.rows.is_some()) {
@@ -2726,36 +3396,36 @@ async fn staging_execution_plans(
     } = staged;
 
     if !records.is_empty() {
-        // Keep newest-first reversed traversal within one partition when the
-        // scan is asked to stop early. Without a limit, keep batches in
-        // zero-copy order across parallel partitions; any SQL ordering is
-        // enforced by DataFusion.
-        let reverse_rows = limit.is_some();
-        let target_partitions = if reverse_rows {
-            1
+        let arrow_exec = if limit.is_some() {
+            // A scan asked to stop early reads the newest rows first, from one
+            // partition, and copies only the rows it emits.
+            reversed_staging_memory_plan(
+                records,
+                schema.clone(),
+                projection,
+                filters,
+                limit,
+                state,
+            )?
         } else {
-            state
+            // Without a limit, keep batches in zero-copy order across parallel
+            // partitions; any SQL ordering is enforced by DataFusion.
+            let target_partitions = state
                 .config_options()
                 .execution
                 .target_partitions
-                .min(num_cpus::get())
+                .min(num_cpus::get());
+            let (mem_table, mem_projection) = projected_staging_mem_table(
+                records,
+                schema.clone(),
+                projection,
+                filters,
+                target_partitions,
+                false,
+            )?;
+            scan_enforcing_exact_filters(&mem_table, state, mem_projection.as_ref(), filters, limit)
+                .await?
         };
-        let (mem_table, mem_projection) = projected_staging_mem_table(
-            records,
-            schema.clone(),
-            projection,
-            filters,
-            target_partitions,
-            reverse_rows,
-        )?;
-        let arrow_exec = scan_enforcing_exact_filters(
-            &mem_table,
-            state,
-            mem_projection.as_ref(),
-            filters,
-            limit,
-        )
-        .await?;
         execution_plans.push(arrow_exec);
     }
 
@@ -3055,6 +3725,391 @@ fn partitioned_mem_table(
         })
         .collect();
     MemTable::try_new(schema, partitions)
+}
+
+/// The scan of staging memory for a query with a `LIMIT`: the rows in the
+/// order `partitioned_reversed_mem_table` gives them, newest first, but
+/// without reversing anything to plan it (see `ReversedStagingMemoryExec`).
+///
+/// Enforces the filters `StandardTableProvider` reports as `Exact`, as
+/// `scan_enforcing_exact_filters` does for the other staging scans, and applies
+/// `limit` to the rows that pass them.
+fn reversed_staging_memory_plan(
+    mut records: Vec<RecordBatch>,
+    schema: SchemaRef,
+    projection: Option<&Vec<usize>>,
+    filters: &[Expr],
+    limit: Option<usize>,
+    state: &dyn Session,
+) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+    let needed_proj = needed_column_projection(&schema, projection, filters)?;
+    if let Some(needed) = &needed_proj.needed_indices {
+        // Arrow projects by cloning column references.
+        for batch in &mut records {
+            *batch = batch.project(needed)?;
+        }
+    }
+    let scan_schema = needed_proj.schema;
+    let predicate = conjunction(exact_source_filters(filters))
+        .map(|predicate| {
+            create_physical_expr(
+                &predicate,
+                &scan_schema.clone().to_dfschema()?,
+                state.execution_props(),
+                &PhysicalPlanningContext::default(),
+            )
+        })
+        .transpose()?;
+    Ok(Arc::new(ReversedStagingMemoryExec::try_new(
+        records,
+        &scan_schema,
+        predicate,
+        needed_proj.remapped_projection,
+        limit,
+    )?))
+}
+
+/// Batches a `ReversedStagingMemoryStream` scans in one poll without emitting
+/// a row, before it lets other tasks run.
+const REVERSED_STAGING_BATCHES_PER_POLL: usize = 128;
+
+/// Scans the batches of staging memory newest row first.
+///
+/// The batches stay as they were captured, so planning the scan copies
+/// nothing. Each poll of the stream takes the newest batch it has not scanned
+/// yet, finds the rows that pass `predicate`, and copies only the rows it
+/// emits, in reverse order. It ends once `fetch` rows were emitted: a
+/// `LIMIT 10` copies ten rows, whatever the cache holds. Reversing every
+/// cached batch when the scan is planned instead copied all of them for each
+/// such query, outside any memory budget.
+struct ReversedStagingMemoryExec {
+    /// Oldest first, as captured; scanned from the back.
+    batches: Arc<[RecordBatch]>,
+    /// The exact filters the scan enforces, over the schema of `batches`.
+    predicate: Option<Arc<dyn datafusion::physical_plan::PhysicalExpr>>,
+    /// The columns of `batches` to output, in output order; all when `None`.
+    projection: Option<Vec<usize>>,
+    /// The most rows to emit.
+    fetch: Option<usize>,
+    properties: Arc<PlanProperties>,
+}
+
+impl ReversedStagingMemoryExec {
+    /// `schema` is that of every batch in `batches`.
+    fn try_new(
+        batches: Vec<RecordBatch>,
+        schema: &SchemaRef,
+        predicate: Option<Arc<dyn datafusion::physical_plan::PhysicalExpr>>,
+        projection: Option<Vec<usize>>,
+        fetch: Option<usize>,
+    ) -> DataFusionResult<Self> {
+        // As a `MemTable` checks the batches it is given.
+        if batches
+            .iter()
+            .any(|batch| !schema.contains(batch.schema_ref()))
+        {
+            return Err(DataFusionError::Plan(
+                "Mismatch between schema and batches".to_string(),
+            ));
+        }
+        let output_schema = match &projection {
+            Some(projection) => Arc::new(schema.project(projection)?),
+            None => Arc::clone(schema),
+        };
+        let properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(output_schema),
+            Partitioning::UnknownPartitioning(1),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        Ok(Self {
+            batches: batches.into(),
+            predicate,
+            projection,
+            fetch,
+            properties,
+        })
+    }
+
+    fn compute_statistics(&self, partition: Option<usize>) -> DataFusionResult<Arc<Statistics>> {
+        if let Some(idx) = partition
+            && idx != 0
+        {
+            return Err(DataFusionError::Internal(format!(
+                "Invalid partition index: {idx}, the partition count is 1"
+            )));
+        }
+        let staged = self
+            .batches
+            .iter()
+            .fold(0usize, |rows, batch| rows.saturating_add(batch.num_rows()));
+        let rows = self.fetch.map_or(staged, |fetch| fetch.min(staged));
+        Ok(Arc::new(Statistics {
+            // Every staged row is emitted up to `fetch`, unless a filter
+            // drops some.
+            num_rows: if self.predicate.is_none() {
+                Precision::Exact(rows)
+            } else {
+                Precision::Inexact(rows)
+            },
+            total_byte_size: Precision::Absent,
+            column_statistics: Statistics::new_unknown(&self.schema()).column_statistics,
+        }))
+    }
+}
+
+// The batches are the staging cache: name how many, not what they hold.
+impl std::fmt::Debug for ReversedStagingMemoryExec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReversedStagingMemoryExec")
+            .field("batches", &self.batches.len())
+            .field("predicate", &self.predicate)
+            .field("projection", &self.projection)
+            .field("fetch", &self.fetch)
+            .field("schema", &self.schema())
+            .finish()
+    }
+}
+
+impl DisplayAs for ReversedStagingMemoryExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ReversedStagingMemoryExec: batches={}",
+            self.batches.len()
+        )?;
+        if let Some(fetch) = self.fetch {
+            write!(f, ", fetch={fetch}")?;
+        }
+        if let Some(predicate) = &self.predicate {
+            write!(f, ", predicate={predicate}")?;
+        }
+        Ok(())
+    }
+}
+
+impl ExecutionPlan for ReversedStagingMemoryExec {
+    fn name(&self) -> &str {
+        "ReversedStagingMemoryExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![]
+    }
+
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(
+            &Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+        ) -> DataFusionResult<TreeNodeRecursion>,
+    ) -> DataFusionResult<TreeNodeRecursion> {
+        match &self.predicate {
+            Some(predicate) => f(predicate),
+            None => Ok(TreeNodeRecursion::Continue),
+        }
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        if !children.is_empty() {
+            return Err(DataFusionError::Internal(
+                "ReversedStagingMemoryExec does not accept children".to_string(),
+            ));
+        }
+        Ok(self)
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        _context: Arc<TaskContext>,
+    ) -> DataFusionResult<SendableRecordBatchStream> {
+        if partition != 0 {
+            return Err(DataFusionError::Internal(format!(
+                "ReversedStagingMemoryExec invalid partition {partition}, expected 0"
+            )));
+        }
+        Ok(Box::pin(ReversedStagingMemoryStream {
+            schema: self.schema(),
+            batches: Arc::clone(&self.batches),
+            pending: self.batches.len(),
+            predicate: self.predicate.clone(),
+            projection: self.projection.clone(),
+            remaining: self.fetch,
+        }))
+    }
+
+    fn partition_statistics(&self, partition: Option<usize>) -> DataFusionResult<Arc<Statistics>> {
+        self.compute_statistics(partition)
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        _input_stats: &[Arc<Statistics>],
+        args: &datafusion::physical_plan::statistics::StatisticsArgs,
+    ) -> DataFusionResult<Arc<Statistics>> {
+        self.compute_statistics(args.partition())
+    }
+}
+
+/// The rows of one batch a newest-first scan emits.
+enum NewestRows {
+    /// `len` consecutive rows from `start`: all of them, the last one first.
+    Range { start: usize, len: usize },
+    /// The rows at these positions, already newest first.
+    Rows(Vec<usize>),
+}
+
+/// The newest `wanted` rows of `batch` that pass `predicate`, or `None` when
+/// no row does. A row the predicate is null for does not pass, as in a
+/// `FilterExec`.
+fn newest_matching_rows(
+    predicate: &Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+    batch: &RecordBatch,
+    wanted: usize,
+) -> DataFusionResult<Option<NewestRows>> {
+    use arrow_array::Array as _;
+
+    let rows = batch.num_rows();
+    let mask = predicate.evaluate(batch)?.into_array(rows)?;
+    let mask = mask
+        .as_any()
+        .downcast_ref::<arrow_array::BooleanArray>()
+        .ok_or_else(|| {
+            DataFusionError::Internal(
+                "Cannot create filter_array from non-boolean predicates".to_string(),
+            )
+        })?;
+    let matching = mask.true_count();
+    if matching == 0 {
+        return Ok(None);
+    }
+    // The usual case: staged rows are recent, and all within the query's range.
+    if matching == rows {
+        return Ok(Some(NewestRows::Range {
+            start: rows - wanted,
+            len: wanted,
+        }));
+    }
+    let wanted = wanted.min(matching);
+    let mut positions = Vec::with_capacity(wanted);
+    for row in (0..rows).rev() {
+        if mask.value(row) && mask.is_valid(row) {
+            positions.push(row);
+            if positions.len() == wanted {
+                break;
+            }
+        }
+    }
+    // Consecutive rows are a slice, which is reversed without an index for
+    // each of its rows.
+    let (newest, oldest) = (positions[0], positions[positions.len() - 1]);
+    Ok(Some(if newest - oldest + 1 == positions.len() {
+        NewestRows::Range {
+            start: oldest,
+            len: positions.len(),
+        }
+    } else {
+        NewestRows::Rows(positions)
+    }))
+}
+
+struct ReversedStagingMemoryStream {
+    schema: SchemaRef,
+    batches: Arc<[RecordBatch]>,
+    /// `batches[..pending]` are still to be scanned, the last of them first.
+    pending: usize,
+    predicate: Option<Arc<dyn datafusion::physical_plan::PhysicalExpr>>,
+    projection: Option<Vec<usize>>,
+    /// Rows still to emit; `None` when there is no limit.
+    remaining: Option<usize>,
+}
+
+impl ReversedStagingMemoryStream {
+    /// The rows of `batches[index]` to emit, newest first and at most
+    /// `remaining`; `None` when it has none. Only those rows are copied.
+    fn newest_rows_of(&self, index: usize) -> DataFusionResult<Option<RecordBatch>> {
+        let batch = &self.batches[index];
+        let rows = batch.num_rows();
+        let wanted = self.remaining.map_or(rows, |remaining| remaining.min(rows));
+        if wanted == 0 {
+            return Ok(None);
+        }
+        let newest = match &self.predicate {
+            None => NewestRows::Range {
+                start: rows - wanted,
+                len: wanted,
+            },
+            Some(predicate) => match newest_matching_rows(predicate, batch, wanted)? {
+                Some(newest) => newest,
+                None => return Ok(None),
+            },
+        };
+        let columns: Vec<arrow_array::ArrayRef> = match &self.projection {
+            Some(projection) => projection
+                .iter()
+                .map(|column| Arc::clone(batch.column(*column)))
+                .collect(),
+            None => batch.columns().to_vec(),
+        };
+        // A projection without columns still stands for every row.
+        let output = RecordBatch::try_new_with_options(
+            Arc::clone(&self.schema),
+            columns,
+            &arrow_array::RecordBatchOptions::new().with_row_count(Some(rows)),
+        )?;
+        Ok(Some(match newest {
+            NewestRows::Range { start, len } => {
+                crate::utils::arrow::reverse(&output.slice(start, len))
+            }
+            NewestRows::Rows(positions) => crate::utils::arrow::take_rows(&output, &positions)?,
+        }))
+    }
+}
+
+impl futures_util::Stream for ReversedStagingMemoryStream {
+    type Item = DataFusionResult<RecordBatch>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        for _ in 0..REVERSED_STAGING_BATCHES_PER_POLL {
+            if self.pending == 0 || self.remaining == Some(0) {
+                return std::task::Poll::Ready(None);
+            }
+            self.pending -= 1;
+            match self.newest_rows_of(self.pending) {
+                Ok(Some(batch)) => {
+                    if let Some(remaining) = self.remaining.as_mut() {
+                        *remaining = remaining.saturating_sub(batch.num_rows());
+                    }
+                    return std::task::Poll::Ready(Some(Ok(batch)));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    // Nothing follows an error.
+                    self.pending = 0;
+                    return std::task::Poll::Ready(Some(Err(error)));
+                }
+            }
+        }
+        // A long run of batches without a matching row: let other tasks run.
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
+    }
+}
+
+impl datafusion::execution::RecordBatchStream for ReversedStagingMemoryStream {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -5810,8 +6865,8 @@ mod track_q1_tests {
             .collect();
         assert_eq!(unlimited_ids, vec![10, 20, 30]);
 
-        // 3. Limited memory scan preserves newest-first reversed order in 1 partition
-        //    (and enforces fetch limit when exact filters wrap the scan).
+        // 3. A limited memory scan reads the newest rows first, from 1 partition,
+        //    and stops at its fetch limit, with and without exact filters.
         let mut plans = Vec::new();
         staging_execution_plans(
             &schema,
@@ -5847,7 +6902,7 @@ mod track_q1_tests {
                     .copied()
             })
             .collect();
-        assert_eq!(limited_ids, vec![30, 20, 10]);
+        assert_eq!(limited_ids, vec![30, 20]);
 
         let mut plans = Vec::new();
         let filters = [col(DEFAULT_TIMESTAMP_KEY).gt_eq(ts_lit(ts_ms(12, 0, 10)))];
@@ -7941,5 +8996,593 @@ mod track_q1_tests {
         assert!(
             !make_float_file(f64::NAN, 100.0, true).can_be_pruned(&col("score").eq(lit(999.0_f64)))
         );
+    }
+}
+
+#[cfg(test)]
+mod reversed_staging_memory_tests {
+    use std::{sync::Arc, task::Poll};
+
+    use arrow_array::{Int64Array, RecordBatch, StringArray, TimestampMillisecondArray};
+    use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
+    use chrono::NaiveDate;
+    use datafusion::{
+        arrow::compute::concat_batches,
+        catalog::Session,
+        common::stats::Precision,
+        datasource::TableProvider,
+        execution::context::SessionContext,
+        logical_expr::{TableProviderFilterPushDown, TableType},
+        physical_plan::{ExecutionPlan, collect, displayable},
+        prelude::{Expr, col, lit},
+        scalar::ScalarValue,
+    };
+    use futures_util::StreamExt;
+
+    use super::{
+        REVERSED_STAGING_BATCHES_PER_POLL, ReversedStagingMemoryExec, ReversedStagingMemoryStream,
+        filter_pushdown, projected_reversed_mem_table, reversed_staging_memory_plan,
+        scan_enforcing_exact_filters, staging_execution_plans,
+    };
+    use crate::{event::DEFAULT_TIMESTAMP_KEY, parseable::StagingCapture};
+
+    /// 2026-11-30T12:00:00Z; row `id` is staged `time(id)` milliseconds later.
+    fn base() -> i64 {
+        NaiveDate::from_ymd_opt(2026, 11, 30)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis()
+    }
+
+    fn schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(
+                DEFAULT_TIMESTAMP_KEY,
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                true,
+            ),
+            Field::new("payload", DataType::Utf8, true),
+        ]))
+    }
+
+    /// Batches of `sizes` rows in staging order. `id` counts up through all of
+    /// them, the timestamp is `time(id)` milliseconds after `base()` (null for
+    /// `None`), and every third payload is null.
+    fn batches(
+        schema: &SchemaRef,
+        sizes: &[usize],
+        time: impl Fn(i64) -> Option<i64>,
+    ) -> Vec<RecordBatch> {
+        let mut next = 0i64;
+        sizes
+            .iter()
+            .map(|size| {
+                let ids = next..next + *size as i64;
+                next = ids.end;
+                RecordBatch::try_new(
+                    schema.clone(),
+                    vec![
+                        Arc::new(Int64Array::from_iter_values(ids.clone())),
+                        Arc::new(TimestampMillisecondArray::from_iter(
+                            ids.clone().map(|id| time(id).map(|offset| base() + offset)),
+                        )),
+                        Arc::new(StringArray::from_iter(
+                            ids.map(|id| (id % 3 != 0).then(|| format!("payload-{id}"))),
+                        )),
+                    ],
+                )
+                .unwrap()
+            })
+            .collect()
+    }
+
+    fn time_literal(offset: i64) -> Expr {
+        lit(ScalarValue::TimestampMillisecond(
+            Some(base() + offset),
+            None,
+        ))
+    }
+
+    /// Exact filters: bounds on the time partition column.
+    fn at_least(offset: i64) -> Expr {
+        col(DEFAULT_TIMESTAMP_KEY).gt_eq(time_literal(offset))
+    }
+
+    fn before(offset: i64) -> Expr {
+        col(DEFAULT_TIMESTAMP_KEY).lt(time_literal(offset))
+    }
+
+    fn ids(batch: &RecordBatch) -> Vec<i64> {
+        batch
+            .column_by_name("id")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .values()
+            .to_vec()
+    }
+
+    fn staged(
+        records: &[RecordBatch],
+    ) -> (
+        StagingCapture,
+        Vec<datafusion::datasource::listing::PartitionedFile>,
+    ) {
+        (
+            StagingCapture {
+                memory: records.to_vec(),
+                disk: Vec::new(),
+            },
+            Vec::new(),
+        )
+    }
+
+    /// Every row `plan` yields, as one batch.
+    async fn rows(plan: Arc<dyn ExecutionPlan>, ctx: &SessionContext) -> RecordBatch {
+        let schema = plan.schema();
+        let batches = collect(plan, ctx.task_ctx()).await.unwrap();
+        concat_batches(&schema, &batches).unwrap()
+    }
+
+    /// The rows of the limited scan the provider plans over staging memory.
+    async fn limited(
+        records: &[RecordBatch],
+        schema: &SchemaRef,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: usize,
+        ctx: &SessionContext,
+    ) -> RecordBatch {
+        let mut plans = Vec::new();
+        staging_execution_plans(
+            schema,
+            &mut plans,
+            projection,
+            filters,
+            Some(limit),
+            &ctx.state(),
+            staged(records),
+            1024,
+        )
+        .await
+        .unwrap();
+        assert_eq!(plans.len(), 1);
+        let plan = plans.pop().unwrap();
+        assert!(plan.is::<ReversedStagingMemoryExec>());
+        assert_eq!(plan.properties().partitioning.partition_count(), 1);
+        rows(plan, ctx).await
+    }
+
+    /// The rows the scan yielded when every batch was reversed to plan it: the
+    /// staged rows newest first, with the exact filters applied above them.
+    async fn eagerly_reversed(
+        records: &[RecordBatch],
+        schema: &SchemaRef,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        ctx: &SessionContext,
+    ) -> RecordBatch {
+        let (table, mapped) =
+            projected_reversed_mem_table(records.to_vec(), schema.clone(), projection, filters, 1)
+                .unwrap();
+        let plan =
+            scan_enforcing_exact_filters(&table, &ctx.state(), mapped.as_ref(), filters, None)
+                .await
+                .unwrap();
+        rows(plan, ctx).await
+    }
+
+    /// For every limit, the lazy scan yields exactly the first rows of the
+    /// eagerly reversed table, in its order and under its schema: with and
+    /// without exact filters, whether the matching rows are all of a batch,
+    /// consecutive, scattered or none, and for any projection.
+    #[tokio::test]
+    async fn limited_scan_yields_the_first_rows_of_the_eager_reversal_in_order() {
+        let ctx = SessionContext::new();
+        let schema = schema();
+        let sizes = [5, 1, 0, 8, 3, 6];
+        let total: usize = sizes.iter().sum();
+        let datasets = [
+            // Timestamps in no order, null in every fifth row: the rows a
+            // bound matches are scattered over a batch.
+            batches(&schema, &sizes, |id| {
+                (id % 5 != 4).then_some((id * 7 % 10) * 1000)
+            }),
+            // Ascending, never null: the rows a bound matches are consecutive.
+            batches(&schema, &sizes, |id| Some(id * 1000)),
+        ];
+        let filter_sets = [
+            vec![],
+            vec![at_least(0)],
+            vec![at_least(5000)],
+            vec![before(4000)],
+            vec![at_least(2000), before(7000)],
+            vec![at_least(20_500)],
+            vec![before(0)],
+        ];
+        let projections = [None, Some(vec![2, 0]), Some(vec![1]), Some(vec![])];
+
+        for records in &datasets {
+            for filters in &filter_sets {
+                for projection in &projections {
+                    let expected =
+                        eagerly_reversed(records, &schema, projection.as_ref(), filters, &ctx)
+                            .await;
+                    if filters.is_empty() {
+                        assert_eq!(expected.num_rows(), total);
+                    }
+                    for limit in [
+                        0,
+                        1,
+                        2,
+                        3,
+                        4,
+                        5,
+                        6,
+                        7,
+                        11,
+                        total - 1,
+                        total,
+                        total + 1,
+                        1000,
+                    ] {
+                        let actual =
+                            limited(records, &schema, projection.as_ref(), filters, limit, &ctx)
+                                .await;
+                        let case = format!(
+                            "limit {limit}, projection {projection:?}, filters {filters:?}"
+                        );
+                        assert_eq!(actual.schema(), expected.schema(), "{case}");
+                        assert_eq!(
+                            actual,
+                            expected.slice(0, limit.min(expected.num_rows())),
+                            "{case}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // The cases above cover each way a batch is cut: the newest rows of a
+        // batch in which all rows match, consecutive rows inside one, and
+        // scattered rows.
+        let newest_first = limited(&datasets[1], &schema, None, &[], 8, &ctx).await;
+        assert_eq!(ids(&newest_first), [22, 21, 20, 19, 18, 17, 16, 15]);
+        let consecutive = limited(&datasets[1], &schema, None, &[before(4000)], 3, &ctx).await;
+        assert_eq!(ids(&consecutive), [3, 2, 1]);
+        let scattered = limited(&datasets[0], &schema, None, &[at_least(5000)], 4, &ctx).await;
+        assert_eq!(ids(&scattered), [21, 18, 17, 15]);
+    }
+
+    /// The stream reverses a batch when it is polled for it, and reads no
+    /// batch older than those that fill the limit.
+    #[test]
+    fn stream_reads_one_batch_per_poll_and_none_past_the_limit() {
+        let schema = schema();
+        let records = batches(&schema, &[4, 4, 4, 4, 4], |id| Some(id * 1000));
+        let mut stream = ReversedStagingMemoryStream {
+            schema: schema.clone(),
+            batches: records.clone().into(),
+            pending: records.len(),
+            predicate: None,
+            projection: None,
+            remaining: Some(6),
+        };
+        let first = futures::executor::block_on(stream.next()).unwrap().unwrap();
+        assert_eq!(ids(&first), [19, 18, 17, 16]);
+        assert_eq!((stream.pending, stream.remaining), (4, Some(2)));
+
+        // Only the two newest rows of the next batch are taken.
+        let second = futures::executor::block_on(stream.next()).unwrap().unwrap();
+        assert_eq!(ids(&second), [15, 14]);
+        assert_eq!(second.schema(), schema);
+        assert_eq!((stream.pending, stream.remaining), (3, Some(0)));
+
+        // The three oldest batches are never read.
+        assert!(futures::executor::block_on(stream.next()).is_none());
+        assert!(futures::executor::block_on(stream.next()).is_none());
+        assert_eq!(stream.pending, 3);
+    }
+
+    /// A `LIMIT` copies the rows it returns, not the cache. Planning the scan
+    /// reverses nothing, and running it takes what the limit asks for from
+    /// the newest batch, where reversing every batch to plan it copied all.
+    #[test]
+    fn limited_scan_copies_only_the_rows_it_emits() {
+        const BATCHES: usize = 64;
+        const ROWS: usize = 4096;
+        let schema = schema();
+        let records = batches(&schema, &[ROWS; BATCHES], Some);
+        let cached: usize = records.iter().map(RecordBatch::get_array_memory_size).sum();
+        assert!(cached > 4 * 1024 * 1024, "{cached}");
+        let ctx = SessionContext::new();
+        let (state, task_ctx) = (ctx.state(), ctx.task_ctx());
+        let newest = (BATCHES * ROWS) as i64 - 1;
+
+        // Every staged row is in range, as for a query of the recent past.
+        let in_range = [at_least(0)];
+        let unfiltered: [Expr; 0] = [];
+        for filters in [&in_range[..], &unfiltered[..]] {
+            let scan = || {
+                futures::executor::block_on(async {
+                    let mut plans = Vec::new();
+                    staging_execution_plans(
+                        &schema,
+                        &mut plans,
+                        None,
+                        filters,
+                        Some(10),
+                        &state,
+                        staged(&records),
+                        1024,
+                    )
+                    .await
+                    .unwrap();
+                    collect(plans.pop().unwrap(), task_ctx.clone())
+                        .await
+                        .unwrap()
+                })
+            };
+            // Once unmeasured, for whatever the first scan of a process sets up.
+            scan();
+            let (emitted, allocated) = crate::test_alloc::measure(scan);
+            assert_eq!(emitted.len(), 1);
+            assert_eq!(
+                ids(&emitted[0]),
+                (0..10).map(|row| newest - row).collect::<Vec<_>>()
+            );
+            assert!(
+                allocated.peak < cached / 100,
+                "{allocated:?} for a cache of {cached} bytes"
+            );
+        }
+
+        let ((table, _), eager) = crate::test_alloc::measure(|| {
+            projected_reversed_mem_table(records.clone(), schema.clone(), None, &in_range, 1)
+                .unwrap()
+        });
+        assert_eq!(table.batches.len(), 1);
+        assert!(
+            eager.peak > cached / 2,
+            "{eager:?} for a cache of {cached} bytes"
+        );
+    }
+
+    /// A long run of batches without a matching row does not hold the thread:
+    /// the stream gives way after a bounded number of them, and goes on from
+    /// where it stopped.
+    #[tokio::test]
+    async fn stream_gives_way_between_runs_of_batches_without_a_match() {
+        let ctx = SessionContext::new();
+        let schema = schema();
+        let sizes = [1; 2 * REVERSED_STAGING_BATCHES_PER_POLL + 10];
+        let records = batches(&schema, &sizes, |id| Some(id * 1000));
+        // Only the oldest row is in range.
+        let plan = reversed_staging_memory_plan(
+            records,
+            schema.clone(),
+            None,
+            &[before(1000)],
+            Some(5),
+            &ctx.state(),
+        )
+        .unwrap();
+        let mut stream = plan.execute(0, ctx.task_ctx()).unwrap();
+        assert!(futures::poll!(stream.next()).is_pending());
+        assert!(futures::poll!(stream.next()).is_pending());
+        match futures::poll!(stream.next()) {
+            Poll::Ready(Some(Ok(batch))) => assert_eq!(ids(&batch), [0]),
+            other => panic!("expected the oldest row, got {other:?}"),
+        }
+        assert!(matches!(futures::poll!(stream.next()), Poll::Ready(None)));
+    }
+
+    #[test]
+    fn plan_names_its_limit_and_filter_and_counts_what_it_emits() {
+        let ctx = SessionContext::new();
+        let schema = schema();
+        let records = batches(&schema, &[5, 3], |id| Some(id * 1000));
+        let plan = |filters: &[Expr], limit: Option<usize>| {
+            reversed_staging_memory_plan(
+                records.clone(),
+                schema.clone(),
+                Some(&vec![0]),
+                filters,
+                limit,
+                &ctx.state(),
+            )
+            .unwrap()
+        };
+        let num_rows = |plan: &Arc<dyn ExecutionPlan>| {
+            plan.downcast_ref::<ReversedStagingMemoryExec>()
+                .unwrap()
+                .compute_statistics(None)
+                .unwrap()
+                .num_rows
+        };
+
+        let unfiltered = plan(&[], Some(6));
+        assert_eq!(unfiltered.schema().fields().len(), 1);
+        assert_eq!(
+            displayable(unfiltered.as_ref())
+                .indent(false)
+                .to_string()
+                .trim(),
+            "ReversedStagingMemoryExec: batches=2, fetch=6"
+        );
+        // Every staged row up to the limit, exactly.
+        assert_eq!(num_rows(&unfiltered), Precision::Exact(6));
+        assert_eq!(num_rows(&plan(&[], Some(100))), Precision::Exact(8));
+        assert_eq!(num_rows(&plan(&[], None)), Precision::Exact(8));
+
+        // A filter may drop any of them.
+        let filtered = plan(&[at_least(3000)], Some(6));
+        let display = displayable(filtered.as_ref()).indent(false).to_string();
+        assert!(display.contains("fetch=6, predicate="), "{display}");
+        assert!(display.contains(DEFAULT_TIMESTAMP_KEY), "{display}");
+        assert_eq!(num_rows(&filtered), Precision::Inexact(6));
+        assert!(
+            filtered
+                .downcast_ref::<ReversedStagingMemoryExec>()
+                .unwrap()
+                .compute_statistics(Some(1))
+                .is_err()
+        );
+        assert!(filtered.execute(1, ctx.task_ctx()).is_err());
+    }
+
+    #[test]
+    fn batches_of_another_schema_are_refused_when_the_scan_is_planned() {
+        let other = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        let batch =
+            RecordBatch::try_new(other, vec![Arc::new(StringArray::from(vec!["a"]))]).unwrap();
+        let error = ReversedStagingMemoryExec::try_new(vec![batch], &schema(), None, None, Some(1))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Mismatch between schema and batches"),
+            "{error}"
+        );
+    }
+
+    /// A table whose rows are all in staging memory, with the filter
+    /// pushdown of `StandardTableProvider`.
+    #[derive(Debug)]
+    struct StagedTable {
+        schema: SchemaRef,
+        records: Vec<RecordBatch>,
+    }
+
+    #[async_trait::async_trait]
+    impl TableProvider for StagedTable {
+        fn schema(&self) -> SchemaRef {
+            self.schema.clone()
+        }
+
+        fn table_type(&self) -> TableType {
+            TableType::Base
+        }
+
+        fn supports_filters_pushdown(
+            &self,
+            filters: &[&Expr],
+        ) -> datafusion::error::Result<Vec<TableProviderFilterPushDown>> {
+            Ok(filters
+                .iter()
+                .map(|filter| filter_pushdown(filter, &None))
+                .collect())
+        }
+
+        async fn scan(
+            &self,
+            state: &dyn Session,
+            projection: Option<&Vec<usize>>,
+            filters: &[Expr],
+            limit: Option<usize>,
+        ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+            let mut plans = Vec::new();
+            staging_execution_plans(
+                &self.schema,
+                &mut plans,
+                projection,
+                filters,
+                limit,
+                state,
+                staged(&self.records),
+                1024,
+            )
+            .await?;
+            Ok(plans.pop().expect("the staged rows"))
+        }
+    }
+
+    /// Through SQL and the whole optimizer: a `LIMIT` without an order reads
+    /// the newest staged rows, after exact time bounds and before an offset.
+    #[tokio::test]
+    async fn sql_limit_reads_the_newest_staged_rows() {
+        let schema = schema();
+        let ctx = SessionContext::new();
+        ctx.register_table(
+            "t",
+            Arc::new(StagedTable {
+                schema: schema.clone(),
+                records: batches(&schema, &[5, 1, 0, 8, 3, 6], |id| Some(id * 1000)),
+            }),
+        )
+        .unwrap();
+        let first_column = |sql: &'static str| {
+            let ctx = &ctx;
+            async move {
+                let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+                batches
+                    .iter()
+                    .flat_map(|batch| {
+                        batch
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<Int64Array>()
+                            .unwrap()
+                            .values()
+                            .to_vec()
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        for (sql, expected) in [
+            ("SELECT id FROM t LIMIT 3", vec![22, 21, 20]),
+            (
+                "SELECT id FROM t WHERE p_timestamp >= '2026-11-30T12:00:10' LIMIT 4",
+                vec![22, 21, 20, 19],
+            ),
+            (
+                "SELECT id FROM t WHERE p_timestamp < '2026-11-30T12:00:03' LIMIT 10",
+                vec![2, 1, 0],
+            ),
+            ("SELECT id FROM t LIMIT 2 OFFSET 3", vec![19, 18]),
+            ("SELECT count(*) FROM (SELECT id FROM t LIMIT 5)", vec![5]),
+            (
+                "SELECT count(*) FROM (SELECT id FROM t \
+                 WHERE p_timestamp >= '2026-11-30T12:00:20' LIMIT 5)",
+                vec![3],
+            ),
+            // No limit reaches the scan below a sort or an aggregate.
+            ("SELECT id FROM t ORDER BY id LIMIT 3", vec![0, 1, 2]),
+            ("SELECT count(*) FROM t", vec![23]),
+        ] {
+            assert_eq!(first_column(sql).await, expected, "{sql}");
+        }
+
+        for (sql, limited) in [
+            ("SELECT id FROM t LIMIT 3", true),
+            (
+                "SELECT id FROM t WHERE p_timestamp >= '2026-11-30T12:00:10' LIMIT 4",
+                true,
+            ),
+            ("SELECT id FROM t ORDER BY id LIMIT 3", false),
+        ] {
+            let plan = ctx
+                .sql(sql)
+                .await
+                .unwrap()
+                .create_physical_plan()
+                .await
+                .unwrap();
+            let display = displayable(plan.as_ref()).indent(true).to_string();
+            assert_eq!(
+                display.contains("ReversedStagingMemoryExec"),
+                limited,
+                "{sql}:\n{display}"
+            );
+            // The exact bound is enforced by the scan itself.
+            if limited {
+                assert!(!display.contains("FilterExec"), "{sql}:\n{display}");
+            }
+        }
     }
 }

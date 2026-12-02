@@ -31,6 +31,7 @@ pub(super) struct MinuteTotals {
 #[derive(Debug, Default)]
 pub(super) struct RuntimeState {
     pub source_watermark: Option<DateTime<Utc>>,
+    pub dirty: bool,
     pub minutes: BTreeMap<String, MinuteTotals>,
     reservations: HashMap<String, u64>,
     inflight_buckets: HashMap<String, usize>,
@@ -69,6 +70,7 @@ impl RuntimeState {
         totals.bytes = totals.bytes.saturating_add(bytes);
         totals.files = totals.files.saturating_add(1);
         totals.verified = true;
+        self.dirty = true;
     }
 
     pub fn mark_bucket_inflight(&mut self, minute: &str) {
@@ -114,10 +116,12 @@ impl RuntimeState {
     }
 
     pub fn remove_bucket(&mut self, minute: &str) -> u64 {
-        self.minutes
-            .remove(minute)
-            .map(|totals| totals.bytes)
-            .unwrap_or_default()
+        if let Some(totals) = self.minutes.remove(minute) {
+            self.dirty = true;
+            totals.bytes
+        } else {
+            0
+        }
     }
 }
 

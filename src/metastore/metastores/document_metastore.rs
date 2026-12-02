@@ -14,6 +14,15 @@ macro_rules! postgres_list_streams {
         Ok($s.storage.list_streams($t).await?)
     };
 }
+macro_rules! postgres_manifest_files_for_dates {
+    (true, $s:ident, $stream:expr, $tenant:expr, $dates:expr, $body:block) => {
+        $body
+    };
+    (false, $s:ident, $stream:expr, $tenant:expr, $dates:expr, $body:block) => {
+        $s.get_manifest_files_for_dates_streaming($stream, $tenant, $dates)
+            .await
+    };
+}
 // Shared path, encoding and behavioral contract for document metastores.
 macro_rules! document_metastore {
 ($name:ident, $storage:ty, $local_listing:tt, {$($lifecycle:tt)*}) => {
@@ -45,9 +54,11 @@ use arrow_schema::Schema;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
+#[allow(unused_imports)]
 use futures::{StreamExt, TryStreamExt};
 use relative_path::{RelativePath, RelativePathBuf};
 use tonic::async_trait;
+#[allow(unused_imports)]
 use tracing::{info, warn};
 use ulid::Ulid;
 
@@ -1053,102 +1064,104 @@ impl Metastore for $name {
         tenant_id: &Option<String>,
         dates: &[String],
     ) -> Result<BTreeMap<String, Vec<Manifest>>, MetastoreError> {
-        let inventory_limit = Arc::new(tokio::sync::Semaphore::new(16));
-        let date_futures = dates.iter().map(|date| {
-            let stream = stream_name.to_string();
-            let tenant = tenant_id.clone();
-            let date = date.clone();
-            let inventory_limit = inventory_limit.clone();
-            async move {
-                let t_start = std::time::Instant::now();
-                let date_path = if let Some(tenant) = tenant.as_ref().filter(|t| !t.is_empty() && t.as_str() != DEFAULT_TENANT) {
-                    object_store::path::Path::from(format!("{}/{}/{}", tenant, stream, date))
-                } else {
-                    object_store::path::Path::from(format!("{}/{}", stream, date))
-                };
+        postgres_manifest_files_for_dates!($local_listing, self, stream_name, tenant_id, dates, {
+            let inventory_limit = Arc::new(tokio::sync::Semaphore::new(16));
+            let date_futures = dates.iter().map(|date| {
+                let stream = stream_name.to_string();
+                let tenant = tenant_id.clone();
+                let date = date.clone();
+                let inventory_limit = inventory_limit.clone();
+                async move {
+                    let t_start = std::time::Instant::now();
+                    let date_path = if let Some(tenant) = tenant.as_ref().filter(|t| !t.is_empty() && t.as_str() != DEFAULT_TENANT) {
+                        object_store::path::Path::from(format!("{}/{}/{}", tenant, stream, date))
+                    } else {
+                        object_store::path::Path::from(format!("{}/{}", stream, date))
+                    };
 
-                let t_list = std::time::Instant::now();
-                let list_permit = inventory_limit
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .expect("inventory semaphore remains open");
-                let list_result = scoped_delimiter!($local_listing, self, Some(date_path), &tenant);
-                drop(list_permit);
-                let resp = match list_result {
-                    Ok(r) => r,
-                    Err(ObjectStorageError::NoSuchKey(_)) => {
+                    let t_list = std::time::Instant::now();
+                    let list_permit = inventory_limit
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .expect("inventory semaphore remains open");
+                    let list_result = scoped_delimiter!($local_listing, self, Some(date_path), &tenant);
+                    drop(list_permit);
+                    let resp = match list_result {
+                        Ok(r) => r,
+                        Err(ObjectStorageError::NoSuchKey(_)) => {
+                            info!(
+                                stream = %stream,
+                                tenant = ?tenant,
+                                date = %date,
+                                list_ms = t_list.elapsed().as_millis() as u64,
+                                "manifest fetch: date prefix not found"
+                            );
+                            return Ok::<(String, Vec<Manifest>), MetastoreError>((date, Vec::new()));
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
+                    let list_ms = t_list.elapsed().as_millis() as u64;
+
+                    let manifest_paths: Vec<String> = resp
+                        .objects
+                        .iter()
+                        .filter(|name| name.location.filename().unwrap().ends_with("manifest.json"))
+                        .map(|name| name.location.to_string())
+                        .collect();
+                    let manifest_count = manifest_paths.len();
+
+                    let t_gets = std::time::Instant::now();
+                    let manifests = futures::stream::iter(manifest_paths)
+                        .map(|path| {
+                            let tenant = tenant.clone();
+                            let inventory_limit = inventory_limit.clone();
+                            async move {
+                                let _permit = inventory_limit
+                                    .acquire_owned()
+                                    .await
+                                    .expect("inventory semaphore remains open");
+                                let bytes = self
+                                    .storage
+                                    .get_object(&RelativePathBuf::from(path), &tenant)
+                                    .await?;
+                                Ok::<Manifest, MetastoreError>(decode_manifest_blocking(bytes).await?)
+                            }
+                        })
+                        .buffer_unordered(16)
+                        .try_collect::<Vec<_>>()
+                        .await?;
+                    let gets_ms = t_gets.elapsed().as_millis() as u64;
+                    let total_ms = t_start.elapsed().as_millis() as u64;
+
+                    if total_ms > 100 {
                         info!(
                             stream = %stream,
                             tenant = ?tenant,
                             date = %date,
-                            list_ms = t_list.elapsed().as_millis() as u64,
-                            "manifest fetch: date prefix not found"
+                            list_ms,
+                            gets_ms,
+                            total_ms,
+                            manifest_count,
+                            "manifest fetch per-date timing"
                         );
-                        return Ok::<(String, Vec<Manifest>), MetastoreError>((date, Vec::new()));
                     }
-                    Err(e) => return Err(e.into()),
-                };
-                let list_ms = t_list.elapsed().as_millis() as u64;
-
-                let manifest_paths: Vec<String> = resp
-                    .objects
-                    .iter()
-                    .filter(|name| name.location.filename().unwrap().ends_with("manifest.json"))
-                    .map(|name| name.location.to_string())
-                    .collect();
-                let manifest_count = manifest_paths.len();
-
-                let t_gets = std::time::Instant::now();
-                let manifests = futures::stream::iter(manifest_paths)
-                    .map(|path| {
-                        let tenant = tenant.clone();
-                        let inventory_limit = inventory_limit.clone();
-                        async move {
-                            let _permit = inventory_limit
-                                .acquire_owned()
-                                .await
-                                .expect("inventory semaphore remains open");
-                            let bytes = self
-                                .storage
-                                .get_object(&RelativePathBuf::from(path), &tenant)
-                                .await?;
-                            Ok::<Manifest, MetastoreError>(decode_manifest_blocking(bytes).await?)
-                        }
-                    })
-                    .buffer_unordered(16)
-                    .try_collect::<Vec<_>>()
-                    .await?;
-                let gets_ms = t_gets.elapsed().as_millis() as u64;
-                let total_ms = t_start.elapsed().as_millis() as u64;
-
-                if total_ms > 100 {
-                    info!(
-                        stream = %stream,
-                        tenant = ?tenant,
-                        date = %date,
-                        list_ms,
-                        gets_ms,
-                        total_ms,
-                        manifest_count,
-                        "manifest fetch per-date timing"
-                    );
+                    Ok((date, manifests))
                 }
-                Ok((date, manifests))
+            });
+
+            let results: Vec<(String, Vec<Manifest>)> =
+                futures::future::try_join_all(date_futures).await?;
+
+            let mut result_file_list: BTreeMap<String, Vec<Manifest>> = BTreeMap::new();
+            for (date, manifests) in results {
+                if !manifests.is_empty() {
+                    result_file_list.insert(date, manifests);
+                }
             }
-        });
 
-        let results: Vec<(String, Vec<Manifest>)> =
-            futures::future::try_join_all(date_futures).await?;
-
-        let mut result_file_list: BTreeMap<String, Vec<Manifest>> = BTreeMap::new();
-        for (date, manifests) in results {
-            if !manifests.is_empty() {
-                result_file_list.insert(date, manifests);
-            }
-        }
-
-        Ok(result_file_list)
+            Ok(result_file_list)
+        })
     }
 
     /// Fetch a specific `Manifest` file
@@ -1204,7 +1217,7 @@ impl Metastore for $name {
         let path = partition_path(stream_name, lower_bound, upper_bound, tenant_id)
             .join(&manifest_file_name);
 
-        let encoded = encode_manifest_blocking(manifest.clone()).await?;
+        let encoded = encode_manifest_blocking(manifest).await?;
 
         let result = self.storage.put_object(&path, encoded, tenant_id).await;
         crate::metastore::metadata_cache::METADATA_CACHE.invalidate_stream(stream_name, tenant_id);
@@ -1415,10 +1428,8 @@ impl Metastore for $name {
         stream_name: &str,
         tenant_id: &Option<String>,
     ) -> Result<Bytes, MetastoreError> {
-        Ok(self
-            .storage
-            .get_object(&schema_path(stream_name, tenant_id), tenant_id)
-            .await?)
+        let path = schema_path(stream_name, tenant_id);
+        Ok(self.storage.get_object(&path, tenant_id).await?)
     }
 
     async fn put_schema(

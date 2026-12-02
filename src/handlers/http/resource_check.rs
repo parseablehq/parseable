@@ -993,6 +993,12 @@ pub fn effective_memory_limit_bytes() -> u64 {
 fn run_soft_pressure_relief() {
     let field_stats_evicted = crate::storage::field_stats::clear_staged_field_stats_cache();
     let metadata_evicted = crate::catalog::manifest::clear_parquet_metadata_cache();
+    // Decoded manifests and stream JSONs that are past their TTL. They are
+    // never served again, yet stay resident until the cache is next used.
+    // The live ones are left to the queries sharing them: they are bounded,
+    // expire within seconds, and dropping them would only make those queries
+    // fetch and decode them again while memory is short.
+    let stream_metadata = crate::metastore::metadata_cache::evict_expired();
     let small_file_bytes = crate::query::clear_small_file_cache();
     trigger_memory_pressure_eviction();
     if let Err(err) = crate::utils::allocator::purge_all_arenas() {
@@ -1000,7 +1006,11 @@ fn run_soft_pressure_relief() {
     }
     info!(
         field_stats_evicted,
-        metadata_evicted, small_file_bytes, "Memory soft-pressure relief completed"
+        metadata_evicted,
+        stream_metadata_evicted = stream_metadata.entries,
+        stream_metadata_bytes = stream_metadata.bytes,
+        small_file_bytes,
+        "Memory soft-pressure relief completed"
     );
 }
 
@@ -1664,6 +1674,8 @@ mod backpressure_tests {
 
     #[test]
     fn soft_pressure_relief_invokes_registered_hook_and_clears_caches() {
+        use crate::metastore::metadata_cache::METADATA_CACHE;
+
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_clone = Arc::clone(&hits);
         register_memory_pressure_hook(move || {
@@ -1672,6 +1684,20 @@ mod backpressure_tests {
 
         let dummy_path = std::path::Path::new("/tmp/parseable-soft-pressure-test.parquet");
         crate::storage::field_stats::cache_staged_field_stats(dummy_path, 16, Vec::new());
+
+        // A manifest of a query that is past its TTL in the process-wide
+        // metadata cache (which a TTL of zero turns off). Nothing serves it
+        // any more, but it is still held.
+        let stream = "soft-pressure-relief-test";
+        let ttl = METADATA_CACHE.ttl();
+        if ttl <= std::time::Duration::from_secs(5)
+            && let Some((_slot, lease)) = METADATA_CACHE.reserve_manifest_slot(stream, &None, "m")
+        {
+            lease
+                .expect("no other test reserves this manifest")
+                .fulfill(Some(crate::catalog::manifest::Manifest::default()));
+            std::thread::sleep(ttl + std::time::Duration::from_millis(20));
+        }
 
         run_soft_pressure_relief();
 
@@ -1682,6 +1708,10 @@ mod backpressure_tests {
         assert!(
             crate::storage::field_stats::take_staged_field_stats(dummy_path, 16).is_none(),
             "staged field stats cache should be cleared under soft pressure"
+        );
+        assert!(
+            !METADATA_CACHE.holds_manifest(stream, &None, "m"),
+            "expired stream metadata should be dropped under soft pressure"
         );
     }
 

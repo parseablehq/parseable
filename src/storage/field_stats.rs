@@ -72,9 +72,9 @@ use arrow_schema::TimeUnit;
 use chrono::DateTime;
 use chrono::NaiveDateTime;
 use chrono::Utc;
-use dashmap::DashMap;
 use indexmap::IndexMap;
 use once_cell::sync::Lazy;
+use parking_lot::Mutex;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
@@ -162,7 +162,7 @@ pub struct FieldStat {
     pub distinct_stats: Vec<DistinctStat>,
 }
 
-const MAX_STAGED_FIELD_STATS_CACHE_ENTRIES: usize = 512;
+const MAX_STAGED_FIELD_STATS_CACHE_ENTRIES: usize = 4096;
 const STAGED_FIELD_STATS_CACHE_TTL: Duration = Duration::from_secs(900);
 
 /// Approximate bytes of tracked distinct values an inline
@@ -185,31 +185,86 @@ const TRACKED_VALUE_OVERHEAD_BYTES: usize =
 struct CachedFieldStats {
     max_field_statistics: usize,
     stats: Vec<FieldStat>,
-    /// Approximate heap bytes of `stats`, see [`field_stats_bytes`].
+    /// Heap bytes charged for this entry, including its key and headers.
     bytes: usize,
     inserted_at: Instant,
 }
 
-/// Approximate heap bytes retained by finished statistics.
-fn field_stats_bytes(stats: &[FieldStat]) -> usize {
-    stats
-        .iter()
-        .map(|stat| {
-            std::mem::size_of::<FieldStat>()
-                + stat.field_name.len()
-                + stat
-                    .distinct_stats
-                    .iter()
-                    .map(|distinct| {
-                        std::mem::size_of::<DistinctStat>() + distinct.distinct_value.len()
-                    })
-                    .sum::<usize>()
-        })
-        .sum()
+/// Heap allocations owned by the finished statistics, including unused capacity.
+fn field_stats_bytes(stats: &Vec<FieldStat>) -> usize {
+    stats.capacity() * size_of::<FieldStat>()
+        + stats
+            .iter()
+            .map(|stat| {
+                stat.field_name.capacity()
+                    + stat.distinct_stats.capacity() * size_of::<DistinctStat>()
+                    + stat
+                        .distinct_stats
+                        .iter()
+                        .map(|value| value.distinct_value.capacity())
+                        .sum::<usize>()
+            })
+            .sum::<usize>()
 }
 
-static STAGED_FIELD_STATS_CACHE: LazyLock<DashMap<PathBuf, CachedFieldStats>> =
-    LazyLock::new(DashMap::new);
+#[derive(Default)]
+struct StagedFieldStatsCache {
+    // Oldest first. Removing and reinserting a path resets its age.
+    entries: IndexMap<PathBuf, CachedFieldStats>,
+    bytes: usize,
+}
+
+impl StagedFieldStatsCache {
+    fn remove(&mut self, path: &Path) -> Option<CachedFieldStats> {
+        let entry = self.entries.shift_remove(path)?;
+        self.bytes -= entry.bytes;
+        Some(entry)
+    }
+
+    fn insert(
+        &mut self,
+        path: &Path,
+        max_field_statistics: usize,
+        stats: Vec<FieldStat>,
+        bytes: usize,
+    ) {
+        self.remove(path);
+        if bytes > MAX_INLINE_FIELD_STATS_BYTES {
+            debug!(path = %path.display(), bytes, "Not caching staged field statistics over the inline byte budget");
+            return;
+        }
+        let bytes = bytes + path.as_os_str().len() + size_of::<(PathBuf, CachedFieldStats)>();
+        if bytes > MAX_STAGED_FIELD_STATS_CACHE_BYTES {
+            return;
+        }
+        let now = Instant::now();
+        let mut evict = 0;
+        for entry in self.entries.values() {
+            if self.bytes + bytes <= MAX_STAGED_FIELD_STATS_CACHE_BYTES
+                && self.entries.len() - evict < MAX_STAGED_FIELD_STATS_CACHE_ENTRIES
+                && now.duration_since(entry.inserted_at) < STAGED_FIELD_STATS_CACHE_TTL
+            {
+                break;
+            }
+            self.bytes -= entry.bytes;
+            evict += 1;
+        }
+        self.entries.drain(..evict);
+        self.entries.insert(
+            path.to_owned(),
+            CachedFieldStats {
+                max_field_statistics,
+                stats,
+                bytes,
+                inserted_at: now,
+            },
+        );
+        self.bytes += bytes;
+    }
+}
+
+static STAGED_FIELD_STATS_CACHE: LazyLock<Mutex<StagedFieldStatsCache>> =
+    LazyLock::new(Default::default);
 
 /// Caches precomputed per-field statistics for a newly staged Parquet file so
 /// post-upload field stats publication can consume them in memory without
@@ -221,94 +276,15 @@ static STAGED_FIELD_STATS_CACHE: LazyLock<DashMap<PathBuf, CachedFieldStats>> =
 /// together stay within `MAX_STAGED_FIELD_STATS_CACHE_BYTES`.
 pub fn cache_staged_field_stats(path: &Path, max_field_statistics: usize, stats: Vec<FieldStat>) {
     let bytes = field_stats_bytes(&stats);
-    // Replacing an entry never keeps the old statistics.
-    STAGED_FIELD_STATS_CACHE.remove(path);
-    if bytes > MAX_INLINE_FIELD_STATS_BYTES {
-        debug!(
-            path = %path.display(),
-            bytes,
-            "Not caching staged field statistics over the inline byte budget"
-        );
-        return;
-    }
-    let now = Instant::now();
-    evict_staged_field_stats_over_bytes(MAX_STAGED_FIELD_STATS_CACHE_BYTES.saturating_sub(bytes));
-    if STAGED_FIELD_STATS_CACHE.len() >= MAX_STAGED_FIELD_STATS_CACHE_ENTRIES {
-        STAGED_FIELD_STATS_CACHE.retain(|_, entry| {
-            now.duration_since(entry.inserted_at) < STAGED_FIELD_STATS_CACHE_TTL
-        });
-        let mut attempts = 0usize;
-        while STAGED_FIELD_STATS_CACHE.len() >= MAX_STAGED_FIELD_STATS_CACHE_ENTRIES && attempts < 8
-        {
-            attempts += 1;
-            let mut oldest: Option<(Instant, PathBuf)> = None;
-            for entry in STAGED_FIELD_STATS_CACHE.iter() {
-                let ts = entry.value().inserted_at;
-                if oldest.as_ref().is_none_or(|(min_ts, _)| ts < *min_ts) {
-                    oldest = Some((ts, entry.key().clone()));
-                }
-            }
-            let Some((_, key)) = oldest else {
-                break;
-            };
-            STAGED_FIELD_STATS_CACHE.remove(&key);
-        }
-    }
-    STAGED_FIELD_STATS_CACHE.insert(
-        path.to_path_buf(),
-        CachedFieldStats {
-            max_field_statistics,
-            stats,
-            bytes,
-            inserted_at: now,
-        },
-    );
-}
-
-/// Evicts expired, then oldest, staged statistics until the entries hold at
-/// most `max_bytes` approximate bytes together.
-fn evict_staged_field_stats_over_bytes(max_bytes: usize) {
-    let total = || {
-        STAGED_FIELD_STATS_CACHE
-            .iter()
-            .map(|entry| entry.value().bytes)
-            .fold(0usize, usize::saturating_add)
-    };
-    if total() <= max_bytes {
-        return;
-    }
-    let now = Instant::now();
     STAGED_FIELD_STATS_CACHE
-        .retain(|_, entry| now.duration_since(entry.inserted_at) < STAGED_FIELD_STATS_CACHE_TTL);
-    let mut entries: Vec<(Instant, PathBuf, usize)> = STAGED_FIELD_STATS_CACHE
-        .iter()
-        .map(|entry| {
-            (
-                entry.value().inserted_at,
-                entry.key().clone(),
-                entry.value().bytes,
-            )
-        })
-        .collect();
-    entries.sort_by_key(|(inserted_at, _, _)| *inserted_at);
-    let mut held = entries
-        .iter()
-        .map(|(_, _, bytes)| *bytes)
-        .fold(0usize, usize::saturating_add);
-    for (_, path, bytes) in entries {
-        if held <= max_bytes {
-            break;
-        }
-        if STAGED_FIELD_STATS_CACHE.remove(&path).is_some() {
-            held = held.saturating_sub(bytes);
-        }
-    }
+        .lock()
+        .insert(path, max_field_statistics, stats, bytes);
 }
 
 /// Takes and removes cached field statistics for `path` if present, fresh, and computed
 /// with the same `max_field_statistics` bound.
 pub fn take_staged_field_stats(path: &Path, max_field_statistics: usize) -> Option<Vec<FieldStat>> {
-    let (_, cached) = STAGED_FIELD_STATS_CACHE.remove(path)?;
+    let cached = STAGED_FIELD_STATS_CACHE.lock().remove(path)?;
     if cached.inserted_at.elapsed() < STAGED_FIELD_STATS_CACHE_TTL
         && cached.max_field_statistics == max_field_statistics
     {
@@ -320,17 +296,14 @@ pub fn take_staged_field_stats(path: &Path, max_field_statistics: usize) -> Opti
 
 /// Removes any cached field statistics for `path` (e.g. when a staged file is retired).
 pub fn evict_staged_field_stats(path: &Path) {
-    STAGED_FIELD_STATS_CACHE.remove(path);
+    STAGED_FIELD_STATS_CACHE.lock().remove(path);
 }
 
 /// Clears all cached staged field statistics under memory pressure and returns
 /// the number of evicted entries.
 pub fn clear_staged_field_stats_cache() -> usize {
-    let len = STAGED_FIELD_STATS_CACHE.len();
-    if len > 0 {
-        STAGED_FIELD_STATS_CACHE.clear();
-    }
-    len
+    let old = std::mem::take(&mut *STAGED_FIELD_STATS_CACHE.lock());
+    old.entries.len()
 }
 
 fn filter_field_stats_for_schema(cached: Vec<FieldStat>, schema: &Schema) -> Vec<FieldStat> {
@@ -739,7 +712,9 @@ impl FieldStatsAccumulator {
     /// counted in, so they can differ from a count of the written file when
     /// that file's rows are in another order (such as clustered files).
     pub fn is_approximate(&self) -> bool {
-        self.field_counts.iter().any(|(_, state)| state.approximate)
+        self.field_counts
+            .iter()
+            .any(|(_, state)| state.hll.is_some())
     }
 
     /// Approximate heap bytes of the distinct values tracked by all fields.
@@ -965,12 +940,10 @@ fn accumulate_str_chunk<'a>(
             ordered.insert(value, count);
         }
         for (value, count) in ordered {
-            total.hll.add(value);
             total.track_value(Cow::Borrowed(value), count);
         }
     } else {
         for (&value, &count) in &scratch.str_counts {
-            total.hll.add(value);
             total.track_value(Cow::Borrowed(value), count);
         }
     }
@@ -1065,7 +1038,6 @@ fn accumulate_native_chunk<A, K, F>(
             *ordered.entry(&scratch.text_arena[start..end]).or_insert(0) += count;
         }
         for (value, count) in ordered {
-            total.hll.add(value);
             total.track_value(Cow::Borrowed(value), count);
         }
     } else {
@@ -1073,7 +1045,6 @@ fn accumulate_native_chunk<A, K, F>(
             scratch.format_buf.clear();
             format_row(&mut scratch.format_buf, row_idx, &mut fmt_at);
             let text = scratch.format_buf.as_str();
-            total.hll.add(text);
             total.track_value(Cow::Borrowed(text), count);
         }
     }
@@ -1105,7 +1076,6 @@ fn accumulate_generic_chunk(
     }
     total.total_count += chunk_len as i64;
     for (value, count) in chunk_counts {
-        total.hll.add(value);
         total.track_value(Cow::Borrowed(value), count);
     }
 }
@@ -1280,7 +1250,6 @@ fn accumulate_array_chunks<'a>(
         DataType::Null => {
             for offset in (0..len).step_by(MIN_TRACKED_DISTINCT_VALUES_PER_FIELD) {
                 let chunk_len = (len - offset).min(MIN_TRACKED_DISTINCT_VALUES_PER_FIELD) as i64;
-                total.hll.add(NULL_VALUE);
                 total.total_count += chunk_len;
                 total.track_value(Cow::Borrowed(NULL_VALUE), chunk_len);
             }
@@ -1366,13 +1335,12 @@ struct FieldCountState {
     field_name: String,
     total_count: i64,
     counts: FxHashMap<String, i64>,
-    hll: HyperLogLog,
+    hll: Option<HyperLogLog>,
     max_tracked_values: usize,
     /// Lower bound on the smallest count currently in `counts`. Tracked counts only ever grow, so a
     /// stale value stays a valid lower bound. Lets `track_value` reject candidates that cannot
     /// possibly evict anything without paying for a linear scan of `counts`.
     min_count_hint: i64,
-    approximate: bool,
     log_cardinality_cap: bool,
     /// Approximate heap bytes of the values in `counts`.
     retained_bytes: usize,
@@ -1399,10 +1367,9 @@ impl FieldCountState {
             field_name,
             total_count: 0,
             counts: FxHashMap::default(),
-            hll: HyperLogLog::new(),
+            hll: None,
             max_tracked_values: tracked_distinct_value_limit(max_field_statistics),
             min_count_hint: i64::MAX,
-            approximate: false,
             log_cardinality_cap,
             retained_bytes: 0,
         }
@@ -1410,7 +1377,6 @@ impl FieldCountState {
 
     #[cfg(test)]
     fn record_value(&mut self, value: Cow<'_, str>) {
-        self.hll.add(value.as_ref());
         self.total_count += 1;
         self.track_value(value, 1);
     }
@@ -1418,7 +1384,6 @@ impl FieldCountState {
     #[cfg(test)]
     fn merge_counts(&mut self, counts: HashMap<String, i64>) {
         for (value, count) in counts {
-            self.hll.add(&value);
             self.total_count += count;
             self.track_value(Cow::Owned(value), count);
         }
@@ -1426,15 +1391,12 @@ impl FieldCountState {
 
     #[cfg(test)]
     fn merge_state(&mut self, state: FieldCountState) {
-        self.hll.merge(&state.hll);
         self.total_count += state.total_count;
-
-        if state.approximate {
-            self.mark_approximate();
-        }
-
         for (value, count) in state.counts {
             self.track_value(Cow::Owned(value), count);
+        }
+        if let Some(hll) = state.hll {
+            self.sketch().merge(&hll);
         }
     }
 
@@ -1442,6 +1404,10 @@ impl FieldCountState {
         if let Some(existing_count) = self.counts.get_mut(value.as_ref()) {
             *existing_count += count;
             return;
+        }
+
+        if self.counts.len() >= self.max_tracked_values || self.hll.is_some() {
+            self.sketch().add(value.as_ref());
         }
 
         if self.counts.len() < self.max_tracked_values {
@@ -1452,8 +1418,6 @@ impl FieldCountState {
             self.counts.insert(value.into_owned(), count);
             return;
         }
-
-        self.mark_approximate();
 
         // `min_count_hint` is a lower bound on the smallest tracked count, so a candidate that
         // cannot beat the hint cannot beat the real minimum either. This short-circuits the common
@@ -1477,16 +1441,21 @@ impl FieldCountState {
         }
     }
 
-    fn mark_approximate(&mut self) {
-        if !self.approximate {
-            self.approximate = true;
+    /// Seed the sketch before an overflow can discard the first distinct value.
+    fn sketch(&mut self) -> &mut HyperLogLog {
+        self.hll.get_or_insert_with(|| {
             if self.log_cardinality_cap {
                 debug!(
                     "Field stats cardinality cap reached for stream {} field {}. Tracking bounded top-value candidates with max_tracked_values={}",
                     self.stream_name, self.field_name, self.max_tracked_values
                 );
             }
-        }
+            let mut hll = HyperLogLog::new();
+            for value in self.counts.keys() {
+                hll.add(value);
+            }
+            hll
+        })
     }
 
     fn current_min_value(&self) -> Option<(String, i64)> {
@@ -1501,8 +1470,8 @@ impl FieldCountState {
     }
 
     fn distinct_count(&self) -> i64 {
-        if self.approximate {
-            (self.hll.estimate().round() as i64).max(self.counts.len() as i64)
+        if let Some(hll) = &self.hll {
+            (hll.estimate().round() as i64).max(self.counts.len() as i64)
         } else {
             self.counts.len() as i64
         }
@@ -1524,6 +1493,7 @@ impl FieldCountState {
                 .then_with(|| left.distinct_value.cmp(&right.distinct_value))
         });
         distinct_stats.truncate(max_field_statistics);
+        distinct_stats.shrink_to_fit();
         distinct_stats
     }
 }
@@ -1535,6 +1505,7 @@ fn tracked_distinct_value_limit(max_field_statistics: usize) -> usize {
     )
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct HyperLogLog {
     registers: Vec<u8>,
 }
@@ -2291,7 +2262,7 @@ mod tests {
             let (_, old) = legacy_collect_field_counts("test", &batch, field.name(), 50).unwrap();
             let (_, new) = collect_field_counts("test", &batch, field.name(), 50).unwrap();
             assert_eq!(old.counts, new.counts);
-            assert_eq!(old.hll.registers, new.hll.registers);
+            assert_eq!(old.hll, new.hll);
         }
         for offset in (0..n).step_by(1024) {
             let chunk = batch.slice(offset, (n - offset).min(1024));
@@ -2300,7 +2271,7 @@ mod tests {
                     legacy_collect_field_counts("test", &chunk, field.name(), 50).unwrap();
                 let (_, new) = collect_field_counts("test", &chunk, field.name(), 50).unwrap();
                 assert_eq!(old.counts, new.counts);
-                assert_eq!(old.hll.registers, new.hll.registers);
+                assert_eq!(old.hll, new.hll);
             }
         }
         let dir = TempDir::new().unwrap();
@@ -2778,6 +2749,86 @@ mod tests {
     }
 
     #[test]
+    fn lazy_sketch_matches_eager_registers_across_evictions_and_compacts_top_values() {
+        use super::{Cow, HyperLogLog, MIN_TRACKED_DISTINCT_VALUES_PER_FIELD};
+
+        let mut state = FieldCountState::new("stream".into(), "field".into(), 50);
+        let mut eager = HyperLogLog::new();
+        let limit = MIN_TRACKED_DISTINCT_VALUES_PER_FIELD;
+        for id in 0..limit {
+            let value = format!("{id:04}");
+            eager.add(&value);
+            state.record_value(Cow::Owned(value));
+        }
+        state.record_value(Cow::Borrowed("0000"));
+        assert!(state.hll.is_none());
+        assert_eq!(state.total_count, (limit + 1) as i64);
+        assert_eq!(state.distinct_count(), limit as i64);
+        assert_eq!(state.counts["0000"], 2);
+
+        for id in limit..(3 * limit) {
+            let value = format!("{id:04}");
+            eager.add(&value);
+            state.track_value(Cow::Owned(value), 1);
+        }
+        eager.add("frequent");
+        state.track_value(Cow::Borrowed("frequent"), 100);
+        assert_eq!(state.hll.as_ref(), Some(&eager));
+        assert_eq!(state.distinct_count(), eager.estimate().round() as i64);
+
+        let top = state.into_distinct_stats(50);
+        assert_eq!(top.len(), 50);
+        assert_eq!(top.capacity(), 50);
+        assert_eq!(
+            (top[0].distinct_value.as_str(), top[0].count),
+            ("frequent", 100)
+        );
+        assert_eq!((top[1].distinct_value.as_str(), top[1].count), ("0000", 2));
+        assert_eq!(top[49].distinct_value, "0048");
+    }
+
+    #[test]
+    fn staged_cache_charges_capacity_and_evicts_the_oldest_entry() {
+        use super::{
+            MAX_INLINE_FIELD_STATS_BYTES, MAX_STAGED_FIELD_STATS_CACHE_BYTES,
+            StagedFieldStatsCache, field_stats_bytes,
+        };
+        use std::path::Path;
+
+        let mut stats = Vec::with_capacity(8);
+        let mut distinct_stats = Vec::with_capacity(50);
+        distinct_stats.push(DistinctStat {
+            distinct_value: String::with_capacity(64),
+            count: 1,
+        });
+        stats.push(FieldStat {
+            field_name: String::with_capacity(32),
+            count: 1,
+            distinct_count: 1,
+            distinct_stats,
+        });
+        assert_eq!(
+            field_stats_bytes(&stats),
+            8 * size_of::<FieldStat>() + 50 * size_of::<DistinctStat>() + 32 + 64
+        );
+
+        let mut cache = StagedFieldStatsCache::default();
+        for key in ["a", "b", "c", "d", "e"] {
+            let stats =
+                Vec::with_capacity((MAX_INLINE_FIELD_STATS_BYTES - 1024) / size_of::<FieldStat>());
+            let bytes = field_stats_bytes(&stats);
+            cache.insert(Path::new(key), 50, stats, bytes);
+            assert!(cache.bytes <= MAX_STAGED_FIELD_STATS_CACHE_BYTES);
+        }
+        assert!(cache.remove(Path::new("a")).is_none());
+        assert_eq!(cache.entries.len(), 4);
+        for key in ["b", "c", "d", "e"] {
+            assert!(cache.remove(Path::new(key)).is_some());
+        }
+        assert_eq!(cache.bytes, 0);
+    }
+
+    #[test]
     fn test_field_count_state_caps_high_cardinality_values() {
         let mut state =
             FieldCountState::new("test_stream".to_string(), "request_id".to_string(), 2);
@@ -2789,7 +2840,7 @@ mod tests {
             state.merge_counts(counts);
         }
 
-        assert!(state.approximate);
+        assert!(state.hll.is_some());
         assert_eq!(state.total_count, 100);
         assert_eq!(state.counts.len(), 8);
         assert!(state.distinct_count() > 80);

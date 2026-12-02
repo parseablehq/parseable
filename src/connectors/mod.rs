@@ -21,9 +21,14 @@ use std::sync::Arc;
 use actix_web_prometheus::PrometheusMetrics;
 use common::{processor::Processor, shutdown::Shutdown};
 use kafka::{
-    ConsumerRecord, KafkaContext, config::KafkaConfig, consumer::KafkaStreams,
-    metrics::KafkaMetricsCollector, processor::ParseableSinkProcessor,
-    rebalance_listener::RebalanceListener, sink::KafkaSinkConnector, state::StreamState,
+    KafkaContext,
+    config::KafkaConfig,
+    consumer::KafkaStreams,
+    metrics::KafkaMetricsCollector,
+    processor::{BatchAttempt, ParseableSinkProcessor},
+    rebalance_listener::RebalanceListener,
+    sink::KafkaSinkConnector,
+    state::StreamState,
 };
 use prometheus::Registry;
 use tokio::sync::RwLock;
@@ -77,7 +82,7 @@ async fn run_kafka2parseable<P>(
     shutdown_handle: Shutdown,
 ) -> anyhow::Result<()>
 where
-    P: Processor<Vec<ConsumerRecord>, ()> + Send + Sync + 'static,
+    P: Processor<BatchAttempt, ()> + Send + Sync + 'static,
 {
     info!("Initializing KafkaSink connector...");
 

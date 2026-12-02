@@ -18,75 +18,86 @@
 
 use crate::connectors::kafka::{ConsumerRecord, TopicPartition};
 use std::sync::Arc;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
-use tracing::{error, info};
+use tokio_util::sync::CancellationToken;
+use tracing::info;
+
+pub(super) const PARTITION_BYTES: u32 = 32 * 1024 * 1024;
+
+/// The byte reservation follows the record through queuing, batching and staging.
+pub struct QueuedRecord {
+    pub(super) record: ConsumerRecord,
+    pub(super) permit: OwnedSemaphorePermit,
+}
 
 #[derive(Clone)]
 pub struct PartitionStreamSender {
-    inner: mpsc::Sender<ConsumerRecord>,
-    notify: Arc<Notify>,
+    inner: mpsc::Sender<QueuedRecord>,
+    bytes: Arc<Semaphore>,
+    revoked: CancellationToken,
 }
 
 impl PartitionStreamSender {
-    fn new(inner: mpsc::Sender<ConsumerRecord>, notify: Arc<Notify>) -> Self {
-        Self { inner, notify }
-    }
-
     pub fn terminate(&self) {
-        self.notify.notify_waiters();
+        self.revoked.cancel();
     }
 
-    pub async fn send(&self, consumer_record: ConsumerRecord) {
-        if let Err(e) = self.inner.send(consumer_record).await {
-            error!("Failed to send message to partition stream: {:?}", e);
+    pub(super) async fn send<M: rdkafka::Message>(
+        &self,
+        msg: M,
+        configured_tenant: Option<&str>,
+        multi_tenant: bool,
+    ) -> anyhow::Result<()> {
+        let charge = msg
+            .payload()
+            .map_or(0, <[u8]>::len)
+            .saturating_add(msg.key().map_or(0, <[u8]>::len))
+            .clamp(1, PARTITION_BYTES as usize) as u32;
+        // Reserve before copying the librdkafka payload. An oversized record
+        // takes all permits and runs alone, so it can always make progress.
+        let result = tokio::select! {
+            biased;
+            _ = self.revoked.cancelled() => return Ok(()),
+            _ = self.inner.closed() => Err(anyhow::anyhow!("Kafka partition receiver closed")),
+            result = async {
+                let mut permit = self.bytes.clone().acquire_many_owned(charge).await?;
+                let slot = self.inner.reserve().await?;
+                let record = ConsumerRecord::from_message(msg, configured_tenant, multi_tenant);
+                if record.payload.is_none() && record.key.is_none() && charge > 1 {
+                    drop(permit.split((charge - 1) as usize));
+                }
+                slot.send(QueuedRecord { record, permit });
+                Ok(())
+            } => result,
+        };
+        if self.revoked.is_cancelled() {
+            Ok(())
+        } else {
+            result
         }
-    }
-
-    pub fn sender(&self) -> mpsc::Sender<ConsumerRecord> {
-        self.inner.clone()
     }
 }
 
 pub struct PartitionStreamReceiver {
-    inner: ReceiverStream<ConsumerRecord>,
+    inner: ReceiverStream<QueuedRecord>,
     topic_partition: TopicPartition,
-    notify: Arc<Notify>,
+    revoked: CancellationToken,
 }
 
 impl PartitionStreamReceiver {
-    fn new(
-        receiver: mpsc::Receiver<ConsumerRecord>,
-        topic_partition: TopicPartition,
-        notify: Arc<Notify>,
-    ) -> Self {
-        Self {
-            inner: ReceiverStream::new(receiver),
-            topic_partition,
-            notify,
-        }
-    }
-
-    /// Processes the stream with a provided callback and listens for termination.
-    ///
-    /// # Parameters
-    /// - `invoke`: A callback function that processes the `ReceiverStream<ConsumerRecord>`.
-    ///
-    /// # Behavior
-    /// - The callback runs until either the stream is completed or a termination signal is received.
     pub async fn run_drain<Fut, F>(self, f: F)
     where
-        F: Fn(ReceiverStream<ConsumerRecord>) -> Fut,
+        F: Fn(ReceiverStream<QueuedRecord>) -> Fut,
         Fut: futures_util::Future<Output = ()>,
     {
-        let notify = self.notify.clone();
-
         tokio::select! {
+            biased;
+            _ = self.revoked.cancelled() => {
+                info!("Received termination signal for {:?}.", self.topic_partition);
+            }
             _ = f(self.inner) => {
                 info!("PartitionStreamReceiver completed processing for {:?}.", self.topic_partition);
-            }
-            _ = notify.notified() => {
-                info!("Received termination signal for {:?}.", self.topic_partition);
             }
         }
     }
@@ -101,10 +112,66 @@ pub fn bounded(
     topic_partition: TopicPartition,
 ) -> (PartitionStreamSender, PartitionStreamReceiver) {
     let (tx, rx) = mpsc::channel(size);
-    let notify = Arc::new(Notify::new());
-
-    let sender = PartitionStreamSender::new(tx, notify.clone());
-    let receiver = PartitionStreamReceiver::new(rx, topic_partition, notify);
-
+    let revoked = CancellationToken::new();
+    let sender = PartitionStreamSender {
+        inner: tx,
+        bytes: Arc::new(Semaphore::new(PARTITION_BYTES as usize)),
+        revoked: revoked.clone(),
+    };
+    let receiver = PartitionStreamReceiver {
+        inner: ReceiverStream::new(rx),
+        topic_partition,
+        revoked,
+    };
     (sender, receiver)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::StreamExt;
+
+    fn message() -> rdkafka::message::OwnedMessage {
+        rdkafka::message::OwnedMessage::new(
+            Some(vec![0; 3]),
+            Some(vec![0; 2]),
+            "logs".into(),
+            rdkafka::message::Timestamp::NotAvailable,
+            0,
+            0,
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn partition_bytes_apply_backpressure_until_processing_releases_the_record() {
+        let (tx, mut rx) = bounded(10_000, TopicPartition::new("logs".into(), 0));
+        let _other_records = tx
+            .bytes
+            .clone()
+            .acquire_many_owned(PARTITION_BYTES - 5)
+            .await
+            .unwrap();
+        tx.send(message(), None, false).await.unwrap();
+        let next = tx.send(message(), None, false);
+        tokio::pin!(next);
+        assert!(futures_util::poll!(&mut next).is_pending());
+        let processing = rx.inner.next().await.unwrap();
+        assert!(futures_util::poll!(&mut next).is_pending());
+        drop(processing);
+        next.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn revoke_cancels_queued_receiver_and_blocked_sender() {
+        let (tx, rx) = bounded(1, TopicPartition::new("logs".into(), 0));
+        tx.send(message(), None, false).await.unwrap();
+        let next = tx.send(message(), None, false);
+        tokio::pin!(next);
+        assert!(futures_util::poll!(&mut next).is_pending());
+        tx.terminate();
+        next.await.unwrap();
+        rx.run_drain(|_| async { panic!("revoked receiver ran") })
+            .await;
+    }
 }

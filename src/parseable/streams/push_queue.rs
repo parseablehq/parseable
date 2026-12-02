@@ -58,7 +58,7 @@ enum Waiter {
     Blocking(u64),
     /// The job of a task awaiting `Stream::push_async`, admitted by
     /// `PushQueue::advance`.
-    Async(u64, Job),
+    Async(u64, Box<Job>),
 }
 
 impl State {
@@ -98,7 +98,7 @@ impl State {
                 return;
             }
             if let Some(Waiter::Async(_, job)) = self.line.pop_front() {
-                self.enqueue(job);
+                self.enqueue(*job);
             }
         }
     }
@@ -518,7 +518,7 @@ impl Stream {
                 // The job waits in line on its own. Leaders, flushes and
                 // other callers move it on; this task only awaits the answer.
                 let id = state.next_waiter();
-                state.line.push_back(Waiter::Async(id, job));
+                state.line.push_back(Waiter::Async(id, Box::new(job)));
                 Some(Parked { queue, id })
             }
         };
@@ -770,13 +770,15 @@ mod tests {
             ..Default::default()
         };
         let first = state.next_waiter();
-        state.line.push_back(Waiter::Async(first, job(1)));
+        state.line.push_back(Waiter::Async(first, Box::new(job(1))));
         let second = state.next_waiter();
-        state.line.push_back(Waiter::Async(second, job(MAX_BYTES)));
+        state
+            .line
+            .push_back(Waiter::Async(second, Box::new(job(MAX_BYTES))));
         let blocked = state.next_waiter();
         state.line.push_back(Waiter::Blocking(blocked));
         let last = state.next_waiter();
-        state.line.push_back(Waiter::Async(last, job(1)));
+        state.line.push_back(Waiter::Async(last, Box::new(job(1))));
 
         // The second job does not fit behind the first: nobody overtakes it.
         state.advance();
@@ -1373,8 +1375,10 @@ mod tests {
         assert_eq!(budget.used(), 0);
         assert_eq!(frees(), [true, true]);
 
-        // Eviction under memory pressure.
+        // Eviction under memory pressure: roll over the spilled segment first
+        // since spill is sticky per segment until flush.
         budget.set_limit(1 << 30);
+        stream.flush(true).unwrap();
         pushed(probed(2000..3000));
         assert!(budget.used() > 0);
         assert!(stream.evict_staging_memory() > 0);
@@ -1382,6 +1386,7 @@ mod tests {
         assert_eq!(frees(), [true; 3]);
 
         // Rollover: the flush detaches the segment under both locks.
+        stream.flush(true).unwrap();
         pushed(probed(3000..4000));
         assert!(budget.used() > 0);
         stream.flush(true).unwrap();

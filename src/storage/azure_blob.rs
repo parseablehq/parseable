@@ -45,7 +45,7 @@ use object_store::{
     path::Path as StorePath,
 };
 use relative_path::{RelativePath, RelativePathBuf};
-use tokio::{fs::OpenOptions, io::AsyncReadExt};
+use tokio::fs::OpenOptions;
 use tracing::error;
 use url::Url;
 
@@ -66,7 +66,9 @@ use super::{
     STREAM_METADATA_FILE_NAME,
     metrics_layer::MetricLayer,
     object_storage::{parseable_json_path, stream_data_listing_prefix},
-    partial_path, to_object_store_path,
+    partial_path,
+    s3::{read_file_for_single_put, upload_file_parts, use_single_put},
+    to_object_store_path,
 };
 use crate::storage::GET_OBJECTS_CONCURRENCY;
 
@@ -542,9 +544,15 @@ impl BlobStore {
         let total_size = meta.len() as usize;
         tracing::Span::current().record("total_bytes", total_size);
         let min_multipart_size = PARSEABLE.options.min_multipart_size as usize;
-        if total_size < min_multipart_size || !PARSEABLE.options.enable_multipart {
-            let mut data = Vec::new();
-            file.read_to_end(&mut data).await?;
+        if use_single_put(
+            total_size,
+            min_multipart_size,
+            PARSEABLE.options.enable_multipart,
+        ) {
+            // The body is exactly the file that was measured above. One that
+            // ended early or grew while it was read fails here and is never
+            // put.
+            let data = read_file_for_single_put(file, total_size).await?;
             let result = self.client.put(location, data.into()).await;
             increment_object_store_calls_by_date(
                 "PUT",
@@ -569,54 +577,31 @@ impl BlobStore {
             return Ok(());
         } else {
             let async_writer = self.client.put_multipart(location).await;
-            let mut async_writer = match async_writer {
+            let async_writer = match async_writer {
                 Ok(writer) => writer,
                 Err(err) => {
                     return Err(err.into());
                 }
             };
 
-            let mut data = Vec::new();
-            file.read_to_end(&mut data).await?;
-
-            // let mut upload_parts = Vec::new();
-
-            let has_final_partial_part = !total_size.is_multiple_of(min_multipart_size);
-            let num_full_parts = total_size / min_multipart_size;
-            let total_parts = num_full_parts + if has_final_partial_part { 1 } else { 0 };
-
-            // Upload each part with metrics
-            for part_number in 0..(total_parts) {
-                let start_pos = part_number * min_multipart_size;
-                let end_pos = if part_number == num_full_parts && has_final_partial_part {
-                    // Last part might be smaller than 5MB (which is allowed)
-                    total_size
-                } else {
-                    // All other parts must be at least 5MB
-                    start_pos + min_multipart_size
-                };
-
-                // Extract this part's data
-                let part_data = data[start_pos..end_pos].to_vec();
-
-                let result = async_writer.put_part(part_data.into()).await;
-                if result.is_err() {
-                    return Err(result.err().unwrap().into());
-                }
-                increment_object_store_calls_by_date(
-                    "PUT_MULTIPART",
-                    &Utc::now().date_naive().to_string(),
-                    tenant,
-                );
-            }
-
-            // Track multipart completion
-            let complete_result = async_writer.complete().await;
-            if let Err(err) = complete_result {
-                error!("Failed to complete multipart upload. {:?}", err);
-                async_writer.abort().await?;
-                return Err(err.into());
-            }
+            // The file is read one part at a time, never whole, and has to
+            // be exactly as long as it was measured. A read, part or
+            // completion failure aborts the upload, and so does dropping it
+            // when the task is cancelled, so that no blocks are left behind.
+            upload_file_parts(
+                &mut file,
+                async_writer,
+                total_size,
+                min_multipart_size,
+                || {
+                    increment_object_store_calls_by_date(
+                        "PUT_MULTIPART",
+                        &Utc::now().date_naive().to_string(),
+                        tenant,
+                    )
+                },
+            )
+            .await?;
         }
         Ok(())
     }

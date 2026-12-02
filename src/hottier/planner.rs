@@ -5,17 +5,13 @@ use std::{
 
 use chrono::{DateTime, Utc};
 
-use crate::{
-    catalog::manifest::{File, Manifest},
-    utils::extract_datetime,
-};
+use crate::{catalog::manifest::Manifest, utils::extract_datetime};
 
 #[derive(Debug)]
 pub(super) struct WorkItem {
     pub timestamp: DateTime<Utc>,
-    pub minute_path: PathBuf,
-    pub local_path: PathBuf,
-    pub file: File,
+    pub path: String,
+    pub size: u64,
 }
 
 #[derive(Debug, Default)]
@@ -32,59 +28,50 @@ pub(super) fn build_work(
     cache_root: &Path,
     is_valid_local: impl Fn(&Path, u64) -> bool,
 ) -> WorkPlan {
-    let discovered = manifests
+    let files = manifests
         .values()
         .flatten()
-        .flat_map(|manifest| manifest.files.iter())
-        .filter_map(|file| {
-            extract_datetime(&file.file_path).map(|timestamp| (timestamp.and_utc(), file))
-        })
-        .collect::<Vec<_>>();
-    let mut unique = BTreeMap::new();
-    for (timestamp, file) in discovered {
-        unique
-            .entry(file.file_path.clone())
-            .or_insert((timestamp, file));
-    }
-    let mut files = unique.into_values().collect::<Vec<_>>();
-    let source_watermark = files.iter().map(|(timestamp, _)| *timestamp).max();
-    let Some(watermark) = source_watermark else {
+        .flat_map(|manifest| &manifest.files);
+    let Some(watermark) = files
+        .clone()
+        .filter_map(|file| extract_datetime(&file.file_path))
+        .max()
+        .map(|ts| ts.and_utc())
+    else {
         return WorkPlan::default();
     };
     let cutoff = watermark - chrono::Duration::minutes(latest_minutes as i64);
-
-    let active = files
-        .drain(..)
-        .filter(|(timestamp, _)| *timestamp > cutoff)
-        .collect::<Vec<_>>();
-    let active_minute_paths = active
-        .iter()
-        .filter_map(|(_, file)| {
-            minute_ancestor(&cache_root.join(&file.file_path)).map(Path::to_path_buf)
-        })
-        .collect();
-    let inventory_files = active.len();
-    let mut items = active
-        .into_iter()
-        .filter_map(|(timestamp, file)| {
-            let local_path = cache_root.join(&file.file_path);
-            if is_valid_local(&local_path, file.file_size) {
-                return None;
-            }
-            let minute_path = minute_ancestor(&local_path)?.to_path_buf();
-            Some(WorkItem {
+    let mut seen = BTreeSet::new();
+    let mut active_minute_paths = BTreeSet::new();
+    let mut items = Vec::new();
+    for file in files {
+        let Some(timestamp) = extract_datetime(&file.file_path).map(|ts| ts.and_utc()) else {
+            continue;
+        };
+        if timestamp <= cutoff || !seen.insert(file.file_path.as_str()) {
+            continue;
+        }
+        let Ok(local_path) = super::hot_tier_disk_path(cache_root, &file.file_path) else {
+            continue;
+        };
+        let Some(minute) = minute_ancestor(&local_path) else {
+            continue;
+        };
+        active_minute_paths.insert(minute.to_owned());
+        if !is_valid_local(&local_path, file.file_size) {
+            items.push(WorkItem {
                 timestamp,
-                minute_path,
-                local_path,
-                file: file.clone(),
-            })
-        })
-        .collect::<Vec<_>>();
+                path: file.file_path.clone(),
+                size: file.file_size,
+            });
+        }
+    }
+    let inventory_files = seen.len();
     items.sort_by(|left, right| {
         right
             .timestamp
             .cmp(&left.timestamp)
-            .then_with(|| right.file.file_path.cmp(&left.file.file_path))
+            .then_with(|| right.path.cmp(&left.path))
     });
 
     WorkPlan {
@@ -176,7 +163,7 @@ mod tests {
         assert_eq!(
             plan.items
                 .iter()
-                .map(|item| item.file.file_path.as_str())
+                .map(|item| item.path.as_str())
                 .collect::<Vec<_>>(),
             vec![
                 "logs/date=2026-07-16/hour=12/minute=14/b.parquet",
@@ -184,6 +171,43 @@ mod tests {
                 "logs/date=2026-07-16/hour=12/minute=00/z.parquet",
             ]
         );
+    }
+
+    #[test]
+    fn cutoff_and_duplicates_are_filtered_before_local_checks() {
+        let active = "logs/date=2026-07-16/hour=12/minute=15/a.parquet";
+        let manifests = BTreeMap::from([(
+            "date=2026-07-16".into(),
+            vec![Manifest {
+                files: vec![
+                    file("logs/date=2026-07-16/hour=12/minute=00/old.parquet", 5),
+                    file(active, 7),
+                    file(active, 999),
+                ],
+                ..Manifest::default()
+            }],
+        )]);
+        let checks = std::cell::Cell::new(0);
+        let plan = build_work(&manifests, 15, Path::new("/cache"), |_, size| {
+            checks.set(checks.get() + 1);
+            assert_eq!(size, 7);
+            false
+        });
+        assert_eq!(checks.get(), 1);
+        assert_eq!(plan.inventory_files, 1);
+        let [
+            super::WorkItem {
+                path,
+                size,
+                timestamp,
+            },
+        ] = plan.items.as_slice()
+        else {
+            panic!("expected one missing file")
+        };
+        assert_eq!(path, active);
+        assert_eq!(*size, 7);
+        assert_eq!(Some(*timestamp), plan.source_watermark);
     }
 
     #[test]

@@ -275,6 +275,7 @@ mod action {
             .into_iter()
             .filter(|date| string_to_date(date) < retain_until)
             .collect_vec();
+        let mut failed_deletions = std::collections::HashSet::new();
         let dates = dates_to_delete.clone();
         if !dates.is_empty() {
             let delete_tasks = FuturesUnordered::new();
@@ -292,22 +293,30 @@ mod action {
                 // The tenant's own data, not a same-named stream of the default tenant.
                 let stream_name = &stream_name;
                 delete_tasks.push(async move {
-                    PARSEABLE
+                    let result = PARSEABLE
                         .metastore
                         .delete_stream_partition(stream_name, &date, tenant_id)
-                        .await
-                        .map_err(crate::metastore::MetastoreError::into_storage_error)
+                        .await;
+                    (date, result)
                 });
             }
 
             let res: Vec<_> = delete_tasks.collect().await;
 
-            for res in res {
-                if let Err(err) = res {
-                    error!("Failed to run delete task {err:?}");
-                    return;
+            for (date, result) in res {
+                if let Err(err) = result {
+                    error!(%date, "Failed to run delete task {err:?}");
+                    failed_deletions.insert(date);
                 }
             }
+        }
+
+        if let Some(manager) = crate::hottier::GLOBAL_HOTTIER.get()
+            && let Err(err) = manager
+                .prune_retention_dates(&stream_name, tenant_id, retain_until, &failed_deletions)
+                .await
+        {
+            error!(%stream_name, ?tenant_id, %err, "Failed to prune hot-tier retention partitions");
         }
     }
 

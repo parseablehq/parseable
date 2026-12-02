@@ -39,7 +39,9 @@ use parquet::{
     file::{
         FOOTER_SIZE,
         metadata::SortingColumn,
-        properties::{BloomFilterPosition, WriterProperties},
+        properties::{
+            BloomFilterPosition, WriterProperties, WriterPropertiesBuilder, WriterVersion,
+        },
         reader::FileReader,
         serialized_reader::SerializedFileReader,
         writer::SerializedFileWriter,
@@ -62,7 +64,10 @@ use std::{
     sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::task::JoinSet;
+use tokio::{
+    sync::{Semaphore, SemaphorePermit},
+    task::JoinSet,
+};
 use tracing::{debug, error, info, info_span, instrument, trace, warn};
 use ulid::Ulid;
 
@@ -79,7 +84,10 @@ use crate::{
     metrics,
     option::Mode,
     parseable::{DEFAULT_TENANT, PARSEABLE},
-    storage::{StreamType, object_storage::to_bytes, retention::Retention},
+    storage::{
+        StreamType, field_stats::MAX_INLINE_FIELD_STATS_BYTES, object_storage::to_bytes,
+        retention::Retention,
+    },
     sync::FLUSH_AND_CONVERT_RUNTIME,
     utils::{
         arrow::try_adapt_batch,
@@ -144,6 +152,62 @@ fn log_conversion_threads(var: Option<&str>, cpus: usize) -> usize {
     var.and_then(|var| var.trim().parse::<usize>().ok())
         .filter(|&threads| threads > 0)
         .unwrap_or_else(|| (cpus / 2).clamp(2, 8))
+}
+
+/// Admission is process-wide across scheduled stream conversions. All waiting
+/// happens before dispatch so nested Rayon work can still use the entire pool.
+static CONVERSION_MEMORY_BUDGET: Lazy<ConversionMemoryBudget> = Lazy::new(|| {
+    let bytes = std::env::var("P_CONVERSION_MEMORY_BUDGET_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&bytes| bytes > 0)
+        .unwrap_or(512 * 1024 * 1024);
+    ConversionMemoryBudget::new(bytes)
+});
+
+struct ConversionMemoryBudget {
+    semaphore: Semaphore,
+    permits: u32,
+    bytes_per_permit: u64,
+}
+
+impl ConversionMemoryBudget {
+    fn new(bytes: u64) -> Self {
+        // Use exact byte permits wherever possible. Larger budgets need
+        // coarser units because acquire_many accepts at most u32::MAX.
+        let bytes = bytes.max(1);
+        let max_permits = u64::from(u32::MAX).min(Semaphore::MAX_PERMITS as u64);
+        let bytes_per_permit = bytes.div_ceil(max_permits).max(1);
+        let permits = (bytes / bytes_per_permit).max(1) as u32;
+        Self {
+            semaphore: Semaphore::new(permits as usize),
+            permits,
+            bytes_per_permit,
+        }
+    }
+
+    fn is_exclusive(&self, staged_bytes: u64) -> bool {
+        let estimated = staged_bytes
+            .saturating_mul(4)
+            .max(LOG_PARALLEL_WAVE_SOFT_BYTES as u64);
+        estimated.div_ceil(self.bytes_per_permit) >= u64::from(self.permits)
+    }
+
+    async fn acquire(&self, staged_bytes: u64) -> SemaphorePermit<'_> {
+        // IPC can be compressed. Allow room for decoded rows, read-ahead,
+        // and encoder state, and charge at least one wave even for a small
+        // snapshot. A stream larger than the budget runs alone.
+        let estimated = staged_bytes
+            .saturating_mul(4)
+            .max(LOG_PARALLEL_WAVE_SOFT_BYTES as u64);
+        let permits = estimated
+            .div_ceil(self.bytes_per_permit)
+            .min(u64::from(self.permits)) as u32;
+        self.semaphore
+            .acquire_many(permits)
+            .await
+            .expect("conversion semaphore stays open")
+    }
 }
 
 const INPROCESS_DIR_PREFIX: &str = "processing_";
@@ -751,11 +815,12 @@ struct LogRowGroupSource<I> {
     /// batches missing many columns budget their post-adaptation footprint.
     merged_row_bytes: usize,
     stats: Option<crate::storage::field_stats::FieldStatsAccumulator>,
-    /// When set, `stats` is dropped as soon as it exceeds this inline budget
-    /// (see `FieldStatsAccumulator::exceeds_inline_budget`), releasing its
-    /// tracked values; the file's statistics are then computed after the
-    /// write from the file itself.
-    inline_stats_max_bytes: Option<usize>,
+    /// When set, `stats` is dropped as soon as it exceeds `(max_bytes, drop_on_approximate)`,
+    /// releasing its tracked values; the file's statistics are then computed after
+    /// the write from the file itself. Clustered conversion sets `drop_on_approximate = true`
+    /// because row-order changes affect approximate counts; unclustered conversion
+    /// feeds exact file order and only drops when retained bytes exceed `max_bytes`.
+    inline_stats_budget: Option<(usize, bool)>,
     /// Whether row groups report the bytes their rows retain.
     measure_retained_bytes: bool,
     exhausted: bool,
@@ -778,7 +843,7 @@ impl<I: Iterator<Item = (usize, Result<RecordBatch, ArrowError>)>> LogRowGroupSo
             merged_columns: 0,
             merged_row_bytes: 0,
             stats,
-            inline_stats_max_bytes: None,
+            inline_stats_budget: None,
             measure_retained_bytes: false,
             exhausted: false,
         }
@@ -791,10 +856,10 @@ impl<I: Iterator<Item = (usize, Result<RecordBatch, ArrowError>)>> LogRowGroupSo
         self
     }
 
-    /// Drops the statistics once they exceed `max_bytes` or become
-    /// approximate, see [`Self::inline_stats_max_bytes`].
-    fn with_inline_stats_budget(mut self, max_bytes: usize) -> Self {
-        self.inline_stats_max_bytes = Some(max_bytes);
+    /// Drops the statistics once they exceed `max_bytes` (and, when
+    /// `drop_on_approximate` is true, once they become approximate).
+    fn with_inline_stats_budget(mut self, max_bytes: usize, drop_on_approximate: bool) -> Self {
+        self.inline_stats_budget = Some((max_bytes, drop_on_approximate));
         self
     }
 
@@ -903,14 +968,21 @@ impl<I: Iterator<Item = (usize, Result<RecordBatch, ArrowError>)>> LogRowGroupSo
         }
 
         let newly_finished = self.finisher.finish(decoded)?;
-        // Statistics see every batch whole and in source order, whatever row
-        // groups its rows end up in.
+        // Unclustered conversion feeds batches in exact file order, so
+        // approximate HLL counts remain identical to a post-write reread; drop
+        // inline stats only if retained heap exceeds the configured byte budget.
         if let Some(stats) = self.stats.as_mut() {
             for batch in &newly_finished {
                 stats.update(batch);
                 if self
-                    .inline_stats_max_bytes
-                    .is_some_and(|max_bytes| stats.exceeds_inline_budget(max_bytes))
+                    .inline_stats_budget
+                    .is_some_and(|(max_bytes, drop_on_approximate)| {
+                        if drop_on_approximate {
+                            stats.exceeds_inline_budget(max_bytes)
+                        } else {
+                            stats.retained_bytes() > max_bytes
+                        }
+                    })
                 {
                     self.stats = None;
                     break;
@@ -1737,6 +1809,48 @@ impl StartupSyncPlan {
         outcome.claim = Some(claim);
         stream.finish_arrow_file_conversion(outcome)
     }
+}
+
+/// Set fallback encodings on Parquet leaf paths. List elements have a repeated
+/// `list` group in the Parquet schema, and map entries keep their Arrow names.
+fn parquet_field_encodings(
+    mut props: WriterPropertiesBuilder,
+    path: &mut Vec<String>,
+    field: &Field,
+) -> WriterPropertiesBuilder {
+    use arrow_schema::DataType;
+
+    path.push(field.name().clone());
+    match field.data_type() {
+        DataType::Utf8 | DataType::LargeUtf8 => {
+            props = props.set_column_encoding(
+                ColumnPath::new(path.clone()),
+                Encoding::DELTA_LENGTH_BYTE_ARRAY,
+            );
+        }
+        DataType::Timestamp(_, _) => {
+            props = props
+                .set_column_encoding(ColumnPath::new(path.clone()), Encoding::DELTA_BINARY_PACKED);
+        }
+        DataType::Struct(children) => {
+            for child in children {
+                props = parquet_field_encodings(props, path, child);
+            }
+        }
+        DataType::List(element)
+        | DataType::LargeList(element)
+        | DataType::FixedSizeList(element, _)
+        | DataType::ListView(element)
+        | DataType::LargeListView(element) => {
+            path.push("list".into());
+            props = parquet_field_encodings(props, path, element);
+            path.pop();
+        }
+        DataType::Map(entries, _) => props = parquet_field_encodings(props, path, entries),
+        _ => {}
+    }
+    path.pop();
+    props
 }
 
 impl Stream {
@@ -2979,6 +3093,8 @@ impl Stream {
         let row_group_bytes =
             (self.options.row_group_bytes > 0).then_some(self.options.row_group_bytes);
         let mut props = WriterProperties::builder()
+            .set_writer_version(WriterVersion::PARQUET_1_0)
+            .set_dictionary_page_size_limit(256 * 1024)
             .set_max_row_group_row_count(Some(self.options.row_group_size))
             .set_max_row_group_bytes(row_group_bytes)
             .set_compression(self.options.parquet_compression.into())
@@ -2986,6 +3102,11 @@ impl Stream {
                 ColumnPath::new(vec![time_partition_field.to_string()]),
                 Encoding::DELTA_BINARY_PACKED,
             );
+
+        let mut path = Vec::new();
+        for field in merged_schema.fields() {
+            props = parquet_field_encodings(props, &mut path, field);
+        }
 
         // Build sorting columns. For OTel-metrics streams, put
         // `metric_name` ahead of the time partition so per-page parquet
@@ -3058,7 +3179,15 @@ impl Stream {
             for partition in custom_partition.split(',') {
                 if let Ok(idx) = merged_schema.index_of(partition) {
                     let column_path = ColumnPath::new(vec![partition.to_string()]);
-                    props = props.set_column_encoding(column_path, Encoding::DELTA_BYTE_ARRAY);
+                    if matches!(
+                        merged_schema.field(idx).data_type(),
+                        arrow_schema::DataType::Utf8
+                            | arrow_schema::DataType::LargeUtf8
+                            | arrow_schema::DataType::Binary
+                            | arrow_schema::DataType::LargeBinary
+                    ) {
+                        props = props.set_column_encoding(column_path, Encoding::DELTA_BYTE_ARRAY);
+                    }
 
                     sorting_column_vec.push(SortingColumn {
                         column_idx: idx as i32,
@@ -3832,7 +3961,7 @@ impl Stream {
             &schema,
             &props,
             time_partition,
-            cluster_key,
+            cluster_key.as_ref(),
         );
         let artifacts = match write_result {
             Ok(Some(artifacts)) => {
@@ -3960,7 +4089,7 @@ impl Stream {
         schema: &Arc<Schema>,
         props: &WriterProperties,
         time_partition: Option<&String>,
-        cluster_key: Option<LogClusterKey>,
+        cluster_key: Option<&LogClusterKey>,
     ) -> Result<Option<WrittenParquetArtifacts>, StagingError> {
         let _span = info_span!(
             "write_parquet_part_file",
@@ -4050,7 +4179,7 @@ impl Stream {
         schema: &Arc<Schema>,
         props: &WriterProperties,
         time_partition: Option<&String>,
-        key: LogClusterKey,
+        key: &LogClusterKey,
         collect_stats_max: Option<usize>,
         in_flight: usize,
     ) -> Result<WrittenParquetArtifacts, StagingError> {
@@ -4078,7 +4207,7 @@ impl Stream {
         schema: &Arc<Schema>,
         props: &WriterProperties,
         time_partition: Option<&String>,
-        key: LogClusterKey,
+        key: &LogClusterKey,
         collect_stats_max: Option<usize>,
         in_flight: usize,
     ) -> Result<WrittenParquetArtifacts, StagingError> {
@@ -4236,8 +4365,11 @@ impl Stream {
                 let mut timings = LogParquetPhaseTimings::default();
                 for batch in record_reader.merged_iter(schema.clone(), time_partition.cloned()) {
                     let batch = batch?;
-                    if let Some(stats) = stats.as_mut() {
-                        stats.update(&batch);
+                    if stats.as_mut().is_some_and(|acc| {
+                        acc.update(&batch);
+                        acc.retained_bytes() > MAX_INLINE_FIELD_STATS_BYTES
+                    }) {
+                        stats = None;
                     }
                     timings.rows += batch.num_rows();
                     writer.write(&batch)?;
@@ -4276,7 +4408,8 @@ impl Stream {
                 finisher.part_path = Some(part_path.to_path_buf());
             }
             let mut source = LogRowGroupSource::new(batches, finisher, max_rows, max_bytes, stats)
-                .with_merged_schema(merged_columns, merged_row_bytes);
+                .with_merged_schema(merged_columns, merged_row_bytes)
+                .with_inline_stats_budget(MAX_INLINE_FIELD_STATS_BYTES, false);
             let mut timings = LogParquetPhaseTimings::default();
             let prepare = |source: &mut LogRowGroupSource<_>,
                            timings: &mut LogParquetPhaseTimings| {
@@ -4607,21 +4740,32 @@ impl Stream {
     /// The query calls this on its immutable lease, propagating access/metadata
     /// failures while retaining the uploader's corrupt/empty-file skip policy.
     pub(crate) fn validate_parquet_file(path: &Path, stream_name: &str) -> std::io::Result<bool> {
+        Ok(Self::validate_parquet_file_metadata(path, stream_name)?.is_some())
+    }
+
+    /// Validates a staged Parquet file and returns its parsed footer metadata
+    /// when non-empty, allowing callers to reuse certified column statistics
+    /// without reopening the file.
+    pub(crate) fn validate_parquet_file_metadata(
+        path: &Path,
+        stream_name: &str,
+    ) -> std::io::Result<Option<Arc<parquet::file::metadata::ParquetMetaData>>> {
         let file = std::fs::File::open(path)?;
         let size = file.metadata()?.len();
         if size < FOOTER_SIZE as u64 {
             error!(
                 "Invalid parquet file {path:?} detected for stream {stream_name}, size: {size} bytes"
             );
-            return Ok(false);
+            return Ok(None);
         }
         match SerializedFileReader::new(file) {
             Ok(reader) => {
-                let valid = reader.metadata().file_metadata().num_rows() != 0;
-                if !valid {
+                let metadata = reader.metadata();
+                if metadata.file_metadata().num_rows() == 0 {
                     error!("Invalid parquet file {path:?} for stream {stream_name}: no rows");
+                    return Ok(None);
                 }
-                Ok(valid)
+                Ok(Some(Arc::new(metadata.clone())))
             }
             Err(parquet::errors::ParquetError::External(error)) => {
                 // Actual filesystem read errors are capture failures too.
@@ -4631,13 +4775,13 @@ impl Stream {
                         error!(
                             "Failed to read parquet file {path:?} for stream {stream_name}: {error}"
                         );
-                        Ok(false)
+                        Ok(None)
                     }
                 }
             }
             Err(error) => {
                 error!("Failed to read parquet file {path:?} for stream {stream_name}: {error}");
-                Ok(false)
+                Ok(None)
             }
         }
     }
@@ -5450,17 +5594,16 @@ impl Stream {
             }
         };
         for entry in entries.flatten() {
+            // Skip `processing_*` directories because they may belong to an
+            // overlapping conversion cycle already holding its own permit.
             if entry
                 .file_name()
                 .to_str()
                 .is_some_and(|s| s.starts_with(INPROCESS_DIR_PREFIX))
             {
-                if let Ok(children) = entry.path().read_dir() {
-                    bytes += children.flatten().map(arrow_bytes).sum::<u64>();
-                }
-            } else {
-                bytes += arrow_bytes(entry);
+                continue;
             }
+            bytes += arrow_bytes(entry);
         }
         bytes
     }
@@ -5669,15 +5812,30 @@ impl Streams {
                             }
                         }
                     }
-                    ready.sort_by_cached_key(|(_, stream, _)| std::cmp::Reverse(stream.pending_conversion_bytes()));
+                    // Rotate every writer before inventorying source bytes. Keep the
+                    // estimate for admission so the scheduler lists each stream once.
+                    let mut ready: Vec<_> = ready.into_iter().map(|(tenant, stream, recovery)| {
+                        (stream.pending_conversion_bytes(), tenant, stream, recovery)
+                    }).collect();
+                    // Dispatch non-exclusive streams before exclusive ones so a
+                    // single giant stream does not head-of-line block parallel
+                    // conversions of smaller streams.
+                    ready.sort_by_key(|(bytes, ..)| {
+                        (
+                            CONVERSION_MEMORY_BUDGET.is_exclusive(*bytes),
+                            std::cmp::Reverse(*bytes),
+                        )
+                    });
                     (ready, failure)
                 })
                 .await
                 .map_err(std::io::Error::other)?;
             let mut completions = Vec::with_capacity(ready.len());
-            for (tenant, stream, recovery) in ready {
+            for (bytes, tenant, stream, recovery) in ready {
+                let permit = CONVERSION_MEMORY_BUDGET.acquire(bytes).await;
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 LOG_CONVERSION_THREADPOOL.spawn_fifo(move || {
+                    let _permit = permit;
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         stream.convert_flushed(shutdown_signal, &tenant, recovery)
                     }))
@@ -5985,6 +6143,121 @@ mod log_parquet_pipeline_tests {
             .downcast_ref::<TimestampMillisecondArray>()
             .unwrap();
         assert!(timestamps.values().windows(2).all(|pair| pair[0] > pair[1]));
+    }
+
+    #[test]
+    fn parquet_writer_uses_typed_dictionary_fallbacks_and_zstd_level() {
+        // Read the real environment through the writer without changing the
+        // compression setting for other tests running in this process.
+        const CHILD: &str = "PARSEABLE_TEST_ZSTD_WRITER";
+        if std::env::var_os(CHILD).is_none() {
+            let name = format!(
+                "{}::parquet_writer_uses_typed_dictionary_fallbacks_and_zstd_level",
+                module_path!().split_once("::").unwrap().1,
+            );
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env(CHILD, "1")
+                .env("P_PARQUET_ZSTD_LEVEL", "7")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+
+        let dir = TempDir::new().unwrap();
+        let stream = log_stream(
+            &dir,
+            "encodings",
+            Options {
+                row_group_size: 262_144,
+                parquet_compression: crate::option::Compression::Zstd,
+                ..Default::default()
+            },
+        );
+        let mut fields = log_schema(true).fields().to_vec();
+        fields.extend([
+            Arc::new(Field::new("large", DataType::LargeUtf8, true)),
+            Arc::new(Field::new(
+                "event_time",
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+                true,
+            )),
+        ]);
+        let props = stream.parquet_writer_props(
+            &Schema::new(fields),
+            None,
+            Some(&"region".to_owned()),
+            false,
+        );
+        assert_eq!(props.dictionary_page_size_limit(), 256 * 1024);
+        assert_eq!(props.max_row_group_row_count(), Some(262_144));
+        assert_eq!(props.writer_version(), WriterVersion::PARQUET_1_0);
+        assert!(!props.offset_index_disabled());
+        for (parts, encoding) in [
+            (vec!["message"], Encoding::DELTA_LENGTH_BYTE_ARRAY),
+            (vec!["large"], Encoding::DELTA_LENGTH_BYTE_ARRAY),
+            (vec!["attrs", "label"], Encoding::DELTA_LENGTH_BYTE_ARRAY),
+            (
+                vec!["tags", "list", "item"],
+                Encoding::DELTA_LENGTH_BYTE_ARRAY,
+            ),
+            (vec!["region"], Encoding::DELTA_BYTE_ARRAY),
+            (vec![DEFAULT_TIMESTAMP_KEY], Encoding::DELTA_BINARY_PACKED),
+            (vec!["event_time"], Encoding::DELTA_BINARY_PACKED),
+        ] {
+            let path = ColumnPath::new(parts.into_iter().map(str::to_owned).collect());
+            assert_eq!(props.encoding(&path), Some(encoding), "{path}");
+            assert!(props.dictionary_enabled(&path));
+            assert_eq!(
+                props.statistics_enabled(&path),
+                parquet::file::properties::EnabledStatistics::Page
+            );
+            assert_eq!(
+                props.compression(&path),
+                parquet::basic::Compression::ZSTD(parquet::basic::ZstdLevel::try_new(7).unwrap())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn conversion_admission_bounds_concurrency_and_runs_oversized_streams_alone() {
+        const MIB: u64 = 1024 * 1024;
+        let budget = ConversionMemoryBudget::new(256 * MIB);
+        let first = budget.acquire(32 * MIB).await;
+        let second = budget.acquire(16 * MIB).await;
+        assert_eq!(budget.semaphore.available_permits(), 64 * MIB as usize);
+        let third = budget.acquire(32 * MIB);
+        tokio::pin!(third);
+        assert!(futures::poll!(&mut third).is_pending());
+        drop(second);
+        let third = tokio::time::timeout(Duration::from_secs(1), third)
+            .await
+            .unwrap();
+        assert_eq!(budget.semaphore.available_permits(), 0);
+
+        let oversized = budget.acquire(u64::MAX);
+        tokio::pin!(oversized);
+        drop(first);
+        assert!(futures::poll!(&mut oversized).is_pending());
+        drop(third);
+        let exclusive = tokio::time::timeout(Duration::from_secs(1), oversized)
+            .await
+            .unwrap();
+        assert_eq!(budget.semaphore.available_permits(), 0);
+        drop(exclusive);
+        assert_eq!(budget.semaphore.available_permits(), 256 * MIB as usize);
+
+        // Coarser units also work for budgets above Tokio's acquire_many limit.
+        let large = ConversionMemoryBudget::new(u64::MAX);
+        let _exclusive = large.acquire(u64::MAX).await;
+        assert_eq!(large.semaphore.available_permits(), 0);
     }
 
     #[test]
@@ -6558,13 +6831,13 @@ mod log_parquet_pipeline_tests {
     #[test]
     fn log_conversion_collects_field_stats_of_every_batch_in_order() {
         let dir = TempDir::new().unwrap();
-        let files = stage_arrow_files(&dir, 3, 2, 1500);
+        let files = stage_arrow_files(&dir, 3, 2, 150);
         let staging = log_stream(
             &dir,
             "log-pipeline-stats",
             Options {
                 // Row groups cut batches apart; statistics must not notice.
-                row_group_size: 1100,
+                row_group_size: 90,
                 row_group_bytes: 96 * 1024,
                 collect_dataset_stats: true,
                 max_field_statistics: 5,
@@ -6597,7 +6870,7 @@ mod log_parquet_pipeline_tests {
             &dir,
             "log-pipeline-no-stats",
             Options {
-                row_group_size: 1100,
+                row_group_size: 90,
                 collect_dataset_stats: false,
                 ..Default::default()
             },
@@ -6608,6 +6881,59 @@ mod log_parquet_pipeline_tests {
             .unwrap()
             .unwrap();
         assert!(artifacts.field_stats.is_none());
+    }
+
+    #[test]
+    fn unclustered_conversion_defers_over_budget_inline_stats() {
+        let dir = TempDir::new().unwrap();
+        let files = stage_arrow_files(&dir, 1, 2, 600);
+        let schema = Arc::new(reader(&files).merged_schema().unwrap());
+        let expected = crate::storage::field_stats::compute_field_stats_from_batches(
+            &merged_batches(&files, &schema),
+            "deferred-stats",
+            &schema,
+            5,
+        );
+        // Unclustered conversion feeds rows in exact file order, so >1024
+        // distinct values that stay under MAX_INLINE_FIELD_STATS_BYTES keep
+        // their inline stats instead of triggering a full Parquet reread.
+        for row_group_size in [256, 100_000_000] {
+            let staging = log_stream(
+                &dir,
+                "deferred-stats",
+                Options {
+                    row_group_size,
+                    row_group_bytes: 0,
+                    collect_dataset_stats: true,
+                    max_field_statistics: 5,
+                    ..Default::default()
+                },
+            );
+            let props = staging.parquet_writer_props(&schema, None, None, false);
+            let path = dir
+                .path()
+                .join(format!("stats-{row_group_size}.parquet.part"));
+            let artifacts = staging
+                .write_parquet_part_file(&path, reader(&files), &schema, &props, None, None)
+                .unwrap()
+                .unwrap();
+            let (max_stats, stats) = artifacts.field_stats.expect("inline stats retained");
+            assert_eq!(max_stats, 5);
+            assert_eq!(stats, expected);
+            assert_eq!(read_parquet(&path).num_rows(), 1200);
+        }
+
+        // Dropping still triggers when retained heap exceeds the byte budget.
+        let (batches, finisher) = reader(&files).into_log_batches(schema.clone(), None);
+        let stats = Some(crate::storage::field_stats::FieldStatsAccumulator::new(
+            "deferred-stats",
+            &schema,
+            5,
+        ));
+        let mut source = LogRowGroupSource::new(batches, finisher, 256, None, stats)
+            .with_inline_stats_budget(1, false);
+        while !source.next_row_groups(1).unwrap().is_empty() {}
+        assert!(source.stats.is_none());
     }
 
     #[test]

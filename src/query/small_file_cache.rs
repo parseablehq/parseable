@@ -38,7 +38,7 @@ use std::{
     collections::HashMap,
     ops::Range,
     sync::{
-        Arc, LazyLock, Mutex,
+        Arc, LazyLock, Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -257,52 +257,135 @@ fn non_partial(error: &object_store::Error) -> bool {
 // must see the same validation as its metadata reader. Dropping the request's
 // plans releases these references; subsequent requests get a fresh view.
 type Loaded = std::result::Result<(u64, Option<Bytes>), Arc<object_store::Error>>;
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct RequestView {
     files: Mutex<HashMap<Key, Arc<tokio::sync::OnceCell<Loaded>>>>,
     admission: Mutex<Admission>,
     trust_immutable: bool,
+    capacity: &'static ViewCapacity,
 }
 
-// Reserve the maximum possible small body, rather than trusting manifest sizes.
-// Reservations also cover bodies held by readers after their plans are dropped:
-// every reader owns the view. No network operation waits for capacity.
+// A view reserves what it may hold before it loads anything: the sizes the
+// manifests record for the bodies it is admitted for, plus some slack, and
+// never more than those bodies can be. A manifest can understate a body, so
+// when the bodies loaded outgrow the reservation the difference is reserved
+// as well, or the body is not kept (`RequestView::retain`). The reservation
+// is therefore always at least what the view holds, without charging a tiny
+// file as a maximal one. Reservations also cover bodies held by readers after
+// their plans are dropped: every reader owns the view. No network operation
+// waits for capacity.
 const VIEW_BYTES_LIMIT: usize = 64 * 1024 * 1024;
-static VIEW_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// Reserved with each admission on top of the sizes its manifests record.
+const RESERVATION_SLACK: usize = 64 * 1024;
+static VIEW_CAPACITY: ViewCapacity = ViewCapacity::new(VIEW_BYTES_LIMIT);
+
+/// Bytes of small bodies the request views of this process may hold at once.
+#[derive(Debug)]
+struct ViewCapacity {
+    used: AtomicUsize,
+    limit: usize,
+}
+impl ViewCapacity {
+    const fn new(limit: usize) -> Self {
+        Self {
+            used: AtomicUsize::new(0),
+            limit,
+        }
+    }
+
+    /// Takes `bytes` if they fit under the limit, and nothing otherwise.
+    fn try_reserve(&self, bytes: usize) -> bool {
+        self.used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(bytes).filter(|total| *total <= self.limit)
+            })
+            .is_ok()
+    }
+
+    fn release(&self, bytes: usize) {
+        self.used.fetch_sub(bytes, Ordering::AcqRel);
+    }
+}
+
+/// Gives a view's reservation back when dropped, also while unwinding.
+struct Reserved(&'static ViewCapacity, usize);
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        self.0.release(self.1);
+    }
+}
+
+/// Bytes to reserve for `files` bodies not admitted before, whose manifests
+/// record `predicted` bytes in total.
+fn reservation(files: usize, predicted: u128) -> usize {
+    let largest = files.saturating_mul(MAX_FILE as usize);
+    let predicted = usize::try_from(predicted)
+        .unwrap_or(usize::MAX)
+        .saturating_add(RESERVATION_SLACK);
+    largest.min(predicted)
+}
+
 #[derive(Debug, Default)]
 struct Admission {
     predicted: u128,
     reserved: usize,
+    // Bytes of the admitted bodies the view holds; at most `reserved`.
+    held: usize,
     files: HashMap<Key, u64>,
+}
+impl Admission {
+    /// Counts a loaded body of `bytes` bytes as held, calling `reserve` for
+    /// what the bodies held then exceed the reservation by. Returns whether
+    /// the body may be held: `false`, with nothing changed, when `reserve`
+    /// refuses.
+    fn hold(&mut self, bytes: usize, reserve: impl FnOnce(usize) -> bool) -> bool {
+        let held = self.held.saturating_add(bytes);
+        let missing = held.saturating_sub(self.reserved);
+        if missing > 0 {
+            if !reserve(missing) {
+                return false;
+            }
+            self.reserved += missing;
+        }
+        self.held = held;
+        true
+    }
+}
+impl Default for RequestView {
+    fn default() -> Self {
+        Self::new(false)
+    }
 }
 impl RequestView {
     pub(super) fn new(trust_immutable: bool) -> Self {
+        Self::with_capacity(trust_immutable, &VIEW_CAPACITY)
+    }
+
+    fn with_capacity(trust_immutable: bool, capacity: &'static ViewCapacity) -> Self {
         Self {
             files: Mutex::default(),
             admission: Mutex::default(),
             trust_immutable,
+            capacity,
         }
     }
 
     fn admit(&self, files: HashMap<Key, u64>, budget: usize) -> bool {
-        let mut admission = self.admission.lock().unwrap();
+        let mut admission = self
+            .admission
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let new: Vec<_> = files
             .into_iter()
             .filter(|(key, _)| !admission.files.contains_key(key))
             .collect();
-        let predicted =
-            admission.predicted + new.iter().map(|(_, size)| *size as u128).sum::<u128>();
+        let new_predicted = new.iter().map(|(_, size)| *size as u128).sum::<u128>();
+        let predicted = admission.predicted + new_predicted;
         if predicted > budget as u128 || admission.files.len() + new.len() > MAX_ENTRIES {
             return false;
         }
-        let reserve = new.len() * MAX_FILE as usize;
-        if VIEW_BYTES
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(reserve)
-                    .filter(|total| *total <= VIEW_BYTES_LIMIT)
-            })
-            .is_err()
-        {
+        let reserve = reservation(new.len(), new_predicted);
+        if !self.capacity.try_reserve(reserve) {
             return false;
         }
         admission.predicted = predicted;
@@ -310,12 +393,40 @@ impl RequestView {
         admission.files.extend(new);
         true
     }
+
+    /// Whether the loaded body of `key`, of `bytes` bytes, may stay in this
+    /// view until the request ends.
+    ///
+    /// The body of an admitted file counts against the view's reservation.
+    /// Should the bodies outgrow what their manifests promised, the rest is
+    /// reserved here; a body there is no room for is not kept, and its reader
+    /// reads the object itself, as it does one that is too large to hold.
+    fn retain(&self, key: &Key, bytes: usize) -> bool {
+        let mut admission = self
+            .admission
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Readers exist only for the files of an admitted scan. A body loaded
+        // without one (as tests do) was never promised any capacity.
+        if !admission.files.contains_key(key) {
+            return true;
+        }
+        admission.hold(bytes, |missing| self.capacity.try_reserve(missing))
+    }
 }
 impl Drop for RequestView {
     fn drop(&mut self) {
-        // Drop bodies before making their reserved capacity available again.
-        self.files.get_mut().unwrap().clear();
-        VIEW_BYTES.fetch_sub(self.admission.get_mut().unwrap().reserved, Ordering::AcqRel);
+        // A poisoned lock only records that a holder panicked. The reservation
+        // behind it is still returned, exactly once, and only after the bodies
+        // it covers are dropped: also if dropping them should unwind.
+        let admission = self
+            .admission
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _reserved = Reserved(self.capacity, std::mem::take(&mut admission.reserved));
+        drop(std::mem::take(
+            self.files.get_mut().unwrap_or_else(PoisonError::into_inner),
+        ));
     }
 }
 
@@ -395,12 +506,35 @@ async fn load_planned(
     planned_size: u64,
 ) -> object_store::Result<(u64, Option<Bytes>)> {
     let key = (scope, Path::from(format!("{namespace}{}", path.as_ref())));
-    let cell = view.files.lock().unwrap().entry(key).or_default().clone();
+    let cell = view
+        .files
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(key.clone())
+        .or_default()
+        .clone();
     let trusted_size = view.trust_immutable.then_some(planned_size);
     cell.get_or_init(|| async {
-        load_trusting(&CACHE, scope, store, path, namespace, budget, trusted_size)
-            .await
-            .map_err(Arc::new)
+        match load_trusting(&CACHE, scope, store, path, namespace, budget, trusted_size).await {
+            Ok((size, Some(bytes))) => {
+                if view.retain(&key, bytes.len()) {
+                    Ok((size, Some(bytes)))
+                } else {
+                    // Fail closed rather than falling back to unpinned path reads
+                    // that could mix footer and page bytes across versions.
+                    Err(Arc::new(object_store::Error::Generic {
+                        store: "small_file_cache",
+                        source: format!(
+                            "small file {path} ({} bytes) exceeded request view reservation budget",
+                            bytes.len()
+                        )
+                        .into(),
+                    }))
+                }
+            }
+            Ok((size, None)) => Ok((size, None)),
+            Err(err) => Err(Arc::new(err)),
+        }
     })
     .await
     .clone()
@@ -1003,9 +1137,20 @@ mod tests {
         }
     }
 
+    /// A capacity of its own for one test: the views of other tests running
+    /// in this process neither see its reservations nor add to them.
+    fn capacity(limit: usize) -> &'static ViewCapacity {
+        Box::leak(Box::new(ViewCapacity::new(limit)))
+    }
+
+    fn used(capacity: &ViewCapacity) -> usize {
+        capacity.used.load(Ordering::Acquire)
+    }
+
     #[test]
     fn cumulative_admission_and_process_bound() {
-        let view = RequestView::default();
+        let capacity = capacity(VIEW_BYTES_LIMIT);
+        let view = RequestView::with_capacity(false, capacity);
         let files = |name: &str, size| [((717, Path::from(name)), size)].into();
         assert!(view.admit(files("a", 10), 15));
         assert!(
@@ -1016,14 +1161,211 @@ mod tests {
             !view.admit(files("b", 10), 15),
             "UNION scans share a request budget"
         );
-        assert_eq!(view.admission.lock().unwrap().reserved, MAX_FILE as usize);
-        let too_many = (0..257)
-            .map(|i| ((718, Path::from(i.to_string())), 1))
+        // What the manifest records and the slack, not a maximal body.
+        assert_eq!(
+            view.admission.lock().unwrap().reserved,
+            10 + RESERVATION_SLACK
+        );
+        assert_eq!(used(capacity), 10 + RESERVATION_SLACK);
+
+        // Bodies the process has no room for bypass the cache at once.
+        let too_large = (0..300)
+            .map(|i| ((718, Path::from(i.to_string())), 250 * 1024))
             .collect();
+        let other = RequestView::with_capacity(false, capacity);
         assert!(
-            !RequestView::default().admit(too_many, MAX_BYTES),
+            !other.admit(too_large, usize::MAX),
             "process capacity bypasses without waiting"
         );
+        assert_eq!(other.admission.lock().unwrap().reserved, 0);
+        assert_eq!(used(capacity), 10 + RESERVATION_SLACK);
+        drop(other);
+        drop(view);
+        assert_eq!(used(capacity), 0);
+    }
+
+    #[test]
+    fn reservation_is_the_predicted_size_capped_at_maximal_bodies() {
+        let max = MAX_FILE as usize;
+        assert_eq!(reservation(0, 0), 0);
+        assert_eq!(reservation(1, 10), 10 + RESERVATION_SLACK);
+        assert_eq!(
+            reservation(300, 300 * 20 * 1024),
+            300 * 20 * 1024 + RESERVATION_SLACK
+        );
+        // Never more than the bodies can be, whatever the manifests record.
+        assert_eq!(reservation(1, MAX_FILE as u128), max);
+        assert_eq!(reservation(2, 2 * MAX_FILE as u128 - 1), 2 * max);
+        assert_eq!(reservation(1, u128::MAX), max);
+        assert_eq!(reservation(usize::MAX, 5), 5 + RESERVATION_SLACK);
+    }
+
+    /// A query over many tiny files keeps its cache. 300 files of 20 KiB
+    /// reserve what they hold; a maximal body for each is more than the
+    /// process allows, which turned the cache off for the whole scan.
+    #[test]
+    fn many_tiny_files_reserve_their_predicted_size() {
+        const FILES: usize = 300;
+        const SIZE: usize = 20 * 1024;
+        const PREDICTED: usize = FILES * SIZE;
+        const { assert!(FILES * MAX_FILE as usize > VIEW_BYTES_LIMIT) };
+        let files = |scope: usize| -> HashMap<Key, u64> {
+            (0..FILES)
+                .map(|i| {
+                    (
+                        (scope, Path::from(format!("tiny/{i}.parquet"))),
+                        SIZE as u64,
+                    )
+                })
+                .collect()
+        };
+        let capacity = capacity(VIEW_BYTES_LIMIT);
+        let view = RequestView::with_capacity(false, capacity);
+        assert!(view.admit(files(719), MAX_BYTES));
+        assert_eq!(
+            view.admission.lock().unwrap().reserved,
+            PREDICTED + RESERVATION_SLACK
+        );
+        assert_eq!(used(capacity), PREDICTED + RESERVATION_SLACK);
+
+        // Another scan of the same files in the request reserves nothing.
+        assert!(view.admit(files(719), MAX_BYTES));
+        assert_eq!(used(capacity), PREDICTED + RESERVATION_SLACK);
+
+        // The bodies are then held within that reservation.
+        for key in files(719).keys() {
+            assert!(view.retain(key, SIZE));
+        }
+        {
+            let admission = view.admission.lock().unwrap();
+            assert_eq!(admission.held, PREDICTED);
+            assert_eq!(admission.reserved, PREDICTED + RESERVATION_SLACK);
+        }
+        assert_eq!(used(capacity), PREDICTED + RESERVATION_SLACK);
+
+        // Ten such requests at once fit the process, and each returns what
+        // it reserved.
+        let concurrent = (0..9)
+            .map(|request| {
+                let view = RequestView::with_capacity(false, capacity);
+                assert!(view.admit(files(1000 + request), MAX_BYTES));
+                view
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(used(capacity), 10 * (PREDICTED + RESERVATION_SLACK));
+        drop(concurrent);
+        assert_eq!(used(capacity), PREDICTED + RESERVATION_SLACK);
+        drop(view);
+        assert_eq!(used(capacity), 0);
+    }
+
+    /// A manifest may understate a body. The view then reserves the rest, or
+    /// does not keep the body when the process has no room for it: what a
+    /// view holds never exceeds what it reserved.
+    #[test]
+    fn bodies_larger_than_predicted_are_reserved_or_not_kept() {
+        const MAX: usize = MAX_FILE as usize;
+        let capacity = capacity(2 * MAX);
+        let view = RequestView::with_capacity(false, capacity);
+        let key = |name: &str| (720, Path::from(name));
+        assert!(view.admit(
+            [(key("a"), 10), (key("b"), 10), (key("c"), 10)].into(),
+            MAX_BYTES
+        ));
+        let state = || {
+            let admission = view.admission.lock().unwrap();
+            (admission.held, admission.reserved, used(capacity))
+        };
+        let reserved = 30 + RESERVATION_SLACK;
+        assert_eq!(state(), (0, reserved, reserved));
+
+        // A body the reservation covers, its slack included.
+        assert!(view.retain(&key("a"), RESERVATION_SLACK));
+        assert_eq!(state(), (RESERVATION_SLACK, reserved, reserved));
+
+        // One that outgrows it reserves what is missing.
+        assert!(view.retain(&key("b"), MAX));
+        let held = RESERVATION_SLACK + MAX;
+        assert_eq!(state(), (held, held, held));
+
+        // One the process has no room for is not kept, and changes nothing.
+        assert!(!view.retain(&key("c"), MAX));
+        assert_eq!(state(), (held, held, held));
+
+        // A body loaded for no admitted file was never promised capacity.
+        assert!(view.retain(&key("unplanned"), MAX));
+        assert_eq!(state(), (held, held, held));
+
+        drop(view);
+        assert_eq!(used(capacity), 0);
+    }
+
+    #[tokio::test]
+    async fn body_without_capacity_is_read_uncached_by_every_reader() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let scope = 99883;
+        let path = Path::from("grown/file.parquet");
+        let body = vec![7u8; 100 * 1024];
+        store
+            .put(&path, Bytes::from(body.clone()).into())
+            .await
+            .unwrap();
+        let planned = || [((scope, path.clone()), 10)].into();
+
+        // Room for what the manifest records and the slack, not for the body.
+        // Fail closed rather than falling back to unpinned path reads that could
+        // mix versions mid-query.
+        let tight = RequestView::with_capacity(false, capacity(10 + RESERVATION_SLACK));
+        assert!(tight.admit(planned(), MAX_BYTES));
+        for _ in 0..2 {
+            assert!(
+                load_for_scan(&tight, scope, &store, &path, "", MAX_BYTES)
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(tight.admission.lock().unwrap().held, 0);
+
+        // With room, the same body is kept and accounted.
+        let roomy = RequestView::with_capacity(false, capacity(VIEW_BYTES_LIMIT));
+        assert!(roomy.admit(planned(), MAX_BYTES));
+        let (size, bytes) = load_for_scan(&roomy, scope, &store, &path, "", MAX_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(size, body.len() as u64);
+        assert_eq!(bytes.unwrap(), body);
+        let admission = roomy.admission.lock().unwrap();
+        assert_eq!(admission.held, body.len());
+        assert_eq!(admission.reserved, body.len());
+    }
+
+    /// The reservation is returned when the view is dropped, also after a
+    /// panic poisoned its locks, and the view stays usable until then.
+    #[test]
+    fn poisoned_view_still_admits_and_returns_its_reservation() {
+        let capacity = capacity(VIEW_BYTES_LIMIT);
+        let view = Arc::new(RequestView::with_capacity(false, capacity));
+        let files = |name: &str| [((721, Path::from(name)), 10)].into();
+        assert!(view.admit(files("a"), MAX_BYTES));
+        assert_eq!(used(capacity), 10 + RESERVATION_SLACK);
+
+        let poisoner = view.clone();
+        let panicked = std::thread::spawn(move || {
+            let _files = poisoner.files.lock().unwrap();
+            let _admission = poisoner.admission.lock().unwrap();
+            panic!("poison the locks of the view");
+        })
+        .join();
+        assert!(panicked.is_err());
+        assert!(view.files.is_poisoned());
+        assert!(view.admission.is_poisoned());
+
+        assert!(view.admit(files("b"), MAX_BYTES));
+        assert!(view.retain(&(721, Path::from("b")), 10));
+        assert_eq!(used(capacity), 2 * (10 + RESERVATION_SLACK));
+
+        drop(Arc::into_inner(view).expect("the poisoning thread dropped its view"));
+        assert_eq!(used(capacity), 0);
     }
 
     #[test]

@@ -22,6 +22,7 @@ use std::{
     fmt,
     fs::File,
     io::{self, BufReader, Read, Seek, SeekFrom},
+    ops::Range,
     path::PathBuf,
     ptr::NonNull,
     sync::{
@@ -39,12 +40,11 @@ use arrow::{
     buffer::{BooleanBuffer, Buffer, MutableBuffer, NullBuffer},
 };
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, TimestampMillisecondArray,
-    make_array,
+    Array, BooleanArray, RecordBatch, RecordBatchOptions, TimestampMillisecondArray, make_array,
 };
 use arrow_ipc::{
     MessageHeader, MetadataVersion,
-    convert::fb_to_schema,
+    convert::{MessageBuffer, fb_to_schema},
     reader::{StreamReader, read_record_batch},
     root_as_message,
 };
@@ -740,6 +740,320 @@ pub(crate) fn stream_reader_for_ranges<R: Read + Seek>(
     })
 }
 
+/// For flat fields the IPC buffer ordinals are fixed by the file schema.
+fn flat_buffer_layout(schema: &Schema) -> Option<Vec<Range<usize>>> {
+    let mut next = 0;
+    schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let count = match field.data_type() {
+                DataType::Null => 0,
+                DataType::Boolean | DataType::FixedSizeBinary(_) => 2,
+                ty if ty.is_primitive() => 2,
+                DataType::Binary | DataType::LargeBinary | DataType::Utf8 | DataType::LargeUtf8 => {
+                    3
+                }
+                _ => return None,
+            };
+            let start = next;
+            next += count;
+            Some(start..next)
+        })
+        .collect()
+}
+
+fn invalid_ipc(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+// Codec failures can surface as io::Error inside Arrow. All input to this
+// decoder is in memory, so distinguish them from a short filesystem read.
+fn ipc_decode_error(err: ArrowError) -> ArrowError {
+    match err {
+        ArrowError::IoError(_, _) => {
+            ArrowError::IpcError(format!("IPC decompression failed: {err}"))
+        }
+        other => other,
+    }
+}
+
+/// Narrow single-phase projections (`<= 50%` of columns) benefit from sparse
+/// buffer reads above 64 KiB, whereas wide two-phase scans (`SELECT *`) use a
+/// higher 256 KiB threshold to avoid per-column syscall overhead when batches match.
+const NARROW_SPARSE_MIN_MESSAGE_BYTES: usize = 64 * 1024;
+const WIDE_SPARSE_MIN_MESSAGE_BYTES: usize = 256 * 1024;
+
+/// Framing and layout are validated against the original message before
+/// reading body buffers. Nested schemas keep the full body for both phases.
+struct BatchMessage {
+    metadata: MessageBuffer,
+    body_start: u64,
+    full_body: Option<Buffer>,
+}
+
+impl BatchMessage {
+    fn read<R: Read + Seek>(
+        reader: &mut R,
+        offset: u64,
+        size: usize,
+        schema: &Schema,
+        sparse: bool,
+        known_file_len: Option<u64>,
+    ) -> Result<Self, ArrowError> {
+        let raw = if sparse {
+            let end = offset
+                .checked_add(size as u64)
+                .ok_or_else(|| invalid_ipc("IPC range overflow"))?;
+            let file_len = match known_file_len {
+                Some(len) => len,
+                None => reader.seek(SeekFrom::End(0))?,
+            };
+            if file_len < end {
+                return Err(invalid_ipc("Truncated IPC record batch range").into());
+            }
+            read_exact_range(reader, offset, size.min(8))?
+        } else {
+            read_exact_range(reader, offset, size)?
+        };
+        let (start, len) = ipc_metadata_range(&raw, size)?;
+        let header_end = start + len;
+        let body_start = offset
+            .checked_add(header_end as u64)
+            .ok_or_else(|| invalid_ipc("IPC offset overflow"))?;
+        let metadata = MessageBuffer::try_new(if sparse {
+            read_exact_range(reader, body_start - len as u64, len)?
+        } else {
+            raw.slice_with_length(start, len)
+        })?;
+        let message = metadata.as_ref();
+        let rb = message.header_as_record_batch().ok_or_else(|| {
+            ArrowError::IpcError(format!(
+                "Expected IPC RecordBatch, got {:?}",
+                message.header_type()
+            ))
+        })?;
+        let body_len = usize::try_from(message.bodyLength())
+            .map_err(|_| invalid_ipc("Invalid IPC body length"))?;
+        let available = size - header_end;
+        if body_len > available || available - body_len > 7 {
+            return Err(invalid_ipc("IPC body length does not match its message range").into());
+        }
+        pre_validate_record_batch(schema, rb, message.version(), body_len)?;
+        let full_body = (!sparse).then(|| raw.slice_with_length(header_end, body_len));
+        Ok(Self {
+            metadata,
+            body_start,
+            full_body,
+        })
+    }
+
+    fn decode<R: Read + Seek>(
+        &self,
+        reader: &mut R,
+        schema: &Arc<Schema>,
+        layout: Option<&[Range<usize>]>,
+        projection: &[usize],
+    ) -> Result<RecordBatch, ArrowError> {
+        let message = self.metadata.as_ref();
+        let rb = message
+            .header_as_record_batch()
+            .expect("validated record batch");
+        let version = message.version();
+        if let Some(body) = &self.full_body {
+            return read_record_batch(
+                body,
+                rb,
+                schema.clone(),
+                &HashMap::new(),
+                Some(projection),
+                &version,
+            )
+            .map_err(ipc_decode_error);
+        }
+
+        // Rebuild the selected flat fields' nodes and buffer descriptors.
+        // Arrow decodes this compact body with the original compression
+        // metadata, including individually stored, uncompressed (-1) frames.
+        let layout = layout.expect("sparse reads require a flat schema");
+        let buffers = rb.buffers().expect("validated buffer vector");
+        let nodes = rb.nodes().expect("validated field nodes");
+        let mut selected_nodes = Vec::with_capacity(projection.len());
+        let mut selected_buffers = Vec::new();
+        let mut body = MutableBuffer::new(0);
+        for &column in projection {
+            selected_nodes.push(*nodes.get(column));
+            for ordinal in layout[column].clone() {
+                let buffer = buffers.get(ordinal);
+                let len = buffer.length() as usize;
+                let dest = body.len().next_multiple_of(8);
+                let end = dest
+                    .checked_add(len)
+                    .ok_or_else(|| invalid_ipc("Projected IPC body overflow"))?;
+                // Overlapping malformed descriptors must not amplify allocations.
+                if end > message.bodyLength() as usize {
+                    return Err(invalid_ipc("Projected buffers exceed original IPC body").into());
+                }
+                body.resize(end, 0);
+                if len > 0 {
+                    reader.seek(SeekFrom::Start(self.body_start + buffer.offset() as u64))?;
+                    read_ipc_exact(reader, &mut body.as_slice_mut()[dest..])?;
+                }
+                selected_buffers.push(arrow_ipc::Buffer::new(dest as i64, len as i64));
+            }
+        }
+
+        let mut fb = Default::default();
+        let compression = rb.compression().map(|c| {
+            arrow_ipc::BodyCompression::create(
+                &mut fb,
+                &arrow_ipc::BodyCompressionArgs {
+                    codec: c.codec(),
+                    method: c.method(),
+                },
+            )
+        });
+        let nodes = fb.create_vector(&selected_nodes);
+        let buffers = fb.create_vector(&selected_buffers);
+        let record = arrow_ipc::RecordBatch::create(
+            &mut fb,
+            &arrow_ipc::RecordBatchArgs {
+                length: rb.length(),
+                nodes: Some(nodes),
+                buffers: Some(buffers),
+                compression,
+                ..Default::default()
+            },
+        );
+        let header = arrow_ipc::Message::create(
+            &mut fb,
+            &arrow_ipc::MessageArgs {
+                version,
+                header_type: MessageHeader::RecordBatch,
+                header: Some(record.as_union_value()),
+                bodyLength: body.len() as i64,
+                ..Default::default()
+            },
+        );
+        arrow_ipc::finish_message_buffer(&mut fb, header);
+        let header = root_as_message(fb.finished_data())
+            .map_err(|e| ArrowError::ParseError(e.to_string()))?;
+        read_record_batch(
+            &Buffer::from(body),
+            header.header_as_record_batch().expect("built record batch"),
+            Arc::new(schema.project(projection)?),
+            &HashMap::new(),
+            None,
+            &version,
+        )
+        .map_err(ipc_decode_error)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum RangeBatchReader<R: Read + Seek> {
+    Stream(Box<StreamReader<BufReader<MessageRangeReader<R>>>>),
+    Projected {
+        reader: R,
+        schema: Arc<Schema>,
+        ranges: Arc<[(u64, usize)]>,
+        next: usize,
+        layout: Vec<Range<usize>>,
+        projection: Vec<usize>,
+        file_len: u64,
+        min_sparse_bytes: usize,
+    },
+}
+
+impl<R: Read + Seek> RangeBatchReader<R> {
+    pub(crate) fn try_new(
+        mut reader: R,
+        ranges: Arc<[(u64, usize)]>,
+        projection: Option<Vec<usize>>,
+        buffer_bytes: usize,
+        known_schema: Option<Arc<Schema>>,
+    ) -> io::Result<Self> {
+        if let Some(columns) = &projection {
+            let schema = match known_schema {
+                Some(schema) => schema,
+                None => {
+                    let &(offset, size) = ranges
+                        .first()
+                        .ok_or_else(|| invalid_ipc("Missing IPC schema"))?;
+                    if size > MAX_IPC_SCHEMA_MESSAGE_BYTES {
+                        return Err(invalid_ipc("Oversize IPC schema"));
+                    }
+                    parse_schema_message(&read_exact_range(&mut reader, offset, size)?)?
+                }
+            };
+            if columns.len().saturating_mul(2) <= schema.fields().len()
+                && columns.len() < schema.fields().len()
+                && columns.windows(2).all(|pair| pair[0] < pair[1])
+                && columns.last().is_none_or(|&i| i < schema.fields().len())
+                && let Some(layout) = flat_buffer_layout(&schema)
+            {
+                let file_len = reader.seek(SeekFrom::End(0))?;
+                return Ok(Self::Projected {
+                    reader,
+                    schema,
+                    ranges,
+                    next: 1,
+                    layout,
+                    projection: columns.clone(),
+                    file_len,
+                    min_sparse_bytes: NARROW_SPARSE_MIN_MESSAGE_BYTES,
+                });
+            }
+        }
+        stream_reader_for_ranges(reader, ranges, projection, buffer_bytes)
+            .map(|reader| Self::Stream(Box::new(reader)))
+    }
+
+    #[cfg(test)]
+    fn with_min_sparse_bytes(mut self, threshold: usize) -> Self {
+        if let Self::Projected {
+            min_sparse_bytes, ..
+        } = &mut self
+        {
+            *min_sparse_bytes = threshold;
+        }
+        self
+    }
+}
+
+impl<R: Read + Seek> Iterator for RangeBatchReader<R> {
+    type Item = Result<RecordBatch, ArrowError>;
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Stream(reader) => reader.next(),
+            Self::Projected {
+                reader,
+                schema,
+                ranges,
+                next,
+                layout,
+                projection,
+                file_len,
+                min_sparse_bytes,
+            } => {
+                let &(offset, size) = ranges.get(*next)?;
+                let sparse = size >= *min_sparse_bytes;
+                let batch =
+                    BatchMessage::read(reader, offset, size, schema, sparse, Some(*file_len))
+                        .and_then(|message| {
+                            message.decode(reader, schema, Some(layout), projection)
+                        });
+                *next = if batch.is_ok() {
+                    *next + 1
+                } else {
+                    ranges.len()
+                };
+                Some(batch)
+            }
+        }
+    }
+}
+
 /// Arrow IPC streaming continuation marker (`0xFFFFFFFF`).
 const IPC_CONTINUATION_MARKER: [u8; 4] = [0xFF; 4];
 
@@ -904,6 +1218,15 @@ pub(crate) enum TwoPhaseReadError<E> {
     Filter(E),
 }
 
+impl<E> TwoPhaseReadError<E> {
+    fn from_decode(error: ArrowError) -> Self {
+        match error {
+            ArrowError::IoError(_, err) => Self::Io(err),
+            other => Self::Arrow(other),
+        }
+    }
+}
+
 impl<E: fmt::Display> fmt::Display for TwoPhaseReadError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -945,7 +1268,7 @@ enum ColumnSource {
 
 enum TwoPhaseReaderSource<R: Read + Seek> {
     TwoPhase(R),
-    SinglePhase(Box<StreamReader<BufReader<MessageRangeReader<R>>>>),
+    SinglePhase(Box<RangeBatchReader<R>>),
     Exhausted,
 }
 
@@ -967,7 +1290,7 @@ type CancelCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 /// `ranges[0]` must be the IPC `Schema` message and `ranges[1..]` must be
 /// `RecordBatch` messages (in any order — forward, reversed, or partitioned).
 /// For each message admitted under the per-message and shared byte budgets,
-/// the raw bytes are read once into a single bounded buffer:
+/// flat schemas read only the body buffers needed by each phase:
 /// 1. Phase 1 decodes only `filter_indices` and calls `eval_filter`.
 /// 2. If zero rows match, the buffer and budget permit are dropped immediately
 ///    with zero decompression of the remaining output columns.
@@ -1000,7 +1323,7 @@ pub(crate) struct TwoPhaseFilteredReader<R: Read + Seek, F> {
     single_phase_indices: Vec<usize>,
     single_phase_filter_positions: Vec<usize>,
     single_phase_output_positions: Vec<usize>,
-    empty_dictionaries: HashMap<i64, ArrayRef>,
+    flat_layout: Option<Vec<Range<usize>>>,
     eval_filter: F,
     max_message_bytes: usize,
     shared_budget: BudgetHandle,
@@ -1213,6 +1536,7 @@ where
             source: TwoPhaseReaderSource::TwoPhase(reader),
             ranges,
             next_range_idx: 1,
+            flat_layout: flat_buffer_layout(&file_schema),
             file_schema,
             filter_schema,
             output_schema,
@@ -1223,7 +1547,6 @@ where
             single_phase_indices,
             single_phase_filter_positions,
             single_phase_output_positions,
-            empty_dictionaries: HashMap::new(),
             eval_filter,
             max_message_bytes: STAGING_TWO_PHASE_MAX_MESSAGE_BYTES,
             shared_budget: BudgetHandle::Static(&STAGING_TWO_PHASE_SHARED_BUDGET),
@@ -1301,9 +1624,8 @@ where
                 });
             }
 
-            // Acquire shared memory admission BEFORE allocating the raw message
-            // buffer. Declared before `raw_buf` so `raw_buf` is dropped before
-            // the permit releases bytes back to the shared budget.
+            // Admit the message before allocating its metadata or body buffers.
+            // The permit covers both phases, including the whole-body fallback.
             let Some(_budget_permit) = self.shared_budget.try_acquire(size) else {
                 let reason = TwoPhaseFallbackReason::SharedBudgetExhausted {
                     message_bytes: size,
@@ -1323,67 +1645,28 @@ where
                 let TwoPhaseReaderSource::TwoPhase(reader) = &mut self.source else {
                     return Ok(TwoPhaseStep::Finished);
                 };
-                let raw_buf =
-                    read_exact_range(reader, offset, size).map_err(TwoPhaseReadError::Io)?;
-                let raw_data_ptr = raw_buf.data_ptr();
-
-                let (meta_start, meta_len) =
-                    parse_ipc_message_prefix(raw_buf.as_slice()).map_err(TwoPhaseReadError::Io)?;
-                let meta_end = meta_start + meta_len;
-                let message =
-                    root_as_message(&raw_buf.as_slice()[meta_start..meta_end]).map_err(|err| {
-                        TwoPhaseReadError::Arrow(ArrowError::ParseError(format!(
-                            "Unable to get root as message: {err:?}"
-                        )))
-                    })?;
-                if message.header_type() != MessageHeader::RecordBatch {
-                    return Err(TwoPhaseReadError::Arrow(ArrowError::IpcError(format!(
-                        "Expected RecordBatch IPC message in two-phase reader, got {:?}",
-                        message.header_type()
-                    ))));
-                }
-                let rb_msg = message.header_as_record_batch().ok_or_else(|| {
-                    TwoPhaseReadError::Arrow(ArrowError::IpcError(
-                        "Unable to read IPC message as record batch".to_string(),
-                    ))
-                })?;
-                let body_len = usize::try_from(message.bodyLength()).map_err(|_| {
-                    TwoPhaseReadError::Io(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "Invalid Arrow IPC body length",
-                    ))
-                })?;
-                let body_end = meta_end.checked_add(body_len).ok_or_else(|| {
-                    TwoPhaseReadError::Io(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "Arrow IPC message body length overflow",
-                    ))
-                })?;
-                if body_end > raw_buf.len() || raw_buf.len() - body_end > 7 {
-                    return Err(TwoPhaseReadError::Io(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "Arrow IPC message body boundary {body_end} does not match declared range length {}",
-                            raw_buf.len()
-                        ),
-                    )));
-                }
-                let version = message.version();
-                pre_validate_record_batch(&self.file_schema, rb_msg, version, body_len)
-                    .map_err(TwoPhaseReadError::Io)?;
-
-                let body_buf = raw_buf.slice_with_length(meta_end, body_len);
-
-                // Phase 1: decompress and decode ONLY the narrow filter columns.
-                let filter_batch = read_record_batch(
-                    &body_buf,
-                    rb_msg,
-                    Arc::clone(&self.file_schema),
-                    &self.empty_dictionaries,
-                    Some(&self.filter_indices),
-                    &version,
+                let message = BatchMessage::read(
+                    reader,
+                    offset,
+                    size,
+                    &self.file_schema,
+                    size >= WIDE_SPARSE_MIN_MESSAGE_BYTES
+                        && self.flat_layout.is_some()
+                        && self.filter_indices.len() < self.file_schema.fields().len()
+                        && (self.output_indices.len().saturating_mul(2)
+                            <= self.file_schema.fields().len()
+                            || self.stats.batches_skipped_zero_matches > 0),
+                    None,
                 )
-                .map_err(TwoPhaseReadError::Arrow)?;
+                .map_err(TwoPhaseReadError::from_decode)?;
+                let filter_batch = message
+                    .decode(
+                        reader,
+                        &self.file_schema,
+                        self.flat_layout.as_deref(),
+                        &self.filter_indices,
+                    )
+                    .map_err(TwoPhaseReadError::from_decode)?;
 
                 let num_rows = filter_batch.num_rows();
                 if num_rows == 0 {
@@ -1405,8 +1688,7 @@ where
                 if true_count == 0 {
                     self.stats.batches_skipped_zero_matches += 1;
                     self.consecutive_matching_batches = 0;
-                    // `body_buf`, `raw_buf`, and `_budget_permit` drop here with
-                    // zero decompression of the remaining payload columns.
+                    // No output buffers are decoded for a rejected batch.
                     continue;
                 }
 
@@ -1425,15 +1707,14 @@ where
                     } else {
                         self.stats.phase2_decodes += 1;
                         Some(
-                            read_record_batch(
-                                &body_buf,
-                                rb_msg,
-                                Arc::clone(&self.file_schema),
-                                &self.empty_dictionaries,
-                                Some(&self.extra_indices),
-                                &version,
-                            )
-                            .map_err(TwoPhaseReadError::Arrow)?,
+                            message
+                                .decode(
+                                    reader,
+                                    &self.file_schema,
+                                    self.flat_layout.as_deref(),
+                                    &self.extra_indices,
+                                )
+                                .map_err(TwoPhaseReadError::from_decode)?,
                         )
                     };
 
@@ -1465,14 +1746,16 @@ where
 
                     // Ensure emitted arrays never retain a reference to the whole
                     // raw IPC message `Buffer` after `_budget_permit` is released.
-                    if true_count == num_rows {
-                        detach_batch_from_raw(combined, raw_data_ptr)
+                    let result = if true_count == num_rows {
+                        combined
+                    } else {
+                        filter_record_batch(&combined, &mask).map_err(TwoPhaseReadError::Arrow)?
+                    };
+                    if let Some(body) = &message.full_body {
+                        detach_batch_from_raw(result, body.data_ptr())
                             .map_err(TwoPhaseReadError::Arrow)?
                     } else {
-                        let filtered = filter_record_batch(&combined, &mask)
-                            .map_err(TwoPhaseReadError::Arrow)?;
-                        detach_batch_from_raw(filtered, raw_data_ptr)
-                            .map_err(TwoPhaseReadError::Arrow)?
+                        result
                     }
                 };
 
@@ -1514,11 +1797,12 @@ where
             }
         };
 
-        let stream_reader = stream_reader_for_ranges(
+        let stream_reader = RangeBatchReader::try_new(
             raw_reader,
             remaining_ranges,
             projection,
             MESSAGE_READ_BUFFER_BYTES,
+            Some(self.file_schema.clone()),
         )
         .map_err(TwoPhaseReadError::Io)?;
         self.source = TwoPhaseReaderSource::SinglePhase(Box::new(stream_reader));
@@ -1539,10 +1823,7 @@ where
                 return Ok(None);
             };
             self.stats.messages_scanned += 1;
-            let batch = batch_res.map_err(|err| match err {
-                ArrowError::IoError(_, io_err) => TwoPhaseReadError::Io(io_err),
-                other => TwoPhaseReadError::Arrow(other),
-            })?;
+            let batch = batch_res.map_err(TwoPhaseReadError::from_decode)?;
 
             let num_rows = batch.num_rows();
             if num_rows == 0 {
@@ -1828,9 +2109,13 @@ fn read_exact_range<R: Read + Seek>(
 ) -> io::Result<Buffer> {
     reader.seek(SeekFrom::Start(offset))?;
     let mut buf = MutableBuffer::from_len_zeroed(size);
-    let slice = buf.as_slice_mut();
+    read_ipc_exact(reader, buf.as_slice_mut())?;
+    Ok(Buffer::from(buf))
+}
+
+fn read_ipc_exact(reader: &mut impl Read, slice: &mut [u8]) -> io::Result<()> {
     let mut read_total = 0;
-    while read_total < size {
+    while read_total < slice.len() {
         match reader.read(&mut slice[read_total..]) {
             Ok(0) => {
                 return Err(io::Error::new(
@@ -1843,13 +2128,17 @@ fn read_exact_range<R: Read + Seek>(
             Err(err) => return Err(err),
         }
     }
-    Ok(Buffer::from(buf))
+    Ok(())
 }
 
 /// Parses the length prefix of one framed Arrow IPC message, handling both the
 /// standard `0xFFFFFFFF` continuation marker and the legacy 4-byte prefix
 /// identically to `arrow_ipc::reader::StreamReader`.
 fn parse_ipc_message_prefix(bytes: &[u8]) -> io::Result<(usize, usize)> {
+    ipc_metadata_range(bytes, bytes.len())
+}
+
+fn ipc_metadata_range(bytes: &[u8], message_size: usize) -> io::Result<(usize, usize)> {
     if bytes.len() < 4 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1888,12 +2177,11 @@ fn parse_ipc_message_prefix(bytes: &[u8]) -> io::Result<(usize, usize)> {
             "Arrow IPC metadata length overflow",
         )
     })?;
-    if meta_end > bytes.len() {
+    if meta_end > message_size {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "Arrow IPC metadata boundary {meta_end} exceeds declared message range length {}",
-                bytes.len()
+                "Arrow IPC metadata boundary {meta_end} exceeds declared message range length {message_size}"
             ),
         ));
     }
@@ -2731,7 +3019,15 @@ pub(crate) fn exact_prefix_reader<R: Read + Seek>(
     expected_len: u64,
     reverse: bool,
 ) -> Result<StreamReader<BufReader<MessageRangeReader<R>>>, io::Error> {
-    let mut plan = plan_exact_prefix(&mut reader, start, expected_len)?;
+    let plan = plan_exact_prefix(&mut reader, start, expected_len)?;
+    reader_for_plan(reader, plan, reverse)
+}
+
+pub(super) fn reader_for_plan<R: Read + Seek>(
+    reader: R,
+    mut plan: ValidatedPrefixPlan,
+    reverse: bool,
+) -> io::Result<StreamReader<BufReader<MessageRangeReader<R>>>> {
     if reverse && !plan.has_dictionaries {
         plan.messages.reverse();
     }
@@ -4181,6 +4477,110 @@ mod tests {
             ranges.push(plan.schema_range);
             ranges.extend(plan.messages.into_iter().map(|m| (m.offset, m.size)));
             Arc::from(ranges)
+        }
+
+        #[test]
+        fn projected_reader_reads_only_selected_buffers_across_codecs_and_alignments() {
+            use super::super::RangeBatchReader;
+            use arrow_ipc::reader::StreamReader;
+            use std::io::{Read, Seek, SeekFrom};
+            use std::ops::Range;
+
+            // Fail the test if the reader touches any byte outside framing,
+            // metadata, and the exact on-disk buffers of the projection.
+            struct Guarded<'a> {
+                cursor: Cursor<&'a [u8]>,
+                allowed: Vec<Range<u64>>,
+                returned: usize,
+            }
+            impl Read for Guarded<'_> {
+                fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                    let pos = self.cursor.position();
+                    let n = self.cursor.read(out)?;
+                    assert!(
+                        self.allowed
+                            .iter()
+                            .any(|r| r.start <= pos && pos + n as u64 <= r.end),
+                        "unexpected read of {n} bytes at {pos}"
+                    );
+                    self.returned += n;
+                    Ok(n)
+                }
+            }
+            impl Seek for Guarded<'_> {
+                fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+                    self.cursor.seek(to)
+                }
+            }
+
+            let wide = wide_schema_with_metadata();
+            let batch = make_wide_batch(&wide, 0, 110)
+                .slice(3, 101)
+                .project(&[0, 1, 2, 3, 4, 5, 6])
+                .unwrap();
+            let columns = vec![2, 4, 6]; // nullable Utf8, Boolean, LargeUtf8
+            let schema = batch.schema();
+            for alignment in [8, 64] {
+                for codec in [
+                    None,
+                    Some(CompressionType::LZ4_FRAME),
+                    Some(CompressionType::ZSTD),
+                ] {
+                    let options = IpcWriteOptions::try_new(alignment, false, MetadataVersion::V5)
+                        .unwrap()
+                        .try_with_compression(codec)
+                        .unwrap()
+                        .try_with_compression_level(
+                            (codec == Some(CompressionType::ZSTD)).then_some(1),
+                        )
+                        .unwrap();
+                    let bytes =
+                        write_ipc_with_options(&schema, std::slice::from_ref(&batch), options);
+                    let ranges = build_ranges(&bytes, false);
+                    let (offset, size) = ranges[1];
+                    let raw = &bytes[offset as usize..offset as usize + size];
+                    let metadata_len = i32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+                    let header = root_as_message(&raw[8..8 + metadata_len]).unwrap();
+                    let buffers = header.header_as_record_batch().unwrap().buffers().unwrap();
+                    let body_start = offset + 8 + metadata_len as u64;
+                    let mut allowed = vec![offset..body_start, 0..ranges[0].1 as u64];
+                    for ordinal in (4..7).chain(9..11).chain(14..17) {
+                        let b = buffers.get(ordinal);
+                        let start = body_start + b.offset() as u64;
+                        allowed.push(start..start + b.length() as u64);
+                    }
+                    let expected_bytes: usize =
+                        allowed.iter().map(|r| (r.end - r.start) as usize).sum();
+                    let mut guarded = Guarded {
+                        cursor: Cursor::new(&bytes),
+                        allowed,
+                        returned: 0,
+                    };
+                    let actual = RangeBatchReader::try_new(
+                        &mut guarded,
+                        ranges,
+                        Some(columns.clone()),
+                        65536,
+                        None,
+                    )
+                    .unwrap()
+                    .with_min_sparse_bytes(0)
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                    let expected =
+                        StreamReader::try_new(Cursor::new(&bytes), Some(columns.clone()))
+                            .unwrap()
+                            .collect::<Result<Vec<_>, _>>()
+                            .unwrap();
+                    assert_eq!(actual, expected);
+                    for (actual, expected) in actual[0].columns().iter().zip(expected[0].columns())
+                    {
+                        assert_eq!(actual.to_data().buffers(), expected.to_data().buffers());
+                        assert_eq!(actual.nulls(), expected.nulls());
+                    }
+                    assert_eq!(guarded.returned, expected_bytes);
+                }
+            }
         }
 
         #[test]

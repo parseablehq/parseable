@@ -17,7 +17,7 @@
  */
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     future::Future,
     io,
     path::{Path, PathBuf},
@@ -53,7 +53,7 @@ use futures_util::TryFutureExt;
 use object_store::{ObjectStoreExt, local::LocalFileSystem};
 use parquet::errors::ParquetError;
 use relative_path::RelativePathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::fs::{self, DirEntry};
 use tokio_stream::wrappers::ReadDirStream;
 use tracing::{Instrument, error, info};
@@ -88,7 +88,16 @@ where
             let Some(item) = pending.pop_front() else {
                 break;
             };
-            let prepared = match prepare(item).await {
+            let preparing = prepare(item);
+            tokio::pin!(preparing);
+            let result = loop {
+                tokio::select! {
+                    biased;
+                    result = &mut preparing => break result,
+                    Some(outcome) = in_flight.next(), if !in_flight.is_empty() => outcomes.push(outcome),
+                }
+            };
+            let prepared = match result {
                 Ok(prepared) => prepared,
                 Err(outcome) => {
                     outcomes.push(outcome);
@@ -259,7 +268,10 @@ pub struct StreamHotTier {
 }
 
 /// Per-stream in-memory bookkeeping. Downloads run outside the lock.
+#[derive(Default)]
 struct StreamSyncState {
+    sync: AsyncMutex<()>,
+    failures: StdMutex<DownloadFailures>,
     runtime: AsyncMutex<RuntimeState>,
     eviction: Arc<AsyncRwLock<()>>,
     query_pins: StdMutex<HashMap<u64, QueryPin>>,
@@ -336,9 +348,39 @@ struct DownloadContext {
 }
 
 struct PreparedWork {
+    reservation: DiskReservation,
+    _download_permits: tokio::sync::OwnedSemaphorePermit,
     item: WorkItem,
     minute: String,
     evicted_bytes: u64,
+}
+
+const GLOBAL_DOWNLOAD_BYTES: u32 = 256 * 1024 * 1024;
+// Charge at least one default range per file to bound simultaneous small downloads, too.
+const MIN_DOWNLOAD_CHARGE: u32 = 8 * 1024 * 1024;
+const MAX_DOWNLOAD_FAILURES: usize = 1024;
+
+#[derive(Default)]
+struct DownloadFailures(indexmap::IndexMap<String, (u8, Instant)>);
+
+impl DownloadFailures {
+    fn ready(&self, path: &str, now: Instant) -> bool {
+        self.0
+            .get(path)
+            .is_none_or(|(_, retry_at)| now >= *retry_at)
+    }
+
+    fn record(&mut self, path: &str, now: Instant) {
+        let previous = self.0.shift_remove(path).map_or(0, |(count, _)| count);
+        if self.0.len() == MAX_DOWNLOAD_FAILURES {
+            self.0.shift_remove_index(0);
+        }
+        let delay = [60, 300, 900][usize::from(previous.min(2))];
+        self.0.insert(
+            path.to_owned(),
+            (previous.saturating_add(1), now + Duration::from_secs(delay)),
+        );
+    }
 }
 
 #[derive(Debug, Default)]
@@ -432,6 +474,9 @@ struct StreamTasks {
 
 pub struct HotTierManager {
     filesystem: LocalFileSystem,
+    disk_budget: AsyncRwLock<Option<(Instant, DiskBudget)>>,
+    disk_refresh: AsyncMutex<()>,
+    download_bytes: Arc<tokio::sync::Semaphore>,
     hot_tier_path: &'static Path,
     tenant_gates: AsyncMutex<HashMap<String, Arc<AsyncRwLock<bool>>>>,
     state_cache: AsyncRwLock<HashMap<StreamKey, Arc<StreamSyncState>>>,
@@ -546,6 +591,9 @@ impl HotTierManager {
         std::fs::create_dir_all(hot_tier_path).unwrap();
         HotTierManager {
             filesystem: LocalFileSystem::new(),
+            disk_budget: AsyncRwLock::new(None),
+            disk_refresh: AsyncMutex::new(()),
+            download_bytes: Arc::new(tokio::sync::Semaphore::new(GLOBAL_DOWNLOAD_BYTES as usize)),
             hot_tier_path,
             tenant_gates: AsyncMutex::new(HashMap::new()),
             state_cache: AsyncRwLock::new(HashMap::new()),
@@ -640,9 +688,7 @@ impl HotTierManager {
         let runtime = load_or_rebuild(&stream_root).await?;
         let state = Arc::new(StreamSyncState {
             runtime: AsyncMutex::new(runtime),
-            eviction: Arc::new(AsyncRwLock::new(())),
-            query_pins: StdMutex::new(HashMap::new()),
-            next_query_pin: AtomicU64::new(0),
+            ..StreamSyncState::default()
         });
         self.state_cache
             .write()
@@ -1107,6 +1153,7 @@ impl HotTierManager {
     ) -> Result<(), HotTierError> {
         let started = std::time::Instant::now();
         let state = self.get_or_load_state(stream, tenant_id).await?;
+        let _sync = state.sync.lock().await;
         let latest_minutes = PARSEABLE.options.hot_tier_latest_minutes;
         let previous_watermark = state.runtime.lock().await.source_watermark;
         let candidate_dates = Self::inventory_dates(anchor, previous_watermark, latest_minutes);
@@ -1127,7 +1174,7 @@ impl HotTierManager {
         .await
         .map_err(|error| HotTierError::Anyhow(error.into()))?;
         let stream_root = self.stream_root(stream, tenant_id);
-        let total_bytes: u64 = plan.items.iter().map(|item| item.file.file_size).sum();
+        let total_bytes: u64 = plan.items.iter().map(|item| item.size).sum();
         let oldest_missing_lag_seconds = plan
             .items
             .last()
@@ -1155,48 +1202,35 @@ impl HotTierManager {
         // files cannot inflate runtime usage.
         {
             let mut runtime = state.runtime.lock().await;
-            runtime.source_watermark = plan.source_watermark.or(previous_watermark);
+            if let Some(watermark) = plan.source_watermark
+                && runtime.source_watermark != Some(watermark)
+            {
+                runtime.source_watermark = Some(watermark);
+                runtime.dirty = true;
+            }
             for minute_path in &plan.active_minute_paths {
                 let Ok(minute) = minute_path.strip_prefix(&stream_root) else {
                     continue;
                 };
                 let key = minute.to_string_lossy().into_owned();
-                runtime
-                    .minutes
-                    .insert(key.clone(), verify_bucket(&stream_root, &key).await?);
+                let totals = verify_bucket(&stream_root, &key).await?;
+                if runtime.minutes.get(&key) != Some(&totals) {
+                    runtime.minutes.insert(key, totals);
+                    runtime.dirty = true;
+                }
             }
         }
 
-        let quota = self.read_hot_tier_config(stream, tenant_id).await?.size;
-        let mut stats = TickStats {
+        let stats = TickStats {
             inventory_files: plan.inventory_files,
             missing_files: plan.items.len(),
             missing_bytes: total_bytes,
-            ..TickStats::default()
+            ..self
+                .download_work(stream, tenant_id, &state, &stream_root, plan.items)
+                .await?
         };
-        let download_stats = self
-            .download_work(stream, tenant_id, &state, &stream_root, quota, plan.items)
-            .await;
-        stats.downloaded = download_stats.downloaded;
-        stats.failed = download_stats.failed;
-        stats.capacity = download_stats.capacity;
-        stats.downloaded_bytes = download_stats.downloaded_bytes;
-        stats.evicted_bytes = download_stats.evicted_bytes;
-        stats.max_in_flight = download_stats.max_in_flight;
-
-        let (used, reserved, watermark) = {
-            let runtime = state.runtime.lock().await;
-            persist_checkpoint(&stream_root, &runtime).await?;
-            (
-                runtime.used_bytes(),
-                runtime.reserved_bytes(),
-                runtime.source_watermark,
-            )
-        };
-        let mut metadata = self.read_hot_tier_config(stream, tenant_id).await?;
-        metadata.used_size = used;
-        metadata.available_size = quota.saturating_sub(used.saturating_add(reserved));
-        self.put_hot_tier(stream, &mut metadata, tenant_id).await?;
+        let (used, reserved, watermark) =
+            self.flush_state_if_dirty(stream, tenant_id, &state).await?;
 
         if let Some(watermark) = watermark {
             HOT_TIER_SOURCE_WATERMARK_SECONDS
@@ -1246,6 +1280,28 @@ impl HotTierManager {
         );
 
         Ok(())
+    }
+
+    // Dirty stays set across failed writes. A subsequent tick retries even if
+    // its inventory, watermark and download counts are otherwise unchanged.
+    async fn flush_state_if_dirty(
+        &self,
+        stream: &str,
+        tenant_id: &Option<String>,
+        state: &StreamSyncState,
+    ) -> Result<(u64, u64, Option<DateTime<Utc>>), HotTierError> {
+        let mut runtime = state.runtime.lock().await;
+        let used = runtime.used_bytes();
+        let reserved = runtime.reserved_bytes();
+        if runtime.dirty {
+            let mut metadata = self.read_hot_tier_config(stream, tenant_id).await?;
+            persist_checkpoint(&self.stream_root(stream, tenant_id), &runtime).await?;
+            metadata.used_size = used;
+            metadata.available_size = metadata.size.saturating_sub(used.saturating_add(reserved));
+            self.put_hot_tier(stream, &mut metadata, tenant_id).await?;
+            runtime.dirty = false;
+        }
+        Ok((used, reserved, runtime.source_watermark))
     }
 
     fn inventory_dates(
@@ -1304,11 +1360,27 @@ impl HotTierManager {
         tenant_id: &Option<String>,
         state: &Arc<StreamSyncState>,
         stream_root: &Path,
-        quota: u64,
-        work: Vec<WorkItem>,
-    ) -> TickStats {
+        mut work: Vec<WorkItem>,
+    ) -> Result<TickStats, HotTierError> {
+        {
+            let failures = state
+                .failures
+                .lock()
+                .expect("hot-tier failure lock poisoned");
+            let now = Instant::now();
+            work.retain(|item| failures.ready(&item.path, now));
+        }
+        if work.is_empty() {
+            return Ok(TickStats::default());
+        }
+        let quota = self.read_hot_tier_config(stream, tenant_id).await?.size;
         let concurrency = PARSEABLE.options.hot_tier_files_per_stream_concurrency as usize;
-        let disk_budget = self.snapshot_disk_budget().await;
+        let Some(disk_budget) = self.shared_disk_budget().await else {
+            return Ok(TickStats {
+                capacity: work.len(),
+                ..TickStats::default()
+            });
+        };
         let active = Arc::new(AtomicUsize::new(0));
         let maximum = Arc::new(AtomicUsize::new(0));
         let context = DownloadContext {
@@ -1318,7 +1390,7 @@ impl HotTierManager {
             state: state.clone(),
             stream_root: stream_root.to_path_buf(),
             quota,
-            disk_budget,
+            disk_budget: disk_budget.clone(),
             active: active.clone(),
             maximum: maximum.clone(),
         };
@@ -1352,7 +1424,16 @@ impl HotTierManager {
                 DownloadKind::Capacity => stats.capacity += 1,
             }
         }
-        stats
+        Ok(stats)
+    }
+
+    async fn reserve_download_bytes(&self, size: u64) -> tokio::sync::OwnedSemaphorePermit {
+        let charge = size.clamp(MIN_DOWNLOAD_CHARGE.into(), GLOBAL_DOWNLOAD_BYTES.into()) as u32;
+        self.download_bytes
+            .clone()
+            .acquire_many_owned(charge)
+            .await
+            .expect("hot-tier download semaphore remains open")
     }
 
     async fn prepare_work_item(
@@ -1360,13 +1441,15 @@ impl HotTierManager {
         context: DownloadContext,
         item: WorkItem,
     ) -> Result<PreparedWork, DownloadOutcome> {
-        let minute = match item.minute_path.strip_prefix(&context.stream_root) {
-            Ok(value) => value.to_string_lossy().into_owned(),
-            Err(error) => {
-                error!(file = %item.file.file_path, %error, "invalid hot-tier minute path");
-                return Err(DownloadOutcome::failed(0));
-            }
+        let local_path = self.hot_tier_path.join(&item.path);
+        let Some(minute) = planner::minute_ancestor(&local_path)
+            .and_then(|path| path.strip_prefix(&context.stream_root).ok())
+        else {
+            error!(file = %item.path, "invalid hot-tier minute path");
+            return Err(DownloadOutcome::failed(0));
         };
+        let minute = minute.to_string_lossy().into_owned();
+        let permits = self.reserve_download_bytes(item.size).await;
         let reservation = self
             .reserve_item(
                 &context.state,
@@ -1377,15 +1460,17 @@ impl HotTierManager {
                 &context.disk_budget,
             )
             .await;
-        let evicted_bytes = match reservation {
-            Ok(Some(bytes)) => bytes,
+        let (evicted_bytes, reservation) = match reservation {
+            Ok(Some(reserved)) => reserved,
             Ok(None) => return Err(DownloadOutcome::capacity(0)),
             Err(error) => {
-                error!(stream = %context.stream, tenant = ?context.tenant_id, file = %item.file.file_path, %error, "reservation failed");
+                error!(stream = %context.stream, tenant = ?context.tenant_id, file = %item.path, %error, "reservation failed");
                 return Err(DownloadOutcome::failed(0));
             }
         };
         Ok(PreparedWork {
+            reservation,
+            _download_permits: permits,
             item,
             minute,
             evicted_bytes,
@@ -1398,6 +1483,8 @@ impl HotTierManager {
         prepared: PreparedWork,
     ) -> DownloadOutcome {
         let PreparedWork {
+            reservation,
+            _download_permits,
             item,
             minute,
             evicted_bytes,
@@ -1409,41 +1496,42 @@ impl HotTierManager {
             context.tenant_label.clone(),
         );
 
-        if let Some(parent) = item.local_path.parent()
+        let local_path = self.hot_tier_path.join(&item.path);
+        if let Some(parent) = local_path.parent()
             && let Err(error) = fs::create_dir_all(parent).await
         {
-            self.finish_reservation(&context.state, &context.disk_budget, &item, &minute, false)
+            self.finish_reservation(&context.state, reservation, &item, &minute, false)
                 .await;
-            error!(file = %item.file.file_path, %error, "failed to create hot-tier directory");
+            error!(file = %item.path, %error, "failed to create hot-tier directory");
             return DownloadOutcome::failed(evicted_bytes);
         }
         let result = PARSEABLE
             .hottier_connection_pool
             .parallel_chunked_download(
-                &RelativePathBuf::from(item.file.file_path.clone()),
+                &RelativePathBuf::from(item.path.clone()),
                 &context.tenant_id,
-                item.local_path.clone(),
+                local_path.clone(),
             )
             .await;
         let valid = result.is_ok()
-            && fs::metadata(&item.local_path)
+            && fs::metadata(&local_path)
                 .await
-                .is_ok_and(|metadata| metadata.len() == item.file.file_size);
+                .is_ok_and(|metadata| metadata.len() == item.size);
         if !valid {
-            self.remove_file_if_unpinned(&context.state, &minute, &item.local_path)
+            self.remove_file_if_unpinned(&context.state, &minute, &local_path)
                 .await;
         }
-        self.finish_reservation(&context.state, &context.disk_budget, &item, &minute, valid)
+        self.finish_reservation(&context.state, reservation, &item, &minute, valid)
             .await;
 
         match result {
-            Ok(()) if valid => DownloadOutcome::downloaded(item.file.file_size, evicted_bytes),
+            Ok(()) if valid => DownloadOutcome::downloaded(item.size, evicted_bytes),
             Ok(()) => {
-                error!(file = %item.file.file_path, expected_size = item.file.file_size, "hot-tier download size mismatch");
+                error!(file = %item.path, expected_size = item.size, "hot-tier download size mismatch");
                 DownloadOutcome::failed(evicted_bytes)
             }
             Err(error) => {
-                error!(stream = %context.stream, tenant = ?context.tenant_id, file = %item.file.file_path, %error, "hot-tier download failed");
+                error!(stream = %context.stream, tenant = ?context.tenant_id, file = %item.path, %error, "hot-tier download failed");
                 DownloadOutcome::failed(evicted_bytes)
             }
         }
@@ -1457,8 +1545,8 @@ impl HotTierManager {
         item: &WorkItem,
         quota: u64,
         disk_budget: &DiskBudget,
-    ) -> Result<Option<u64>, HotTierError> {
-        if item.file.file_size > quota {
+    ) -> Result<Option<(u64, DiskReservation)>, HotTierError> {
+        if item.size > quota {
             return Ok(None);
         }
         let Some(removed_wrong_sized_file) = self
@@ -1469,6 +1557,7 @@ impl HotTierManager {
         };
         let mut runtime = state.runtime.lock().await;
         if removed_wrong_sized_file {
+            runtime.dirty = true;
             runtime
                 .minutes
                 .insert(minute.to_owned(), verify_bucket(stream_root, minute).await?);
@@ -1476,8 +1565,8 @@ impl HotTierManager {
         runtime.mark_bucket_inflight(minute);
         let reclaim_target = required_reclaim(
             runtime.free_bytes(quota),
-            disk_budget.deficit(item.file.file_size).await,
-            item.file.file_size,
+            disk_budget.deficit(item.size),
+            item.size,
         );
         let mut reclaim = ReclaimBudget::new(reclaim_target);
         let mut evicted = 0_u64;
@@ -1523,18 +1612,14 @@ impl HotTierManager {
                 }
             }
             let removed = runtime.remove_bucket(&oldest);
-            disk_budget.credit_eviction(removed).await;
+            disk_budget.credit_eviction(removed);
             evicted = evicted.saturating_add(removed);
             reclaim.record_eviction(removed);
         }
-        if disk_budget
-            .try_reserve(&item.file.file_path, item.file.file_size)
-            .await
+        if let Some(reservation) = disk_budget.try_reserve(&item.path, item.size)
+            && runtime.try_reserve(&item.path, item.size, quota)
         {
-            if runtime.try_reserve(&item.file.file_path, item.file.file_size, quota) {
-                return Ok(Some(evicted));
-            }
-            disk_budget.finish(&item.file.file_path, false).await;
+            return Ok(Some((evicted, reservation)));
         }
         runtime.unmark_bucket_inflight(minute);
         Ok(None)
@@ -1547,19 +1632,20 @@ impl HotTierManager {
         item: &WorkItem,
         disk_budget: &DiskBudget,
     ) -> Result<Option<bool>, HotTierError> {
-        let removed_wrong_sized_file = match fs::metadata(&item.local_path).await {
-            Ok(metadata) if metadata.len() == item.file.file_size => return Ok(None),
+        let local_path = self.hot_tier_path.join(&item.path);
+        let removed_wrong_sized_file = match fs::metadata(&local_path).await {
+            Ok(metadata) if metadata.len() == item.size => return Ok(None),
             Ok(_) => {
                 let _reconciliation_guard = state.eviction.write().await;
                 if state.bucket_is_pinned(minute) {
                     return Ok(None);
                 }
-                match fs::metadata(&item.local_path).await {
-                    Ok(metadata) if metadata.len() == item.file.file_size => return Ok(None),
+                match fs::metadata(&local_path).await {
+                    Ok(metadata) if metadata.len() == item.size => return Ok(None),
                     Ok(metadata) => {
                         let removed_bytes = metadata.len();
-                        fs::remove_file(&item.local_path).await?;
-                        disk_budget.credit_eviction(removed_bytes).await;
+                        fs::remove_file(&local_path).await?;
+                        disk_budget.credit_eviction(removed_bytes);
                         true
                     }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => false,
@@ -1586,17 +1672,88 @@ impl HotTierManager {
 
     async fn finish_reservation(
         &self,
-        state: &Arc<StreamSyncState>,
-        disk_budget: &DiskBudget,
+        state: &StreamSyncState,
+        mut reservation: DiskReservation,
         item: &WorkItem,
         minute: &str,
         commit: bool,
     ) {
-        {
-            let mut runtime = state.runtime.lock().await;
-            runtime.finish_item(&item.file.file_path, minute, commit);
+        state
+            .runtime
+            .lock()
+            .await
+            .finish_item(&item.path, minute, commit);
+        reservation.committed = commit;
+        let mut failures = state
+            .failures
+            .lock()
+            .expect("hot-tier failure lock poisoned");
+        if commit {
+            failures.0.shift_remove(&item.path);
+        } else {
+            failures.record(&item.path, Instant::now());
         }
-        disk_budget.finish(&item.file.file_path, commit).await;
+    }
+
+    /// Revisit local dates even after the remote inventory has forgotten them.
+    /// A date pinned on this run can then be reclaimed on a later retention pass.
+    pub(crate) async fn prune_retention_dates(
+        &self,
+        stream: &str,
+        tenant_id: &Option<String>,
+        retain_until: NaiveDate,
+        failed_deletions: &HashSet<String>,
+    ) -> Result<(), HotTierError> {
+        if !self.check_stream_hot_tier_exists(stream, tenant_id) {
+            return Ok(());
+        }
+        let admission = self
+            .tenant_admission(tenant_id)
+            .await
+            .map_err(|()| HotTierValidationError::NotFound(stream.to_owned()))?;
+        let state = self
+            .get_or_load_state_with_admission(stream, tenant_id)
+            .await?;
+        // Finish any inventory/download that started before the remote deletion.
+        let _sync = state.sync.lock().await;
+        let stream_root = self.stream_root(stream, tenant_id);
+        let mut prune_err: Option<HotTierError> = None;
+        for date in self.fetch_hot_tier_dates(stream, tenant_id).await? {
+            let key = format!("date={date}");
+            if date >= retain_until || failed_deletions.contains(&key) {
+                continue;
+            }
+            let _eviction = state.eviction.write().await;
+            if state
+                .query_pins
+                .lock()
+                .expect("hot-tier query pins lock poisoned")
+                .values()
+                .any(|pin| pin.start.date_naive() <= date && date <= pin.end.date_naive())
+            {
+                continue;
+            }
+            match fs::remove_dir_all(stream_root.join(&key)).await {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    error!(stream = %stream, tenant = ?tenant_id, date = %key, error = %err, "Failed to prune hot-tier date directory");
+                    prune_err.get_or_insert_with(|| err.into());
+                    continue;
+                }
+            }
+            let mut runtime = state.runtime.lock().await;
+            runtime
+                .minutes
+                .retain(|minute, _| !Path::new(minute).starts_with(&key));
+            runtime.dirty = true;
+        }
+        self.flush_state_if_dirty(stream, tenant_id, &state).await?;
+        drop(admission);
+        if let Some(err) = prune_err {
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// fetch the list of dates available in the hot tier directory for the stream and sort them
@@ -1691,37 +1848,53 @@ impl HotTierManager {
     /// check if the disk is available to download the parquet file
     /// check if the disk usage is above the threshold
     pub async fn is_disk_available(&self, size_to_download: u64) -> bool {
-        if let Some(DiskUtil {
-            total_space,
-            available_space,
-            used_space,
-        }) = self.get_disk_usage()
-        {
-            if available_space < size_to_download {
-                return false;
-            }
-
-            if ((used_space + size_to_download) as f64 * 100.0 / total_space as f64)
-                > PARSEABLE.options.max_disk_usage
-            {
-                return false;
-            }
-        }
-
-        true
+        self.shared_disk_budget()
+            .await
+            .is_some_and(|budget| budget.deficit(size_to_download) == 0)
     }
 
-    async fn snapshot_disk_budget(&self) -> DiskBudget {
-        let hot_tier_path = self.hot_tier_path.to_path_buf();
-        let usage =
-            match tokio::task::spawn_blocking(move || disk_usage_for_path(&hot_tier_path)).await {
-                Ok(usage) => usage,
-                Err(error) => {
-                    error!(%error, "failed to snapshot hot-tier disk usage");
-                    None
-                }
-            };
-        DiskBudget::new(usage, PARSEABLE.options.max_disk_usage)
+    // Clones the Arc-backed DiskBudget so no RwLock guard is held across download
+    // batches. Periodic refreshes update the counters in place while preserving
+    // active in-flight reservations.
+    async fn shared_disk_budget(&self) -> Option<DiskBudget> {
+        let fresh = |budget: &Option<(Instant, DiskBudget)>| {
+            budget
+                .as_ref()
+                .is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(30))
+        };
+        {
+            let budget = self.disk_budget.read().await;
+            if fresh(&budget) {
+                return budget.as_ref().map(|(_, b)| b.clone());
+            }
+        }
+        let _refresh = self.disk_refresh.lock().await;
+        {
+            let budget = self.disk_budget.read().await;
+            if fresh(&budget) {
+                return budget.as_ref().map(|(_, b)| b.clone());
+            }
+        }
+        let path = self.hot_tier_path;
+        let usage = tokio::task::spawn_blocking(move || disk_usage_for_path(path)).await;
+        let mut budget = self.disk_budget.write().await;
+        match usage {
+            Ok(Some(usage)) => {
+                let refreshed = if let Some((_, existing)) = budget.as_ref() {
+                    existing.refresh(usage, PARSEABLE.options.max_disk_usage);
+                    existing.clone()
+                } else {
+                    DiskBudget::new(usage, PARSEABLE.options.max_disk_usage)
+                };
+                *budget = Some((Instant::now(), refreshed.clone()));
+                Some(refreshed)
+            }
+            _ => {
+                error!("Cannot measure available hot-tier disk space; postponing downloads");
+                *budget = None;
+                None
+            }
+        }
     }
 
     pub async fn get_oldest_date_time_entry(
@@ -1858,7 +2031,7 @@ impl HotTierManager {
 
 #[derive(Clone)]
 struct DiskBudget {
-    state: Arc<AsyncMutex<Option<DiskBudgetState>>>,
+    state: Arc<StdMutex<DiskBudgetState>>,
 }
 
 struct DiskBudgetState {
@@ -1870,24 +2043,34 @@ struct DiskBudgetState {
 }
 
 impl DiskBudget {
-    fn new(usage: Option<DiskUtil>, max_disk_usage: f64) -> Self {
-        let state = usage.map(|usage| DiskBudgetState {
+    fn new(usage: DiskUtil, max_disk_usage: f64) -> Self {
+        let state = DiskBudgetState {
             total_space: usage.total_space,
             available_space: usage.available_space,
             used_space: usage.used_space,
             max_used_space: ((max_disk_usage * usage.total_space as f64) / 100.0) as u64,
             reservations: HashMap::new(),
-        });
+        };
         Self {
-            state: Arc::new(AsyncMutex::new(state)),
+            state: Arc::new(StdMutex::new(state)),
         }
     }
 
-    async fn deficit(&self, bytes: u64) -> u64 {
-        let state = self.state.lock().await;
-        let Some(state) = state.as_ref() else {
-            return 0;
-        };
+    fn refresh(&self, usage: DiskUtil, max_disk_usage: f64) {
+        let mut state = self.state.lock().expect("disk budget lock poisoned");
+        let reserved: u64 = state
+            .reservations
+            .values()
+            .copied()
+            .fold(0u64, u64::saturating_add);
+        state.total_space = usage.total_space;
+        state.max_used_space = ((max_disk_usage * usage.total_space as f64) / 100.0) as u64;
+        state.available_space = usage.available_space.saturating_sub(reserved);
+        state.used_space = usage.used_space.saturating_add(reserved);
+    }
+
+    fn deficit(&self, bytes: u64) -> u64 {
+        let state = self.state.lock().expect("disk budget lock poisoned");
         bytes.saturating_sub(state.available_space).max(
             state
                 .used_space
@@ -1896,28 +2079,26 @@ impl DiskBudget {
         )
     }
 
-    async fn try_reserve(&self, path: &str, bytes: u64) -> bool {
-        let mut state = self.state.lock().await;
-        let Some(state) = state.as_mut() else {
-            return true;
-        };
+    fn try_reserve(&self, path: &str, bytes: u64) -> Option<DiskReservation> {
+        let mut state = self.state.lock().expect("disk budget lock poisoned");
         if state.reservations.contains_key(path)
             || bytes > state.available_space
             || state.used_space.saturating_add(bytes) > state.max_used_space
         {
-            return false;
+            return None;
         }
         state.available_space -= bytes;
         state.used_space = state.used_space.saturating_add(bytes);
         state.reservations.insert(path.to_owned(), bytes);
-        true
+        Some(DiskReservation {
+            budget: self.clone(),
+            path: path.to_owned(),
+            committed: false,
+        })
     }
 
-    async fn finish(&self, path: &str, commit: bool) {
-        let mut state = self.state.lock().await;
-        let Some(state) = state.as_mut() else {
-            return;
-        };
+    fn finish(&self, path: &str, commit: bool) {
+        let mut state = self.state.lock().expect("disk budget lock poisoned");
         let Some(bytes) = state.reservations.remove(path) else {
             return;
         };
@@ -1930,16 +2111,25 @@ impl DiskBudget {
         }
     }
 
-    async fn credit_eviction(&self, bytes: u64) {
-        let mut state = self.state.lock().await;
-        let Some(state) = state.as_mut() else {
-            return;
-        };
+    fn credit_eviction(&self, bytes: u64) {
+        let mut state = self.state.lock().expect("disk budget lock poisoned");
         state.used_space = state.used_space.saturating_sub(bytes);
         state.available_space = state
             .available_space
             .saturating_add(bytes)
             .min(state.total_space);
+    }
+}
+
+struct DiskReservation {
+    budget: DiskBudget,
+    path: String,
+    committed: bool,
+}
+
+impl Drop for DiskReservation {
+    fn drop(&mut self) {
+        self.budget.finish(&self.path, self.committed);
     }
 }
 
@@ -2068,11 +2258,11 @@ mod tests {
 
     fn disk_budget() -> DiskBudget {
         DiskBudget::new(
-            Some(DiskUtil {
+            DiskUtil {
                 total_space: 1_000,
                 available_space: 400,
                 used_space: 600,
-            }),
+            },
             80.0,
         )
     }
@@ -2104,48 +2294,147 @@ mod tests {
         manager.finish_tenant_cleanup(&tenant).await;
     }
 
-    #[tokio::test]
-    async fn disk_budget_reports_threshold_deficit() {
-        let budget = disk_budget();
+    #[test]
+    fn disk_budget_reports_threshold_deficit() {
+        assert_eq!(disk_budget().deficit(250), 50);
+    }
 
-        assert_eq!(budget.deficit(250).await, 50);
+    #[test]
+    fn disk_budget_reservations_are_shared_and_refunded_on_drop() {
+        let budget = disk_budget();
+        let other_stream = budget.clone();
+        let reservation = budget.try_reserve("first", 150).unwrap();
+        assert!(other_stream.try_reserve("second", 100).is_none());
+        drop(reservation);
+        assert!(other_stream.try_reserve("second", 200).is_some());
+    }
+
+    #[test]
+    fn disk_budget_successful_download_consumes_capacity() {
+        let budget = disk_budget();
+        let mut reservation = budget.try_reserve("first", 200).unwrap();
+        reservation.committed = true;
+        drop(reservation);
+        assert!(budget.try_reserve("second", 1).is_none());
+    }
+
+    #[test]
+    fn disk_budget_eviction_credits_capacity() {
+        let budget = disk_budget();
+        budget.credit_eviction(75);
+        assert!(budget.try_reserve("file", 250).is_some());
+    }
+
+    #[test]
+    fn failed_downloads_back_off_and_tracking_is_bounded() {
+        let mut failures = super::DownloadFailures::default();
+        let mut now = super::Instant::now();
+        for delay in [60, 300, 900, 900] {
+            assert!(failures.ready("bad", now));
+            failures.record("bad", now);
+            assert!(!failures.ready("bad", now + Duration::from_secs(delay - 1)));
+            now += Duration::from_secs(delay);
+        }
+        for i in 0..super::MAX_DOWNLOAD_FAILURES {
+            failures.record(&format!("file-{i}"), now);
+        }
+        assert_eq!(failures.0.len(), super::MAX_DOWNLOAD_FAILURES);
+        assert!(!failures.0.contains_key("bad"));
     }
 
     #[tokio::test]
-    async fn disk_budget_reservations_are_shared() {
-        let budget = disk_budget();
-
-        assert!(budget.try_reserve("first", 150).await);
-        assert!(!budget.try_reserve("second", 100).await);
+    async fn idle_tick_skips_writes_and_failed_checkpoints_are_retried() {
+        let root = Box::leak(tempfile::tempdir().unwrap().keep().into_boxed_path());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let manager = HotTierManager::new(root, sender);
+        let state = StreamSyncState::default();
+        // Even the config is absent: an idle flush must do no filesystem I/O.
+        manager
+            .flush_state_if_dirty("logs", &None, &state)
+            .await
+            .unwrap();
+        assert!(!root.join("logs").exists());
+        state.runtime.lock().await.dirty = true;
+        assert!(
+            manager
+                .flush_state_if_dirty("logs", &None, &state)
+                .await
+                .is_err()
+        );
+        assert!(state.runtime.lock().await.dirty);
+        assert!(!root.join("logs").exists());
+        tokio::fs::create_dir_all(root.join("logs")).await.unwrap();
+        tokio::fs::write(
+            root.join("logs").join(super::STREAM_HOT_TIER_FILENAME),
+            serde_json::to_vec(&super::StreamHotTier::default()).unwrap(),
+        )
+        .await
+        .unwrap();
+        manager
+            .flush_state_if_dirty("logs", &None, &state)
+            .await
+            .unwrap();
+        assert!(!state.runtime.lock().await.dirty);
+        let checkpoint = root.join("logs").join(super::local_state::INDEX_FILENAME);
+        tokio::fs::remove_file(&checkpoint).await.unwrap();
+        manager
+            .flush_state_if_dirty("logs", &None, &state)
+            .await
+            .unwrap();
+        assert!(!checkpoint.exists());
     }
 
     #[tokio::test]
-    async fn disk_budget_failed_download_refunds_reservation() {
-        let budget = disk_budget();
-        assert!(budget.try_reserve("first", 200).await);
-
-        budget.finish("first", false).await;
-
-        assert!(budget.try_reserve("second", 200).await);
-    }
-
-    #[tokio::test]
-    async fn disk_budget_successful_download_consumes_capacity() {
-        let budget = disk_budget();
-        assert!(budget.try_reserve("first", 200).await);
-
-        budget.finish("first", true).await;
-
-        assert!(!budget.try_reserve("second", 1).await);
-    }
-
-    #[tokio::test]
-    async fn disk_budget_eviction_credits_capacity() {
-        let budget = disk_budget();
-
-        budget.credit_eviction(75).await;
-
-        assert!(budget.try_reserve("file", 250).await);
+    async fn retention_revisits_pinned_dates_and_preserves_failed_dates() {
+        let root = Box::leak(tempfile::tempdir().unwrap().keep().into_boxed_path());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let manager = HotTierManager::new(root, sender);
+        let stream_root = root.join("logs");
+        for day in 1..=4 {
+            let minute = stream_root.join(format!("date=2026-07-0{day}/hour=12/minute=00"));
+            tokio::fs::create_dir_all(&minute).await.unwrap();
+            tokio::fs::write(minute.join("entry.parquet"), [1])
+                .await
+                .unwrap();
+        }
+        tokio::fs::write(
+            stream_root.join(super::STREAM_HOT_TIER_FILENAME),
+            serde_json::to_vec(&super::StreamHotTier::default()).unwrap(),
+        )
+        .await
+        .unwrap();
+        let start = Utc.with_ymd_and_hms(2026, 7, 1, 12, 0, 0).unwrap();
+        let pin = manager
+            .query_guard("logs", &None, start, start)
+            .await
+            .unwrap();
+        let retained = start.date_naive() + chrono::Days::new(3);
+        let failed = std::collections::HashSet::from(["date=2026-07-02".to_owned()]);
+        manager
+            .prune_retention_dates("logs", &None, retained, &failed)
+            .await
+            .unwrap();
+        assert!(stream_root.join("date=2026-07-01").exists());
+        assert!(stream_root.join("date=2026-07-02").exists());
+        assert!(!stream_root.join("date=2026-07-03").exists());
+        assert!(stream_root.join("date=2026-07-04").exists());
+        drop(pin);
+        manager
+            .prune_retention_dates("logs", &None, retained, &failed)
+            .await
+            .unwrap();
+        assert!(!stream_root.join("date=2026-07-01").exists());
+        assert_eq!(
+            manager
+                .get_or_load_state("logs", &None)
+                .await
+                .unwrap()
+                .runtime
+                .lock()
+                .await
+                .used_bytes(),
+            2
+        );
     }
 
     #[test]
@@ -2190,15 +2479,12 @@ mod tests {
         }
         let state = Arc::new(StreamSyncState {
             runtime: tokio::sync::Mutex::new(runtime),
-            eviction: Arc::new(tokio::sync::RwLock::new(())),
-            query_pins: std::sync::Mutex::new(std::collections::HashMap::new()),
-            next_query_pin: std::sync::atomic::AtomicU64::new(0),
+            ..StreamSyncState::default()
         });
         let item = WorkItem {
             timestamp: Utc::now(),
-            minute_path: stream_root.join("date=2026-07-16/hour=12/minute=02"),
-            local_path: stream_root.join("date=2026-07-16/hour=12/minute=02/new.parquet"),
-            file: manifest_file("logs/date=2026-07-16/hour=12/minute=02/new.parquet", 275),
+            path: "logs/date=2026-07-16/hour=12/minute=02/new.parquet".to_owned(),
+            size: 275,
         };
         let budget = disk_budget();
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -2216,7 +2502,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(evicted, Some(100));
+        assert_eq!(evicted.map(|(bytes, _)| bytes), Some(100));
         assert!(!stream_root.join(oldest).exists());
         assert!(stream_root.join(next).exists());
     }
@@ -2243,9 +2529,7 @@ mod tests {
         );
         let state = Arc::new(StreamSyncState {
             runtime: tokio::sync::Mutex::new(runtime),
-            eviction: Arc::new(tokio::sync::RwLock::new(())),
-            query_pins: std::sync::Mutex::new(std::collections::HashMap::new()),
-            next_query_pin: std::sync::atomic::AtomicU64::new(0),
+            ..StreamSyncState::default()
         });
         let query_guard = state.pin_query(
             Utc.with_ymd_and_hms(2026, 7, 16, 12, 0, 30).unwrap(),
@@ -2256,9 +2540,8 @@ mod tests {
         let manager = HotTierManager::new(root, sender);
         let item = WorkItem {
             timestamp: Utc::now(),
-            minute_path: stream_root.join("date=2026-07-16/hour=12/minute=01"),
-            local_path: stream_root.join("date=2026-07-16/hour=12/minute=01/new.parquet"),
-            file: manifest_file("logs/date=2026-07-16/hour=12/minute=01/new.parquet", 100),
+            path: "logs/date=2026-07-16/hour=12/minute=01/new.parquet".to_owned(),
+            size: 100,
         };
 
         let evicted = manager
@@ -2273,7 +2556,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(evicted, None);
+        assert!(evicted.is_none());
         assert!(oldest_directory.exists());
 
         drop(query_guard);
@@ -2288,7 +2571,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(evicted, Some(100));
+        assert_eq!(evicted.map(|(bytes, _)| bytes), Some(100));
         assert!(!oldest_directory.exists());
     }
 
@@ -2314,9 +2597,7 @@ mod tests {
         );
         let state = Arc::new(StreamSyncState {
             runtime: tokio::sync::Mutex::new(runtime),
-            eviction: Arc::new(tokio::sync::RwLock::new(())),
-            query_pins: std::sync::Mutex::new(std::collections::HashMap::new()),
-            next_query_pin: std::sync::atomic::AtomicU64::new(0),
+            ..StreamSyncState::default()
         });
         let query_guard = state.pin_query(
             Utc.with_ymd_and_hms(2026, 7, 16, 12, 0, 0).unwrap(),
@@ -2324,16 +2605,15 @@ mod tests {
         );
         let item = WorkItem {
             timestamp: Utc::now(),
-            minute_path: stream_root.join(minute),
-            local_path: local_path.clone(),
-            file: manifest_file("logs/date=2026-07-16/hour=12/minute=00/cached.parquet", 50),
+            path: "logs/date=2026-07-16/hour=12/minute=00/cached.parquet".to_owned(),
+            size: 50,
         };
         let budget = DiskBudget::new(
-            Some(DiskUtil {
+            DiskUtil {
                 total_space: 1_000,
                 available_space: 0,
                 used_space: 1_000,
-            }),
+            },
             100.0,
         );
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -2344,7 +2624,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(reservation, None);
+        assert!(reservation.is_none());
         assert_eq!(tokio::fs::metadata(&local_path).await.unwrap().len(), 100);
 
         drop(query_guard);
@@ -2353,7 +2633,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(reservation, Some(0));
+        assert_eq!(reservation.map(|(bytes, _)| bytes), Some(0));
         assert!(!local_path.exists());
     }
 
@@ -2384,9 +2664,7 @@ mod tests {
         }
         let state = Arc::new(StreamSyncState {
             runtime: tokio::sync::Mutex::new(runtime),
-            eviction: Arc::new(tokio::sync::RwLock::new(())),
-            query_pins: std::sync::Mutex::new(std::collections::HashMap::new()),
-            next_query_pin: std::sync::atomic::AtomicU64::new(0),
+            ..StreamSyncState::default()
         });
         let _query_guard = state.pin_query(
             Utc.with_ymd_and_hms(2026, 7, 16, 12, 1, 30).unwrap(),
@@ -2394,9 +2672,8 @@ mod tests {
         );
         let item = WorkItem {
             timestamp: Utc::now(),
-            minute_path: stream_root.join("date=2026-07-16/hour=12/minute=02"),
-            local_path: stream_root.join("date=2026-07-16/hour=12/minute=02/new.parquet"),
-            file: manifest_file("logs/date=2026-07-16/hour=12/minute=02/new.parquet", 100),
+            path: "logs/date=2026-07-16/hour=12/minute=02/new.parquet".to_owned(),
+            size: 100,
         };
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         let manager = HotTierManager::new(root, sender);
@@ -2413,7 +2690,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(evicted, Some(100));
+        assert_eq!(evicted.map(|(bytes, _)| bytes), Some(100));
         assert!(!stream_root.join(oldest).exists());
         assert!(stream_root.join(pinned).exists());
     }
@@ -2470,6 +2747,49 @@ mod tests {
         let mut outcomes = task.await.unwrap();
         outcomes.sort_unstable();
         assert_eq!(outcomes, vec![11, 12, 13, 14]);
+    }
+
+    #[tokio::test]
+    async fn large_hot_tier_downloads_cannot_overlap_across_streams() {
+        let root = Box::leak(tempfile::tempdir().unwrap().keep().into_boxed_path());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let manager = HotTierManager::new(root, sender);
+        let first = manager.reserve_download_bytes(200 * 1024 * 1024).await;
+        let second = manager.reserve_download_bytes(64 * 1024 * 1024);
+        tokio::pin!(second);
+        assert!(futures_util::poll!(&mut second).is_pending());
+        drop(first);
+        drop(second.await);
+        let oversized = manager.reserve_download_bytes(u64::MAX).await;
+        assert_eq!(
+            oversized.num_permits(),
+            super::GLOBAL_DOWNLOAD_BYTES as usize
+        );
+        assert_eq!(manager.download_bytes.available_permits(), 0);
+    }
+
+    #[tokio::test]
+    async fn waiting_for_global_bytes_drives_existing_downloads() {
+        let bytes = Arc::new(Semaphore::new(1));
+        let work = run_bounded_newest_first(
+            vec![1, 2, 3],
+            4,
+            |item| {
+                let bytes = bytes.clone();
+                async move { Ok::<_, i32>((item, bytes.acquire_owned().await.unwrap())) }
+            },
+            |(item, permit)| async move {
+                tokio::task::yield_now().await;
+                drop(permit);
+                item
+            },
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), work)
+                .await
+                .unwrap(),
+            [1, 2, 3]
+        );
     }
 
     #[tokio::test]

@@ -47,7 +47,8 @@ use crate::{
 };
 
 use super::object_storage::{
-    ConditionalMetadataError, MetadataVersion, MetadataWriteCondition, VersionedMetadata,
+    ConditionalMetadataError, MetadataVersion, MetadataWriteCondition, UploadBuffering,
+    VersionedMetadata,
 };
 
 use super::{
@@ -258,39 +259,28 @@ impl LocalFS {
     where
         L: FnOnce(&Path, &Path) -> std::io::Result<()> + Send + 'static,
     {
-        let mut file = if is_immutable_parquet_key(key) {
+        if is_immutable_parquet_key(key) {
             let to_path = self.path_in_root(key);
-            let fallback_source = match hard_link_into_new_file_with(path, &to_path, link).await? {
-                HardLinkResult::Linked => {
-                    record_local_put_metrics(tenant_id);
-                    return Ok(());
+            match hard_link_into_new_file_with(&self.root, path, &to_path, link).await? {
+                HardLinkResult::Linked => {}
+                // Whatever kept the staged file from being linked, it is
+                // streamed once into a private file that an atomic rename
+                // publishes. A new destination and one that is replaced take
+                // the same single copy, also when the destination appears
+                // while that copy runs, and no step holds the file in memory.
+                HardLinkResult::Copy(source) => {
+                    atomic_replace_parquet_from_file(&self.root, source, &to_path).await?
                 }
-                HardLinkResult::UseCopyFallback(source) => {
-                    match copy_into_new_file(source, &to_path).await? {
-                        None => {
-                            record_local_put_metrics(tenant_id);
-                            return Ok(());
-                        }
-                        Some(source) => source,
-                    }
-                }
-                HardLinkResult::UseBufferedFallback(source) => source,
-            };
-            // Stream-replace an existing `.parquet` destination via temp + atomic
-            // rename so large retries never buffer the whole file in memory and
-            // never mutate a hard-linked query lease inode in place.
-            match atomic_replace_parquet_from_file(fallback_source, &to_path).await? {
-                None => {
-                    record_local_put_metrics(tenant_id);
-                    return Ok(());
-                }
-                Some(source) => source,
             }
-        } else if !is_dashboard_metadata(key) {
+            record_local_put_metrics(tenant_id);
+            return Ok(());
+        }
+        let mut file = if !is_dashboard_metadata(key) {
             let source = OpenOptions::new().read(true).open(path).await?;
             let to_path = self.path_in_root(key);
             match copy_into_new_file(source, &to_path).await? {
                 None => {
+                    sync_ancestors_of_published_object(self.root.clone(), to_path).await?;
                     record_local_put_metrics(tenant_id);
                     return Ok(());
                 }
@@ -299,6 +289,12 @@ impl LocalFS {
         } else {
             OpenOptions::new().read(true).open(path).await?
         };
+        // Only metadata gets here: a dashboard document, which is written
+        // under its generation lock, or another non-Parquet object whose name
+        // is taken or could not be published. Those are read whole so that
+        // `put_object` can decide how each is committed, after any error from
+        // reading the source. A Parquet file, the only large object the
+        // server uploads, never is.
         let mut data = Vec::new();
         file.read_to_end(&mut data).await?;
         self.put_object(key, data.into(), tenant_id).await
@@ -358,6 +354,13 @@ impl ObjectStorage for LocalFS {
             std::fs::hard_link(src, dst)
         })
         .await
+    }
+
+    /// A staged Parquet file is hard-linked into the store, or streamed in
+    /// small chunks where it cannot be: its upload never holds the file in
+    /// memory, and so takes nothing from the upload memory budget.
+    fn upload_buffering(&self) -> UploadBuffering {
+        UploadBuffering::Unbuffered
     }
 
     async fn get_buffered_reader(
@@ -731,17 +734,19 @@ impl ObjectStorage for LocalFS {
             .map_err(local_metadata_error)
         } else if is_immutable_parquet_key(path) {
             let path = self.path_in_root(path);
-            tokio::task::spawn_blocking(move || atomic_parquet_write(&path, &resource))
+            let root = self.root.clone();
+            tokio::task::spawn_blocking(move || atomic_parquet_write(&root, &path, &resource))
                 .await
                 .map_err(ObjectStorageError::from)?
         } else {
+            // `manifest.json`, `.stream.json`, `.schema` and the like. A
+            // truncating write in place would leave an empty or partial
+            // object behind if the process died in the middle of it.
             let path = self.path_in_root(path);
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).await?;
-            }
-            fs::write(path, resource)
+            let root = self.root.clone();
+            tokio::task::spawn_blocking(move || put_plain_object(&root, &path, &resource))
                 .await
-                .map_err(ObjectStorageError::from)
+                .map_err(ObjectStorageError::from)?
         };
         if res.is_ok() {
             // Record single file written successfully
@@ -1154,6 +1159,12 @@ impl ObjectStorage for LocalFS {
         while let Some(dir) = dirs.pop() {
             for entry in std::fs::read_dir(dir)? {
                 let entry = entry?;
+                // A private file of a write in flight, or one a crash left
+                // behind, is no object. It may also be gone before it can be
+                // examined.
+                if is_upload_temp(&entry.path()) || is_legacy_metadata_temp(&entry.path()) {
+                    continue;
+                }
                 let meta = entry.metadata()?;
                 if entry.file_type()?.is_symlink() {
                     continue;
@@ -1299,10 +1310,31 @@ async fn dir_name(entry: DirEntry) -> Result<Option<String>, ObjectStorageError>
 const UPLOAD_TEMP_PREFIX: &str = ".parseable-upload-";
 const UPLOAD_COPY_BUFFER_SIZE: usize = 256 * 1024;
 
+/// Copies the unread remainder of `source` to `dest` and returns its length.
+///
+/// On Linux `std::io::copy` between two files stays inside the kernel. It
+/// uses `copy_file_range(2)`, which shares extents instead of copying them
+/// where the filesystem can, `sendfile(2)` across filesystems, and a
+/// read/write loop of its own only when neither works. Elsewhere it is just
+/// that loop with a small buffer, so the file is streamed through a larger
+/// one here.
 fn copy_file_buffered(
     source: &mut std::fs::File,
     dest: &mut std::fs::File,
 ) -> std::io::Result<u64> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        std::io::copy(source, dest)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        copy_file_chunked(source, dest)
+    }
+}
+
+/// The portable streaming copy: one 256 KiB buffer, whatever the file's size.
+#[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
+fn copy_file_chunked(source: &mut std::fs::File, dest: &mut std::fs::File) -> std::io::Result<u64> {
     use std::io::{Read, Write};
 
     let mut buf = vec![0u8; UPLOAD_COPY_BUFFER_SIZE];
@@ -1326,8 +1358,12 @@ fn copy_file_buffered(
 /// publication use the original buffered read + put_object path. If copying has
 /// consumed the source, restore its initial position before returning it. Thus a
 /// destination appearing during copying still gets buffered overwrite semantics
-/// (including symlink, hard-link and mode behavior). Those overwrites remain
-/// non-atomic. Copy failures retain their original error and never unlink to_path.
+/// (including symlink, hard-link and mode behavior). put_object makes the
+/// overwrite of a plain file atomic; one through a link is written in place.
+/// Copy failures retain their original error and never unlink to_path.
+///
+/// Only non-Parquet objects are published this way. A `.parquet` object that
+/// cannot be hard-linked goes through `atomic_replace_parquet_from_file`.
 async fn copy_into_new_file(
     source: fs::File,
     to_path: &Path,
@@ -1365,7 +1401,7 @@ where
 {
     let mut source = source.into_std().await;
     let to_path = to_path.to_path_buf();
-    let copied = tokio::task::spawn_blocking(move || {
+    let copied = tokio::task::spawn_blocking(move || -> Result<_, ObjectStorageError> {
         use std::io::{Seek, SeekFrom};
 
         if !source.metadata().is_ok_and(|meta| meta.is_file()) {
@@ -1394,7 +1430,7 @@ where
         if let Err(err) = copy(&mut source, temp.file.as_mut().expect("open copy file")) {
             hook(UploadCopyStage::CopyFailed, &temp.path);
             // Drop closes and removes only this invocation's private name.
-            return Err(err);
+            return Err(err.into());
         }
         // Persist copied data before publishing so cross-device fallback has
         // the same crash durability as the hard-link and atomic-put paths.
@@ -1410,7 +1446,9 @@ where
             source.seek(SeekFrom::Start(position))?;
             return Ok(Some(source));
         }
-        let _ = sync_upload_parent_directory(parent);
+        // The new name is durable only once its directory is. A failed sync
+        // is reported, never taken for an object that a crash could drop.
+        sync_upload_parent_directory(parent)?;
         Ok(None)
     })
     .await??;
@@ -1480,29 +1518,33 @@ impl Drop for UploadTemp {
 
 enum HardLinkResult {
     Linked,
-    UseCopyFallback(fs::File),
-    UseBufferedFallback(fs::File),
+    /// The staged file could not be linked and is copied instead.
+    Copy(fs::File),
 }
 
 enum HardLinkBlockingOutcome {
     Linked,
-    UseCopyFallback(std::fs::File),
-    UseBufferedFallback(std::fs::File),
+    Copy(std::fs::File),
 }
 
 /// Zero-copy fast path for publishing an immutable regular file into a new
 /// destination on the same filesystem via `hard_link`.
 ///
-/// Preserves existing `upload_multipart` error priority and fallback semantics:
-/// - Source open failures return immediately without creating destination directories.
-/// - Non-regular sources, pre-existing destinations (including symlinks/directories),
-///   parent creation failures, and concurrent `AlreadyExists` races fall back directly
-///   to the buffered read + `put_object` path.
-/// - Symlink sources and other `hard_link` failures (e.g. cross-device `EXDEV`,
-///   `Unsupported`, `PermissionDenied`) fall back to streaming `copy_into_new_file`.
-/// - On success, syncs the destination parent directory so the new directory entry is
-///   durable before callers unlink `src_path`.
+/// - A source that cannot be opened fails here, before any destination
+///   directory is created.
+/// - A destination that already is this very file is the retry of an upload
+///   that went through: its directory entries are synced again and nothing is
+///   copied.
+/// - Everything else that keeps the file from being linked hands the open
+///   source back, to be streamed by [`atomic_replace_parquet_from_file`]: a
+///   source that is not a regular file or is reached through a symlink, a
+///   destination that exists or appears concurrently, a parent that cannot be
+///   created, and any `hard_link` failure such as cross-device `EXDEV`,
+///   `Unsupported` or `PermissionDenied`.
+/// - On success the destination's directory entries are synced up to the
+///   store root, so the new name is durable before callers unlink `src_path`.
 async fn hard_link_into_new_file_with<L>(
+    root: &Path,
     src_path: &Path,
     to_path: &Path,
     link: L,
@@ -1510,19 +1552,20 @@ async fn hard_link_into_new_file_with<L>(
 where
     L: FnOnce(&Path, &Path) -> std::io::Result<()> + Send + 'static,
 {
+    let root = root.to_path_buf();
     let src_path = src_path.to_path_buf();
     let to_path = to_path.to_path_buf();
     let outcome = tokio::task::spawn_blocking(move || -> Result<_, ObjectStorageError> {
         let source = std::fs::OpenOptions::new().read(true).open(&src_path)?;
         let Ok(src_fd_meta) = source.metadata() else {
-            return Ok(HardLinkBlockingOutcome::UseBufferedFallback(source));
+            return Ok(HardLinkBlockingOutcome::Copy(source));
         };
         if !src_fd_meta.is_file() {
-            return Ok(HardLinkBlockingOutcome::UseBufferedFallback(source));
+            return Ok(HardLinkBlockingOutcome::Copy(source));
         }
-        // symlink_metadata also catches dangling symlinks. Any lookup error
-        // other than NotFound belongs to the buffered path, after it has read
-        // the source (preserving source-read-error priority).
+        // symlink_metadata also catches dangling symlinks. A destination that
+        // cannot be examined is left to the copy, which reports why after it
+        // has read the source.
         match std::fs::symlink_metadata(&to_path) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             #[cfg(unix)]
@@ -1530,36 +1573,37 @@ where
                 if dst_meta.file_type().is_file() && same_unix_inode(&src_fd_meta, &dst_meta) =>
             {
                 if let Some(parent) = to_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    sync_upload_parent_directory(parent)?;
+                    sync_upload_directories(&root, parent)?;
                 }
                 drop(source);
                 return Ok(HardLinkBlockingOutcome::Linked);
             }
-            _ => return Ok(HardLinkBlockingOutcome::UseBufferedFallback(source)),
+            _ => return Ok(HardLinkBlockingOutcome::Copy(source)),
         }
         // Only hard-link when src_path itself is a regular file (not a symlink)
         // referring to the exact inode we opened; otherwise stream via copy.
         let Ok(src_path_meta) = std::fs::symlink_metadata(&src_path) else {
-            return Ok(HardLinkBlockingOutcome::UseCopyFallback(source));
+            return Ok(HardLinkBlockingOutcome::Copy(source));
         };
         if !src_path_meta.file_type().is_file() {
-            return Ok(HardLinkBlockingOutcome::UseCopyFallback(source));
+            return Ok(HardLinkBlockingOutcome::Copy(source));
         }
         #[cfg(unix)]
         if !same_unix_inode(&src_fd_meta, &src_path_meta) {
-            return Ok(HardLinkBlockingOutcome::UseCopyFallback(source));
+            return Ok(HardLinkBlockingOutcome::Copy(source));
         }
         let Some(parent) = to_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
-            return Ok(HardLinkBlockingOutcome::UseBufferedFallback(source));
+            return Ok(HardLinkBlockingOutcome::Copy(source));
         };
         if std::fs::create_dir_all(parent).is_err() {
-            // Preserve source-read-error priority over parent/setup errors.
-            return Ok(HardLinkBlockingOutcome::UseBufferedFallback(source));
+            // The copy meets the same error and reports it, after any error
+            // from reading the source.
+            return Ok(HardLinkBlockingOutcome::Copy(source));
         }
         match link(&src_path, &to_path) {
             Ok(()) => {
                 drop(source);
-                sync_upload_parent_directory(parent)?;
+                sync_upload_directories(&root, parent)?;
                 Ok(HardLinkBlockingOutcome::Linked)
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1569,24 +1613,24 @@ where
                     && same_unix_inode(&src_fd_meta, &dst_meta)
                 {
                     drop(source);
-                    sync_upload_parent_directory(parent)?;
+                    sync_upload_directories(&root, parent)?;
                     return Ok(HardLinkBlockingOutcome::Linked);
                 }
-                Ok(HardLinkBlockingOutcome::UseBufferedFallback(source))
+                Ok(HardLinkBlockingOutcome::Copy(source))
             }
-            Err(_) => Ok(HardLinkBlockingOutcome::UseCopyFallback(source)),
+            Err(err) => {
+                if err.kind() == std::io::ErrorKind::CrossesDevices {
+                    warn_cross_device_upload_once(&src_path, &to_path);
+                }
+                Ok(HardLinkBlockingOutcome::Copy(source))
+            }
         }
     })
     .await??;
 
     Ok(match outcome {
         HardLinkBlockingOutcome::Linked => HardLinkResult::Linked,
-        HardLinkBlockingOutcome::UseCopyFallback(file) => {
-            HardLinkResult::UseCopyFallback(fs::File::from_std(file))
-        }
-        HardLinkBlockingOutcome::UseBufferedFallback(file) => {
-            HardLinkResult::UseBufferedFallback(fs::File::from_std(file))
-        }
+        HardLinkBlockingOutcome::Copy(file) => HardLinkResult::Copy(fs::File::from_std(file)),
     })
 }
 
@@ -1596,48 +1640,172 @@ fn same_unix_inode(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
     a.dev() == b.dev() && a.ino() == b.ino()
 }
 
-/// Stream-replaces an existing `.parquet` destination from an open regular file
-/// via a private temporary file, `sync_all`, and atomic `rename`. Returns
-/// `Ok(None)` on success, or `Ok(Some(source))` to defer non-regular/setup edge
-/// cases to the buffered fallback so source-read error priority is preserved.
+/// Whether this is the first staged file the process finds on another
+/// filesystem than its destination.
+fn first_cross_device_upload() -> bool {
+    static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    !SEEN.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Says once per process that uploads are being copied instead of linked.
+fn warn_cross_device_upload_once(src_path: &Path, to_path: &Path) {
+    if first_cross_device_upload() {
+        tracing::warn!(
+            "Staged file {} is on a different filesystem than its destination {}, so uploads to the local store are copied instead of hard-linked. Placing the staging directory and the data directory on the same filesystem enables zero-copy hard-linking, which saves writing every Parquet file to disk a second time (about 100 bytes per ingested line).",
+            src_path.display(),
+            to_path.display()
+        );
+    }
+}
+
+/// Publishes an open source as a `.parquet` object when it could not be
+/// hard-linked: one streamed copy into a private file in the destination's
+/// directory, `sync_all`, an atomic `rename`, and a sync of the directory
+/// entries up to the store root.
+///
+/// The rename serves a new destination and an existing one alike, so a
+/// destination that appears while the copy runs costs no second copy. It
+/// never writes into the inode it replaces, which may be hard-linked to a
+/// staged file that a query lease still reads. Only one copy buffer is held
+/// in memory, whatever the file's size and whichever step fails.
 async fn atomic_replace_parquet_from_file(
+    root: &Path,
     source: fs::File,
     to_path: &Path,
-) -> Result<Option<fs::File>, ObjectStorageError> {
+) -> Result<(), ObjectStorageError> {
+    atomic_replace_parquet_from_file_with(root, source, to_path, copy_file_buffered).await
+}
+
+/// [`atomic_replace_parquet_from_file`] with the copy step injected, so that
+/// tests can count copies and interleave other writers with one.
+async fn atomic_replace_parquet_from_file_with<C>(
+    root: &Path,
+    source: fs::File,
+    to_path: &Path,
+    copy: C,
+) -> Result<(), ObjectStorageError>
+where
+    C: FnOnce(&mut std::fs::File, &mut std::fs::File) -> std::io::Result<u64> + Send + 'static,
+{
     let mut source = source.into_std().await;
+    let root = root.to_path_buf();
     let to_path = to_path.to_path_buf();
-    let fallback = tokio::task::spawn_blocking(move || -> Result<_, ObjectStorageError> {
-        if !source.metadata().is_ok_and(|meta| meta.is_file()) {
-            return Ok(Some(source));
-        }
-        let Some(parent) = to_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
-            return Ok(Some(source));
+    tokio::task::spawn_blocking(move || -> Result<(), ObjectStorageError> {
+        use std::io::Seek;
+
+        // A staged file is complete before it is uploaded, so what is left of
+        // a regular source has a known length. Any other source ends where
+        // it ends.
+        let expected = match source.metadata() {
+            Ok(metadata) if metadata.is_file() => {
+                Some(metadata.len().saturating_sub(source.stream_position()?))
+            }
+            _ => None,
         };
-        if std::fs::create_dir_all(parent).is_err() {
-            return Ok(Some(source));
+        let (mut temp, copied) = copy_source_into_private_file(&mut source, &to_path, copy)?;
+        if let Some(expected) = expected {
+            verify_copied_length(copied, expected)?;
         }
-        let Ok(mut temp) = UploadTemp::create(parent, &to_path) else {
-            return Ok(Some(source));
-        };
-        {
-            let dst = temp.file.as_mut().expect("open temp file");
-            copy_file_buffered(&mut source, dst)?;
-            dst.sync_all()?;
-        }
-        drop(temp.file.take());
+        let private = temp.file.take().expect("open temp file");
+        // Persist the data before it gets its public name, so that a crash
+        // cannot leave the name on a file that is not all there.
+        private.sync_all()?;
+        // Close before renaming, including on platforms with restrictive
+        // file-sharing rules.
+        drop(private);
         std::fs::rename(&temp.path, &to_path)?;
-        sync_upload_parent_directory(parent)?;
-        Ok(None)
+        if let Some(parent) = to_path.parent() {
+            sync_upload_directories(&root, parent)?;
+        }
+        Ok(())
     })
-    .await??;
-    Ok(fallback.map(fs::File::from_std))
+    .await?
+}
+
+/// Streams the unread remainder of `source` into a private file next to
+/// `to_path`, and returns that file with the number of bytes it was given.
+///
+/// The first buffer is read before anything is created: a source that cannot
+/// be read, a directory for one, fails on its own error and leaves no trace
+/// in the store. If the private file then cannot be set up, the rest of the
+/// source is still read through. An error from reading the source so keeps
+/// its precedence over the set-up error, as it had when the whole file was
+/// read into memory before the destination was looked at.
+fn copy_source_into_private_file<C>(
+    source: &mut std::fs::File,
+    to_path: &Path,
+    copy: C,
+) -> Result<(UploadTemp, u64), ObjectStorageError>
+where
+    C: FnOnce(&mut std::fs::File, &mut std::fs::File) -> std::io::Result<u64>,
+{
+    use std::io::Write;
+
+    let mut head = vec![0u8; UPLOAD_COPY_BUFFER_SIZE];
+    let head_len = read_until_full(source, &mut head)?;
+    let private = match to_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => {
+            std::fs::create_dir_all(parent).and_then(|()| UploadTemp::create(parent, to_path))
+        }
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "parquet object path has no parent directory",
+        )),
+    };
+    let mut temp = match private {
+        Ok(temp) => temp,
+        Err(setup_error) => {
+            while read_until_full(source, &mut head)? != 0 {}
+            return Err(setup_error.into());
+        }
+    };
+    let file = temp.file.as_mut().expect("open temp file");
+    file.write_all(&head[..head_len])?;
+    // A whole buffer is a multiple of every block size in use, so the kernel
+    // can still share the extents of the remainder instead of copying them.
+    drop(head);
+    let copied = head_len as u64 + copy(source, file)?;
+    Ok((temp, copied))
+}
+
+/// Fills `buf` from `source`, stopping short only at the end of the file.
+fn read_until_full(source: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    use std::io::Read;
+
+    let mut filled = 0;
+    while filled < buf.len() {
+        match source.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(filled)
+}
+
+/// A copy of any other length than its source had is not a copy of it: the
+/// source was truncated or appended to while it was read. The object-store
+/// uploads make the same check.
+fn verify_copied_length(copied: u64, expected: u64) -> std::io::Result<()> {
+    match copied.cmp(&expected) {
+        std::cmp::Ordering::Equal => Ok(()),
+        std::cmp::Ordering::Less => Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("file ended after {copied} of {expected} bytes during upload"),
+        )),
+        std::cmp::Ordering::Greater => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file grew beyond {expected} bytes during upload"),
+        )),
+    }
 }
 
 /// Writes an immutable `.parquet` object via a fresh private temporary file
 /// and atomic rename, so overwriting a key never truncates or mutates an
 /// existing inode in place (which may be hard-linked to a staging file held
 /// open by a concurrent query lease).
-fn atomic_parquet_write(path: &Path, bytes: &[u8]) -> Result<(), ObjectStorageError> {
+fn atomic_parquet_write(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), ObjectStorageError> {
     use std::io::Write;
     let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return Err(std::io::Error::new(
@@ -1655,14 +1823,155 @@ fn atomic_parquet_write(path: &Path, bytes: &[u8]) -> Result<(), ObjectStorageEr
     }
     drop(temp.file.take());
     std::fs::rename(&temp.path, path)?;
-    sync_upload_parent_directory(parent)?;
+    sync_upload_directories(root, parent)?;
     Ok(())
 }
 
-fn sync_upload_parent_directory(directory: &Path) -> Result<(), ObjectStorageError> {
-    match sync_directory(directory) {
-        Ok(()) => Ok(()),
-        Err(ObjectStorageError::IoError(err))
+/// Writes a non-Parquet object that is not dashboard metadata: a
+/// `manifest.json`, `.stream.json`, `.schema`, an alert and the like.
+///
+/// The object is committed the way dashboard metadata is: a private file is
+/// written and synced, renamed over the name, and the directory entries are
+/// synced up to the store root. A crash so leaves the old object or the new
+/// one, never an empty or partial one, and a concurrent reader never sees a
+/// write in progress.
+///
+/// A name that only a write through it can serve keeps the write in place it
+/// always had, see [`replace_plain_object`]. That write is synced as well.
+fn put_plain_object(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), ObjectStorageError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if !replace_plain_object(path, bytes)? {
+        write_plain_object_in_place(path, bytes)?;
+    }
+    match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => sync_upload_directories(root, parent),
+        None => Ok(()),
+    }
+}
+
+/// Commits `bytes` under `path` by renaming a synced private file over it,
+/// and returns `true`. Returns `false`, with nothing changed, where the name
+/// has to be written through instead to keep what it stands for:
+///
+/// - a symlink, which is followed to its target; a file with other hard
+///   links, whose holders see the write; and anything that is not a regular
+///   file, such as a directory, which fails as it always has;
+/// - a file that belongs to another owner, which a replacement would hand to
+///   this process;
+/// - a directory in which no private file can be created.
+///
+/// A file this process may not write to is not replaced either. It fails
+/// with the error that opening it for writing gives, although a rename over
+/// it would have gone through. The replacement carries the mode of the file
+/// it replaces.
+fn replace_plain_object(path: &Path, bytes: &[u8]) -> Result<bool, ObjectStorageError> {
+    use std::io::Write;
+
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(false);
+    };
+    let replaced = match std::fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+        Ok(existing) if is_sole_name_of_regular_file(&existing) => Some(existing),
+        Ok(_) => return Ok(false),
+    };
+    let mut temp = match UploadTemp::create(parent, path) {
+        Ok(temp) => temp,
+        // Only fall back to in-place writes when the parent directory denies
+        // creating a sibling temp file for an existing writable target; never
+        // fall back on ENOSPC/I/O errors where `File::create` would truncate
+        // the previous valid manifest.
+        Err(err) if replaced.is_some() && err.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Ok(false);
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let file = temp.file.as_mut().expect("open temp file");
+    if let Some(existing) = &replaced {
+        if !file
+            .metadata()
+            .is_ok_and(|private| has_owner_of_new_files(existing, &private))
+        {
+            warn_in_place_write_once(path);
+            return Ok(false);
+        }
+        match std::fs::OpenOptions::new().write(true).open(path) {
+            Ok(_) => {}
+            // Deleted since it was examined: the name is simply new.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        // Apply restrictive/existing permissions before writing payload bytes.
+        file.set_permissions(existing.permissions())?;
+    }
+    file.write_all(bytes)?;
+    // Persist the data before it gets its public name, so that a crash
+    // cannot leave the name on a file that is not all there.
+    file.sync_all()?;
+    // Close before renaming, including on platforms with restrictive
+    // file-sharing rules.
+    drop(temp.file.take());
+    std::fs::rename(&temp.path, path)?;
+    Ok(true)
+}
+
+/// Whether `existing` is a regular file that has no other name. A symlink is
+/// written through to its target, and a file with other hard links is shared
+/// with whoever holds them: neither can be swapped for a new file.
+fn is_sole_name_of_regular_file(existing: &std::fs::Metadata) -> bool {
+    if !existing.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        existing.nlink() == 1
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Whether `existing` is owned the way `private`, a file this process has
+/// just created beside it, is.
+fn has_owner_of_new_files(existing: &std::fs::Metadata, private: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        existing.uid() == private.uid() && existing.gid() == private.gid()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (existing, private);
+        true
+    }
+}
+
+/// Says once per process that an object of another owner is written in place.
+fn warn_in_place_write_once(path: &Path) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            "{} belongs to another user or group than the files this server creates, so it is written in place, which is not atomic: a crash during the write can leave it incomplete. Give the data directory to the server's user to have such objects replaced atomically.",
+            path.display()
+        );
+    }
+}
+
+/// The write a plain object always had: through the existing name, into
+/// whatever it stands for. The data is synced before the write is
+/// acknowledged; a device or pipe behind a link has nothing to sync.
+fn write_plain_object_in_place(path: &Path, bytes: &[u8]) -> Result<(), ObjectStorageError> {
+    use std::io::Write;
+
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(bytes)?;
+    match file.sync_all() {
+        Err(err)
             if matches!(
                 err.kind(),
                 std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
@@ -1670,8 +1979,63 @@ fn sync_upload_parent_directory(directory: &Path) -> Result<(), ObjectStorageErr
         {
             Ok(())
         }
-        Err(err) => Err(err),
+        synced => Ok(synced?),
     }
+}
+
+/// Makes an object just published in `directory` durable: syncs `directory`
+/// for the object's own entry, then every directory above it within `root`
+/// for the entries that lead to it.
+fn sync_upload_directories(root: &Path, directory: &Path) -> Result<(), ObjectStorageError> {
+    sync_upload_parent_directory(directory)?;
+    sync_upload_ancestor_directories(root, directory)
+}
+
+/// Syncs each directory above `directory`, up to and including `root`. That
+/// persists the entry of `directory` and of every directory on the way to it.
+///
+/// `create_dir_all` may have just created any of them, and so may another
+/// upload that races this one into the same new partition. Finding a
+/// directory in place therefore proves nothing about its entry, and the
+/// whole chain is synced before an object is acknowledged, as it is for
+/// dashboard metadata. Otherwise a crash could drop a `date=`, `hour=` or
+/// `minute=` directory with every object in it, after the staged sources of
+/// those objects were deleted.
+fn sync_upload_ancestor_directories(
+    root: &Path,
+    directory: &Path,
+) -> Result<(), ObjectStorageError> {
+    for ancestor in directory
+        .ancestors()
+        .skip(1)
+        .take_while(|ancestor| ancestor.starts_with(root))
+    {
+        sync_upload_parent_directory(ancestor)?;
+    }
+    Ok(())
+}
+
+/// [`sync_upload_ancestor_directories`] for an object whose own directory
+/// has been synced by the helper that published it.
+async fn sync_ancestors_of_published_object(
+    root: PathBuf,
+    object: PathBuf,
+) -> Result<(), ObjectStorageError> {
+    tokio::task::spawn_blocking(move || match object.parent() {
+        Some(parent) => sync_upload_ancestor_directories(&root, parent),
+        None => Ok(()),
+    })
+    .await?
+}
+
+fn is_legacy_metadata_temp(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with(".metadata-") && name.ends_with(".tmp"))
+}
+
+fn sync_upload_parent_directory(directory: &Path) -> Result<(), ObjectStorageError> {
+    sync_directory(directory)
 }
 
 impl From<fs_extra::error::Error> for ObjectStorageError {
@@ -1783,6 +2147,8 @@ fn sync_metadata_parent(path: &Path) -> Result<(), ObjectStorageError> {
 }
 
 fn sync_directory(directory: &Path) -> Result<(), ObjectStorageError> {
+    #[cfg(test)]
+    conditional_metadata_tests::injected_directory_sync_failure(directory)?;
     #[cfg(unix)]
     std::fs::File::open(directory)?.sync_all()?;
     #[cfg(test)]
@@ -1795,7 +2161,9 @@ fn atomic_metadata_write(path: &Path, bytes: &[u8]) -> Result<(), ObjectStorageE
     let parent = path
         .parent()
         .ok_or_else(|| ObjectStorageError::Custom("metadata path has no parent".into()))?;
-    let temporary = parent.join(format!(".metadata-{}.tmp", ulid::Ulid::new()));
+    // The reserved private prefix keeps the file out of every listing, also
+    // when a crash leaves it behind.
+    let temporary = parent.join(format!("{UPLOAD_TEMP_PREFIX}{}.tmp", ulid::Ulid::new()));
     let result = (|| {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
@@ -1872,6 +2240,43 @@ mod conditional_metadata_tests {
             .lock()
             .unwrap()
             .push(directory.to_path_buf());
+    }
+
+    static FAILING_DIRECTORY_SYNCS: std::sync::Mutex<Vec<PathBuf>> =
+        std::sync::Mutex::new(Vec::new());
+
+    /// Makes every sync of `directory` fail for as long as the guard lives.
+    pub(super) struct FailingDirectorySync(PathBuf);
+
+    pub(super) fn fail_directory_syncs(directory: &Path) -> FailingDirectorySync {
+        FAILING_DIRECTORY_SYNCS
+            .lock()
+            .unwrap()
+            .push(directory.to_path_buf());
+        FailingDirectorySync(directory.to_path_buf())
+    }
+
+    impl Drop for FailingDirectorySync {
+        fn drop(&mut self) {
+            let mut failing = FAILING_DIRECTORY_SYNCS.lock().unwrap();
+            if let Some(index) = failing.iter().position(|directory| *directory == self.0) {
+                failing.swap_remove(index);
+            }
+        }
+    }
+
+    pub(super) fn injected_directory_sync_failure(
+        directory: &Path,
+    ) -> Result<(), ObjectStorageError> {
+        if FAILING_DIRECTORY_SYNCS
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|failing| failing.as_path() == directory)
+        {
+            return Err(std::io::Error::other("injected directory sync failure").into());
+        }
+        Ok(())
     }
 
     fn take_directory_syncs_under(root: &Path) -> HashSet<PathBuf> {
@@ -2173,7 +2578,7 @@ mod conditional_metadata_tests {
         ));
     }
 
-    fn assert_synced_up_to_root(root: &Path, object: &Path, context: &str) {
+    pub(super) fn assert_synced_up_to_root(root: &Path, object: &Path, context: &str) {
         let synced = take_directory_syncs_under(root);
         for ancestor in object
             .parent()
@@ -2704,6 +3109,7 @@ mod conditional_metadata_tests {
 
 #[cfg(test)]
 mod upload_multipart_tests {
+    use super::conditional_metadata_tests::{assert_synced_up_to_root, fail_directory_syncs};
     use super::*;
 
     fn assert_no_upload_temps(directory: &Path) {
@@ -3779,5 +4185,550 @@ mod upload_multipart_tests {
         let object = store.join(".users/owner/dashboards/test.json");
         assert_eq!(std::fs::read(&object).unwrap(), br#"{"title":"Test"}"#);
         assert_ne!(std::fs::metadata(&object).unwrap().ino(), src_ino);
+    }
+
+    fn files_under(directory: &Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        let mut pending = vec![directory.to_path_buf()];
+        while let Some(directory) = pending.pop() {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    files.push(path);
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
+    fn assert_injected_sync_failure<T: std::fmt::Debug>(result: Result<T, ObjectStorageError>) {
+        match result {
+            Err(ObjectStorageError::IoError(err)) => {
+                assert_eq!(err.to_string(), "injected directory sync failure")
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_put_object_replaces_the_object_and_leaves_no_private_file() {
+        use std::io::Read;
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = LocalFS::new(dir.path().to_path_buf());
+        let keys = [
+            "logs/.stream/.stream.json",
+            "logs/.stream/.schema",
+            "logs/date=2026-11-30/manifest.json",
+            ".parseable/.parseable.json",
+        ];
+        let first = Bytes::from_static(
+            br#"{"version":1,"padding":"a first version that is a good deal longer"}"#,
+        );
+        let second = Bytes::from_static(br#"{"version":2}"#);
+        for key in keys {
+            let key = RelativePath::new(key);
+            let object = storage.path_in_root(key);
+            storage.put_object(key, first.clone(), &None).await.unwrap();
+            assert_eq!(std::fs::read(&object).unwrap(), first);
+            assert_no_upload_temps(object.parent().unwrap());
+
+            // A reader that has the object open, as a GET in flight has.
+            let mut reader = std::fs::File::open(&object).unwrap();
+            storage
+                .put_object(key, second.clone(), &None)
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(&object).unwrap(), second);
+            assert_eq!(storage.get_object(key, &None).await.unwrap(), second);
+            // The old object was replaced, not truncated and written again:
+            // the reader still gets all of it, never an empty or mixed one.
+            let mut seen = Vec::new();
+            reader.read_to_end(&mut seen).unwrap();
+            assert_eq!(seen, first);
+            assert_no_upload_temps(object.parent().unwrap());
+        }
+        // Nothing but the objects is left anywhere under the store: no
+        // private file, and no metadata lock, which plain objects do not take.
+        let mut expected: Vec<PathBuf> = keys.iter().map(|key| dir.path().join(key)).collect();
+        expected.sort();
+        assert_eq!(files_under(dir.path()), expected);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn plain_put_object_carries_the_mode_of_the_object_it_replaces() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = LocalFS::new(dir.path().to_path_buf());
+        let key = RelativePath::new("logs/.stream/.stream.json");
+        let object = storage.path_in_root(key);
+        storage
+            .put_object(key, Bytes::from_static(b"old"), &None)
+            .await
+            .unwrap();
+        std::fs::set_permissions(&object, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let before = std::fs::metadata(&object).unwrap();
+
+        storage
+            .put_object(key, Bytes::from_static(b"new"), &None)
+            .await
+            .unwrap();
+
+        let after = std::fs::metadata(&object).unwrap();
+        assert_eq!(std::fs::read(&object).unwrap(), b"new");
+        assert_ne!(after.ino(), before.ino());
+        assert_eq!(after.permissions().mode(), before.permissions().mode());
+        assert_eq!(after.nlink(), 1);
+        assert_no_upload_temps(object.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn put_object_syncs_every_directory_up_to_the_root() {
+        for key in [
+            "logs/.stream/.stream.json",
+            "logs/date=2026-11-30/manifest.json",
+            "logs/date=2026-11-30/hour=10/minute=05/data.parquet",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().to_path_buf();
+            let storage = LocalFS::new(root.clone());
+            let object = root.join(key);
+            storage
+                .put_object(RelativePath::new(key), Bytes::from_static(b"{}"), &None)
+                .await
+                .unwrap();
+            assert_synced_up_to_root(&root, &object, &format!("first write of {key}"));
+            // A directory that is already there proves nothing about its
+            // entry: another writer may have created it a moment ago.
+            storage
+                .put_object(RelativePath::new(key), Bytes::from_static(b"[]"), &None)
+                .await
+                .unwrap();
+            assert_synced_up_to_root(&root, &object, &format!("overwrite of {key}"));
+            assert_eq!(std::fs::read(&object).unwrap(), b"[]");
+        }
+    }
+
+    #[tokio::test]
+    async fn put_object_is_not_acknowledged_when_a_directory_sync_fails() {
+        for key in [
+            "logs/.stream/.stream.json",
+            "logs/date=2026-11-30/data.parquet",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().to_path_buf();
+            let storage = LocalFS::new(root.clone());
+            let object = root.join(key);
+            // The object's own directory, and one that only leads to it.
+            for failing in [object.parent().unwrap().to_path_buf(), root.clone()] {
+                let failure = fail_directory_syncs(&failing);
+                assert_injected_sync_failure(
+                    storage
+                        .put_object(RelativePath::new(key), Bytes::from_static(b"{}"), &None)
+                        .await,
+                );
+                assert_no_upload_temps(object.parent().unwrap());
+                drop(failure);
+                storage
+                    .put_object(RelativePath::new(key), Bytes::from_static(b"{}"), &None)
+                    .await
+                    .unwrap();
+                assert_eq!(std::fs::read(&object).unwrap(), b"{}");
+                assert_no_upload_temps(object.parent().unwrap());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn uploads_sync_every_directory_up_to_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("data");
+        let source = dir.path().join("staged.parquet");
+        std::fs::write(&source, pattern(1024)).unwrap();
+
+        // Hard-linked into partitions that did not exist.
+        let key = "logs/date=2026-11-30/hour=10/minute=05/part.parquet";
+        upload(&store, key, &source).await.unwrap();
+        assert_synced_up_to_root(&store, &store.join(key), "linked upload");
+        // A retry of the same file syncs them again: the attempt before it
+        // may have failed at exactly that step.
+        upload(&store, key, &source).await.unwrap();
+        assert_synced_up_to_root(&store, &store.join(key), "retried linked upload");
+        // Another upload may have created the partition a moment ago, so an
+        // existing one is synced all the same.
+        let key = "logs/date=2026-11-30/hour=10/minute=05/part-2.parquet";
+        upload(&store, key, &source).await.unwrap();
+        assert_synced_up_to_root(&store, &store.join(key), "upload into a partition");
+
+        // Copied instead of linked.
+        let key = "logs/date=2026-11-30/hour=10/minute=06/part.parquet";
+        LocalFS::new(store.clone())
+            .upload_multipart_with_link(RelativePath::new(key), &source, &None, |_, _| {
+                Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices))
+            })
+            .await
+            .unwrap();
+        assert_synced_up_to_root(&store, &store.join(key), "copied upload");
+
+        // A non-Parquet object, which is copied into a new name.
+        let key = "logs/date=2026-12-01/manifest.json";
+        upload(&store, key, &source).await.unwrap();
+        assert_synced_up_to_root(&store, &store.join(key), "copied plain upload");
+    }
+
+    /// A staged file on another filesystem than the store cannot be linked.
+    /// If the destination appears while the file is being copied, the copy
+    /// that is already there is renamed over it: the source is not read again.
+    #[tokio::test]
+    async fn destination_appearing_during_the_copy_is_replaced_without_a_second_copy() {
+        use std::io::Read;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("store");
+        let source = dir.path().join("staged.parquet");
+        // More than one copy buffer.
+        let data = pattern(600 * 1024 + 17);
+        std::fs::write(&source, &data).unwrap();
+        let object = root.join("stream/date=2026-11-30/hour=10/minute=05/part.parquet");
+
+        let copies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (leased_tx, leased_rx) = std::sync::mpsc::channel();
+        let counted = copies.clone();
+        let raced = object.clone();
+        atomic_replace_parquet_from_file_with(
+            &root,
+            fs::File::open(&source).await.unwrap(),
+            &object,
+            move |src, dst| {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // Another upload of the key wins the race while this one is
+                // still copying, and a query takes a lease on its object.
+                std::fs::write(&raced, b"published by the other upload")?;
+                leased_tx.send(std::fs::File::open(&raced)?).unwrap();
+                copy_file_buffered(src, dst)
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(copies.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read(&object).unwrap(), data);
+        // The object that was replaced was not written into: the lease on
+        // it still reads what the other upload published.
+        let mut leased = leased_rx.recv().unwrap();
+        let mut leased_bytes = Vec::new();
+        leased.read_to_end(&mut leased_bytes).unwrap();
+        assert_eq!(leased_bytes, b"published by the other upload");
+        assert_no_upload_temps(object.parent().unwrap());
+        assert_eq!(files_under(&root), vec![object.clone()]);
+        assert_synced_up_to_root(&root, &object, "copy that replaced a raced destination");
+        // The staged source is untouched, for its owner to unlink.
+        assert_eq!(std::fs::read(&source).unwrap(), data);
+    }
+
+    #[tokio::test]
+    async fn cross_device_upload_replaces_a_colliding_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let source = dir.path().join("staged.parquet");
+        let data = pattern(300 * 1024 + 3);
+        std::fs::write(&source, &data).unwrap();
+        let key = "stream/date=2026-11-30/part.parquet";
+        let object = store.join(key);
+
+        let raced = object.clone();
+        LocalFS::new(store.clone())
+            .upload_multipart_with_link(RelativePath::new(key), &source, &None, move |_, _| {
+                // The destination appears, and the link fails across devices.
+                std::fs::write(&raced, b"colliding destination")?;
+                Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices))
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(&object).unwrap(), data);
+        assert_eq!(files_under(&store), vec![object.clone()]);
+        assert_synced_up_to_root(&store, &object, "cross-device upload over a collision");
+        std::fs::remove_file(&source).unwrap();
+        assert_eq!(std::fs::read(&object).unwrap(), data);
+    }
+
+    /// The staged file is deleted once its upload is acknowledged, so an
+    /// upload whose directory entries may not be durable must not be.
+    #[tokio::test]
+    async fn upload_is_not_acknowledged_when_a_directory_sync_fails() {
+        for cross_device in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = dir.path().join("store");
+            let source = dir.path().join("staged.parquet");
+            let data = pattern(64 * 1024 + 5);
+            std::fs::write(&source, &data).unwrap();
+            let key = "stream/date=2026-11-30/hour=10/part.parquet";
+            let object = store.join(key);
+            let storage = LocalFS::new(store.clone());
+            let link = move |src: &Path, dst: &Path| {
+                if cross_device {
+                    Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices))
+                } else {
+                    std::fs::hard_link(src, dst)
+                }
+            };
+            // The object's own directory, one that leads to it, and the root.
+            for failing in [
+                object.parent().unwrap().to_path_buf(),
+                store.join("stream"),
+                store.clone(),
+            ] {
+                let failure = fail_directory_syncs(&failing);
+                assert_injected_sync_failure(
+                    storage
+                        .upload_multipart_with_link(RelativePath::new(key), &source, &None, link)
+                        .await,
+                );
+                assert_eq!(std::fs::read(&source).unwrap(), data);
+                drop(failure);
+                // The retry makes durable what the failed attempt published.
+                storage
+                    .upload_multipart_with_link(RelativePath::new(key), &source, &None, link)
+                    .await
+                    .unwrap();
+                assert_eq!(std::fs::read(&object).unwrap(), data);
+                assert_eq!(files_under(&store), vec![object.clone()]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn copied_new_object_is_not_acknowledged_when_a_directory_sync_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::write(&source, b"payload").unwrap();
+        let store = dir.path().join("store");
+
+        // The directory the object is published into.
+        let object = store.join("out/object");
+        let failure = fail_directory_syncs(object.parent().unwrap());
+        assert_injected_sync_failure(
+            copy_into_new_file(fs::File::open(&source).await.unwrap(), &object).await,
+        );
+        assert_no_upload_temps(object.parent().unwrap());
+        drop(failure);
+
+        // A directory above it, which the upload syncs after the copy.
+        let failure = fail_directory_syncs(&store);
+        assert_injected_sync_failure(upload(&store, "other/dir/object", &source).await);
+        drop(failure);
+        upload(&store, "other/dir/object", &source).await.unwrap();
+        assert_eq!(
+            std::fs::read(store.join("other/dir/object")).unwrap(),
+            b"payload"
+        );
+        assert_no_upload_temps(&store.join("other/dir"));
+    }
+
+    #[test]
+    fn copy_length_must_match_the_source() {
+        verify_copied_length(0, 0).unwrap();
+        verify_copied_length(7, 7).unwrap();
+        assert_eq!(
+            verify_copied_length(6, 7).unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            verify_copied_length(8, 7).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+
+    /// A staged Parquet file is complete before it is uploaded. A copy that
+    /// ends early, or finds the file longer than it was, is not published.
+    #[tokio::test]
+    async fn copy_of_another_length_than_the_source_is_not_published() {
+        for (grown, kind) in [
+            (false, std::io::ErrorKind::UnexpectedEof),
+            (true, std::io::ErrorKind::InvalidData),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("store");
+            let source = dir.path().join("staged.parquet");
+            std::fs::write(&source, pattern(600 * 1024 + 17)).unwrap();
+            let object = root.join("stream/part.parquet");
+            let result = atomic_replace_parquet_from_file_with(
+                &root,
+                fs::File::open(&source).await.unwrap(),
+                &object,
+                move |src, dst| {
+                    use std::io::{Read, Write};
+
+                    if grown {
+                        let appended = b"appended while it was read";
+                        let copied = copy_file_buffered(src, dst)?;
+                        dst.write_all(appended)?;
+                        Ok(copied + appended.len() as u64)
+                    } else {
+                        let mut some = [0u8; 100];
+                        src.read_exact(&mut some)?;
+                        dst.write_all(&some)?;
+                        Ok(some.len() as u64)
+                    }
+                },
+            )
+            .await;
+            match result {
+                Err(ObjectStorageError::IoError(err)) => assert_eq!(err.kind(), kind),
+                other => panic!("unexpected result: {other:?}"),
+            }
+            assert!(!object.exists());
+            assert!(files_under(&root).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn parquet_source_that_cannot_be_read_fails_before_anything_is_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source-dir.parquet");
+        std::fs::create_dir(&source).unwrap();
+        let store = dir.path().join("store");
+
+        let err = upload(&store, "out/object.parquet", &source)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, ObjectStorageError::IoError(_)), "{err:?}");
+        assert!(!store.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn parquet_source_read_error_precedes_a_destination_that_cannot_be_set_up() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("blocked"), b"not a directory").unwrap();
+        // Linux exposes this as a regular file, but offset zero is unreadable.
+        let source = Path::new("/proc/self/mem");
+        let baseline = std::fs::read(source).unwrap_err();
+        for key in ["new/parent/part.parquet", "blocked/part.parquet"] {
+            match upload(dir.path(), key, source).await.unwrap_err() {
+                ObjectStorageError::IoError(err) => {
+                    assert_eq!(err.raw_os_error(), baseline.raw_os_error())
+                }
+                other => panic!("unexpected error: {other:?}"),
+            }
+        }
+        assert!(!dir.path().join("new/parent/part.parquet").exists());
+        assert_eq!(
+            std::fs::read(dir.path().join("blocked")).unwrap(),
+            b"not a directory"
+        );
+        assert_no_upload_temps(dir.path());
+    }
+
+    #[tokio::test]
+    async fn parquet_copy_reports_a_destination_that_cannot_be_set_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+        let source = dir.path().join("staged.parquet");
+        let data = pattern(600 * 1024 + 17);
+        std::fs::write(&source, &data).unwrap();
+        // What creating the object's directory fails with.
+        let expected = std::fs::create_dir_all(&blocked).unwrap_err();
+
+        match upload(dir.path(), "blocked/part.parquet", &source)
+            .await
+            .unwrap_err()
+        {
+            ObjectStorageError::IoError(err) => assert_eq!(err.kind(), expected.kind()),
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        assert_eq!(std::fs::read(&blocked).unwrap(), b"not a directory");
+        assert_eq!(std::fs::read(&source).unwrap(), data);
+        assert_no_upload_temps(dir.path());
+    }
+
+    #[test]
+    fn streaming_copies_are_exact_from_the_current_position() {
+        use std::io::{Seek, SeekFrom};
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        // Several buffers and a remainder, read from an offset.
+        let data = pattern(3 * UPLOAD_COPY_BUFFER_SIZE + 5);
+        std::fs::write(&source, &data).unwrap();
+        type FileCopy = fn(&mut std::fs::File, &mut std::fs::File) -> std::io::Result<u64>;
+        let copies: [(&str, FileCopy); 2] = [
+            ("chunked", copy_file_chunked),
+            ("buffered", copy_file_buffered),
+        ];
+        for (name, copy) in copies {
+            let mut input = std::fs::File::open(&source).unwrap();
+            input.seek(SeekFrom::Start(37)).unwrap();
+            let dest = dir.path().join(name);
+            let mut output = std::fs::File::create(&dest).unwrap();
+            assert_eq!(
+                copy(&mut input, &mut output).unwrap(),
+                (data.len() - 37) as u64,
+                "{name}"
+            );
+            drop(output);
+            assert_eq!(std::fs::read(&dest).unwrap(), data[37..], "{name}");
+        }
+
+        // A buffer is filled completely, and comes up short only at the end
+        // of the file.
+        let mut input = std::fs::File::open(&source).unwrap();
+        let mut head = vec![0u8; UPLOAD_COPY_BUFFER_SIZE];
+        assert_eq!(read_until_full(&mut input, &mut head).unwrap(), head.len());
+        assert_eq!(head, data[..UPLOAD_COPY_BUFFER_SIZE]);
+        let mut rest = vec![0u8; data.len()];
+        let rest_len = read_until_full(&mut input, &mut rest).unwrap();
+        assert_eq!(rest[..rest_len], data[UPLOAD_COPY_BUFFER_SIZE..]);
+        assert_eq!(read_until_full(&mut input, &mut rest).unwrap(), 0);
+    }
+
+    #[test]
+    fn cross_device_fallback_is_announced_once() {
+        // Whichever upload is the first, in this test or another, no later
+        // one is the first again.
+        let _ = first_cross_device_upload();
+        assert!(!first_cross_device_upload());
+        assert!(!first_cross_device_upload());
+    }
+
+    /// The private file of a write in flight, or one that a crash left
+    /// behind, is not an object of the store.
+    #[tokio::test]
+    async fn private_files_are_not_in_the_metadata_inventory() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = LocalFS::new(dir.path().to_path_buf());
+        storage
+            .put_object(
+                RelativePath::new("logs/.stream/.stream.json"),
+                Bytes::from_static(b"{}"),
+                &None,
+            )
+            .await
+            .unwrap();
+        std::fs::write(
+            dir.path()
+                .join("logs/.stream")
+                .join(format!("{UPLOAD_TEMP_PREFIX}crashed.tmp")),
+            b"half a write",
+        )
+        .unwrap();
+
+        let keys: Vec<String> = storage
+            .metadata_inventory()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        assert_eq!(keys, ["logs/.stream/.stream.json"]);
     }
 }

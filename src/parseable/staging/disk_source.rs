@@ -43,9 +43,9 @@ use arrow_schema::{ArrowError, Schema};
 use super::{
     StagingError,
     reader::{
-        DEFAULT_ADAPTIVE_FALLBACK_CONSECUTIVE_MATCHES, MessageRangeReader, TwoPhaseFilteredReader,
-        ValidatedPrefixPlan, exact_prefix_reader, plan_exact_prefix, stream_reader_for_ranges,
-        two_phase_filtered_reader,
+        DEFAULT_ADAPTIVE_FALLBACK_CONSECUTIVE_MATCHES, MessageRangeReader, RangeBatchReader,
+        TwoPhaseFilteredReader, ValidatedIpcMessage, ValidatedPrefixPlan, exact_prefix_reader,
+        plan_exact_prefix, reader_for_plan, two_phase_filtered_reader,
     },
 };
 use crate::utils::arrow::batch_adapter::BatchAdapter;
@@ -98,7 +98,10 @@ impl Seek for BoundedFile {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let target = match pos {
             SeekFrom::Start(offset) => Some(offset),
-            SeekFrom::End(delta) => self.len.checked_add_signed(delta),
+            SeekFrom::End(delta) => self
+                .len
+                .min(self.file.metadata()?.len())
+                .checked_add_signed(delta),
             SeekFrom::Current(delta) => self.position.checked_add_signed(delta),
         };
         let target = target.ok_or_else(|| {
@@ -109,6 +112,87 @@ impl Seek for BoundedFile {
     }
 }
 
+/// Certified bounds of the millisecond p_timestamp column. Keeping both
+/// extrema under one discriminant makes an index entry 40 bytes on 64-bit.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum TimestampBounds {
+    Unknown,
+    HasNulls,
+    NonNull { min: i64, max: i64 },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct IndexedIpcBatch {
+    pub offset: u64,
+    pub length: u32,
+    pub num_rows: u32,
+    pub timestamp: TimestampBounds,
+}
+
+impl IndexedIpcBatch {
+    fn end(&self) -> u64 {
+        self.offset + u64::from(self.length)
+    }
+}
+
+/// Only flush publishes entries. A snapshot owns its selected prefix across
+/// further appends, cache clears, publication renames and retirement.
+#[derive(Debug)]
+pub(super) struct AcknowledgedIpcIndex {
+    schema: Arc<Schema>,
+    schema_len: u64,
+    batches: parking_lot::Mutex<Vec<IndexedIpcBatch>>,
+}
+
+impl AcknowledgedIpcIndex {
+    pub(super) fn new(schema: Arc<Schema>, schema_len: u64) -> Self {
+        Self {
+            schema,
+            schema_len,
+            batches: Default::default(),
+        }
+    }
+
+    pub(super) fn commit(&self, provisional: &mut Vec<IndexedIpcBatch>) {
+        let mut entries = self.batches.lock();
+        let mut expected = entries.last().map_or(self.schema_len, IndexedIpcBatch::end);
+        for entry in provisional.drain(..) {
+            // A message too large for a compact entry leaves a gap. Keep the
+            // earlier index valid and let later captures use the byte scanner.
+            if entry.offset != expected {
+                break;
+            }
+            expected = entry.end();
+            entries.push(entry);
+        }
+    }
+
+    pub(super) fn snapshot(self: &Arc<Self>, start: u64, end: u64) -> Option<IpcIndexSnapshot> {
+        let start = if start == 0 { self.schema_len } else { start };
+        let entries = self.batches.lock();
+        let first = entries.partition_point(|entry| entry.offset < start);
+        let past = entries.partition_point(|entry| entry.offset < end);
+        let selected = entries.get(first..past)?;
+        if selected.first()?.offset != start || selected.last()?.end() != end {
+            return None;
+        }
+        Some(IpcIndexSnapshot {
+            schema_len: usize::try_from(self.schema_len).ok()?,
+            index: Arc::clone(self),
+            first,
+            past,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct IpcIndexSnapshot {
+    schema_len: usize,
+    index: Arc<AcknowledgedIpcIndex>,
+    first: usize,
+    past: usize,
+}
+
 /// The exact acknowledged prefix of one staging file, opened for reading.
 #[derive(Debug, Clone)]
 pub struct StagingDiskSource {
@@ -117,6 +201,7 @@ pub struct StagingDiskSource {
     start: u64,
     len: u64,
     path: PathBuf,
+    index: Option<IpcIndexSnapshot>,
 }
 
 /// Forward or reverse record batches of a [`StagingDiskSource`].
@@ -147,6 +232,7 @@ impl StagingDiskSource {
                         file: Arc::new(file),
                         start,
                         len,
+                        index: None,
                         path: path.to_path_buf(),
                     });
                 }
@@ -163,6 +249,28 @@ impl StagingDiskSource {
             })
             .unwrap_or_else(|| io::Error::other("no staging file candidates"))
             .into())
+    }
+
+    pub(super) fn with_index(mut self, index: Option<IpcIndexSnapshot>) -> Self {
+        self.index = index;
+        self
+    }
+
+    /// Immutable acknowledged record-batch locations and statistics for this range.
+    pub fn indexed_batches(&self) -> Option<Vec<IndexedIpcBatch>> {
+        let snap = self.index.as_ref()?;
+        let entries = snap.index.batches.lock();
+        Some(entries[snap.first..snap.past].to_vec())
+    }
+
+    #[cfg(test)]
+    pub(super) fn shares_index_with(&self, other: &Self) -> bool {
+        match (&self.index, &other.index) {
+            (Some(a), Some(b)) => {
+                Arc::ptr_eq(&a.index, &b.index) && a.first == b.first && a.past == b.past
+            }
+            _ => false,
+        }
     }
 
     /// The path the file had when it was opened. It may have been renamed or
@@ -212,12 +320,99 @@ impl StagingDiskSource {
     /// and complete IPC message index for parallel range reads, column
     /// projection pushdown, and zero-body-read row counting.
     pub(crate) fn plan_prefix(&self) -> Result<ValidatedPrefixPlan, StagingError> {
+        self.plan_indexed_or_scan(None, false)
+            .map(|(plan, _, _)| plan)
+    }
+
+    /// Prune against an exact `[start_ms, end_ms)` predicate on `p_timestamp`.
+    /// Set `fold_counts` only for a row count with no other residual predicate.
+    /// Folded rows are excluded from the returned messages. All remaining
+    /// messages still need the caller's ordinary predicate evaluation.
+    #[cfg(test)]
+    pub(crate) fn plan_prefix_for_time_range(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        fold_counts: bool,
+    ) -> Result<(ValidatedPrefixPlan, u64), StagingError> {
+        self.plan_indexed_or_scan(Some((Some(start_ms), Some(end_ms))), fold_counts)
+            .map(|(plan, folded, _)| (plan, folded))
+    }
+
+    /// Plans the prefix with optional half-open `[start_ms, end_ms)` time-range
+    /// pruning/count folding (`None` means unbounded on that side) and returns
+    /// certified per-message `p_timestamp` bounds when the source carries an
+    /// in-memory IPC index.
+    pub(crate) fn plan_prefix_with_bounds(
+        &self,
+        time: Option<(Option<i64>, Option<i64>)>,
+        fold_counts: bool,
+    ) -> Result<(ValidatedPrefixPlan, u64, Option<Vec<TimestampBounds>>), StagingError> {
+        self.plan_indexed_or_scan(time, fold_counts)
+    }
+
+    fn plan_indexed_or_scan(
+        &self,
+        time: Option<(Option<i64>, Option<i64>)>,
+        fold_counts: bool,
+    ) -> Result<(ValidatedPrefixPlan, u64, Option<Vec<TimestampBounds>>), StagingError> {
+        if let Some(snap) = &self.index {
+            let entries = snap.index.batches.lock();
+            let batches = &entries[snap.first..snap.past];
+            let mut messages = Vec::with_capacity(batches.len());
+            let mut bounds = Vec::with_capacity(batches.len());
+            let mut folded = 0u64;
+            for batch in batches {
+                if let (Some((start_ms, end_ms)), TimestampBounds::NonNull { min, max }) =
+                    (time, batch.timestamp)
+                {
+                    let empty_range = matches!((start_ms, end_ms), (Some(s), Some(e)) if s >= e);
+                    let outside = empty_range
+                        || start_ms.is_some_and(|s| max < s)
+                        || end_ms.is_some_and(|e| min >= e);
+                    if outside {
+                        continue;
+                    }
+                    let fully_inside =
+                        start_ms.is_none_or(|s| min >= s) && end_ms.is_none_or(|e| max < e);
+                    if fold_counts && fully_inside {
+                        folded =
+                            folded
+                                .checked_add(u64::from(batch.num_rows))
+                                .ok_or_else(|| {
+                                    io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "indexed row count overflow",
+                                    )
+                                })?;
+                        continue;
+                    }
+                }
+                messages.push(ValidatedIpcMessage {
+                    offset: batch.offset,
+                    size: batch.length as usize,
+                    rows: Some(batch.num_rows as usize),
+                });
+                bounds.push(batch.timestamp);
+            }
+            return Ok((
+                ValidatedPrefixPlan {
+                    schema: Arc::clone(&snap.index.schema),
+                    schema_range: (0, snap.schema_len),
+                    messages,
+                    has_dictionaries: false,
+                },
+                folded,
+                Some(bounds),
+            ));
+        }
         self.validate_file_len()?;
         plan_exact_prefix(
             BoundedFile::new(Arc::clone(&self.file), self.len),
             self.start,
             self.len,
         )
+        .map(|plan| (plan, 0, None))
         .map_err(|err| {
             StagingError::ObjectStorage(io::Error::new(
                 err.kind(),
@@ -234,13 +429,14 @@ impl StagingDiskSource {
         ranges: Arc<[(u64, usize)]>,
         projection: Option<Vec<usize>>,
         buffer_bytes: usize,
-    ) -> Result<StagingDiskReader, StagingError> {
+    ) -> Result<RangeBatchReader<BoundedFile>, StagingError> {
         self.validate_file_len()?;
-        stream_reader_for_ranges(
+        RangeBatchReader::try_new(
             BoundedFile::new(Arc::clone(&self.file), self.len),
             ranges,
             projection,
             buffer_bytes,
+            self.index.as_ref().map(|i| i.index.schema.clone()),
         )
         .map_err(|err| {
             StagingError::ObjectStorage(io::Error::new(
@@ -291,12 +487,12 @@ impl StagingDiskSource {
     /// unless the complete IPC messages end exactly at the recorded length.
     pub(crate) fn reader(&self, reverse: bool) -> Result<StagingDiskReader, StagingError> {
         self.validate_file_len()?;
-        exact_prefix_reader(
-            BoundedFile::new(Arc::clone(&self.file), self.len),
-            self.start,
-            self.len,
-            reverse,
-        )
+        let reader = BoundedFile::new(Arc::clone(&self.file), self.len);
+        if self.index.is_some() {
+            reader_for_plan(reader, self.plan_prefix()?, reverse)
+        } else {
+            exact_prefix_reader(reader, self.start, self.len, reverse)
+        }
         .map_err(|err| {
             StagingError::ObjectStorage(io::Error::new(
                 err.kind(),
@@ -467,6 +663,117 @@ mod tests {
             out.push(filter_record_batch(&batch, &mask).unwrap());
         }
         out
+    }
+
+    #[test]
+    fn indexed_time_range_folds_only_certified_rows_and_reads_boundaries() {
+        use super::TimestampBounds;
+        use crate::parseable::staging::{
+            memory_budget::StagingMemoryBudget,
+            writer::{MemWriter, Writer},
+        };
+        use crate::utils::time::TimeRange;
+        use arrow_array::{ArrayRef, TimestampMillisecondArray};
+        use arrow_schema::TimeUnit;
+        use chrono::Utc;
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("time.arrows");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "p_timestamp",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                true,
+            ),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+        let mut writer = Writer {
+            mem: Some(MemWriter::with_budget(StagingMemoryBudget::new(0))),
+            disk: Default::default(),
+        };
+        for times in [
+            vec![Some(-2), Some(-1)],
+            vec![Some(12), Some(15), Some(12)],
+            vec![Some(10), Some(25), Some(10)],
+            vec![Some(20)],
+            vec![Some(14), None],
+            vec![Some(9), Some(11)],
+        ] {
+            let payload = Arc::new(StringArray::from(vec!["unused"; times.len()])) as ArrayRef;
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(TimestampMillisecondArray::from(times)), payload],
+            )
+            .unwrap();
+            writer
+                .push_disk_and_memory(
+                    "time.arrows",
+                    "time",
+                    &batch,
+                    path.clone(),
+                    TimeRange::granularity_range(Utc::now(), crate::OBJECT_STORE_DATA_GRANULARITY),
+                )
+                .unwrap();
+        }
+        let source = writer.capture(&schema).unwrap().disk.pop().unwrap();
+        let index = source.indexed_batches().unwrap();
+        assert_eq!(index.len(), 6);
+        assert_eq!(
+            index[2].timestamp,
+            TimestampBounds::NonNull { min: 10, max: 25 }
+        );
+        assert_eq!(index[4].timestamp, TimestampBounds::HasNulls);
+        assert_eq!(std::mem::size_of::<super::IndexedIpcBatch>(), 40);
+
+        let (plan, folded) = source.plan_prefix_for_time_range(10, 20, true).unwrap();
+        assert_eq!(folded, 3);
+        assert_eq!(
+            plan.messages.iter().map(|m| m.offset).collect::<Vec<_>>(),
+            [index[2].offset, index[4].offset, index[5].offset]
+        );
+        let mut ranges = vec![plan.schema_range];
+        ranges.extend(plan.messages.iter().map(|m| (m.offset, m.size)));
+        let mut total = folded;
+        for batch in source
+            .reader_for_ranges(ranges.into(), Some(vec![0]), 8192)
+            .unwrap()
+        {
+            let batch = batch.unwrap();
+            let times = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<TimestampMillisecondArray>()
+                .unwrap();
+            total += times
+                .iter()
+                .flatten()
+                .filter(|t| (10..20).contains(t))
+                .count() as u64;
+        }
+        assert_eq!(total, 7);
+        let (plan, folded) = source.plan_prefix_for_time_range(10, 20, false).unwrap();
+        assert_eq!(plan.messages.len(), 4);
+        assert_eq!(folded, 0);
+
+        let unindexed = StagingDiskSource::open_first(&[source.path()], 0, source.len()).unwrap();
+        let (plan, folded) = unindexed.plan_prefix_for_time_range(10, 20, true).unwrap();
+        assert_eq!(plan.messages.len(), 6);
+        assert_eq!(folded, 0);
+
+        // An unreadable prefix still permits purely in-memory planning. The
+        // executor's independent length check catches physical truncation.
+        OpenOptions::new()
+            .write(true)
+            .open(source.path())
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        assert!(source.validate_file_len().is_err());
+        assert!(unindexed.plan_prefix_for_time_range(10, 20, true).is_err());
+        assert_eq!(
+            source.plan_prefix_for_time_range(10, 20, true).unwrap().1,
+            3
+        );
     }
 
     #[test]

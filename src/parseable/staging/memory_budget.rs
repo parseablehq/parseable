@@ -35,9 +35,10 @@ use tracing::{info, warn};
 pub const MEMORY_STAGING_MAX_BYTES_VAR: &str = "P_MEMORY_STAGING_MAX_BYTES";
 
 /// Fraction of effective memory used when no explicit budget is configured.
-const DEFAULT_BUDGET_PERCENT: u64 = 25;
+const DEFAULT_BUDGET_PERCENT: u64 = 10;
+const MAX_AUTO_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 /// Used when neither cgroup nor host memory can be read.
-const FALLBACK_BUDGET_BYTES: usize = 512 * 1024 * 1024;
+const FALLBACK_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 /// Once over budget, caching resumes only below this share of the budget.
 const RESUME_PERCENT: usize = 80;
 
@@ -78,6 +79,13 @@ impl StagingMemoryBudget {
 
     pub fn limit(&self) -> usize {
         self.limit.load(Ordering::Acquire)
+    }
+
+    /// Reserve room for other segments while allowing a small budget to cache
+    /// at least one ordinary batch.
+    pub fn segment_limit(&self) -> usize {
+        let limit = self.limit();
+        (limit / 2).max(1024 * 1024).min(limit)
     }
 
     pub fn set_limit(&self, limit: usize) {
@@ -182,7 +190,7 @@ impl StagingMemoryBudget {
 }
 
 /// CLI/env wrapper for `P_MEMORY_STAGING_MAX_BYTES` supporting numeric bytes,
-/// `0` (disk-only), and `auto` / empty string (automatic 25% sizing).
+/// `0` (disk-only), and `auto` / empty string (capped automatic sizing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryStagingBudget(pub Option<usize>);
 
@@ -210,10 +218,15 @@ pub fn parse_budget(value: &str) -> Result<Option<usize>, String> {
 /// `DEFAULT_BUDGET_PERCENT` of the effective cgroup/host memory limit.
 pub fn auto_budget_bytes() -> usize {
     let total = crate::handlers::http::resource_check::effective_memory_limit_bytes();
+    auto_budget_for(total)
+}
+
+fn auto_budget_for(total: u64) -> usize {
     if total == 0 {
         return FALLBACK_BUDGET_BYTES;
     }
-    usize::try_from(total / 100 * DEFAULT_BUDGET_PERCENT).unwrap_or(usize::MAX)
+    let share = total / 100 * DEFAULT_BUDGET_PERCENT + total % 100 * DEFAULT_BUDGET_PERCENT / 100;
+    share.min(MAX_AUTO_BUDGET_BYTES as u64) as usize
 }
 
 fn initial_budget() -> usize {
@@ -291,6 +304,17 @@ mod tests {
         assert!(budget.admit(10), "no longer shedding");
         let disabled = StagingMemoryBudget::new(0);
         assert!(!disabled.admit(0));
+    }
+
+    #[test]
+    fn automatic_sizing_caps_large_hosts_and_preserves_small_limits() {
+        assert_eq!(auto_budget_for(0), 256 << 20);
+        assert_eq!(auto_budget_for(10_499), 1_049);
+        assert_eq!(auto_budget_for(24 << 30), 512 << 20);
+        assert_eq!(auto_budget_for(u64::MAX), 512 << 20);
+        for (limit, segment) in [(0, 0), (100, 100), (512 << 20, 256 << 20)] {
+            assert_eq!(StagingMemoryBudget::new(limit).segment_limit(), segment);
+        }
     }
 
     #[test]

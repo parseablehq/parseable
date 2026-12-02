@@ -18,11 +18,9 @@
 
 use crate::connectors::common::ConnectorError;
 use crate::connectors::common::shutdown::Shutdown;
-use crate::connectors::kafka::partition_stream::{PartitionStreamReceiver, PartitionStreamSender};
+use crate::connectors::kafka::partition_stream::PartitionStreamReceiver;
 use crate::connectors::kafka::state::StreamState;
-use crate::connectors::kafka::{
-    ConsumerRecord, KafkaContext, StreamConsumer, TopicPartition, partition_stream,
-};
+use crate::connectors::kafka::{KafkaContext, StreamConsumer, TopicPartition, partition_stream};
 use futures_util::FutureExt;
 use rdkafka::Message;
 use rdkafka::Statistics;
@@ -79,6 +77,10 @@ impl KafkaStreams {
         Arc::clone(&self.consumer)
     }
 
+    pub(super) fn shutdown_handle(&self) -> Shutdown {
+        self.shutdown_handle.clone()
+    }
+
     pub fn statistics(&self) -> Arc<std::sync::RwLock<Statistics>> {
         Arc::clone(&self.statistics)
     }
@@ -133,12 +135,11 @@ impl KafkaStreams {
             tokio_handle.block_on(async move {
                 loop {
                     let result: Result<(), ConnectorError> = tokio::select! {
-                        result = consumer.recv() => {
-                            match result {
-                                Ok(msg) => KafkaStreams::handle_message(msg, &stream_state, &stream_tx, configured_tenant.as_deref(), multi_tenant).await.map_err(Into::into),
-                                Err(e) => Err(e.into())
-                            }
-                        }
+                        result = async {
+                            let msg = consumer.recv().await?;
+                            KafkaStreams::handle_message(msg, &stream_state, &stream_tx, configured_tenant.as_deref(), multi_tenant)
+                                .await.map_err(|err| ConnectorError::Fatal(err.to_string()))
+                        } => result,
                         _ = shutdown_handle.recv() => {
                             KafkaStreams::shutdown(&consumer, &stream_state).await;
                             break;
@@ -183,52 +184,29 @@ impl KafkaStreams {
         multi_tenant: bool,
     ) -> anyhow::Result<()> {
         let tp = TopicPartition::new(msg.topic().to_owned(), msg.partition());
-        let consumer_record = ConsumerRecord::from_message(msg, configured_tenant, multi_tenant);
-        let mut state = stream_state.write().await;
-
-        let partition_stream_tx =
-            KafkaStreams::get_or_create_partition_stream(&mut state, stream_tx, tp).await;
-        partition_stream_tx.send(consumer_record).await;
-
-        Ok(())
-    }
-
-    async fn get_or_create_partition_stream(
-        state: &mut StreamState,
-        stream_tx: &mpsc::Sender<PartitionStreamReceiver>,
-        tp: TopicPartition,
-    ) -> PartitionStreamSender {
-        if let Some(ps_tx) = state.get_partition_sender(&tp) {
-            ps_tx.clone()
-        } else {
-            Self::create_new_partition_stream(state, stream_tx, tp).await
+        let (sender, new_receiver) = {
+            let mut state = stream_state.write().await;
+            if let Some(sender) = state.get_partition_sender(&tp) {
+                (sender.clone(), None)
+            } else {
+                info!("Creating new stream for {:?}", tp);
+                let (sender, receiver) = partition_stream::bounded(10_000, tp.clone());
+                state.insert_partition_sender(tp, sender.clone());
+                (sender, Some(receiver))
+            }
+        };
+        if let Some(receiver) = new_receiver {
+            stream_tx
+                .send(receiver)
+                .await
+                .map_err(|_| anyhow::anyhow!("Kafka stream listener closed"))?;
         }
-    }
-
-    async fn create_new_partition_stream(
-        state: &mut StreamState,
-        stream_tx: &mpsc::Sender<PartitionStreamReceiver>,
-        tp: TopicPartition,
-    ) -> PartitionStreamSender {
-        info!("Creating new stream for {:?}", tp);
-
-        let (ps_tx, ps_rx) = partition_stream::bounded(100_000, tp.clone());
-        state.insert_partition_sender(tp.clone(), ps_tx.clone());
-
-        if let Err(e) = stream_tx.send(ps_rx).await {
-            error!(
-                "Failed to send partition stream receiver for {:?}: {:?}",
-                tp, e
-            );
-        }
-
-        ps_tx
+        sender.send(msg, configured_tenant, multi_tenant).await
     }
 
     async fn shutdown(consumer: &Arc<StreamConsumer>, stream_state: &RwLock<StreamState>) {
         info!("Gracefully stopping kafka partition streams!");
-        let mut state = stream_state.write().await;
-        state.clear();
+        stream_state.write().await.clear();
         consumer.unsubscribe();
     }
 
@@ -273,7 +251,26 @@ impl KafkaStreams {
 #[cfg(test)]
 mod routing_tests {
     use super::*;
+    use crate::connectors::kafka::ConsumerRecord;
     use futures_util::StreamExt;
+
+    #[tokio::test]
+    async fn publishing_a_new_receiver_does_not_block_revocation() {
+        let state = RwLock::new(StreamState::new(1));
+        let (tx, _rx) = mpsc::channel(1);
+        let (_sender, first) = partition_stream::bounded(1, TopicPartition::new("first".into(), 0));
+        tx.send(first).await.unwrap();
+        let routing = KafkaStreams::handle_message(
+            crate::connectors::kafka::message_conversion_tests::message("tenant-b"),
+            &state,
+            &tx,
+            Some("tenant-a"),
+            true,
+        );
+        tokio::pin!(routing);
+        assert!(futures_util::poll!(&mut routing).is_pending());
+        assert!(state.try_write().is_ok());
+    }
 
     #[tokio::test]
     async fn rejected_record_is_delivered_to_partition_stream_receiver() {
@@ -303,7 +300,7 @@ mod routing_tests {
                     .expect("marker must be routed to the partition receiver")
                     .unwrap();
                 assert_eq!(
-                    record,
+                    record.record,
                     ConsumerRecord::new(
                         None,
                         None,
