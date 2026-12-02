@@ -60,7 +60,7 @@ use crate::{
     otel::{
         logs::flatten_logs_into,
         metrics::flatten_metrics_into,
-        otel_utils::deserialize_otel_json,
+        otel_utils::{deserialize_otel_json, json_fast::OtelJsonBody},
         protobuf_stream::{
             Outline, Signal, StreamError, count_points, flatten_request, max_record_bytes, outline,
             refusal,
@@ -393,16 +393,12 @@ fn handle_otel_ingestion(
     match content_type {
         Some(content_type) => match classify_otel_content_type(&content_type) {
             Some(OtelContentType::Json) => {
-                let json: serde_json::Value = match serde_json::from_slice(&body) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        error!(
-                            "Ingestion failed for stream {stream_name}: malformed JSON in request body"
-                        );
-                        return Err(PostError::SerdeError(e));
-                    }
-                };
-                ingest_otel_json(json, body.len(), &target).inspect_err(|e| {
+                let decoded = OtelJsonBody::parse(&body, target.log_source).inspect_err(|_| {
+                    error!(
+                        "Ingestion failed for stream {stream_name}: malformed JSON in request body"
+                    );
+                })?;
+                ingest_otel_json_body(decoded, body.len(), &target).inspect_err(|e| {
                     error!("Ingestion failed for stream {stream_name}: {e}");
                 })
             }
@@ -759,6 +755,25 @@ fn count_collected(signal: Signal, records: u64, tenant_id: &str) {
         Signal::Logs => increment_logs_collected_by_date(records, &date, tenant_id),
         Signal::Metrics => increment_metrics_collected_by_date(records, &date, tenant_id),
         Signal::Traces => increment_traces_collected_by_date(records, &date, tenant_id),
+    }
+}
+
+fn ingest_otel_json_body(
+    body: OtelJsonBody,
+    body_len: usize,
+    target: &OtelTarget<'_>,
+) -> Result<OtelIngested, PostError> {
+    match body {
+        OtelJsonBody::Logs(logs) => {
+            verify_otel_fields_count(target.stream_name, target.tenant_id)?;
+            ingest_otel_resources_with_stream(
+                OtelResources::Logs(&logs.resource_logs),
+                body_len,
+                target,
+                None,
+            )
+        }
+        OtelJsonBody::Value(json) => ingest_otel_json(json, body_len, target),
     }
 }
 
