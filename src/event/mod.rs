@@ -328,16 +328,32 @@ impl PreparedEventPush {
 pub fn get_schema_key(fields: &[Arc<Field>]) -> String {
     use std::hash::Hash;
 
-    // Fields must be sorted
     let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-    for field in fields.iter().sorted_by_key(|v| v.name()) {
+    let hash_field = |field: &Arc<Field>| {
         hasher.update(field.name().as_bytes());
         hasher.update(&[0xFF]);
         field.data_type().hash(&mut hasher);
         hasher.update(&[0xFE]);
+    };
+    if fields
+        .windows(2)
+        .all(|pair| pair[0].name() <= pair[1].name())
+    {
+        fields.iter().for_each(hash_field);
+    } else {
+        fields
+            .iter()
+            .sorted_by_key(|field| field.name())
+            .for_each(hash_field);
     }
     let hash = hasher.digest();
-    format!("{hash:x}")
+    let mut hex = [0; 16];
+    hex::encode_to_slice(hash.to_be_bytes(), &mut hex).expect("a u64 fits in 16 hex digits");
+    // Match LowerHex: omit leading zeroes, retaining one digit for zero.
+    let first = (hash.leading_zeros() / 4).min(15) as usize;
+    str::from_utf8(&hex[first..])
+        .expect("ASCII hex digits")
+        .to_owned()
 }
 
 pub fn commit_schema(
@@ -694,6 +710,40 @@ mod tests {
         );
         assert!(!forward.is_empty());
         assert!(forward.chars().all(|c| c.is_ascii_hexdigit()), "{forward}");
+    }
+
+    #[test]
+    fn schema_key_matches_the_original_staging_key() {
+        use itertools::Itertools;
+        use std::hash::Hash;
+
+        let original = |fields: &[Arc<Field>]| {
+            let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+            for field in fields.iter().sorted_by_key(|f| f.name()) {
+                hasher.update(field.name().as_bytes());
+                hasher.update(&[0xFF]);
+                field.data_type().hash(&mut hasher);
+                hasher.update(&[0xFE]);
+            }
+            format!("{:x}", hasher.digest())
+        };
+        assert_eq!(super::get_schema_key(&[]), original(&[]));
+        // Include repeated names with different types to exercise stable sorting,
+        // and enough field names to cover hashes with omitted leading zeroes.
+        let mut saw_short_key = false;
+        for i in 0..128 {
+            let mut fields = [
+                Arc::new(Field::new("a", DataType::Utf8, true)),
+                Arc::new(Field::new("a", DataType::Int32, true)),
+                Arc::new(Field::new(format!("z{i}"), DataType::Boolean, true)),
+            ];
+            let expected = original(&fields);
+            saw_short_key |= expected.len() < 16;
+            assert_eq!(super::get_schema_key(&fields), expected);
+            fields.rotate_right(1);
+            assert_eq!(super::get_schema_key(&fields), expected);
+        }
+        assert!(saw_short_key);
     }
 
     #[test]

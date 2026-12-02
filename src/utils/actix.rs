@@ -17,6 +17,8 @@
 *
 */
 
+use std::rc::Rc;
+
 use actix_web::{
     Error, FromRequest, HttpMessage, HttpRequest,
     dev::ServiceRequest,
@@ -26,52 +28,46 @@ use actix_web_httpauth::extractors::basic::BasicAuth;
 
 use crate::rbac::map::SessionKey;
 
-pub fn extract_session_key(req: &mut ServiceRequest) -> Result<SessionKey, Error> {
-    if let Some(session) = req.extensions().get::<SessionKey>() {
-        return Ok(session.clone());
-    }
-    // Extract username and password from the request using basic auth extractor.
-    let creds = req.extract::<BasicAuth>().into_inner();
-    let basic = creds.map(|creds| {
-        let username = creds.user_id().trim().to_owned();
-        // password is not mandatory by basic auth standard.
-        // If not provided then treat as empty string
-        let password = creds.password().unwrap_or("").trim().to_owned();
-        SessionKey::BasicAuth { username, password }
-    });
+// Keep parsed credentials separate from the identity attached by API-key or
+// intra-cluster middleware. Those identities always take precedence.
+pub(crate) struct ParsedSessionKey(Rc<SessionKey>);
 
-    if let Ok(basic) = basic {
-        Ok(basic)
-    } else if let Some(cookie) = req.cookie("session") {
-        let ulid = ulid::Ulid::from_string(cookie.value())
-            .map_err(|_| ErrorUnprocessableEntity("Cookie is tampered with or invalid"))?;
-        Ok(SessionKey::SessionId(ulid))
-    } else {
-        Err(ErrorUnauthorized("No authentication method supplied"))
-    }
+pub fn extract_session_key(req: &mut ServiceRequest) -> Result<SessionKey, Error> {
+    extract_session_key_from_req(req.request())
 }
 
 pub fn extract_session_key_from_req(req: &HttpRequest) -> Result<SessionKey, Error> {
     if let Some(session) = req.extensions().get::<SessionKey>() {
         return Ok(session.clone());
     }
-    // Extract username and password from the request using basic auth extractor.
-    let creds = BasicAuth::extract(req).into_inner();
-    let basic = creds.map(|creds| {
-        let username = creds.user_id().trim().to_owned();
-        // password is not mandatory by basic auth standard.
-        // If not provided then treat as empty string
-        let password = creds.password().unwrap_or("").trim().to_owned();
-        SessionKey::BasicAuth { username, password }
-    });
+    Ok(parsed_session_key(req)?.as_ref().clone())
+}
 
-    if let Ok(basic) = basic {
-        Ok(basic)
+pub(crate) fn shared_session_key(req: &HttpRequest) -> Result<Rc<SessionKey>, Error> {
+    if let Some(session) = req.extensions().get::<SessionKey>() {
+        return Ok(Rc::new(session.clone()));
+    }
+    parsed_session_key(req)
+}
+
+fn parsed_session_key(req: &HttpRequest) -> Result<Rc<SessionKey>, Error> {
+    if let Some(parsed) = req.extensions().get::<ParsedSessionKey>() {
+        return Ok(Rc::clone(&parsed.0));
+    }
+    let key = if let Ok(creds) = BasicAuth::extract(req).into_inner() {
+        SessionKey::BasicAuth {
+            username: creds.user_id().trim().to_owned(),
+            password: creds.password().unwrap_or("").trim().to_owned(),
+        }
     } else if let Some(cookie) = req.cookie("session") {
         let ulid = ulid::Ulid::from_string(cookie.value())
             .map_err(|_| ErrorUnprocessableEntity("Cookie is tampered with or invalid"))?;
-        Ok(SessionKey::SessionId(ulid))
+        SessionKey::SessionId(ulid)
     } else {
-        Err(ErrorUnauthorized("No authentication method supplied"))
-    }
+        return Err(ErrorUnauthorized("No authentication method supplied"));
+    };
+    let key = Rc::new(key);
+    req.extensions_mut()
+        .insert(ParsedSessionKey(Rc::clone(&key)));
+    Ok(key)
 }
