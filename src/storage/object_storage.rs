@@ -2033,12 +2033,18 @@ async fn process_parquet_files(
     let mut join_set = JoinSet::new();
 
     // collect all parquet files to upload
-    let claims: Vec<QueuedUpload> = upload_context
-        .stream
-        .parquet_files()
-        .into_par_iter()
-        .filter_map(claim_staged_file_for_upload)
-        .collect();
+    let parquet_files = upload_context.stream.parquet_files();
+    let claims: Vec<QueuedUpload> = if parquet_files.len() >= 64 {
+        parquet_files
+            .into_par_iter()
+            .filter_map(claim_staged_file_for_upload)
+            .collect()
+    } else {
+        parquet_files
+            .into_iter()
+            .filter_map(claim_staged_file_for_upload)
+            .collect()
+    };
 
     let postgres = PARSEABLE.options.postgres.enabled();
     let retirement_paths: Vec<PathBuf> = if postgres {
@@ -2304,19 +2310,31 @@ fn remove_uploaded_staged_file(path: PathBuf) {
 
 /// Retries local deletion for files whose remote upload already succeeded.
 fn retry_pending_staged_file_cleanup() {
-    UPLOADED_STAGED_FILES_PENDING_CLEANUP
+    let pending: Vec<_> = UPLOADED_STAGED_FILES_PENDING_CLEANUP
         .iter()
         .map(|entry| entry.key().clone())
-        .collect::<Vec<_>>()
-        .into_par_iter()
-        .for_each(remove_uploaded_staged_file);
+        .collect();
+    if pending.len() >= 64 {
+        pending
+            .into_par_iter()
+            .for_each(remove_uploaded_staged_file);
+    } else {
+        pending.into_iter().for_each(remove_uploaded_staged_file);
+    }
 }
 
 async fn cleanup_uploaded_staged_files(uploaded_files: Vec<UploadedParquetFile>) {
-    uploaded_files
-        .into_par_iter()
-        .map(|uploaded_parquet_file| uploaded_parquet_file.file_path)
-        .for_each(remove_uploaded_staged_file);
+    if uploaded_files.len() >= 64 {
+        uploaded_files
+            .into_par_iter()
+            .map(|uploaded_parquet_file| uploaded_parquet_file.file_path)
+            .for_each(remove_uploaded_staged_file);
+    } else {
+        uploaded_files
+            .into_iter()
+            .map(|uploaded_parquet_file| uploaded_parquet_file.file_path)
+            .for_each(remove_uploaded_staged_file);
+    }
 
     // Use monotonic time so cleanup is immune to system clock adjustments.
     expire_stale_upload_claims(Instant::now());

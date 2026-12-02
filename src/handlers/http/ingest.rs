@@ -30,8 +30,6 @@ use arrow_array::RecordBatch;
 use arrow_schema::Field;
 use bytes::Bytes;
 use chrono::Utc;
-use once_cell::sync::Lazy;
-use rayon::{ThreadPool, ThreadPoolBuilder};
 use serde_json::Value;
 use tokio::sync::oneshot;
 use tracing::error;
@@ -72,12 +70,6 @@ use super::logstream::error::{CreateStreamError, StreamError};
 use super::modal::utils::ingest_utils::get_custom_fields_from_header;
 use super::users::dashboards::DashboardError;
 use super::users::filters::FiltersError;
-
-pub static INGESTION_THREADPOOL: Lazy<ThreadPool> = Lazy::new(|| {
-    ThreadPoolBuilder::new()
-        .build()
-        .expect("Unable to create Rayon thread pool")
-});
 
 /// The dataset tags an ingestion request names in `X-P-Dataset-Tags`, for the
 /// dataset it creates when the dataset does not exist yet: a comma-separated
@@ -216,7 +208,9 @@ impl actix_web::FromRequest for JsonBytes {
             .headers()
             .get(actix_web::http::header::CONTENT_ENCODING)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|enc| !enc.trim().is_empty() && !enc.trim().eq_ignore_ascii_case("identity"));
+            .is_some_and(|enc| {
+                !enc.trim().is_empty() && !enc.trim().eq_ignore_ascii_case("identity")
+            });
         let reserve_hint = if is_encoded {
             declared.map(|len| len.saturating_mul(4).min(limit))
         } else {
@@ -380,7 +374,7 @@ async fn parse_body_off_worker(
         return Ok((parsed, p_custom_fields));
     }
     let (s, r) = oneshot::channel();
-    rayon::spawn(move || {
+    crate::utils::cpu_pool::spawn_ingest(move || {
         let parsed = parse_body(bytes, flat_stream, &p_custom_fields);
         let _ = s.send((parsed, p_custom_fields));
     });
@@ -421,7 +415,7 @@ async fn stage_json_body_async(
 ) -> Result<(), PostError> {
     let stream_for_cpu = stream.clone();
     let (s, r) = oneshot::channel();
-    rayon::spawn(move || {
+    crate::utils::cpu_pool::spawn_ingest(move || {
         let res = prepare_json_push_with_stream(
             stream_for_cpu,
             &tenant_id,
@@ -481,7 +475,7 @@ async fn stage_flat_body_async(
     if !still_valid {
         let stream_for_cpu = stream.clone();
         let (s, r) = oneshot::channel();
-        rayon::spawn(move || {
+        crate::utils::cpu_pool::spawn_ingest(move || {
             let res = serde_json::from_slice::<StrictValue>(&bytes)
                 .map_err(PostError::from)
                 .and_then(|json| {

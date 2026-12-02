@@ -945,7 +945,7 @@ impl Event {
             )
         };
         let per_record = |records: Vec<(Value, u64)>, parallel: bool| {
-            let converted: Vec<_> = if parallel {
+            let converted: Vec<_> = if parallel && records.len() >= 1024 {
                 records
                     .into_par_iter()
                     .map(|(json, size)| convert(json, size))

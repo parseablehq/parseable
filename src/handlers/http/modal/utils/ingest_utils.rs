@@ -227,7 +227,7 @@ pub async fn process_otel_content(
     let stream_name = stream_name.to_string();
     let log_source = log_source.clone();
 
-    rayon::spawn(move || {
+    crate::utils::cpu_pool::spawn_ingest(move || {
         let r = handle_otel_ingestion(
             body,
             p_custom_fields,
@@ -1596,27 +1596,30 @@ fn stage_json_with_snapshot(
             output,
         )?;
     } else if !grouped {
-        // Per-record path for custom-partitioned streams
-        let events: Result<Vec<_>, _> = data
-            .into_par_iter()
-            .map(|json| {
-                let origin_size = json_value_byte_size(&json);
-                (json::Event { json, p_timestamp }).into_event(
-                    stream_name.to_owned(),
-                    origin_size,
-                    &schema,
-                    static_schema_flag,
-                    custom_partition.as_ref(),
-                    time_partition.as_ref(),
-                    schema_version,
-                    StreamType::UserDefined,
-                    p_custom_fields,
-                    telemetry_type,
-                    tenant_id,
-                    infer_timestamp,
-                )
-            })
-            .collect();
+        // Per-record path for custom-partitioned streams; stay sequential for
+        // small/medium batches so concurrent requests don't wake the global Rayon pool.
+        let convert_one = |json| {
+            let origin_size = json_value_byte_size(&json);
+            (json::Event { json, p_timestamp }).into_event(
+                stream_name.to_owned(),
+                origin_size,
+                &schema,
+                static_schema_flag,
+                custom_partition.as_ref(),
+                time_partition.as_ref(),
+                schema_version,
+                StreamType::UserDefined,
+                p_custom_fields,
+                telemetry_type,
+                tenant_id,
+                infer_timestamp,
+            )
+        };
+        let events: Result<Vec<_>, _> = if data.len() >= 512 {
+            data.into_par_iter().map(convert_one).collect()
+        } else {
+            data.into_iter().map(convert_one).collect()
+        };
         let events = events.map_err(PostError::Invalid)?;
         // Check the union of all events' fields against the limit and commit
         // it under one write lock before processing any event. The fields are

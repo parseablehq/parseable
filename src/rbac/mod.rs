@@ -28,7 +28,6 @@ use actix_web::http::header::{HeaderName, HeaderValue};
 use chrono::{DateTime, Duration, TimeDelta, Utc};
 use itertools::Itertools;
 use parking_lot::RwLockWriteGuard;
-use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use serde::Serialize;
 use url::Url;
 
@@ -483,7 +482,7 @@ impl Users {
             return true;
         }
         self.native_users_named(username, Some(tenant_id))
-            .par_iter()
+            .iter()
             .any(|(_, _, basic)| basic.verify_password(password))
     }
 
@@ -493,9 +492,20 @@ impl Users {
         password: &str,
         req: &mut ServiceRequest,
     ) {
-        if let Some((tenant, _, _)) = self.native_users_named(username, None).par_iter().find_any(
-            |(_, user_tenant, basic)| user_tenant.is_some() && basic.verify_password(password),
-        ) {
+        if let Some((tenant, Some(_))) = self.live_basic_session_user(username, password) {
+            req.headers_mut().insert(
+                HeaderName::from_static(TENANT_ID),
+                HeaderValue::from_bytes(tenant.as_bytes()).unwrap(),
+            );
+            return;
+        }
+        if let Some((tenant, _, _)) =
+            self.native_users_named(username, None)
+                .iter()
+                .find(|(_, user_tenant, basic)| {
+                    user_tenant.is_some() && basic.verify_password(password)
+                })
+        {
             req.headers_mut().insert(
                 HeaderName::from_static(TENANT_ID),
                 HeaderValue::from_bytes(tenant.as_bytes()).unwrap(),

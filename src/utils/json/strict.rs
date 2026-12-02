@@ -622,12 +622,12 @@ const POW10: [f64; 16] = [
 #[inline(never)]
 fn parse_float_serde<S: FlatRowSink>(
     text: &str,
-    b: &[u8],
     start: usize,
     mut i: usize,
     sink: &mut S,
     col: S::Column,
 ) -> Option<usize> {
+    let b = text.as_bytes();
     while i < b.len() && matches!(b[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-') {
         i += 1;
     }
@@ -645,7 +645,6 @@ fn parse_float_serde<S: FlatRowSink>(
 #[inline(always)]
 fn parse_decimal_fast<S: FlatRowSink>(
     text: &str,
-    b: &[u8],
     start: usize,
     dot_pos: usize,
     neg: bool,
@@ -653,6 +652,7 @@ fn parse_decimal_fast<S: FlatRowSink>(
     sink: &mut S,
     col: S::Column,
 ) -> Option<usize> {
+    let b = text.as_bytes();
     let mut i = dot_pos + 1;
     if i >= b.len() || !b[i].is_ascii_digit() {
         return None;
@@ -664,14 +664,14 @@ fn parse_decimal_fast<S: FlatRowSink>(
             break;
         }
         if sig > 99_999_999_999_999 || frac_digits >= 15 {
-            return parse_float_serde(text, b, start, i, sink, col);
+            return parse_float_serde(text, start, i, sink, col);
         }
         sig = sig * 10 + d as u64;
         frac_digits += 1;
         i += 1;
     }
     if i < b.len() && matches!(b[i], b'e' | b'E') {
-        return parse_float_serde(text, b, start, i, sink, col);
+        return parse_float_serde(text, start, i, sink, col);
     }
     let mut f = (sig as f64) / POW10[frac_digits];
     if neg {
@@ -685,7 +685,6 @@ fn parse_decimal_fast<S: FlatRowSink>(
 #[inline(never)]
 fn parse_long_number<S: FlatRowSink>(
     text: &str,
-    b: &[u8],
     start: usize,
     mut i: usize,
     neg: bool,
@@ -693,12 +692,13 @@ fn parse_long_number<S: FlatRowSink>(
     sink: &mut S,
     col: S::Column,
 ) -> Option<usize> {
+    let b = text.as_bytes();
     let mut overflow = false;
     while i < b.len() {
         let d = b[i].wrapping_sub(b'0');
         if d > 9 {
             if matches!(b[i], b'.' | b'e' | b'E') {
-                return parse_float_serde(text, b, start, i, sink, col);
+                return parse_float_serde(text, start, i, sink, col);
             }
             break;
         }
@@ -757,10 +757,10 @@ fn parse_flat_number<S: FlatRowSink>(
                 return None;
             }
             if next == b'.' {
-                return parse_decimal_fast(text, b, start, i, neg, 0, sink, col);
+                return parse_decimal_fast(text, start, i, neg, 0, sink, col);
             }
             if matches!(next, b'e' | b'E') {
-                return parse_float_serde(text, b, start, i, sink, col);
+                return parse_float_serde(text, start, i, sink, col);
             }
         }
         if neg {
@@ -783,10 +783,10 @@ fn parse_flat_number<S: FlatRowSink>(
         if d > 9 {
             let next = b[i];
             if next == b'.' {
-                return parse_decimal_fast(text, b, start, i, neg, val, sink, col);
+                return parse_decimal_fast(text, start, i, neg, val, sink, col);
             }
             if matches!(next, b'e' | b'E') {
-                return parse_float_serde(text, b, start, i, sink, col);
+                return parse_float_serde(text, start, i, sink, col);
             }
             if neg {
                 sink.i64(col, -(val as i64))?;
@@ -810,7 +810,7 @@ fn parse_flat_number<S: FlatRowSink>(
     let next = b[i];
     if !next.is_ascii_digit() {
         if matches!(next, b'.' | b'e' | b'E') {
-            return parse_float_serde(text, b, start, i, sink, col);
+            return parse_float_serde(text, start, i, sink, col);
         }
         if neg {
             sink.i64(col, -(val as i64))?;
@@ -819,7 +819,7 @@ fn parse_flat_number<S: FlatRowSink>(
         }
         return Some(i);
     }
-    parse_long_number(text, b, start, i, neg, val, sink, col)
+    parse_long_number(text, start, i, neg, val, sink, col)
 }
 
 #[inline(always)]

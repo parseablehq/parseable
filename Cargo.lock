@@ -6421,7 +6421,6 @@ dependencies = [
  "memchr",
  "ntapi",
  "objc2-core-foundation",
- "rayon",
  "windows 0.57.0",
 ]
 

@@ -135,6 +135,15 @@ fn group_changes_by_partition(
     changes: Vec<manifest::File>,
     time_partition: &Option<String>,
 ) -> HashMap<(DateTime<Utc>, DateTime<Utc>), Vec<manifest::File>> {
+    if changes.len() < 128 {
+        let mut acc = HashMap::<(DateTime<Utc>, DateTime<Utc>), Vec<manifest::File>>::new();
+        for change in changes {
+            let lower_bound = calculate_time_bound(&change, time_partition);
+            let partition_bounds = create_partition_bounds(lower_bound);
+            acc.entry(partition_bounds).or_default().push(change);
+        }
+        return acc;
+    }
     changes
         .into_par_iter()
         .map(|change| {

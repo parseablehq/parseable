@@ -78,7 +78,7 @@ use crate::{
         DEFAULT_TIMESTAMP_KEY,
         format::{LogSource, LogSourceEntry},
     },
-    handlers::{DatasetTag, http::ingest::INGESTION_THREADPOOL},
+    handlers::DatasetTag,
     hottier::StreamHotTier,
     metadata::{LogStreamMetadata, SchemaVersion},
     metrics,
@@ -122,7 +122,9 @@ use log_clustering::LogClusterKey;
 
 static HOSTNAME: OnceCell<String> = OnceCell::new();
 static METRIC_PARQUET_THREADPOOL: Lazy<rayon::ThreadPool> = Lazy::new(|| {
+    let threads = (num_cpus::get() / 2).clamp(2, 8);
     rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
         .thread_name(|index| format!("metric-parquet-{index}"))
         .build()
         .expect("Metric Parquet thread pool should be constructible")
@@ -3433,7 +3435,7 @@ impl Stream {
         // reassembled in source order. Concat and sort are also dispatched
         // independently and forwarded in order.
         let (tx, rx) = std::sync::mpsc::sync_channel(0);
-        INGESTION_THREADPOOL.spawn(move || {
+        FLUSH_AND_CONVERT_RUNTIME.spawn_blocking(move || {
             let buffer_capacity = record_reader.reader_count();
             let mut buffer = Vec::with_capacity(buffer_capacity);
             let mut buffered_rows = 0;

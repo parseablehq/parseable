@@ -1396,28 +1396,32 @@ async fn collect_from_snapshot_cached(
         .rev()
         .collect();
 
-    // One parallel pass rather than a `retain` per filter. Every
-    // `can_be_pruned` call linearly scans the file's column list (hundreds of
-    // entries on wide streams), so a sequential pass per filter over tens of
-    // thousands of files is hundreds of milliseconds of single threaded work.
-    // `position` matches the sequential chain: a file is dropped by the first
-    // filter that rejects it.
-    let prune_reason: Vec<Option<usize>> = manifest_files
-        .par_iter()
-        .map(|file| filters.iter().position(|filter| file.can_be_pruned(filter)))
-        .collect();
-
-    // Parallel because of the drops, not the filtering. Pruning discards the
-    // overwhelming majority of files, and every discarded `File` owns a `Vec`
-    // of hundreds of `Column`s, each with its own heap allocated name and
-    // stats. Tens of millions of frees on one thread is hundreds of
-    // milliseconds; `into_par_iter` spreads them. Order is preserved — the
-    // `rev()` above establishes the ordering the limit below depends on.
-    let mut manifest_files: Vec<_> = manifest_files
-        .into_par_iter()
-        .zip(prune_reason)
-        .filter_map(|(file, reason)| reason.is_none().then_some(file))
-        .collect();
+    const PARALLEL_MANIFEST_PRUNE_MIN_FILES: usize = 2_048;
+    const PARALLEL_MANIFEST_PRUNE_MIN_COLUMNS: usize = 250_000;
+    let mut manifest_files = if filters.is_empty() {
+        manifest_files
+    } else {
+        let est_columns = manifest_files
+            .len()
+            .saturating_mul(manifest_files.first().map_or(0, |f| f.columns.len()));
+        if manifest_files.len() < PARALLEL_MANIFEST_PRUNE_MIN_FILES
+            && est_columns < PARALLEL_MANIFEST_PRUNE_MIN_COLUMNS
+        {
+            let mut files = manifest_files;
+            files.retain(|file| !filters.iter().any(|filter| file.can_be_pruned(filter)));
+            files
+        } else {
+            let prune_reason: Vec<Option<usize>> = manifest_files
+                .par_iter()
+                .map(|file| filters.iter().position(|filter| file.can_be_pruned(filter)))
+                .collect();
+            manifest_files
+                .into_par_iter()
+                .zip(prune_reason)
+                .filter_map(|(file, reason)| reason.is_none().then_some(file))
+                .collect()
+        }
+    };
 
     truncate_manifest_files_for_limit(
         &mut manifest_files,
