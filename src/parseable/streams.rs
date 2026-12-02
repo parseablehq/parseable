@@ -85,7 +85,11 @@ use crate::{
     option::Mode,
     parseable::{DEFAULT_TENANT, PARSEABLE},
     storage::{
-        StreamType, field_stats::MAX_INLINE_FIELD_STATS_BYTES, object_storage::to_bytes,
+        StreamType,
+        field_stats::{
+            FIELD_STATS_RAYON_POOL, FieldStatsAccumulator, MAX_INLINE_FIELD_STATS_BYTES,
+        },
+        object_storage::to_bytes,
         retention::Retention,
     },
     sync::FLUSH_AND_CONVERT_RUNTIME,
@@ -817,9 +821,8 @@ struct LogRowGroupSource<I> {
     stats: Option<crate::storage::field_stats::FieldStatsAccumulator>,
     /// When set, `stats` is dropped as soon as it exceeds `(max_bytes, drop_on_approximate)`,
     /// releasing its tracked values; the file's statistics are then computed after
-    /// the write from the file itself. Clustered conversion sets `drop_on_approximate = true`
-    /// because row-order changes affect approximate counts; unclustered conversion
-    /// feeds exact file order and only drops when retained bytes exceed `max_bytes`.
+    /// the write from the file itself. Clustered conversion drops approximate
+    /// counts because reordering can change the top-value candidates.
     inline_stats_budget: Option<(usize, bool)>,
     /// Whether row groups report the bytes their rows retain.
     measure_retained_bytes: bool,
@@ -872,6 +875,14 @@ impl<I: Iterator<Item = (usize, Result<RecordBatch, ArrowError>)>> LogRowGroupSo
     /// Reads up to `row_groups` consecutive row groups. Fewer, or none, are
     /// returned only when the source has no more rows.
     fn next_row_groups(&mut self, row_groups: usize) -> Result<Vec<LogRowGroup>, StagingError> {
+        self.prepare_row_groups(row_groups, None)
+    }
+
+    fn prepare_row_groups(
+        &mut self,
+        row_groups: usize,
+        stats_batches: Option<&mut Vec<RecordBatch>>,
+    ) -> Result<Vec<LogRowGroup>, StagingError> {
         // Batches the row groups are cut from: at most one finished batch
         // left over by the previous call, then batches decoded by this one.
         let mut finished = Vec::new();
@@ -968,9 +979,6 @@ impl<I: Iterator<Item = (usize, Result<RecordBatch, ArrowError>)>> LogRowGroupSo
         }
 
         let newly_finished = self.finisher.finish(decoded)?;
-        // Unclustered conversion feeds batches in exact file order, so
-        // approximate HLL counts remain identical to a post-write reread; drop
-        // inline stats only if retained heap exceeds the configured byte budget.
         if let Some(stats) = self.stats.as_mut() {
             for batch in &newly_finished {
                 stats.update(batch);
@@ -1029,12 +1037,44 @@ impl<I: Iterator<Item = (usize, Result<RecordBatch, ArrowError>)>> LogRowGroupSo
                 batch.bytes_per_row,
             )
         });
+        if let Some(stats_batches) = stats_batches {
+            // Count each newly finished batch whole, just once, even if its
+            // tail carries into a later wave. Its arrays are shared with the encoder.
+            stats_batches.extend(finished.into_iter().skip(carried));
+        }
         Ok(row_groups)
     }
 
     fn is_exhausted(&self) -> bool {
         self.exhausted && self.carry.is_none()
     }
+}
+
+/// Count one wave on the dedicated statistics pool while its caller writes it.
+/// The scope joins on success, write error and unwind, and bounds each file to
+/// one in-flight statistics task. No decoded batches queue behind a slow worker.
+fn with_log_field_stats<R>(
+    stats: &mut Option<FieldStatsAccumulator>,
+    batches: &[RecordBatch],
+    _part_path: &Path,
+    write: impl FnOnce() -> R,
+) -> R {
+    if batches.is_empty() {
+        return write();
+    }
+    let Some(acc) = stats.take() else {
+        return write();
+    };
+    FIELD_STATS_RAYON_POOL.in_place_scope(|scope| {
+        scope.spawn(|_| {
+            #[cfg(test)]
+            record_log_pipeline_thread(_part_path, LogPipelineStage::FieldStats);
+            *stats = batches.iter().try_fold(acc, |acc, batch| {
+                acc.update_inline(batch, MAX_INLINE_FIELD_STATS_BYTES)
+            });
+        });
+        write()
+    })
 }
 
 /// The column chunks of one encoded log row group, in Parquet column order.
@@ -1162,6 +1202,8 @@ enum LogPipelineStage {
     EncodeRowGroup,
     /// Encoding the leaves of one field of a row group.
     EncodeColumn,
+    /// Counting newly finished batches on the dedicated statistics pool.
+    FieldStats,
     /// Appending encoded row groups to the file.
     Append,
 }
@@ -4351,6 +4393,7 @@ impl Stream {
         // the pipeline on a pool thread either way, so none of its parallel
         // work can land on the global Rayon pool that HTTP ingest uses.
         let (parquet_metadata, stats, timings) = pool.install(|| {
+            let mut stats = stats;
             // Wide merged schemas without an explicit byte cap (e.g., 900+
             // columns under schema churn at default `row_group_size`) would
             // materialize gigabytes of padded null arrays if a whole row group
@@ -4361,18 +4404,16 @@ impl Stream {
             {
                 let mut writer =
                     ArrowWriter::try_new(&mut *part_file, schema.clone(), Some(props.clone()))?;
-                let mut stats = stats;
                 let mut timings = LogParquetPhaseTimings::default();
                 for batch in record_reader.merged_iter(schema.clone(), time_partition.cloned()) {
                     let batch = batch?;
-                    if stats.as_mut().is_some_and(|acc| {
-                        acc.update(&batch);
-                        acc.retained_bytes() > MAX_INLINE_FIELD_STATS_BYTES
-                    }) {
-                        stats = None;
-                    }
                     timings.rows += batch.num_rows();
-                    writer.write(&batch)?;
+                    with_log_field_stats(
+                        &mut stats,
+                        std::slice::from_ref(&batch),
+                        part_path,
+                        || writer.write(&batch),
+                    )?;
                 }
                 let close_started = Instant::now();
                 let parquet_metadata = writer.close()?;
@@ -4407,18 +4448,22 @@ impl Stream {
             {
                 finisher.part_path = Some(part_path.to_path_buf());
             }
-            let mut source = LogRowGroupSource::new(batches, finisher, max_rows, max_bytes, stats)
-                .with_merged_schema(merged_columns, merged_row_bytes)
-                .with_inline_stats_budget(MAX_INLINE_FIELD_STATS_BYTES, false);
+            let mut source = LogRowGroupSource::new(batches, finisher, max_rows, max_bytes, None)
+                .with_merged_schema(merged_columns, merged_row_bytes);
             let mut timings = LogParquetPhaseTimings::default();
             let prepare = |source: &mut LogRowGroupSource<_>,
-                           timings: &mut LogParquetPhaseTimings| {
+                           timings: &mut LogParquetPhaseTimings,
+                           collect_stats: bool| {
                 #[cfg(test)]
                 record_log_pipeline_thread(part_path, LogPipelineStage::Prepare);
                 let started = Instant::now();
-                let row_groups = source.next_row_groups(effective_in_flight);
+                let mut stats_batches = Vec::new();
+                let row_groups = source.prepare_row_groups(
+                    effective_in_flight,
+                    collect_stats.then_some(&mut stats_batches),
+                )?;
                 timings.prepare_duration += started.elapsed();
-                row_groups
+                Ok::<_, StagingError>((row_groups, stats_batches))
             };
             let append = |writer: &mut SerializedFileWriter<_>,
                           encoded: Vec<EncodedLogRowGroup>,
@@ -4432,7 +4477,8 @@ impl Stream {
             };
 
             let mut next_row_group_index = writer.flushed_row_groups().len();
-            let mut row_groups = prepare(&mut source, &mut timings)?;
+            let (mut row_groups, mut stats_batches) =
+                prepare(&mut source, &mut timings, stats.is_some())?;
             let mut encoded = Vec::new();
             while !row_groups.is_empty() {
                 let first_index = next_row_group_index;
@@ -4442,19 +4488,23 @@ impl Stream {
                 // Most conversions are a single wave: with nothing to append
                 // or read meanwhile, it is encoded without a join.
                 let overlap = !encoded.is_empty() || !source.is_exhausted();
+                let collect_stats = stats.is_some();
                 let file_side = || {
                     let appended = append(&mut writer, std::mem::take(&mut encoded), &mut timings);
                     // Nothing more is read for a file that cannot be written.
                     let prepared = if appended.is_ok() && !source.is_exhausted() {
-                        prepare(&mut source, &mut timings)
+                        prepare(&mut source, &mut timings, collect_stats)
                     } else {
-                        Ok(Vec::new())
+                        Ok(Default::default())
                     };
                     (appended, prepared)
                 };
                 let encode_side = || {
                     let started = Instant::now();
-                    let encoded = encoder.encode_row_groups(row_groups, first_index);
+                    let encoded =
+                        with_log_field_stats(&mut stats, &stats_batches, part_path, || {
+                            encoder.encode_row_groups(row_groups, first_index)
+                        });
                     (encoded, started.elapsed())
                 };
                 // The side that owns the file and the readers runs here; the
@@ -4463,18 +4513,17 @@ impl Stream {
                 let ((appended, prepared), encoded_row_groups) = if overlap {
                     rayon::join(file_side, encode_side)
                 } else {
-                    ((Ok(()), Ok(Vec::new())), encode_side())
+                    ((Ok(()), Ok(Default::default())), encode_side())
                 };
                 appended?;
                 let (encoded_row_groups, encode_duration) = encoded_row_groups;
                 timings.encode_duration += encode_duration;
                 encoded = encoded_row_groups?;
-                row_groups = prepared?;
+                (row_groups, stats_batches) = prepared?;
             }
             append(&mut writer, encoded, &mut timings)?;
             // Release the Arrow readers before the file is finished, as the
             // metric writer does.
-            let stats = source.stats.take();
             drop(source);
 
             let close_started = Instant::now();
@@ -4501,9 +4550,12 @@ impl Stream {
         );
         Ok(WrittenParquetArtifacts {
             parquet_metadata: Some(Arc::new(parquet_metadata)),
-            field_stats: stats
-                .zip(collect_stats_max)
-                .map(|(stats, max_stats)| (max_stats, stats.finish())),
+            field_stats: stats.zip(collect_stats_max).and_then(|(stats, max_stats)| {
+                Some((
+                    max_stats,
+                    stats.finish_inline(MAX_INLINE_FIELD_STATS_BYTES)?,
+                ))
+            }),
         })
     }
 
@@ -6884,56 +6936,75 @@ mod log_parquet_pipeline_tests {
     }
 
     #[test]
-    fn unclustered_conversion_defers_over_budget_inline_stats() {
+    fn unclustered_stats_match_sequential_or_defer_after_overflow() {
         let dir = TempDir::new().unwrap();
-        let files = stage_arrow_files(&dir, 1, 2, 600);
-        let schema = Arc::new(reader(&files).merged_schema().unwrap());
-        let expected = crate::storage::field_stats::compute_field_stats_from_batches(
-            &merged_batches(&files, &schema),
-            "deferred-stats",
-            &schema,
-            5,
-        );
-        // Unclustered conversion feeds rows in exact file order, so >1024
-        // distinct values that stay under MAX_INLINE_FIELD_STATS_BYTES keep
-        // their inline stats instead of triggering a full Parquet reread.
-        for row_group_size in [256, 100_000_000] {
-            let staging = log_stream(
-                &dir,
+        // Exercise the wave encoder and the wide-row-group sequential fallback.
+        for rows in [300, 600] {
+            let files = stage_arrow_files(&dir, 1, 2, rows);
+            let schema = Arc::new(reader(&files).merged_schema().unwrap());
+            let batches = merged_batches(&files, &schema);
+            let expected = crate::storage::field_stats::compute_field_stats_from_batches(
+                &batches,
                 "deferred-stats",
-                Options {
-                    row_group_size,
-                    row_group_bytes: 0,
-                    collect_dataset_stats: true,
-                    max_field_statistics: 5,
-                    ..Default::default()
-                },
+                &schema,
+                5,
             );
-            let props = staging.parquet_writer_props(&schema, None, None, false);
-            let path = dir
-                .path()
-                .join(format!("stats-{row_group_size}.parquet.part"));
-            let artifacts = staging
-                .write_parquet_part_file(&path, reader(&files), &schema, &props, None, None)
-                .unwrap()
-                .unwrap();
-            let (max_stats, stats) = artifacts.field_stats.expect("inline stats retained");
-            assert_eq!(max_stats, 5);
-            assert_eq!(stats, expected);
-            assert_eq!(read_parquet(&path).num_rows(), 1200);
+            for row_group_size in [256, 100_000_000] {
+                let staging = log_stream(
+                    &dir,
+                    "deferred-stats",
+                    Options {
+                        row_group_size,
+                        row_group_bytes: 0,
+                        collect_dataset_stats: true,
+                        max_field_statistics: 5,
+                        ..Default::default()
+                    },
+                );
+                let props = staging.parquet_writer_props(&schema, None, None, false);
+                let path = dir
+                    .path()
+                    .join(format!("stats-{rows}-{row_group_size}.parquet.part"));
+                let threads = pipeline_threads(&path, || {
+                    let artifacts = staging
+                        .write_parquet_part_file(&path, reader(&files), &schema, &props, None, None)
+                        .unwrap()
+                        .unwrap();
+                    if rows == 300 {
+                        assert_eq!(artifacts.field_stats, Some((5, expected.clone())));
+                    } else {
+                        assert!(artifacts.field_stats.is_none());
+                    }
+                });
+                let workers: Vec<_> = threads
+                    .iter()
+                    .filter(|(stage, _)| *stage == LogPipelineStage::FieldStats)
+                    .collect();
+                assert!(!workers.is_empty());
+                assert!(
+                    workers
+                        .iter()
+                        .all(|(_, name)| name.starts_with("field-stats-"))
+                );
+                let sequential = dir.path().join("sequential.parquet");
+                write_sequential(&sequential, &files, &schema, &props);
+                assert_eq!(fs::read(&path).unwrap(), fs::read(sequential).unwrap());
+            }
         }
+    }
 
-        // Dropping still triggers when retained heap exceeds the byte budget.
-        let (batches, finisher) = reader(&files).into_log_batches(schema.clone(), None);
-        let stats = Some(crate::storage::field_stats::FieldStatsAccumulator::new(
-            "deferred-stats",
-            &schema,
-            5,
-        ));
-        let mut source = LogRowGroupSource::new(batches, finisher, 256, None, stats)
-            .with_inline_stats_budget(1, false);
-        while !source.next_row_groups(1).unwrap().is_empty() {}
-        assert!(source.stats.is_none());
+    #[test]
+    fn unclustered_stats_drop_an_exact_field_over_the_byte_budget() {
+        let value = "x".repeat(MAX_INLINE_FIELD_STATS_BYTES);
+        let batch = RecordBatch::try_from_iter([(
+            "large",
+            Arc::new(StringArray::from(vec![value])) as ArrayRef,
+        )])
+        .unwrap();
+        let mut stats = Some(FieldStatsAccumulator::new("budget", &batch.schema(), 5));
+        let written = with_log_field_stats(&mut stats, &[batch], Path::new("budget"), || 1);
+        assert_eq!(written, 1);
+        assert!(stats.is_none());
     }
 
     #[test]
