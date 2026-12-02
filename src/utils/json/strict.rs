@@ -477,7 +477,12 @@ pub(crate) trait FlatRowSink {
 /// object, or a refusal by the sink. A sink that was given rows before a `None`
 /// has to be discarded.
 pub(crate) fn parse_flat_rows<S: FlatRowSink>(bytes: &[u8], sink: &mut S) -> Option<()> {
-    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    // Validate UTF-8 once with SIMD (`simdutf8` AVX2/SSE4.2/NEON) so
+    // `serde_json::Deserializer::from_str` skips per-token `from_utf8` calls
+    // (~10% CPU on flat JSON ingest). Invalid UTF-8 returns `None` and falls
+    // back to `StrictValue` (`from_slice`) to keep identical error semantics.
+    let text = simdutf8::basic::from_utf8(bytes).ok()?;
+    let mut deserializer = serde_json::Deserializer::from_str(text);
     FlatRows(sink).deserialize(&mut deserializer).ok()?;
     // Nothing but whitespace may follow the document
     deserializer.end().ok()

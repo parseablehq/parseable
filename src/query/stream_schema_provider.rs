@@ -68,6 +68,11 @@ use rayon::prelude::*;
 /// manifests held decompressed in memory at once.
 pub(super) const MANIFEST_FETCH_CONCURRENCY: usize = 64;
 
+fn cached_num_cpus() -> usize {
+    static CPUS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CPUS.get_or_init(num_cpus::get)
+}
+
 use crate::{
     catalog::{
         ManifestFile, Snapshot as CatalogSnapshot,
@@ -2634,7 +2639,7 @@ async fn staging_disk_plan(
         .config_options()
         .execution
         .target_partitions
-        .min(num_cpus::get())
+        .min(cached_num_cpus())
         .max(1);
 
     let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3414,7 +3419,7 @@ async fn staging_execution_plans(
                 .config_options()
                 .execution
                 .target_partitions
-                .min(num_cpus::get());
+                .min(cached_num_cpus());
             let (mem_table, mem_projection) = projected_staging_mem_table(
                 records,
                 schema.clone(),

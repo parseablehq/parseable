@@ -372,21 +372,60 @@ fn flatten_object(
     separator: &str,
     budget: &mut FlattenBudget,
 ) -> Result<(), JsonFlattenError> {
-    for (key, mut value) in nested_map {
-        let new_key = match parent_key {
-            Some(parent) => format!("{parent}{separator}{key}"),
-            None => key,
-        };
+    let has_parent = parent_key.is_some();
+    let mut prefix = parent_key.map(str::to_owned).unwrap_or_default();
+    flatten_object_with_prefix(
+        output_map,
+        &mut prefix,
+        has_parent,
+        nested_map,
+        separator,
+        budget,
+    )
+}
 
+fn flatten_object_with_prefix(
+    output_map: &mut Map<String, Value>,
+    prefix: &mut String,
+    has_parent: bool,
+    nested_map: Map<String, Value>,
+    separator: &str,
+    budget: &mut FlattenBudget,
+) -> Result<(), JsonFlattenError> {
+    let base_len = prefix.len();
+    for (key, mut value) in nested_map {
         match &mut value {
             Value::Object(obj) => {
                 let obj = std::mem::take(obj);
-                flatten_object(output_map, Some(&new_key), obj, separator, budget)?;
+                if has_parent {
+                    prefix.push_str(separator);
+                }
+                prefix.push_str(&key);
+                let result =
+                    flatten_object_with_prefix(output_map, prefix, true, obj, separator, budget);
+                prefix.truncate(base_len);
+                result?;
             }
             Value::Array(arr) if arr.iter().any(Value::is_object) => {
-                flatten_array_objects(output_map, &new_key, arr, separator, budget)?;
+                if has_parent {
+                    prefix.push_str(separator);
+                }
+                prefix.push_str(&key);
+                let result = flatten_array_objects(output_map, prefix, arr, separator, budget);
+                prefix.truncate(base_len);
+                result?;
             }
             _ => {
+                let new_key = if has_parent {
+                    let mut joined =
+                        String::with_capacity(base_len + separator.len() + key.len());
+                    joined.push_str(prefix);
+                    joined.push_str(separator);
+                    joined.push_str(&key);
+                    joined
+                } else {
+                    key
+                };
                 output_map.insert(new_key, value);
             }
         }
