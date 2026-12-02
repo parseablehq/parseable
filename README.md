@@ -110,6 +110,13 @@ For ARM64 fleets with a Neoverse N1 CPU floor, use `--platform linux/arm64`
 with `--build-arg PARSEABLE_TARGET_CPU=neoverse-n1`.
 The Kafka Dockerfile accepts the same CPU argument alongside its `LIB_DIR` argument.
 
+Opt-in Profile-Guided Optimization (PGO) is supported by `scripts/build-release.sh`
+via `PARSEABLE_PGO_GENERATE=/path/to/raw-dir` (instrumented build; always run with
+`LLVM_PROFILE_FILE=/path/to/raw-dir/pgo-%p-%m.profraw` and graceful `SIGTERM`
+shutdown, then merge with `llvm-profdata merge -o merged.profdata /path/to/raw-dir`)
+and `PARSEABLE_PGO_USE=/path/to/merged.profdata`. PGO stays opt-in because training
+corpus balance strongly affects small-batch burst ingest versus query/mixed workloads.
+
 Release builds cache Rust dependencies per target, CPU tier, feature set, and profile.
 The manual release workflow defaults to the existing fat-LTO profile. Its
 `release-thin-lto` option is an experiment that only uploads workflow artifacts;
