@@ -3386,7 +3386,10 @@ mod tests {
             .bound
             .as_ref()
             .expect("single file with exact per-file stats must be bounded");
-        assert_eq!(bound.value, ScalarValue::Int64(Some(200)));
+        assert_eq!(
+            bound.value,
+            ScalarValue::TimestampMillisecond(Some(200), None)
+        );
         assert!(bound.no_nulls);
     }
 }
