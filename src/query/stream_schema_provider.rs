@@ -50,6 +50,7 @@ use datafusion::{
         DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
         SendableRecordBatchStream, Statistics,
         empty::EmptyExec,
+        filter::FilterExecBuilder,
         filter_pushdown::{FilterDescription, FilterPushdownPhase},
         statistics::{ChildStats, StatisticsArgs},
         union::UnionExec,
@@ -168,6 +169,55 @@ pub fn exact_source_filters(filters: &[Expr]) -> Vec<Expr> {
         .filter(|filter| expr_in_boundary(filter))
         .cloned()
         .collect()
+}
+
+/// Filters for staging scans. The query end is truncated to the minute, which would drop
+/// rows still arriving in the current minute, so an exact (minute-aligned) upper time
+/// bound near now is pushed to the next minute. Older bounds (explicit SQL cutoffs) stay
+/// exact. Staging only; object-store scans keep the bound as is.
+pub fn staging_filters(filters: &[Expr]) -> Vec<Expr> {
+    staging_filters_at(filters, Utc::now())
+}
+
+fn staging_filters_at(filters: &[Expr], now: DateTime<Utc>) -> Vec<Expr> {
+    // One minute of slack covers a minute rollover between parsing and scanning
+    // (e.g. querier parses at 12:00:59, ingestor scans at 12:01:00).
+    let cutoff = (now - TimeDelta::minutes(1))
+        .with_second(0)
+        .and_then(|t| t.with_nanosecond(0))
+        .expect("zeroed value is valid")
+        .naive_utc();
+    filters
+        .iter()
+        .map(|filter| round_up_end_bound(filter, cutoff).unwrap_or_else(|| filter.clone()))
+        .collect()
+}
+
+fn round_up_end_bound(filter: &Expr, cutoff: NaiveDateTime) -> Option<Expr> {
+    let Expr::BinaryExpr(binexpr) = filter else {
+        return None;
+    };
+    if !expr_in_boundary(filter) || !matches!(binexpr.op, Operator::Lt | Operator::LtEq) {
+        return None;
+    }
+    let (_, time) = extract_timestamp_bound(binexpr, &None)?;
+    if time < cutoff {
+        return None;
+    }
+    let value = match binexpr.right.as_ref() {
+        Expr::Literal(ScalarValue::TimestampMillisecond(Some(v), tz), None) => {
+            ScalarValue::TimestampMillisecond(Some(v.saturating_add(60_000)), tz.clone())
+        }
+        Expr::Literal(ScalarValue::TimestampNanosecond(Some(v), tz), None) => {
+            ScalarValue::TimestampNanosecond(Some(v.saturating_add(60_000_000_000)), tz.clone())
+        }
+        _ => return None,
+    };
+    Some(Expr::BinaryExpr(BinaryExpr::new(
+        binexpr.left.clone(),
+        Operator::Lt,
+        Box::new(Expr::Literal(value, None)),
+    )))
 }
 
 pub fn build_parquet_scan_components(
@@ -516,9 +566,15 @@ impl StandardTableProvider {
         let records = staging
             .recordbatches_cloned(&self.schema)
             .map_err(|e| DataFusionError::Internal(format!("Error during staging exec- {e}")))?;
-        let arrow_exec = reversed_mem_table(records, self.schema.clone())?
-            .scan(state, projection, filters, limit)
-            .await?;
+        let arrow_exec = staging_mem_scan(
+            records,
+            self.schema.clone(),
+            projection,
+            filters,
+            limit,
+            state,
+        )
+        .await?;
         execution_plans.push(arrow_exec);
 
         // Get a list of parquet files still in staging, order by filename
@@ -545,13 +601,14 @@ impl StandardTableProvider {
         //     "file:///"
         // };
         let object_store_url = "file:///";
+        // Same rounded end as the mem scan, so both staging sources agree.
         self.create_parquet_physical_plan(
             execution_plans,
             ObjectStoreUrl::parse(object_store_url).unwrap(),
             vec![partitioned_files],
             Statistics::new_unknown(&self.schema),
             projection,
-            filters,
+            &staging_filters(filters),
             limit,
             state,
             time_partition.cloned(),
@@ -865,7 +922,8 @@ impl TableProvider for StandardTableProvider {
 
         let time_partition = object_store_format.time_partition;
         let mut time_filters = extract_primary_filter(filters, &time_partition);
-        if is_within_staging_window(&time_filters) {
+        // Only standalone reads staging (through the mem buffer); distributed nodes don't.
+        if PARSEABLE.options.mode == Mode::All && is_within_staging_window(&time_filters) {
             self.get_staging_execution_plan(
                 &mut execution_plans,
                 projection,
@@ -1011,6 +1069,36 @@ impl TableProvider for StandardTableProvider {
 }
 
 #[inline(always)]
+/// Scan of the in-memory staging batches. `MemTable` ignores scan filters, and time
+/// bounds are reported `Exact`, so nothing above re-applies them: apply those here
+/// (end rounded up, see [`staging_filters`]), before projection so their columns are
+/// available. `Inexact` filters stay above.
+async fn staging_mem_scan(
+    records: Vec<RecordBatch>,
+    schema: SchemaRef,
+    projection: Option<&Vec<usize>>,
+    filters: &[Expr],
+    limit: Option<usize>,
+    state: &dyn Session,
+) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
+    let mem_table = reversed_mem_table(records, schema.clone())?;
+    let Some(expr) = conjunction(staging_filters(&exact_source_filters(filters))) else {
+        return mem_table.scan(state, projection, filters, limit).await;
+    };
+    let predicate = create_physical_expr(
+        &expr,
+        &schema.as_ref().clone().to_dfschema()?,
+        state.execution_props(),
+        &PhysicalPlanningContext::default(),
+    )?;
+    let scan = mem_table.scan(state, None, filters, None).await?;
+    Ok(Arc::new(
+        FilterExecBuilder::new(predicate, scan)
+            .apply_projection(projection.cloned())?
+            .build()?,
+    ))
+}
+
 pub fn reversed_mem_table(
     mut records: Vec<RecordBatch>,
     schema: Arc<Schema>,
@@ -1231,7 +1319,7 @@ pub fn extract_timestamp_bound(
     match value {
         ScalarValue::TimestampMillisecond(Some(value), _) => Some((
             binexpr.op,
-            DateTime::from_timestamp_millis(*value).unwrap().naive_utc(),
+            DateTime::from_timestamp_millis(*value)?.naive_utc(),
         )),
         ScalarValue::TimestampNanosecond(Some(value), _) => Some((
             binexpr.op,
@@ -2239,5 +2327,75 @@ mod tests {
         let result = extract_timestamp_bound(&binexpr, &time_partition);
 
         assert_eq!(result, expected);
+    }
+
+    #[tokio::test]
+    async fn staging_mem_scan_applies_time_bounds_before_projection() {
+        use arrow_array::{Int64Array, RecordBatch, TimestampMillisecondArray};
+        use datafusion::{logical_expr::col, physical_plan::collect, prelude::lit};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "p_timestamp",
+                DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, None),
+                true,
+            ),
+            Field::new("a", DataType::Int64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(TimestampMillisecondArray::from(vec![0, 60_000, 120_000])),
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+            ],
+        )
+        .unwrap();
+
+        // Minute-aligned (Exact) bound p_timestamp < 1m (far from now, so not rounded up),
+        // projected to `a` only.
+        let filters =
+            vec![col("p_timestamp").lt(lit(ScalarValue::TimestampMillisecond(Some(60_000), None)))];
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+        let plan =
+            super::staging_mem_scan(vec![batch], schema, Some(&vec![1]), &filters, None, &state)
+                .await
+                .unwrap();
+        let batches = collect(plan, ctx.task_ctx()).await.unwrap();
+
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+        assert!(batches.iter().all(|b| b.num_columns() == 1));
+    }
+
+    #[test]
+    fn staging_filters_round_only_near_now() {
+        use super::staging_filters_at;
+        use chrono::{TimeDelta, TimeZone};
+        use datafusion::{logical_expr::col, prelude::lit};
+
+        let now = Utc.with_ymd_and_hms(2026, 8, 26, 12, 0, 30).unwrap();
+        let bound = |t: DateTime<Utc>| {
+            col("p_timestamp").lt(lit(ScalarValue::TimestampMillisecond(
+                Some(t.timestamp_millis()),
+                None,
+            )))
+        };
+        let minute = |m| Utc.with_ymd_and_hms(2026, 8, 26, 11, m, 0).unwrap();
+        let noon = Utc.with_ymd_and_hms(2026, 8, 26, 12, 0, 0).unwrap();
+
+        // Current and previous minute round up by one minute.
+        assert_eq!(
+            staging_filters_at(&[bound(noon)], now),
+            vec![bound(noon + TimeDelta::minutes(1))]
+        );
+        assert_eq!(
+            staging_filters_at(&[bound(minute(59))], now),
+            vec![bound(noon)]
+        );
+        // Older cutoffs stay exact.
+        assert_eq!(
+            staging_filters_at(&[bound(minute(58))], now),
+            vec![bound(minute(58))]
+        );
     }
 }

@@ -790,9 +790,9 @@ impl Stream {
                 metadata.schema.insert(field.name().clone(), field);
             }
         }
-        // The in-memory staging buffer only serves queries, which ingestors never run, and
-        // it cannot merge batches across a resolved type change.
-        let writer = if resolving {
+        // The in-memory staging buffer only serves standalone queries, and it cannot
+        // merge batches across a resolved type change.
+        let writer = if resolving || options.mode != Mode::All {
             Writer::without_memory()
         } else {
             Writer::default()
@@ -1069,6 +1069,31 @@ impl Stream {
             .filter(|file| {
                 file.extension()
                     .is_some_and(|ext| ext.eq(ARROW_FILE_EXTENSION))
+            })
+            .filter_map(|f| {
+                let modified = f.metadata().ok().and_then(|m| m.modified().ok());
+                modified.map(|modified_time| (f, modified_time))
+            })
+            .sorted_by_key(|(_, modified_time)| *modified_time)
+            .map(|(f, _)| f)
+            .collect()
+    }
+
+    pub fn all_arrow_files(&self) -> Vec<PathBuf> {
+        let Ok(dir) = self.data_path.read_dir() else {
+            return vec![];
+        };
+
+        dir.flatten()
+            .map(|file| file.path())
+            .filter(|file| {
+                // `extension()` of `x.arrows.part` is `part`, so match on the name.
+                file.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.ends_with(&format!(".{ARROW_FILE_EXTENSION}"))
+                            || name.ends_with(ARROW_PART_FILE_SUFFIX)
+                    })
             })
             .filter_map(|f| {
                 let modified = f.metadata().ok().and_then(|m| m.modified().ok());
