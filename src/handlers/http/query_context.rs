@@ -18,11 +18,15 @@
 
 use actix_web::web::{self, Json};
 use actix_web::{HttpRequest, Responder};
+use arrow_array::{
+    Int8Array, Int16Array, Int32Array, Int64Array, RecordBatch, UInt8Array, UInt16Array,
+    UInt32Array, UInt64Array,
+};
 use arrow_schema::DataType;
 use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use tracing::{Span, debug, info, warn};
 
 use crate::alerts::{alert_structs::Conditions, alerts_utils::get_filter_string};
@@ -977,11 +981,7 @@ async fn execute_log_context_anchor_count(
         get_records_and_fields_for_authorized_query(&query_request, authorized_datasets, tenant_id)
             .await?;
     let records = records.unwrap_or_default();
-    let rows = record_batches_to_json(&records)?;
-    let row = rows
-        .first()
-        .ok_or_else(|| QueryError::CustomError("No anchor count returned".to_string()))?;
-    let duplicate_anchor_count = json_u64_field(row, "duplicate_anchor_count")?;
+    let duplicate_anchor_count = arrow_u64_field(&records, "duplicate_anchor_count")?;
     debug!(
         duplicate_anchor_count,
         "query context anchor count query completed"
@@ -1036,29 +1036,74 @@ async fn execute_log_context_rows(
     Ok(records)
 }
 
-fn json_u64_field(row: &Map<String, Value>, field: &str) -> Result<u64, QueryError> {
-    let value = row
-        .get(field)
-        .ok_or_else(|| QueryError::CustomError(format!("Missing field '{field}'")))?;
-
-    match value {
-        Value::Number(number) => {
-            if let Some(value) = number.as_u64() {
-                return Ok(value);
-            }
-            if let Some(value) = number.as_i64()
-                && value >= 0
-            {
-                return Ok(value as u64);
-            }
-            Err(QueryError::CustomError(format!(
-                "Field '{field}' is not a valid unsigned integer"
-            )))
-        }
-        Value::Null => Ok(0),
-        _ => Err(QueryError::CustomError(format!(
-            "Field '{field}' is not a valid unsigned integer"
-        ))),
+fn arrow_u64_field(records: &[RecordBatch], field: &str) -> Result<u64, QueryError> {
+    let batch = records
+        .iter()
+        .find(|batch| batch.num_rows() > 0)
+        .ok_or_else(|| QueryError::CustomError("No anchor count returned".to_string()))?;
+    let idx = batch
+        .schema_ref()
+        .index_of(field)
+        .map_err(|_| QueryError::CustomError(format!("Missing field '{field}'")))?;
+    let col = batch.column(idx);
+    if col.is_null(0) {
+        return Ok(0);
+    }
+    let invalid =
+        || QueryError::CustomError(format!("Field '{field}' is not a valid unsigned integer"));
+    match col.data_type() {
+        DataType::UInt64 => Ok(col
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .expect("UInt64Array")
+            .value(0)),
+        DataType::UInt32 => Ok(u64::from(
+            col.as_any()
+                .downcast_ref::<UInt32Array>()
+                .expect("UInt32Array")
+                .value(0),
+        )),
+        DataType::UInt16 => Ok(u64::from(
+            col.as_any()
+                .downcast_ref::<UInt16Array>()
+                .expect("UInt16Array")
+                .value(0),
+        )),
+        DataType::UInt8 => Ok(u64::from(
+            col.as_any()
+                .downcast_ref::<UInt8Array>()
+                .expect("UInt8Array")
+                .value(0),
+        )),
+        DataType::Int64 => u64::try_from(
+            col.as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("Int64Array")
+                .value(0),
+        )
+        .map_err(|_| invalid()),
+        DataType::Int32 => u64::try_from(
+            col.as_any()
+                .downcast_ref::<Int32Array>()
+                .expect("Int32Array")
+                .value(0),
+        )
+        .map_err(|_| invalid()),
+        DataType::Int16 => u64::try_from(
+            col.as_any()
+                .downcast_ref::<Int16Array>()
+                .expect("Int16Array")
+                .value(0),
+        )
+        .map_err(|_| invalid()),
+        DataType::Int8 => u64::try_from(
+            col.as_any()
+                .downcast_ref::<Int8Array>()
+                .expect("Int8Array")
+                .value(0),
+        )
+        .map_err(|_| invalid()),
+        _ => Err(invalid()),
     }
 }
 
@@ -1563,5 +1608,62 @@ mod tests {
         );
         assert!(next_payload.query.ends_with("LIMIT 500 OFFSET 0"));
         assert!(!next_payload.reverse_records);
+    }
+
+    #[test]
+    fn arrow_u64_field_reads_anchor_count_directly() {
+        use arrow_array::{ArrayRef, StringArray};
+        use std::sync::Arc;
+
+        let empty: Vec<RecordBatch> = Vec::new();
+        assert!(arrow_u64_field(&empty, "duplicate_anchor_count").is_err());
+
+        let int_batch = RecordBatch::try_from_iter(vec![(
+            "duplicate_anchor_count",
+            Arc::new(Int64Array::from(vec![3])) as ArrayRef,
+        )])
+        .unwrap();
+        assert_eq!(
+            arrow_u64_field(
+                &[int_batch.slice(0, 0), int_batch],
+                "duplicate_anchor_count"
+            )
+            .unwrap(),
+            3
+        );
+
+        let uint_batch = RecordBatch::try_from_iter(vec![(
+            "duplicate_anchor_count",
+            Arc::new(UInt64Array::from(vec![7])) as ArrayRef,
+        )])
+        .unwrap();
+        assert_eq!(
+            arrow_u64_field(&[uint_batch], "duplicate_anchor_count").unwrap(),
+            7
+        );
+
+        let null_batch = RecordBatch::try_from_iter(vec![(
+            "duplicate_anchor_count",
+            Arc::new(Int64Array::from(vec![None])) as ArrayRef,
+        )])
+        .unwrap();
+        assert_eq!(
+            arrow_u64_field(&[null_batch], "duplicate_anchor_count").unwrap(),
+            0
+        );
+
+        let neg_batch = RecordBatch::try_from_iter(vec![(
+            "duplicate_anchor_count",
+            Arc::new(Int64Array::from(vec![-1])) as ArrayRef,
+        )])
+        .unwrap();
+        assert!(arrow_u64_field(&[neg_batch], "duplicate_anchor_count").is_err());
+
+        let str_batch = RecordBatch::try_from_iter(vec![(
+            "duplicate_anchor_count",
+            Arc::new(StringArray::from(vec!["3"])) as ArrayRef,
+        )])
+        .unwrap();
+        assert!(arrow_u64_field(&[str_batch], "duplicate_anchor_count").is_err());
     }
 }
