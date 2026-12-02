@@ -65,9 +65,14 @@ use super::{
     ObjectStorageProvider, PARSEABLE_ROOT_DIRECTORY, REQUEST_TIMEOUT_SECS,
     STREAM_METADATA_FILE_NAME,
     metrics_layer::MetricLayer,
-    object_storage::{parseable_json_path, stream_data_listing_prefix},
+    object_storage::{
+        UploadBuffering, max_upload_memory_bytes, parseable_json_path, stream_data_listing_prefix,
+    },
     partial_path,
-    s3::{read_file_for_single_put, upload_file_parts, use_single_put},
+    s3::{
+        AZURE_MULTIPART_LIMITS, read_file_for_single_put, scaled_multipart_part_size,
+        upload_file_parts, use_single_put,
+    },
     to_object_store_path,
 };
 use crate::storage::GET_OBJECTS_CONCURRENCY;
@@ -535,7 +540,7 @@ impl BlobStore {
     #[tracing::instrument(
         name = "azure.upload_multipart",
         skip(self),
-        fields(key = %key, path = %path.display(), tenant = ?tenant_id, total_bytes = tracing::field::Empty)
+        fields(key = %key, path = %path.display(), tenant = ?tenant_id, total_bytes = tracing::field::Empty, parts = tracing::field::Empty)
     )]
     async fn _upload_multipart(
         &self,
@@ -550,7 +555,7 @@ impl BlobStore {
         let meta = file.metadata().await?;
         let total_size = meta.len() as usize;
         tracing::Span::current().record("total_bytes", total_size);
-        let min_multipart_size = PARSEABLE.options.min_multipart_size as usize;
+        let min_multipart_size = azure_multipart_threshold(PARSEABLE.options.min_multipart_size);
         if use_single_put(
             total_size,
             min_multipart_size,
@@ -583,6 +588,15 @@ impl BlobStore {
 
             return Ok(());
         } else {
+            // Sized before the upload is created, so a file too large for
+            // Azure is refused without sending a part.
+            let part_size = scaled_multipart_part_size(
+                total_size,
+                min_multipart_size,
+                AZURE_MULTIPART_LIMITS,
+                max_upload_memory_bytes(),
+            )?;
+            tracing::Span::current().record("parts", total_size.div_ceil(part_size));
             let async_writer = self.client.put_multipart(location).await;
             let async_writer = match async_writer {
                 Ok(writer) => writer,
@@ -595,27 +609,36 @@ impl BlobStore {
             // be exactly as long as it was measured. A read, part or
             // completion failure aborts the upload, and so does dropping it
             // when the task is cancelled, so that no blocks are left behind.
-            upload_file_parts(
-                &mut file,
-                async_writer,
-                total_size,
-                min_multipart_size,
-                || {
-                    increment_object_store_calls_by_date(
-                        "PUT_MULTIPART",
-                        &Utc::now().date_naive().to_string(),
-                        tenant,
-                    )
-                },
-            )
+            upload_file_parts(&mut file, async_writer, total_size, part_size, || {
+                increment_object_store_calls_by_date(
+                    "PUT_MULTIPART",
+                    &Utc::now().date_naive().to_string(),
+                    tenant,
+                )
+            })
             .await?;
         }
         Ok(())
     }
 }
 
+/// The multipart threshold and base block size for Azure: the configured one,
+/// at most 4,000 MiB. Azure takes at most 5,000 MiB in one Put Blob and
+/// 4,000 MiB in one block, so a file of 4,000 MiB or more is always sent in
+/// blocks, although the configured threshold may be up to 5 GiB.
+fn azure_multipart_threshold(min_multipart_size: u64) -> usize {
+    min_multipart_size.min(AZURE_MULTIPART_LIMITS.max_part_size) as usize
+}
+
 #[async_trait]
 impl ObjectStorage for BlobStore {
+    fn upload_buffering(&self) -> UploadBuffering {
+        UploadBuffering::Parts {
+            part_size: azure_multipart_threshold(PARSEABLE.options.min_multipart_size) as u64,
+            multipart: PARSEABLE.options.enable_multipart,
+        }
+    }
+
     async fn parallel_chunked_download(
         &self,
         path: &RelativePath,
@@ -1202,5 +1225,29 @@ impl ObjectStorage for BlobStore {
 
     fn get_bucket_name(&self) -> String {
         self.container.clone()
+    }
+}
+
+#[cfg(test)]
+mod multipart_threshold_tests {
+    use super::azure_multipart_threshold;
+
+    const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn files_of_4000_mib_or_more_are_always_sent_in_blocks() {
+        assert_eq!(azure_multipart_threshold(5 * MIB), 5 * MIB as usize);
+        assert_eq!(azure_multipart_threshold(16 * MIB), 16 * MIB as usize);
+        assert_eq!(azure_multipart_threshold(4000 * MIB), 4000 * MIB as usize);
+        // Above Azure's largest block, and the largest the CLI accepts, which
+        // is also above its 5,000 MiB single Put Blob.
+        assert_eq!(
+            azure_multipart_threshold(4000 * MIB + 1),
+            4000 * MIB as usize
+        );
+        assert_eq!(
+            azure_multipart_threshold(5 * 1024 * MIB),
+            4000 * MIB as usize
+        );
     }
 }

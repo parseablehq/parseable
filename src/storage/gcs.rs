@@ -64,9 +64,12 @@ use super::{
     ObjectStorageProvider, PARSEABLE_ROOT_DIRECTORY, REQUEST_TIMEOUT_SECS,
     STREAM_METADATA_FILE_NAME,
     metrics_layer::MetricLayer,
-    object_storage::{parseable_json_path, stream_data_listing_prefix},
+    object_storage::{max_upload_memory_bytes, parseable_json_path, stream_data_listing_prefix},
     partial_path,
-    s3::{read_file_for_single_put, upload_file_parts, use_single_put},
+    s3::{
+        GCS_MULTIPART_LIMITS, read_file_for_single_put, scaled_multipart_part_size,
+        upload_file_parts, use_single_put,
+    },
     to_object_store_path,
 };
 use crate::storage::GET_OBJECTS_CONCURRENCY;
@@ -501,7 +504,7 @@ impl Gcs {
     #[tracing::instrument(
         name = "gcs.upload_multipart",
         skip(self),
-        fields(key = %key, path = %path.display(), tenant = ?tenant_id, total_bytes = tracing::field::Empty)
+        fields(key = %key, path = %path.display(), tenant = ?tenant_id, total_bytes = tracing::field::Empty, parts = tracing::field::Empty)
     )]
     async fn _upload_multipart(
         &self,
@@ -548,6 +551,15 @@ impl Gcs {
             }
             return Ok(());
         } else {
+            // Sized before the upload is created, so a file too large for
+            // GCS is refused without sending a part.
+            let part_size = scaled_multipart_part_size(
+                total_size,
+                min_multipart_size,
+                GCS_MULTIPART_LIMITS,
+                max_upload_memory_bytes(),
+            )?;
+            tracing::Span::current().record("parts", total_size.div_ceil(part_size));
             let async_writer = self.client.put_multipart(location).await;
             let async_writer = match async_writer {
                 Ok(writer) => writer,
@@ -560,19 +572,13 @@ impl Gcs {
             // be exactly as long as it was measured. A read, part or
             // completion failure aborts the upload, and so does dropping it
             // when the task is cancelled, so that no parts are left behind.
-            upload_file_parts(
-                &mut file,
-                async_writer,
-                total_size,
-                min_multipart_size,
-                || {
-                    increment_object_store_calls_by_date(
-                        "PUT_MULTIPART",
-                        &Utc::now().date_naive().to_string(),
-                        tenant,
-                    )
-                },
-            )
+            upload_file_parts(&mut file, async_writer, total_size, part_size, || {
+                increment_object_store_calls_by_date(
+                    "PUT_MULTIPART",
+                    &Utc::now().date_naive().to_string(),
+                    tenant,
+                )
+            })
             .await?;
         }
         Ok(())

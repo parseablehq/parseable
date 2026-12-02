@@ -69,7 +69,7 @@ use super::{
     ObjectStorageProvider, PARSEABLE_ROOT_DIRECTORY, REQUEST_TIMEOUT_SECS,
     STREAM_METADATA_FILE_NAME,
     metrics_layer::MetricLayer,
-    object_storage::{parseable_json_path, stream_data_listing_prefix},
+    object_storage::{max_upload_memory_bytes, parseable_json_path, stream_data_listing_prefix},
     partial_path, to_object_store_path,
 };
 use crate::storage::GET_OBJECTS_CONCURRENCY;
@@ -773,6 +773,14 @@ impl S3 {
 
             return Ok(());
         } else {
+            // Sized before the upload is created, so a file too large for S3
+            // is refused without sending a part.
+            let part_size = scaled_multipart_part_size(
+                total_size,
+                min_multipart_size,
+                S3_MULTIPART_LIMITS,
+                max_upload_memory_bytes(),
+            )?;
             let async_writer = self.client.put_multipart(location).await;
             let async_writer = match async_writer {
                 Ok(writer) => writer,
@@ -781,24 +789,18 @@ impl S3 {
                 }
             };
 
-            let total_parts = total_size.div_ceil(min_multipart_size);
+            let total_parts = total_size.div_ceil(part_size);
             tracing::Span::current()
                 .record("total_bytes", total_size)
                 .record("parts", total_parts);
 
-            upload_file_parts(
-                &mut file,
-                async_writer,
-                total_size,
-                min_multipart_size,
-                || {
-                    increment_object_store_calls_by_date(
-                        "PUT_MULTIPART",
-                        &Utc::now().date_naive().to_string(),
-                        tenant_str,
-                    )
-                },
-            )
+            upload_file_parts(&mut file, async_writer, total_size, part_size, || {
+                increment_object_store_calls_by_date(
+                    "PUT_MULTIPART",
+                    &Utc::now().date_naive().to_string(),
+                    tenant_str,
+                )
+            })
             .await?;
         }
         Ok(())
@@ -1502,6 +1504,42 @@ fn read_exactly<R: std::io::Read>(reader: &mut R, total_size: usize) -> std::io:
     }
 }
 
+/// [`multipart_part_size`] for the object-store backends, which measure files
+/// in `usize`. Logs when the part size had to grow past the configured one.
+///
+/// A part is read into memory whole before it is sent. A part raised past
+/// the configured size, for a very large file, that is also larger than the
+/// whole upload memory budget, `max_upload_memory` bytes, is refused here,
+/// before the upload is created, rather than buffered beyond the budget. A
+/// configured part size larger than the budget is the operator's choice and
+/// is kept: its upload takes the whole budget and runs alone.
+pub(super) fn scaled_multipart_part_size(
+    total_size: usize,
+    min_multipart_size: usize,
+    limits: MultipartLimits,
+    max_upload_memory: u64,
+) -> Result<usize, ObjectStorageError> {
+    let part_size = multipart_part_size(total_size as u64, min_multipart_size as u64, limits)?;
+    // At most the configured size or a ten-thousandth of the file, both usizes.
+    let part_size = part_size as usize;
+    if part_size > min_multipart_size && part_size as u64 > max_upload_memory {
+        return Err(ObjectStorageError::Custom(format!(
+            "file of {total_size} bytes needs multipart parts of {part_size} bytes to stay within {MAX_MULTIPART_PARTS} parts, more than the upload memory budget of {max_upload_memory} bytes; set P_MAX_UPLOAD_MEMORY_BYTES to at least {part_size} to upload it"
+        )));
+    }
+    if part_size > min_multipart_size {
+        tracing::info!(
+            store = limits.store,
+            total_size,
+            min_multipart_size,
+            part_size,
+            total_parts = total_size.div_ceil(part_size),
+            "Raised the multipart part size to stay within {MAX_MULTIPART_PARTS} parts"
+        );
+    }
+    Ok(part_size)
+}
+
 // BEGIN multipart-part-upload helper (extracted verbatim by the standalone upload harness)
 
 /// Files smaller than the multipart threshold, or every file when multipart is
@@ -1512,6 +1550,84 @@ pub(crate) fn use_single_put(
     enable_multipart: bool,
 ) -> bool {
     total_size < min_multipart_size || !enable_multipart
+}
+
+/// The most parts one multipart upload is cut into, for every object store.
+/// S3 and the GCS XML API number parts 1 to 10,000 and reject any beyond
+/// that. Azure itself accepts 50,000 blocks, but uploads here keep to the
+/// same 10,000 there too.
+pub(crate) const MAX_MULTIPART_PARTS: u64 = 10_000;
+
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
+const TIB: u64 = 1024 * GIB;
+
+/// What one object store accepts in a multipart upload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MultipartLimits {
+    /// The store's name, for the error that refuses a file.
+    pub store: &'static str,
+    /// The largest part the store accepts.
+    pub max_part_size: u64,
+    /// The largest object the store accepts.
+    pub max_object_size: u64,
+}
+
+/// S3: parts of at most 5 GiB, objects of at most 5 TiB.
+pub(crate) const S3_MULTIPART_LIMITS: MultipartLimits = MultipartLimits {
+    store: "S3",
+    max_part_size: 5 * GIB,
+    max_object_size: 5 * TIB,
+};
+
+/// GCS XML multipart uploads: parts of at most 5 GiB, objects of at most 5 TiB.
+pub(crate) const GCS_MULTIPART_LIMITS: MultipartLimits = MultipartLimits {
+    store: "GCS",
+    max_part_size: 5 * GIB,
+    max_object_size: 5 * TIB,
+};
+
+/// Azure block blobs: blocks of at most 4,000 MiB, and objects of at most
+/// 50,000 of them. Kept to [`MAX_MULTIPART_PARTS`] blocks, the largest file
+/// uploaded here is 10,000 of them.
+pub(crate) const AZURE_MULTIPART_LIMITS: MultipartLimits = MultipartLimits {
+    store: "Azure Blob Storage",
+    max_part_size: 4000 * MIB,
+    max_object_size: 50_000 * 4000 * MIB,
+};
+
+/// `part_size`, raised as far as it takes for `total_size` bytes to fit in
+/// [`MAX_MULTIPART_PARTS`] parts. It never comes out smaller than `part_size`.
+pub(crate) fn part_size_within_part_limit(total_size: u64, part_size: u64) -> u64 {
+    part_size.max(total_size.div_ceil(MAX_MULTIPART_PARTS))
+}
+
+/// The part size for a multipart upload of `total_size` bytes to a store with
+/// `limits`: the configured `base_part_size`, lowered to the store's largest
+/// part and then raised as far as [`MAX_MULTIPART_PARTS`] requires.
+///
+/// A file larger than the store accepts is refused here, before an upload is
+/// created, rather than failing after thousands of parts have been sent.
+pub(crate) fn multipart_part_size(
+    total_size: u64,
+    base_part_size: u64,
+    limits: MultipartLimits,
+) -> Result<u64, ObjectStorageError> {
+    assert!(base_part_size > 0, "multipart part size must be non-zero");
+    let part_size =
+        part_size_within_part_limit(total_size, base_part_size.min(limits.max_part_size));
+    if total_size > limits.max_object_size || part_size > limits.max_part_size {
+        return Err(ObjectStorageError::Custom(format!(
+            "file of {total_size} bytes is too large to upload to {store}: one multipart upload takes at most {largest} bytes ({store} objects of at most {max_object} bytes, in at most {MAX_MULTIPART_PARTS} parts, the application's limit, of at most {max_part} bytes each)",
+            store = limits.store,
+            largest = limits
+                .max_object_size
+                .min(MAX_MULTIPART_PARTS.saturating_mul(limits.max_part_size)),
+            max_object = limits.max_object_size,
+            max_part = limits.max_part_size,
+        )));
+    }
+    Ok(part_size)
 }
 
 /// Aborts a multipart upload dropped before completion or an explicit abort
@@ -1540,6 +1656,10 @@ impl Drop for AbortOnDrop {
 /// Uploads exactly `total_size` bytes from `reader` as sequential, ordered parts of
 /// `part_size` bytes (the last part may be smaller), then completes the upload.
 ///
+/// Callers size parts with [`multipart_part_size`]. As a second guard, a
+/// `part_size` that would cut the file into more than [`MAX_MULTIPART_PARTS`]
+/// parts is raised here, so no upload fails at part 10,001.
+///
 /// Only one part buffer is held at a time and each part is awaited before the next is
 /// read. `on_part` runs after each successful part. A short read, extra trailing
 /// bytes, or a read/part/complete failure aborts the upload. Read/part failures
@@ -1556,6 +1676,8 @@ where
     R: AsyncRead + Unpin,
 {
     assert!(part_size > 0, "multipart part size must be non-zero");
+    // Both `part_size` and a ten-thousandth of `total_size` fit in a usize.
+    let part_size = part_size_within_part_limit(total_size as u64, part_size as u64) as usize;
     let mut guard = AbortOnDrop(Some(upload));
     let upload = guard.0.as_mut().expect("upload is present until completed");
     let result = put_file_parts(reader, upload, total_size, part_size, on_part).await;
@@ -1673,7 +1795,11 @@ mod multipart_upload_tests {
     use object_store::{MultipartUpload, PutPayload, PutResult, UploadPart};
     use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 
-    use super::{ObjectStorageError, upload_file_parts, use_single_put};
+    use super::{
+        AZURE_MULTIPART_LIMITS, GCS_MULTIPART_LIMITS, MAX_MULTIPART_PARTS, MultipartLimits,
+        ObjectStorageError, S3_MULTIPART_LIMITS, multipart_part_size, part_size_within_part_limit,
+        upload_file_parts, use_single_put,
+    };
 
     #[derive(Debug, Default)]
     struct FakeState {
@@ -2079,7 +2205,245 @@ mod multipart_upload_tests {
     async fn cancellation_during_complete_error_abort_retries_cleanup() {
         cancel_during_abort_retries_cleanup(true).await;
     }
+
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    const TIB: u64 = 1024 * GIB;
+
+    #[test]
+    fn multipart_part_size_stays_within_10000_parts() {
+        let s3 = |total, base| multipart_part_size(total, base, S3_MULTIPART_LIMITS).unwrap();
+        assert_eq!(MAX_MULTIPART_PARTS, 10_000);
+        // Up to 10,000 parts of the configured size, that size is used ...
+        assert_eq!(s3(0, 5 * MIB), 5 * MIB);
+        assert_eq!(s3(5 * MIB, 5 * MIB), 5 * MIB);
+        assert_eq!(s3(10_000 * 5 * MIB, 5 * MIB), 5 * MIB);
+        assert_eq!(s3(10_000 * 16 * MIB, 16 * MIB), 16 * MIB);
+        // ... and one byte past that it grows just enough to stay at 10,000.
+        assert_eq!(s3(10_000 * 5 * MIB + 1, 5 * MIB), 5 * MIB + 1);
+        assert_eq!(s3(10_000 * 16 * MIB + 1, 16 * MIB), 16 * MIB + 1);
+        assert_eq!((10_000 * 16 * MIB + 1).div_ceil(16 * MIB + 1), 10_000);
+        // The largest object S3 accepts fits well below its largest part.
+        assert_eq!(s3(5 * TIB, 5 * MIB), 549_755_814);
+        assert_eq!(s3(5 * TIB, 5 * GIB), 5 * GIB);
+
+        let mut total = 1u64;
+        while total <= 5 * TIB {
+            for base in [5 * MIB, 16 * MIB, 100 * MIB + 7, 5 * GIB] {
+                for total in [total - 1, total, total + 1] {
+                    let part = s3(total, base);
+                    assert!(part >= base, "{total}/{base}: {part}");
+                    assert!(part <= 5 * GIB, "{total}/{base}: {part}");
+                    assert!(
+                        total.div_ceil(part) <= MAX_MULTIPART_PARTS,
+                        "{total}/{base}: {part}"
+                    );
+                    // The smallest part size that does.
+                    if part > base {
+                        assert!(total.div_ceil(part - 1) > MAX_MULTIPART_PARTS);
+                    }
+                }
+            }
+            total = total * 3 + 1;
+        }
+    }
+
+    #[test]
+    fn multipart_part_size_refuses_files_too_large_for_the_store() {
+        // S3 and GCS: objects of at most 5 TiB.
+        for limits in [S3_MULTIPART_LIMITS, GCS_MULTIPART_LIMITS] {
+            assert!(multipart_part_size(5 * TIB, 16 * MIB, limits).is_ok());
+            let err = multipart_part_size(5 * TIB + 1, 16 * MIB, limits).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "file of {} bytes is too large to upload to {store}: one multipart upload takes at most {} bytes ({store} objects of at most {} bytes, in at most 10000 parts, the application's limit, of at most {} bytes each)",
+                    5 * TIB + 1,
+                    5 * TIB,
+                    5 * TIB,
+                    5 * GIB,
+                    store = limits.store,
+                )
+            );
+            assert!(multipart_part_size(10_000 * 5 * GIB + 1, 5 * GIB, limits).is_err());
+            assert!(multipart_part_size(u64::MAX, 5 * MIB, limits).is_err());
+        }
+
+        // Azure: blocks of at most 4,000 MiB, so a 5 GiB base is lowered.
+        let azure = AZURE_MULTIPART_LIMITS;
+        assert_eq!(
+            multipart_part_size(10 * GIB, 5 * GIB, azure).unwrap(),
+            4000 * MIB
+        );
+        assert_eq!(
+            multipart_part_size(10 * GIB, 16 * MIB, azure).unwrap(),
+            16 * MIB
+        );
+        assert_eq!(
+            multipart_part_size(10_000 * 4000 * MIB, 16 * MIB, azure).unwrap(),
+            4000 * MIB
+        );
+        // Azure accepts 50,000 blocks, but uploads keep to 10,000.
+        let err = multipart_part_size(10_000 * 4000 * MIB + 1, 16 * MIB, azure).unwrap_err();
+        assert!(
+            err.to_string().contains(&format!(
+                "one multipart upload takes at most {} bytes (Azure Blob Storage objects of at most {} bytes, in at most 10000 parts, the application's limit,",
+                10_000 * 4000 * MIB,
+                50_000 * 4000 * MIB
+            )),
+            "{err}"
+        );
+
+        // A store whose largest object would need parts larger than it
+        // accepts refuses at the part limit instead.
+        let tiny = MultipartLimits {
+            store: "tiny",
+            max_part_size: 10,
+            max_object_size: u64::MAX,
+        };
+        assert_eq!(multipart_part_size(100_000, 1, tiny).unwrap(), 10);
+        assert_eq!(
+            multipart_part_size(100_001, 1, tiny)
+                .unwrap_err()
+                .to_string(),
+            format!(
+                "file of 100001 bytes is too large to upload to tiny: one multipart upload takes at most 100000 bytes (tiny objects of at most {} bytes, in at most 10000 parts, the application's limit, of at most 10 bytes each)",
+                u64::MAX
+            )
+        );
+    }
+
+    #[test]
+    fn part_size_within_part_limit_never_shrinks_or_divides_by_zero() {
+        assert_eq!(part_size_within_part_limit(0, 0), 0);
+        assert_eq!(part_size_within_part_limit(0, 100), 100);
+        assert_eq!(part_size_within_part_limit(10_000, 1), 1);
+        assert_eq!(part_size_within_part_limit(10_001, 1), 2);
+        assert_eq!(part_size_within_part_limit(10_001, 3), 3);
+        assert_eq!(
+            part_size_within_part_limit(u64::MAX, 1),
+            u64::MAX.div_ceil(MAX_MULTIPART_PARTS)
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_file_parts_keeps_exactly_10000_parts() {
+        let fake = FakeUpload::default();
+        let data = pattern(10_000);
+        let (result, parts) = run(&fake, data.clone(), false, 10_000, 1).await;
+        result.unwrap();
+        let (bytes, sizes) = uploaded(&fake);
+        assert_eq!(bytes, data);
+        assert_eq!(sizes, vec![1; 10_000]);
+        assert_eq!(parts, 10_000);
+        assert_eq!(counts(&fake), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn upload_file_parts_raises_a_part_size_that_needs_more_than_10000_parts() {
+        let fake = FakeUpload::default();
+        let data = pattern(10_001);
+        let (result, parts) = run(&fake, data.clone(), false, 10_001, 1).await;
+        result.unwrap();
+        let (bytes, sizes) = uploaded(&fake);
+        assert_eq!(bytes, data);
+        let mut expected = vec![2; 5_000];
+        expected.push(1);
+        assert_eq!(sizes, expected);
+        assert_eq!(parts, 5_001);
+        assert_eq!(counts(&fake), (1, 0));
+
+        // A size well past the limit still lands at no more than 10,000.
+        let fake = FakeUpload::default();
+        let data = pattern(123_457);
+        let (result, parts) = run(&fake, data.clone(), false, 123_457, 3).await;
+        result.unwrap();
+        let (bytes, sizes) = uploaded(&fake);
+        assert_eq!(bytes, data);
+        assert!(parts as u64 <= MAX_MULTIPART_PARTS);
+        assert!(sizes.iter().all(|&size| size <= 13));
+        assert_eq!(sizes[0], 13);
+        assert_eq!(counts(&fake), (1, 0));
+    }
     // END multipart-part-upload tests
+}
+
+#[cfg(test)]
+mod scaled_part_size_tests {
+    use super::{
+        AZURE_MULTIPART_LIMITS, GCS_MULTIPART_LIMITS, S3_MULTIPART_LIMITS,
+        scaled_multipart_part_size,
+    };
+
+    const MIB: usize = 1024 * 1024;
+    const BUDGET: u64 = 256 * MIB as u64;
+
+    #[test]
+    fn parts_within_the_upload_memory_budget_are_used() {
+        for limits in [
+            S3_MULTIPART_LIMITS,
+            GCS_MULTIPART_LIMITS,
+            AZURE_MULTIPART_LIMITS,
+        ] {
+            let scaled = |total| scaled_multipart_part_size(total, 16 * MIB, limits, BUDGET);
+            assert_eq!(scaled(16 * MIB).unwrap(), 16 * MIB);
+            assert_eq!(scaled(10_000 * 16 * MIB).unwrap(), 16 * MIB);
+            assert_eq!(scaled(10_000 * 16 * MIB + 1).unwrap(), 16 * MIB + 1);
+            // The largest file whose raised part still fits the budget.
+            assert_eq!(scaled(10_000 * 256 * MIB).unwrap(), 256 * MIB);
+        }
+    }
+
+    #[test]
+    fn a_raised_part_larger_than_the_upload_memory_budget_is_refused() {
+        let total = 10_000 * 256 * MIB + 1;
+        let err = scaled_multipart_part_size(total, 16 * MIB, S3_MULTIPART_LIMITS, BUDGET)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            format!(
+                "file of {total} bytes needs multipart parts of {} bytes to stay within 10000 parts, more than the upload memory budget of {BUDGET} bytes; set P_MAX_UPLOAD_MEMORY_BYTES to at least {} to upload it",
+                256 * MIB + 1,
+                256 * MIB + 1
+            )
+        );
+        // With that budget the same file uploads.
+        assert_eq!(
+            scaled_multipart_part_size(total, 16 * MIB, S3_MULTIPART_LIMITS, 256 * MIB as u64 + 1)
+                .unwrap(),
+            256 * MIB + 1
+        );
+    }
+
+    #[test]
+    fn a_configured_part_larger_than_the_budget_is_kept() {
+        // The operator chose a part larger than the budget: its upload takes
+        // the whole budget and runs alone, as before.
+        let part = 512 * MIB;
+        assert_eq!(
+            scaled_multipart_part_size(4 * part, part, S3_MULTIPART_LIMITS, BUDGET).unwrap(),
+            part
+        );
+        // Raised past it, the refusal still applies.
+        assert!(
+            scaled_multipart_part_size(10_000 * part + 1, part, S3_MULTIPART_LIMITS, BUDGET)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_file_too_large_for_the_store_is_refused_before_the_budget_check() {
+        let err = scaled_multipart_part_size(
+            5 * 1024 * 1024 * MIB + 1,
+            16 * MIB,
+            S3_MULTIPART_LIMITS,
+            u64::MAX,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("too large to upload to S3"), "{err}");
+    }
 }
 
 #[cfg(test)]
