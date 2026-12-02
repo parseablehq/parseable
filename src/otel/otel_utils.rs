@@ -16,9 +16,6 @@
  *
  */
 
-#[path = "json_fast.rs"]
-pub(crate) mod json_fast;
-
 use chrono::{DateTime, Datelike, Timelike};
 use opentelemetry_proto::tonic::common::v1::{
     AnyValue, ArrayValue, KeyValue, KeyValueList, any_value::Value as OtelValue,

@@ -58,17 +58,19 @@ use crate::{
         increment_traces_collected_by_date,
     },
     otel::{
+        json_fast::OtelJsonBody,
         logs::flatten_logs_into,
         metrics::flatten_metrics_into,
-        otel_utils::{deserialize_otel_json, json_fast::OtelJsonBody},
+        otel_utils::deserialize_otel_json,
         protobuf_stream::{
             Outline, Signal, StreamError, count_points, flatten_request, max_record_bytes, outline,
             refusal,
         },
         sink::{
             CHUNK_LIMITS, ChunkLimits, Chunker, EXPANSION_CEILING_FACTOR, EXPANSION_FACTOR,
-            LogChunker, LogRow, MIN_EXPANDED_BYTES, RowSink, Staged, log_record_batch,
-            max_expanded_bytes,
+            LogChunker, LogRow, MIN_EXPANDED_BYTES, MetricChunkRow, MetricChunker, RowSink, Staged,
+            TraceChunker, TraceRow, log_record_batch, max_expanded_bytes, metric_record_batch,
+            trace_record_batch,
         },
         traces::flatten_traces_into,
     },
@@ -615,6 +617,34 @@ fn stage_otel_logs(
     (result, sink.chunks.staged())
 }
 
+fn stage_otel_metrics(
+    limits: StageLimits,
+    flatten: impl FnOnce(
+        &mut FlattenBudget,
+        &mut dyn RowSink<Error = PostError>,
+    ) -> Result<(), PostError>,
+    stage: impl FnMut(Vec<MetricChunkRow>) -> Result<(), PostError>,
+) -> (Result<(), PostError>, Staged) {
+    let mut budget = FlattenBudget::new(limits.flatten);
+    let mut sink = MetricChunker::new(limits.chunk, bounded_stage(limits, stage));
+    let result = flatten(&mut budget, &mut sink).and_then(|()| sink.chunks.finish());
+    (result, sink.chunks.staged())
+}
+
+fn stage_otel_traces(
+    limits: StageLimits,
+    flatten: impl FnOnce(
+        &mut FlattenBudget,
+        &mut dyn RowSink<Error = PostError>,
+    ) -> Result<(), PostError>,
+    stage: impl FnMut(Vec<TraceRow>) -> Result<(), PostError>,
+) -> (Result<(), PostError>, Staged) {
+    let mut budget = FlattenBudget::new(limits.flatten);
+    let mut sink = TraceChunker::new(limits.chunk, bounded_stage(limits, stage));
+    let result = flatten(&mut budget, &mut sink).and_then(|()| sink.chunks.finish());
+    (result, sink.chunks.staged())
+}
+
 /// The answer to an OTEL request that `stage_otel_rows` staged as `staged`.
 ///
 /// Before any chunk is staged, errors are returned as they are. Once at least
@@ -706,18 +736,16 @@ fn ingest_otel_rows_with_stream(
         Some(stream) => Staging::from_stream(stream, target.tenant_id),
         None => Staging::new(target.stream_name, target.tenant_id)?,
     };
-    let (result, staged) = if signal == Signal::Logs {
-        stage_otel_logs(limits, flatten, |rows| staging.push_log_chunk(rows, target))
-    } else {
-        stage_otel_rows(limits, flatten, |rows| {
-            staging.push(
-                Value::Array(rows),
-                target.log_source,
-                target.p_custom_fields,
-                None,
-                target.telemetry_type,
-            )
-        })
+    let (result, staged) = match signal {
+        Signal::Logs => {
+            stage_otel_logs(limits, flatten, |rows| staging.push_log_chunk(rows, target))
+        }
+        Signal::Metrics => stage_otel_metrics(limits, flatten, |rows| {
+            staging.push_metric_chunk(rows, target)
+        }),
+        Signal::Traces => stage_otel_traces(limits, flatten, |rows| {
+            staging.push_trace_chunk(rows, target)
+        }),
     };
     if result.is_ok() || staged.chunks > 0 {
         count_collected(signal, staged.records, tenant_str);
@@ -1352,6 +1380,96 @@ impl<'a> Staging<'a> {
             into,
             snapshot,
             Value::Array(rows.into_iter().map(LogRow::into_json).collect()),
+            target.log_source,
+            target.p_custom_fields,
+            None,
+            target.telemetry_type,
+            &mut self.budget,
+            StageOutput::Sync,
+        )
+    }
+
+    fn push_metric_chunk(
+        &mut self,
+        rows: Vec<MetricChunkRow>,
+        target: &OtelTarget<'_>,
+    ) -> Result<(), PostError> {
+        let snapshot = self.stream.ingest_snapshot();
+        let into = StageInto {
+            stream: &self.stream,
+            tenant_id: self.tenant_id,
+            grouped: self.grouped,
+            p_timestamp: self.p_timestamp,
+        };
+        if snapshot.custom_partition.is_none()
+            && let Some((batch, origin_size)) =
+                metric_record_batch(&rows, &snapshot.schema, snapshot.schema_version)
+            && let Ok(batch) = crate::utils::arrow::add_parseable_fields(
+                batch,
+                self.p_timestamp,
+                target.p_custom_fields,
+                &snapshot.schema,
+            )
+        {
+            return stage_batch(
+                into,
+                batch,
+                origin_size,
+                false,
+                target.p_custom_fields,
+                target.telemetry_type,
+                StageOutput::Sync,
+            );
+        }
+        stage_json_with_snapshot(
+            into,
+            snapshot,
+            Value::Array(rows.into_iter().map(MetricChunkRow::into_json).collect()),
+            target.log_source,
+            target.p_custom_fields,
+            None,
+            target.telemetry_type,
+            &mut self.budget,
+            StageOutput::Sync,
+        )
+    }
+
+    fn push_trace_chunk(
+        &mut self,
+        rows: Vec<TraceRow>,
+        target: &OtelTarget<'_>,
+    ) -> Result<(), PostError> {
+        let snapshot = self.stream.ingest_snapshot();
+        let into = StageInto {
+            stream: &self.stream,
+            tenant_id: self.tenant_id,
+            grouped: self.grouped,
+            p_timestamp: self.p_timestamp,
+        };
+        if snapshot.custom_partition.is_none()
+            && let Some((batch, origin_size)) =
+                trace_record_batch(&rows, &snapshot.schema, snapshot.schema_version)
+            && let Ok(batch) = crate::utils::arrow::add_parseable_fields(
+                batch,
+                self.p_timestamp,
+                target.p_custom_fields,
+                &snapshot.schema,
+            )
+        {
+            return stage_batch(
+                into,
+                batch,
+                origin_size,
+                false,
+                target.p_custom_fields,
+                target.telemetry_type,
+                StageOutput::Sync,
+            );
+        }
+        stage_json_with_snapshot(
+            into,
+            snapshot,
+            Value::Array(rows.into_iter().map(TraceRow::into_json).collect()),
             target.log_source,
             target.p_custom_fields,
             None,

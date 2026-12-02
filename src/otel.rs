@@ -17,6 +17,7 @@
  */
 
 pub mod decoded_size;
+pub(crate) mod json_fast;
 pub mod logs;
 pub mod metrics;
 pub mod otel_utils;
