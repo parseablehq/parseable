@@ -765,6 +765,7 @@ impl Query {
             .with_default_features()
             .with_config(config)
             .with_runtime_env(runtime)
+            .with_optimizer_rule(Arc::new(filter_optimizer::CompiledILikeRule))
             .with_physical_optimizer_rule(Arc::new(ordered_topk::ProgressiveTopKRule));
 
         // Append any additional physical optimizer rules (e.g., enterprise partial agg pushdown)
