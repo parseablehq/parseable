@@ -1005,6 +1005,8 @@ pub(crate) fn run_soft_pressure_relief() {
     // expire within seconds, and dropping them would only make those queries
     // fetch and decode them again while memory is short.
     let stream_metadata = crate::metastore::metadata_cache::evict_expired();
+    let decoded_manifests =
+        crate::metastore::decoded_manifest_cache::DECODED_MANIFEST_CACHE.evict_under_pressure();
     let small_file_bytes = crate::query::clear_small_file_cache();
     trigger_memory_pressure_eviction();
     if let Err(err) = crate::utils::allocator::purge_all_arenas() {
@@ -1015,6 +1017,8 @@ pub(crate) fn run_soft_pressure_relief() {
         metadata_evicted,
         stream_metadata_evicted = stream_metadata.entries,
         stream_metadata_bytes = stream_metadata.bytes,
+        decoded_manifests_evicted = decoded_manifests.entries,
+        decoded_manifests_bytes = decoded_manifests.bytes,
         small_file_bytes,
         "Memory soft-pressure relief completed"
     );

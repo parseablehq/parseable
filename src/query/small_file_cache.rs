@@ -1952,6 +1952,7 @@ async fn load_planned_local(
 }
 
 /// Backwards-compatible entry point for remote small-file caching.
+#[cfg(test)]
 pub(super) fn install(
     plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
     store: Arc<dyn ObjectStore>,

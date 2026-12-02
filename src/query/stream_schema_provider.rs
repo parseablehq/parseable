@@ -153,7 +153,7 @@ struct StandardTableProvider {
 #[derive(Debug, Default)]
 struct PlanningCache {
     format: tokio::sync::OnceCell<ObjectStoreFormat>,
-    manifests: tokio::sync::Mutex<HashMap<String, Arc<Option<crate::catalog::manifest::Manifest>>>>,
+    manifests: tokio::sync::Mutex<HashMap<String, Option<Arc<crate::catalog::manifest::Manifest>>>>,
 }
 
 pub(super) fn with_planning_cache(
@@ -459,25 +459,39 @@ pub(super) struct SmallFileCacheSettings {
     pub storage_scope: usize,
     pub budget: usize,
     pub enabled: bool,
+    pub local_validation: super::small_file_cache::LocalValidationMode,
 }
 
 impl SmallFileCacheSettings {
     fn from_server() -> Self {
+        let mode = PARSEABLE.options.mode;
+        let force_stat = std::env::var("P_LOCAL_PARQUET_CACHE_VALIDATE")
+            .is_ok_and(|value| value.eq_ignore_ascii_case("stat"));
+        let local_validation = if mode == crate::option::Mode::All && !force_stat {
+            super::small_file_cache::LocalValidationMode::InProcessInvalidation
+        } else {
+            super::small_file_cache::LocalValidationMode::Stat
+        };
+        let budget = super::small_file_cache::effective_small_file_cache_budget(
+            PARSEABLE.options.small_file_cache_size,
+            PARSEABLE.options.query_memory_pool_size,
+            mode,
+        );
         Self {
             storage_scope: Arc::as_ptr(&PARSEABLE.storage) as *const () as usize,
-            budget: PARSEABLE.options.small_file_cache_size,
+            budget,
             enabled: PARSEABLE.options.small_file_cache_enabled,
+            local_validation,
         }
     }
 }
 
 /// Whether immutable local Parquet from `origin` goes through the small-file
-/// cache. Both are off: local reads bypass the cache exactly as the previous
-/// `file:///` check did, until the cache validates local files.
+/// cache. Both local published stores and HotTier local copies are now backed
+/// by `small_file_cache`'s sharded `LocalImmutable` cache.
 const fn local_immutable_cache_enabled(origin: LocalParquetOrigin) -> bool {
     match origin {
-        LocalParquetOrigin::LocalStore => false,
-        LocalParquetOrigin::HotTier => false,
+        LocalParquetOrigin::LocalStore | LocalParquetOrigin::HotTier => true,
     }
 }
 
@@ -498,23 +512,54 @@ impl ParquetCachePolicy {
         }
     }
 
-    /// `(scope, budget)` for `small_file_cache::install`, or `None` when the
-    /// scan must read through to its store. `settings` is only read for scans
-    /// that may be cached.
-    pub(super) fn small_file_cache_params(
+    /// Converts this planner-level classification into `small_file_cache`'s
+    /// concrete install policy. `settings` is only read for scans that may be
+    /// cached (staging scans never read server settings).
+    pub(super) fn into_small_file_cache_policy(
         self,
         settings: impl FnOnce() -> SmallFileCacheSettings,
-    ) -> Option<(usize, usize)> {
-        let scope = match self {
-            Self::Bypass => return None,
-            Self::Remote => None,
-            Self::LocalImmutable(origin) if !local_immutable_cache_enabled(origin) => return None,
-            Self::LocalImmutable(LocalParquetOrigin::LocalStore) => None,
-            Self::LocalImmutable(LocalParquetOrigin::HotTier) => Some(HOT_TIER_CACHE_SCOPE),
-        };
-        let settings = settings();
-        (settings.enabled && settings.budget > 0)
-            .then(|| (scope.unwrap_or(settings.storage_scope), settings.budget))
+    ) -> super::small_file_cache::ParquetCachePolicy {
+        match self {
+            Self::Bypass => super::small_file_cache::ParquetCachePolicy::Bypass,
+            Self::Remote => {
+                let settings = settings();
+                if settings.enabled && settings.budget > 0 {
+                    super::small_file_cache::ParquetCachePolicy::Remote {
+                        scope: settings.storage_scope,
+                        budget: settings.budget,
+                    }
+                } else {
+                    super::small_file_cache::ParquetCachePolicy::Bypass
+                }
+            }
+            Self::LocalImmutable(origin) => {
+                if !local_immutable_cache_enabled(origin) {
+                    return super::small_file_cache::ParquetCachePolicy::Bypass;
+                }
+                let settings = settings();
+                if !settings.enabled || settings.budget == 0 {
+                    return super::small_file_cache::ParquetCachePolicy::Bypass;
+                }
+                match origin {
+                    LocalParquetOrigin::LocalStore => {
+                        super::small_file_cache::ParquetCachePolicy::local_immutable(
+                            settings.storage_scope,
+                            settings.budget,
+                            settings.local_validation,
+                        )
+                    }
+                    // HotTier evicts and re-downloads cached files independently
+                    // of `LocalFS`, so always validate via `stat` (no `ctime`).
+                    LocalParquetOrigin::HotTier => {
+                        super::small_file_cache::ParquetCachePolicy::local_immutable(
+                            HOT_TIER_CACHE_SCOPE,
+                            settings.budget,
+                            super::small_file_cache::LocalValidationMode::Stat,
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -544,7 +589,7 @@ async fn parquet_scan_plan(
     source: ParquetScanSource,
 ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
     let small_file_cache = ParquetCachePolicy::classify(source, &object_store_url)
-        .small_file_cache_params(SmallFileCacheSettings::from_server);
+        .into_small_file_cache_policy(SmallFileCacheSettings::from_server);
     parquet_scan_plan_with_small_file_cache(
         schema,
         object_store_url,
@@ -562,8 +607,7 @@ async fn parquet_scan_plan(
 
 /// Compatibility entry point taking raw `(scope, budget, enabled)` small-file
 /// cache options. The files are treated as published manifest files, so
-/// `file:///` URLs classify as [`ParquetCachePolicy::LocalImmutable`] and stay
-/// uncached until that policy is wired to a cache.
+/// `file:///` URLs classify as [`ParquetCachePolicy::LocalImmutable`].
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn parquet_scan_plan_with_cache_options(
@@ -581,10 +625,11 @@ pub(super) async fn parquet_scan_plan_with_cache_options(
     let (storage_scope, budget, enabled) = cache_options;
     let small_file_cache =
         ParquetCachePolicy::classify(ParquetScanSource::Published, &object_store_url)
-            .small_file_cache_params(|| SmallFileCacheSettings {
+            .into_small_file_cache_policy(|| SmallFileCacheSettings {
                 storage_scope,
                 budget,
                 enabled,
+                local_validation: super::small_file_cache::LocalValidationMode::Stat,
             });
     parquet_scan_plan_with_small_file_cache(
         schema,
@@ -612,7 +657,7 @@ async fn parquet_scan_plan_with_small_file_cache(
     limit: Option<usize>,
     state: &dyn Session,
     batch_size: usize,
-    small_file_cache: Option<(usize, usize)>,
+    small_file_cache: super::small_file_cache::ParquetCachePolicy,
 ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
     let exact_filters = exact_source_filters(filters);
     let statistics = if exact_filters.is_empty() {
@@ -661,14 +706,17 @@ async fn parquet_scan_plan_with_small_file_cache(
 
     let (file_format, file_source) =
         build_parquet_scan_components_with_filters(schema, exact_filters, state)?;
-    let cache_install = small_file_cache
-        .map(|(scope, budget)| {
-            state
-                .runtime_env()
-                .object_store(&object_store_url)
-                .map(|store| (store, scope, budget))
-        })
-        .transpose()?;
+    let cache_install = if matches!(
+        small_file_cache,
+        super::small_file_cache::ParquetCachePolicy::Bypass
+    ) {
+        None
+    } else {
+        Some((
+            state.runtime_env().object_store(&object_store_url)?,
+            small_file_cache,
+        ))
+    };
 
     // create file groups from vec file partitions
     let file_groups = partitions.into_iter().map(FileGroup::new).collect_vec();
@@ -701,13 +749,11 @@ async fn parquet_scan_plan_with_small_file_cache(
             conf,
         )
         .await?;
-    let plan = if let Some((store, cache_scope, cache_budget)) = cache_install {
-        super::small_file_cache::install(
+    let plan = if let Some((store, cache_policy)) = cache_install {
+        super::small_file_cache::install_with_policy(
             plan,
             store,
-            cache_scope,
-            cache_budget,
-            true,
+            cache_policy,
             state
                 .config()
                 .get_extension::<super::small_file_cache::RequestView>()
@@ -1366,7 +1412,7 @@ type ManifestFileIndex = (usize, usize);
 /// [`Self::files`] and drops the selection before the plan executes.
 struct SelectedManifestFiles {
     /// Loaded manifests in snapshot order; missing manifests are skipped.
-    manifests: Vec<Arc<Option<crate::catalog::manifest::Manifest>>>,
+    manifests: Vec<Arc<crate::catalog::manifest::Manifest>>,
     /// Selected files, newest first.
     selected: Vec<ManifestFileIndex>,
 }
@@ -1380,21 +1426,14 @@ impl SelectedManifestFiles {
     /// file of the last manifest comes first. Files that any filter prunes are
     /// dropped, then the list is truncated for `limit`.
     fn select(
-        manifests: Vec<Arc<Option<crate::catalog::manifest::Manifest>>>,
+        manifests: Vec<Option<Arc<crate::catalog::manifest::Manifest>>>,
         filters: &[Expr],
         limit: Option<usize>,
         exact_filter_plan: Option<(&ExactTimeFilterPlan, &SchemaRef)>,
     ) -> Self {
-        let manifests: Vec<_> = manifests
-            .into_iter()
-            .filter(|manifest| manifest.is_some())
-            .collect();
-        let files_of = |index: usize| -> &[File] {
-            manifests[index]
-                .as_ref()
-                .as_ref()
-                .map_or(&[], |manifest| manifest.files.as_slice())
-        };
+        let manifests: Vec<Arc<crate::catalog::manifest::Manifest>> =
+            manifests.into_iter().flatten().collect();
+        let files_of = |index: usize| -> &[File] { manifests[index].files.as_slice() };
         let file_at = |(manifest, file): ManifestFileIndex| &files_of(manifest)[file];
 
         let total_files = (0..manifests.len()).map(|m| files_of(m).len()).sum();
@@ -1441,11 +1480,7 @@ impl SelectedManifestFiles {
     }
 
     fn file(&self, (manifest, file): ManifestFileIndex) -> &File {
-        &self.manifests[manifest]
-            .as_ref()
-            .as_ref()
-            .expect("selected manifests are present")
-            .files[file]
+        &self.manifests[manifest].files[file]
     }
 
     /// Borrows the selected files, newest first.
@@ -1459,7 +1494,7 @@ impl SelectedManifestFiles {
     fn into_files(self) -> Vec<File> {
         enum Source {
             Owned(Vec<Option<File>>),
-            Shared(Arc<Option<crate::catalog::manifest::Manifest>>),
+            Shared(Arc<crate::catalog::manifest::Manifest>),
         }
         let Self {
             manifests,
@@ -1468,11 +1503,7 @@ impl SelectedManifestFiles {
         let mut sources: Vec<Source> = manifests
             .into_iter()
             .map(|manifest| match Arc::try_unwrap(manifest) {
-                Ok(manifest) => Source::Owned(
-                    manifest
-                        .map(|manifest| manifest.files.into_iter().map(Some).collect())
-                        .unwrap_or_default(),
-                ),
+                Ok(manifest) => Source::Owned(manifest.files.into_iter().map(Some).collect()),
                 Err(shared) => Source::Shared(shared),
             })
             .collect();
@@ -1482,12 +1513,7 @@ impl SelectedManifestFiles {
                 Source::Owned(files) => files[file]
                     .take()
                     .expect("each selected file is taken once"),
-                Source::Shared(shared) => shared
-                    .as_ref()
-                    .as_ref()
-                    .expect("selected manifests are present")
-                    .files[file]
-                    .clone(),
+                Source::Shared(shared) => shared.files[file].clone(),
             })
             .collect()
     }
@@ -1664,7 +1690,7 @@ async fn collect_from_snapshot_cached(
     } else {
         PARSEABLE
             .metastore
-            .manifest_batch(&uncached, tenant_id)
+            .manifest_batch_shared(&uncached, tenant_id)
             .await
             .map_err(|e| DataFusionError::Plan(e.to_string()))?
     };
@@ -1674,12 +1700,12 @@ async fn collect_from_snapshot_cached(
     if let Some(batch_map) = batch.as_ref() {
         for (path, lease) in batch_leases {
             if let Some(manifest) = batch_map.get(&path) {
-                lease.fulfill(manifest.clone());
+                lease.fulfill_shared(manifest.clone());
             }
         }
     } else {
         // Object-store metastore does not implement manifest_batch: drop leases
-        // so individual concurrent gets populate the slots via `get_or_load`.
+        // so individual concurrent gets populate the slots via `get_or_load_shared`.
         drop(batch_leases);
     }
     let manifests = futures_util::stream::iter(items)
@@ -1706,7 +1732,7 @@ async fn collect_from_snapshot_cached(
                         } else {
                             PARSEABLE
                                 .metastore
-                                .get_manifest(
+                                .get_manifest_shared(
                                     stream_name,
                                     time_lower_bound,
                                     time_upper_bound,
@@ -1727,9 +1753,9 @@ async fn collect_from_snapshot_cached(
                     Ok::<_, DataFusionError>(manifest_opt)
                 };
                 let manifest_opt = if let Some(slot) = reserved_slot {
-                    slot.get_or_load(fetch).await?
+                    slot.get_or_load_shared(fetch).await?
                 } else {
-                    Arc::new(fetch().await?)
+                    fetch().await?
                 };
                 if let Some(cache) = cache {
                     cache
@@ -10389,7 +10415,7 @@ mod zero_clone_selection_tests {
     };
     use crate::event::DEFAULT_TIMESTAMP_KEY;
 
-    type SharedManifest = Arc<Option<Manifest>>;
+    type SharedManifest = Option<Arc<Manifest>>;
 
     fn int_column(name: &str, min: i64, max: i64, provenance: Option<StatsProvenance>) -> Column {
         Column {
@@ -10432,7 +10458,7 @@ mod zero_clone_selection_tests {
     }
 
     fn manifest(files: Vec<File>) -> SharedManifest {
-        Arc::new(Some(Manifest {
+        Some(Arc::new(Manifest {
             files,
             ..Manifest::default()
         }))
@@ -10473,7 +10499,7 @@ mod zero_clone_selection_tests {
                 .collect();
             manifests.push(manifest(files));
             if m == 1 {
-                manifests.push(Arc::new(None));
+                manifests.push(None);
             }
         }
         manifests
@@ -10491,7 +10517,6 @@ mod zero_clone_selection_tests {
             .iter()
             .flat_map(|manifest| {
                 manifest
-                    .as_ref()
                     .as_ref()
                     .map(|m| m.files.clone())
                     .unwrap_or_default()
@@ -10515,7 +10540,6 @@ mod zero_clone_selection_tests {
         manifests.iter().any(|manifest| {
             manifest
                 .as_ref()
-                .as_ref()
                 .is_some_and(|m| m.files.iter().any(|entry| std::ptr::eq(entry, file)))
         })
     }
@@ -10537,12 +10561,12 @@ mod zero_clone_selection_tests {
         assert!(selected.files().all(|file| borrowed_from(&cache, file)));
         // The missing manifest is not retained; present ones are shared, not copied.
         assert_eq!(selected.manifests.len(), 3);
-        for manifest in cache.iter().filter(|m| m.is_some()) {
+        for manifest in cache.iter().flatten() {
             assert_eq!(Arc::strong_count(manifest), 2);
         }
 
         drop(selected);
-        for manifest in &cache {
+        for manifest in cache.iter().flatten() {
             assert_eq!(Arc::strong_count(manifest), 1);
         }
     }
@@ -10696,7 +10720,7 @@ mod zero_clone_selection_tests {
         let path_ptr = |manifests: &[SharedManifest], path: &str| {
             manifests
                 .iter()
-                .filter_map(|m| m.as_ref().as_ref())
+                .flatten()
                 .flat_map(|m| &m.files)
                 .find(|file| file.file_path == path)
                 .map(|file| file.file_path.as_ptr())
@@ -10713,7 +10737,7 @@ mod zero_clone_selection_tests {
         assert_eq!(paths, ["m0/f0.parquet"]);
         assert_ne!(files[0].file_path.as_ptr(), shared_ptr);
         assert_eq!(path_ptr(&cache, "m0/f0.parquet"), shared_ptr);
-        for manifest in &cache {
+        for manifest in cache.iter().flatten() {
             assert_eq!(Arc::strong_count(manifest), 1);
         }
 
@@ -10766,11 +10790,17 @@ mod zero_clone_selection_tests {
             storage_scope: 0x1000,
             budget,
             enabled,
+            local_validation:
+                super::super::small_file_cache::LocalValidationMode::InProcessInvalidation,
         }
     }
 
     #[test]
     fn parquet_cache_policy_separates_scan_sources() {
+        use super::super::small_file_cache::{
+            LocalValidationMode, ParquetCachePolicy as CachePolicy,
+        };
+
         let local = ObjectStoreUrl::parse("file:///").unwrap();
         let s3 = ObjectStoreUrl::parse("s3://bucket").unwrap();
         let gcs = ObjectStoreUrl::parse("gs://bucket").unwrap();
@@ -10783,8 +10813,8 @@ mod zero_clone_selection_tests {
             let policy = ParquetCachePolicy::classify(ParquetScanSource::Staging, url);
             assert_eq!(policy, ParquetCachePolicy::Bypass);
             assert_eq!(
-                policy.small_file_cache_params(|| panic!("staging read cache settings")),
-                None
+                policy.into_small_file_cache_policy(|| panic!("staging read cache settings")),
+                CachePolicy::Bypass
             );
         }
 
@@ -10803,46 +10833,81 @@ mod zero_clone_selection_tests {
             let policy = ParquetCachePolicy::classify(ParquetScanSource::Published, url);
             assert_eq!(policy, ParquetCachePolicy::Remote);
             assert_eq!(
-                policy.small_file_cache_params(|| settings(budget, true)),
-                Some((0x1000, budget))
+                policy.into_small_file_cache_policy(|| settings(budget, true)),
+                CachePolicy::Remote {
+                    scope: 0x1000,
+                    budget,
+                }
             );
             assert_eq!(
-                policy.small_file_cache_params(|| settings(budget, false)),
-                None
+                policy.into_small_file_cache_policy(|| settings(budget, false)),
+                CachePolicy::Bypass
             );
-            assert_eq!(policy.small_file_cache_params(|| settings(0, true)), None);
+            assert_eq!(
+                policy.into_small_file_cache_policy(|| settings(0, true)),
+                CachePolicy::Bypass
+            );
         }
 
-        // Local immutable files follow their per-origin switch and use their
-        // own scope for hot-tier copies.
-        for (origin, scope) in [
-            (LocalParquetOrigin::LocalStore, 0x1000),
-            (LocalParquetOrigin::HotTier, HOT_TIER_CACHE_SCOPE),
+        // Local immutable files map to `small_file_cache::ParquetCachePolicy::LocalImmutable`
+        // with their own scope and `Stat` validation for HotTier copies.
+        for (origin, scope, validation) in [
+            (
+                LocalParquetOrigin::LocalStore,
+                0x1000,
+                LocalValidationMode::InProcessInvalidation,
+            ),
+            (
+                LocalParquetOrigin::HotTier,
+                HOT_TIER_CACHE_SCOPE,
+                LocalValidationMode::Stat,
+            ),
         ] {
+            assert!(local_immutable_cache_enabled(origin));
             let policy = ParquetCachePolicy::LocalImmutable(origin);
-            let expected = local_immutable_cache_enabled(origin).then_some((scope, budget));
             assert_eq!(
-                policy.small_file_cache_params(|| settings(budget, true)),
-                expected
+                policy.into_small_file_cache_policy(|| settings(budget, true)),
+                CachePolicy::local_immutable(scope, budget, validation)
             );
-            assert_eq!(policy.small_file_cache_params(|| settings(0, true)), None);
+            assert_eq!(
+                policy.into_small_file_cache_policy(|| settings(0, true)),
+                CachePolicy::Bypass
+            );
+            assert_eq!(
+                policy.into_small_file_cache_policy(|| settings(budget, false)),
+                CachePolicy::Bypass
+            );
         }
         assert_ne!(HOT_TIER_CACHE_SCOPE % std::mem::align_of::<usize>(), 0);
     }
 
     #[test]
-    fn cache_options_compat_matches_previous_url_check() {
+    fn cache_options_compat_routes_local_and_remote_policies() {
+        use super::super::small_file_cache::{
+            LocalValidationMode, ParquetCachePolicy as CachePolicy,
+        };
+
         for url in ["file:///", "s3://bucket", "gs://bucket", "az://container"] {
             let object_store_url = ObjectStoreUrl::parse(url).unwrap();
             for (budget, enabled) in [(1 << 20, true), (0, true), (1 << 20, false)] {
-                let previous = (object_store_url.as_str() != "file:///" && enabled && budget > 0)
-                    .then_some((0x1000, budget));
-                let params =
+                let policy =
                     ParquetCachePolicy::classify(ParquetScanSource::Published, &object_store_url)
-                        .small_file_cache_params(|| settings(budget, enabled));
-                if !local_immutable_cache_enabled(LocalParquetOrigin::LocalStore) {
-                    assert_eq!(params, previous, "{url}");
-                }
+                        .into_small_file_cache_policy(|| settings(budget, enabled));
+                let expected = if !enabled || budget == 0 {
+                    CachePolicy::Bypass
+                } else if url == "file:///" {
+                    CachePolicy::local_immutable(
+                        0x1000,
+                        budget,
+                        LocalValidationMode::InProcessInvalidation,
+                    )
+                } else {
+                    CachePolicy::Remote {
+                        scope: 0x1000,
+                        budget,
+                    }
+                };
+                assert_eq!(policy, expected, "{url}");
             }
         }
     }

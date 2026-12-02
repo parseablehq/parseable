@@ -67,8 +67,8 @@ use crate::{
             refusal,
         },
         sink::{
-            CHUNK_LIMITS, ChunkLimits, Chunker, EXPANSION_CEILING_FACTOR, EXPANSION_FACTOR,
-            LogChunker, LogRow, MIN_EXPANDED_BYTES, MetricChunkRow, MetricChunker, RowSink, Staged,
+            CHUNK_LIMITS, ChunkLimits, EXPANSION_CEILING_FACTOR, EXPANSION_FACTOR, LogChunker,
+            LogRow, MIN_EXPANDED_BYTES, MetricChunkRow, MetricChunker, RowSink, Staged,
             TraceChunker, TraceRow, log_record_batch, max_expanded_bytes, metric_record_batch,
             trace_record_batch,
         },
@@ -573,6 +573,7 @@ impl StageLimits {
 /// `{"x": "on"}` give `x` (Boolean) and `x_utf8` in two chunks, but `x` (Utf8)
 /// and `x_bool` in one. That is exactly what two separate requests give. A
 /// request that fits in one chunk is staged as one batch.
+#[cfg(test)]
 fn stage_otel_rows(
     limits: StageLimits,
     flatten: impl FnOnce(
@@ -583,7 +584,7 @@ fn stage_otel_rows(
 ) -> (Result<(), PostError>, Staged) {
     // The JSON log bodies of every record of the request share one budget
     let mut budget = FlattenBudget::new(limits.flatten);
-    let mut chunker = Chunker::new(limits.chunk, bounded_stage(limits, stage));
+    let mut chunker = crate::otel::sink::Chunker::new(limits.chunk, bounded_stage(limits, stage));
     let result = flatten(&mut budget, &mut chunker).and_then(|()| chunker.finish());
     let staged = chunker.staged();
     (result, staged)
