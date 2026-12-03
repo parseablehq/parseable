@@ -21,7 +21,7 @@ pub mod metadata_migration;
 mod schema_migration;
 mod stream_metadata_migration;
 
-use std::{collections::HashMap, fs::OpenOptions};
+use std::collections::HashMap;
 
 use arrow_schema::Schema;
 use bytes::Bytes;
@@ -537,7 +537,7 @@ pub fn get_staging_metadata(config: &Parseable) -> anyhow::Result<Option<serde_j
             _ => return Err(err.into()),
         },
     };
-    let meta: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let meta: serde_json::Value = serde_json::from_slice(&bytes)?;
 
     Ok(Some(meta))
 }
@@ -568,11 +568,6 @@ pub fn put_staging_metadata(
     } else {
         config.options.staging_dir().join(".parseable.json")
     };
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(path)?;
-    serde_json::to_writer(&mut file, metadata)?;
+    crate::storage::store_metadata::atomic_write_json_file(&path, metadata)?;
     Ok(())
 }

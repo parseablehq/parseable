@@ -131,7 +131,9 @@ impl ParseableServer for IngestServer {
                     "Startup sync exited before signaling snapshot completion; starting periodic sync"
                 );
             }
-            sync::handler(cancel_rx)
+            if let Err(err) = sync::handler(cancel_rx) {
+                tracing::error!("Sync handler exited with error: {err:?}");
+            }
         });
 
         tokio::spawn(airplane::server());

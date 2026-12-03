@@ -37,9 +37,11 @@ use crate::handlers::http::query::into_query;
 use crate::handlers::livetail::cross_origin_config;
 use crate::metrics::QUERY_EXECUTE_TIME;
 use crate::parseable::{DEFAULT_TENANT, PARSEABLE};
-use crate::query::{QUERY_SESSION, ReadOnlySql, execute};
+use crate::query::{
+    QUERY_SESSION, ReadOnlySql, RequestScopedStaging, execute_with_temporary_staging,
+};
 use crate::utils::arrow::flight::{
-    advertised_flight_schema, append_temporary_events, get_query_from_ticket, into_flight_data,
+    advertised_flight_schema, get_query_from_ticket, into_flight_data, prepare_temporary_batch,
     run_do_get_rpc, send_to_ingester,
 };
 use crate::utils::time::TimeRange;
@@ -188,7 +190,7 @@ impl FlightService for AirServiceImpl {
             .await
             .map_err(|_| Status::internal("Failed to parse query"))?;
 
-        let event = if send_to_ingester(
+        let temporary_staging = if send_to_ingester(
             query.time_range.start.timestamp_millis(),
             query.time_range.end.timestamp_millis(),
         ) {
@@ -213,8 +215,12 @@ impl FlightService for AirServiceImpl {
                 }
             }
             let mr = minute_result.iter().collect::<Vec<_>>();
-            let event = append_temporary_events(&stream_name, mr).await?;
-            Some(event)
+            let rb = prepare_temporary_batch(&stream_name, mr)?;
+            Some(std::sync::Arc::new(RequestScopedStaging::with_batch(
+                stream_name.clone(),
+                None,
+                rb,
+            )))
         } else {
             None
         };
@@ -223,12 +229,11 @@ impl FlightService for AirServiceImpl {
         // revoked, expired or re-scoped in the meantime must not get results,
         // so the caller is admitted and its datasets checked again from a
         // fresh snapshot right before execution.
+        // Note: `temporary_staging` is request-scoped and cleaned up
+        // automatically by RAII on any early return or execution error.
         let caller = match admit_grpc_caller(&key, rbac::role::Action::Query, None) {
             Ok(caller) if caller.tenant_id.is_none() => caller,
             outcome => {
-                if event.is_some() {
-                    let _ = PARSEABLE.get_or_create_stream(&stream_name, &None).clear();
-                }
                 return Err(outcome
                     .err()
                     .unwrap_or_else(|| Status::unauthenticated("session is no longer valid")));
@@ -238,9 +243,6 @@ impl FlightService for AirServiceImpl {
             .await
             .is_err()
         {
-            if event.is_some() {
-                let _ = PARSEABLE.get_or_create_stream(&stream_name, &None).clear();
-            }
             return Err(Status::permission_denied(
                 "User Does not have permission to access this",
             ));
@@ -248,7 +250,7 @@ impl FlightService for AirServiceImpl {
 
         let time = Instant::now();
 
-        let (records, _) = execute(query, false, &None)
+        let (records, _) = execute_with_temporary_staging(query, false, &None, temporary_staging)
             .await
             .map_err(|err| Status::internal(err.to_string()))?;
 
@@ -274,11 +276,6 @@ impl FlightService for AirServiceImpl {
          */
         // Taxi out airplane
         let out = into_flight_data(records);
-
-        if event.is_some() {
-            // Clear staging of stream once airplane has taxied
-            let _ = PARSEABLE.get_or_create_stream(&stream_name, &None).clear();
-        }
 
         let time = time.elapsed().as_secs_f64();
         QUERY_EXECUTE_TIME
@@ -789,5 +786,134 @@ mod flight_auth_tests {
             .err()
             .expect("scoped reader do_get on forbidden stream must fail");
         assert_eq!(err.code(), Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn request_scoped_staging_isolates_concurrent_queries_and_cleans_up_on_drop() {
+        use crate::event::DEFAULT_TIMESTAMP_KEY;
+        use crate::handlers::http::query::Query as HttpQuery;
+        use crate::storage::ObjectStoreFormat;
+        use arrow::array::{Int64Array, StringArray, TimestampMillisecondArray};
+        use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+
+        init_auth_maps();
+        let stream_name = format!("flight-iso-{}", Ulid::new().to_string().to_lowercase());
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                DEFAULT_TIMESTAMP_KEY,
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("req_id", DataType::Utf8, false),
+            Field::new("val", DataType::Int64, false),
+        ]));
+        let stream = PARSEABLE.get_or_create_stream(&stream_name, &None);
+        {
+            let mut meta = stream.metadata.write().unwrap();
+            for field in schema.fields() {
+                meta.schema_mut()
+                    .insert(field.name().clone(), Arc::clone(field));
+            }
+        }
+        PARSEABLE
+            .metastore
+            .put_schema(schema.as_ref().clone(), &stream_name, &None)
+            .await
+            .unwrap();
+        PARSEABLE
+            .metastore
+            .put_stream_json(&ObjectStoreFormat::default(), &stream_name, &None)
+            .await
+            .unwrap();
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let make_batch = |req_id: &str, val: i64| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(TimestampMillisecondArray::from(vec![now_ms])),
+                    Arc::new(StringArray::from(vec![req_id])),
+                    Arc::new(Int64Array::from(vec![val])),
+                ],
+            )
+            .unwrap()
+        };
+
+        let start = (chrono::Utc::now() - TimeDelta::minutes(5)).to_rfc3339();
+        let end = (chrono::Utc::now() + TimeDelta::minutes(5)).to_rfc3339();
+        let make_query = || {
+            let payload = HttpQuery {
+                query: format!("SELECT req_id, val FROM \"{stream_name}\""),
+                start_time: start.clone(),
+                end_time: end.clone(),
+                send_null: false,
+                fields: false,
+                streaming: false,
+                filter_tags: None,
+            };
+            let sql = ReadOnlySql::parse(&payload.query).unwrap();
+            let range =
+                TimeRange::parse_query_time(&payload.start_time, &payload.end_time).unwrap();
+            let state = QUERY_SESSION.get_ctx().state();
+            async move { into_query(&payload, sql, &state, range).await.unwrap() }
+        };
+
+        let (q_a, q_b, q_clean) = tokio::join!(make_query(), make_query(), make_query());
+        let staging_a = Arc::new(RequestScopedStaging::with_batch(
+            stream_name.clone(),
+            None,
+            make_batch("req-A", 111),
+        ));
+        let staging_b = Arc::new(RequestScopedStaging::with_batch(
+            stream_name.clone(),
+            None,
+            make_batch("req-B", 222),
+        ));
+
+        // Execute both requests concurrently against the same stream.
+        let (res_a, res_b) = tokio::join!(
+            execute_with_temporary_staging(q_a, false, &None, Some(staging_a)),
+            execute_with_temporary_staging(q_b, false, &None, Some(staging_b)),
+        );
+
+        let extract_vals = |batches: Vec<RecordBatch>| -> Vec<i64> {
+            batches
+                .iter()
+                .flat_map(|b| {
+                    b.column_by_name("val")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .iter()
+                        .flatten()
+                })
+                .collect()
+        };
+
+        let (actix_web::Either::Left(batches_a), _) = res_a.unwrap() else {
+            panic!("expected batch results");
+        };
+        let (actix_web::Either::Left(batches_b), _) = res_b.unwrap() else {
+            panic!("expected batch results");
+        };
+        assert_eq!(extract_vals(batches_a), vec![111]);
+        assert_eq!(extract_vals(batches_b), vec![222]);
+
+        // Global stream staging must remain completely untouched and a subsequent
+        // query with no request-scoped staging must see zero leaked rows.
+        let (global_capture, ()) = stream.capture_staging_sources(&schema, |_| ()).unwrap();
+        assert!(global_capture.memory.is_empty());
+        assert!(global_capture.disk.is_empty());
+        let (actix_web::Either::Left(batches_clean), _) =
+            execute_with_temporary_staging(q_clean, false, &None, None)
+                .await
+                .unwrap()
+        else {
+            panic!("expected batch results");
+        };
+        assert!(extract_vals(batches_clean).is_empty());
+
+        PARSEABLE.streams.delete(&stream_name, &None);
     }
 }

@@ -760,15 +760,23 @@ impl PostgresDocuments {
         path: &RelativePath,
         t: &Option<String>,
     ) -> Result<Vec<String>, ObjectStorageError> {
-        let prefix = format!("{}/", path.as_str().trim_end_matches('/'));
+        let trimmed = path.as_str().trim_matches('/');
+        let prefix = if trimmed.is_empty() {
+            String::new()
+        } else {
+            format!("{trimmed}/")
+        };
         Ok(self
-            .keys(path.as_str(), tenant(t))
+            .keys(trimmed, tenant(t))
             .await?
             .into_iter()
             .filter_map(|p| {
-                p.strip_prefix(&prefix)
-                    .and_then(|p| p.split_once('/'))
-                    .map(|(p, _)| p.to_owned())
+                let rest = if prefix.is_empty() {
+                    p.as_str()
+                } else {
+                    p.strip_prefix(&prefix)?
+                };
+                rest.split_once('/').map(|(child, _)| child.to_owned())
             })
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()

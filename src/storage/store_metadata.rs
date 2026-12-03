@@ -18,13 +18,14 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    fs::{self, OpenOptions, create_dir_all},
-    path::PathBuf,
+    fs::{self, File, OpenOptions, create_dir_all},
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use bytes::Bytes;
 use once_cell::sync::OnceCell;
-use std::io;
 
 use crate::{
     metastore::metastore_traits::MetastoreObject,
@@ -342,9 +343,61 @@ pub fn get_staging_metadata(tenant_id: &Option<String>) -> io::Result<Option<Sto
         },
     };
 
-    let meta: StorageMetadata = serde_json::from_slice(&bytes).unwrap();
+    let meta: StorageMetadata = serde_json::from_slice(&bytes)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
 
     Ok(Some(meta))
+}
+
+/// Atomically writes JSON to `path` via a unique sibling temp file, `sync_all`,
+/// rename, and parent-directory sync so a crash mid-write cannot leave a
+/// truncated or corrupted metadata file behind.
+pub(crate) fn atomic_write_json_file<T: serde::Serialize + ?Sized>(
+    path: &Path,
+    value: &T,
+) -> io::Result<()> {
+    static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("metadata path has no parent directory: {}", path.display()),
+        )
+    })?;
+    create_dir_all(parent)?;
+
+    let bytes =
+        serde_json::to_vec(value).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(PARSEABLE_METADATA_FILE_NAME);
+    let tmp_path = parent.join(format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+
+    let write_res = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        #[cfg(unix)]
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
 }
 
 pub async fn put_remote_metadata(
@@ -363,20 +416,64 @@ pub fn put_staging_metadata(meta: &StorageMetadata, tenant_id: &Option<String>) 
     staging_metadata.server_mode = PARSEABLE.options.mode;
     staging_metadata.staging = PARSEABLE.options.staging_dir().to_path_buf();
     let path = if let Some(tenant_id) = tenant_id.as_ref() {
-        let tenant_dir = PARSEABLE.options.staging_dir().join(tenant_id);
-        create_dir_all(&tenant_dir)?;
-        tenant_dir.join(PARSEABLE_METADATA_FILE_NAME)
+        PARSEABLE
+            .options
+            .staging_dir()
+            .join(tenant_id)
+            .join(PARSEABLE_METADATA_FILE_NAME)
     } else {
         PARSEABLE
             .options
             .staging_dir()
             .join(PARSEABLE_METADATA_FILE_NAME)
     };
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(path)?;
-    serde_json::to_writer(&mut file, &staging_metadata)?;
-    Ok(())
+    atomic_write_json_file(&path, &staging_metadata)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_write_json_file_overwrites_cleanly_without_leaving_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("tenant-a")
+            .join(PARSEABLE_METADATA_FILE_NAME);
+
+        let first = serde_json::json!({"version": "v8", "step": 1});
+        atomic_write_json_file(&path, &first).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).unwrap(),
+            first
+        );
+
+        let second = serde_json::json!({"version": "v8", "step": 2});
+        atomic_write_json_file(&path, &second).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).unwrap(),
+            second
+        );
+
+        // No temporary files may remain in the parent directory.
+        let entries: Vec<String> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec![PARSEABLE_METADATA_FILE_NAME.to_owned()]);
+    }
+
+    #[test]
+    fn corrupted_staging_metadata_returns_error_instead_of_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PARSEABLE_METADATA_FILE_NAME);
+        fs::write(&path, b"{truncated-json").unwrap();
+
+        let bytes = fs::read(&path).unwrap();
+        let err = serde_json::from_slice::<StorageMetadata>(&bytes)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
 }

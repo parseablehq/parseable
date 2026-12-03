@@ -2322,6 +2322,15 @@ mod tests {
                 .list_dirs_relative(relative_path, tenant_id)
                 .await
         }
+        async fn list_parquet_files_relative(
+            &self,
+            relative_path: &RelativePath,
+            tenant_id: &Option<String>,
+        ) -> Result<Vec<String>, ObjectStorageError> {
+            self.inner
+                .list_parquet_files_relative(relative_path, tenant_id)
+                .await
+        }
         async fn list_dates(
             &self,
             stream_name: &str,

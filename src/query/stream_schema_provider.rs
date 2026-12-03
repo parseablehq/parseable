@@ -1864,7 +1864,31 @@ impl TableProvider for StandardTableProvider {
                 is_within_staging_window(&extract_primary_filter(filters, &format.time_partition))
             })
             .await?;
-        let (staged_records, staged_files) = captured.unwrap_or_default();
+        let (mut staged_records, staged_files) = captured.unwrap_or_default();
+        let mut has_request_temp_batches = false;
+        if let Some(request_staging) = state
+            .config()
+            .get_extension::<crate::query::RequestScopedStaging>()
+        {
+            let temp_batches = request_staging.batches_for(&self.stream, &self.tenant_id);
+            if !temp_batches.is_empty() {
+                has_request_temp_batches = true;
+                let mut adapter = BatchAdapter::new(Arc::clone(&self.storage_schema));
+                for batch in temp_batches {
+                    if batch.schema_ref() == &self.storage_schema {
+                        staged_records.memory.push(batch.clone());
+                    } else {
+                        staged_records
+                            .memory
+                            .push(adapter.adapt(batch).map_err(|err| {
+                                DataFusionError::Execution(format!(
+                                    "Cannot align request-scoped staging batch: {err}"
+                                ))
+                            })?);
+                    }
+                }
+            }
+        }
         let time_partition = object_store_format.time_partition;
         let mut time_filters = extract_primary_filter(filters, &time_partition);
         let include_staging = is_within_staging_window(&time_filters);
@@ -1942,7 +1966,7 @@ impl TableProvider for StandardTableProvider {
         // Compare only with files actually selected for the remote scan, before
         // hot-tier routing mutates that list. Pruned/limit-excluded files must not
         // hide a staging copy. Use exactly the uploader's path mapping.
-        if include_staging {
+        if include_staging || has_request_temp_batches {
             let selected_remote = manifest_files
                 .iter()
                 .map(|file| file.file_path.as_str())

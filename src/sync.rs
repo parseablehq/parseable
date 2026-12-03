@@ -18,11 +18,9 @@
 
 use chrono::{TimeDelta, Timelike};
 use dashmap::DashMap;
-use futures::FutureExt;
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::future::Future;
-use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
@@ -191,13 +189,51 @@ where
     }
 }
 
-/// Flushes arrows onto disk every `LOCAL_SYNC_INTERVAL` seconds, packs arrows into parquet every
-/// `STORAGE_CONVERSION_INTERVAL` secondsand uploads them every `STORAGE_UPLOAD_INTERVAL` seconds.
-#[tokio::main(flavor = "multi_thread")]
-pub async fn handler(mut cancel_rx: oneshot::Receiver<()>) -> anyhow::Result<()> {
-    let (localsync_handler, mut localsync_outbox, localsync_inbox) = local_sync();
-    let (mut remote_sync_handler, mut remote_sync_outbox, mut remote_sync_inbox) =
-        object_store_sync();
+type SyncTaskTuple = (
+    task::JoinHandle<()>,
+    oneshot::Receiver<()>,
+    oneshot::Sender<()>,
+);
+
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_owned()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+/// Awaits a spawned sync worker `JoinHandle`, extracting and logging any panic
+/// payload cleanly. Returns `true` if the worker panicked or exited abnormally.
+async fn await_sync_worker(task_name: &str, handle: task::JoinHandle<()>) -> bool {
+    match handle.await {
+        Ok(()) => false,
+        Err(join_err) if join_err.is_panic() => {
+            let msg = panic_payload_message(join_err.into_panic());
+            error!("Panic in {task_name} task: {msg}");
+            true
+        }
+        Err(join_err) => {
+            error!("{task_name} task exited abnormally: {join_err:?}");
+            true
+        }
+    }
+}
+
+async fn supervise_sync_tasks<FL, FR>(
+    mut cancel_rx: oneshot::Receiver<()>,
+    mut spawn_local: FL,
+    mut spawn_remote: FR,
+    restart_backoff: Duration,
+) -> anyhow::Result<()>
+where
+    FL: FnMut() -> SyncTaskTuple,
+    FR: FnMut() -> SyncTaskTuple,
+{
+    let (mut localsync_handler, mut localsync_outbox, mut localsync_inbox) = spawn_local();
+    let (mut remote_sync_handler, mut remote_sync_outbox, mut remote_sync_inbox) = spawn_remote();
     loop {
         select! {
             _ = &mut cancel_rx => {
@@ -212,16 +248,64 @@ pub async fn handler(mut cancel_rx: oneshot::Receiver<()>) -> anyhow::Result<()>
                 return Ok(());
             },
             _ = &mut localsync_outbox => {
-                return Err(anyhow::Error::msg("Failed to sync local data to drive. Please restart the Parseable server.\n\nJoin us on Parseable Slack if the issue persists after restart : https://launchpass.com/parseable"))
+                if let Err(e) = localsync_handler.await {
+                    error!("Error joining localsync_handler: {e:?}");
+                }
+                error!(
+                    backoff_ms = restart_backoff.as_millis() as u64,
+                    "Local sync task exited unexpectedly; restarting"
+                );
+                if !restart_backoff.is_zero() {
+                    select! {
+                        _ = &mut cancel_rx => {
+                            remote_sync_inbox.send(()).unwrap_or(());
+                            if let Err(e) = remote_sync_handler.await {
+                                error!("Error joining remote_sync_handler: {e:?}");
+                            }
+                            return Ok(());
+                        }
+                        _ = sleep(restart_backoff) => {}
+                    }
+                }
+                (localsync_handler, localsync_outbox, localsync_inbox) = spawn_local();
             },
             _ = &mut remote_sync_outbox => {
                 if let Err(e) = remote_sync_handler.await {
                     error!("Error joining remote_sync_handler: {e:?}");
                 }
-                (remote_sync_handler, remote_sync_outbox, remote_sync_inbox) = object_store_sync();
+                error!(
+                    backoff_ms = restart_backoff.as_millis() as u64,
+                    "Object store sync task exited unexpectedly; restarting"
+                );
+                if !restart_backoff.is_zero() {
+                    select! {
+                        _ = &mut cancel_rx => {
+                            localsync_inbox.send(()).unwrap_or(());
+                            if let Err(e) = localsync_handler.await {
+                                error!("Error joining localsync_handler: {e:?}");
+                            }
+                            return Ok(());
+                        }
+                        _ = sleep(restart_backoff) => {}
+                    }
+                }
+                (remote_sync_handler, remote_sync_outbox, remote_sync_inbox) = spawn_remote();
             },
         }
     }
+}
+
+/// Flushes arrows onto disk every `LOCAL_SYNC_INTERVAL` seconds, packs arrows into parquet every
+/// `STORAGE_CONVERSION_INTERVAL` secondsand uploads them every `STORAGE_UPLOAD_INTERVAL` seconds.
+#[tokio::main(flavor = "multi_thread")]
+pub async fn handler(cancel_rx: oneshot::Receiver<()>) -> anyhow::Result<()> {
+    supervise_sync_tasks(
+        cancel_rx,
+        local_sync,
+        object_store_sync,
+        Duration::from_secs(1),
+    )
+    .await
 }
 
 pub fn object_store_sync() -> (
@@ -283,16 +367,7 @@ pub fn object_store_sync() -> (
             }
         });
 
-        match AssertUnwindSafe(result).catch_unwind().await {
-            Ok(join_result) => {
-                if let Err(join_err) = join_result {
-                    error!("Panic in object store sync task: {join_err:?}");
-                }
-            }
-            Err(panic_error) => {
-                error!("Panic in object store sync task: {panic_error:?}");
-            }
-        }
+        let _ = await_sync_worker("object store sync", result).await;
 
         let _ = outbox_tx.send(());
         info!("Object store sync task ended");
@@ -355,16 +430,7 @@ pub fn local_sync() -> (
             }
         });
 
-        match AssertUnwindSafe(result).catch_unwind().await {
-            Ok(join_result) => {
-                if let Err(join_err) = join_result {
-                    error!("Panic in local sync task: {join_err:?}");
-                }
-            }
-            Err(panic_error) => {
-                error!("Panic in local sync task: {panic_error:?}");
-            }
-        }
+        let _ = await_sync_worker("local sync", result).await;
 
         let _ = outbox_tx.send(());
         info!("Local sync task ended");
@@ -646,6 +712,75 @@ mod tests {
             parse_test_fast_sync_secs(Some("59")),
             Some(Duration::from_secs(59))
         );
+    }
+
+    #[tokio::test]
+    async fn await_sync_worker_catches_and_reports_task_panic() {
+        let panicking = tokio::spawn(async {
+            panic!("simulated local sync panic");
+        });
+        assert!(await_sync_worker("local sync", panicking).await);
+
+        let clean = tokio::spawn(async {});
+        assert!(!await_sync_worker("local sync", clean).await);
+    }
+
+    #[tokio::test]
+    async fn supervisor_restarts_local_sync_after_panic_instead_of_silently_exiting() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let local_starts = Arc::new(AtomicUsize::new(0));
+        let (restarted_tx, restarted_rx) = oneshot::channel();
+        let restarted_tx = Arc::new(std::sync::Mutex::new(Some(restarted_tx)));
+
+        let local_starts_clone = Arc::clone(&local_starts);
+        let spawn_local = move || {
+            let attempt = local_starts_clone.fetch_add(1, Ordering::SeqCst) + 1;
+            let (outbox_tx, outbox_rx) = oneshot::channel::<()>();
+            let (inbox_tx, inbox_rx) = oneshot::channel::<()>();
+            let restarted_tx = Arc::clone(&restarted_tx);
+            let handle = task::spawn(async move {
+                let worker = tokio::spawn(async move {
+                    if attempt == 1 {
+                        panic!("boom in local_sync worker");
+                    }
+                    if let Some(tx) = restarted_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = inbox_rx.await;
+                });
+                let _ = await_sync_worker("local sync", worker).await;
+                let _ = outbox_tx.send(());
+            });
+            (handle, outbox_rx, inbox_tx)
+        };
+
+        let spawn_remote = || {
+            let (outbox_tx, outbox_rx) = oneshot::channel::<()>();
+            let (inbox_tx, inbox_rx) = oneshot::channel::<()>();
+            let handle = task::spawn(async move {
+                let _ = inbox_rx.await;
+                let _ = outbox_tx.send(());
+            });
+            (handle, outbox_rx, inbox_tx)
+        };
+
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let supervisor = tokio::spawn(supervise_sync_tasks(
+            cancel_rx,
+            spawn_local,
+            spawn_remote,
+            Duration::from_millis(5),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), restarted_rx)
+            .await
+            .expect("supervisor must restart local_sync after panic")
+            .unwrap();
+        assert_eq!(local_starts.load(Ordering::SeqCst), 2);
+
+        cancel_tx.send(()).unwrap();
+        supervisor.await.unwrap().unwrap();
     }
 }
 

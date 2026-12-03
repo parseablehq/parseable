@@ -117,6 +117,7 @@ impl ParseableSinkProcessor {
     }
 }
 
+#[derive(Clone)]
 struct StreamMeta {
     schema: HashMap<String, Arc<Field>>,
     time_partition: Option<String>,
@@ -156,26 +157,27 @@ fn build_and_process_event(
         return Ok(());
     }
     let stream = PARSEABLE.get_stream(&stream_name, &tenant_id)?;
-    if meta.is_partitioned() || events.len() > 1 || attempt.retrying {
-        // Select schemas in source order, then stage the accepted union once.
-        let (accepted, committed) = commit_events_with_split(
-            &stream.metadata,
-            events,
-            &stream_name,
-            &tenant_id,
-            &meta,
-            chunk_p_timestamp,
-        )?;
-        events = accepted;
-        // A previous attempt may have published the schema in memory and then
-        // failed to stage it. Re-stage the accepted schema before replay.
-        finish_schema_commit(&mut events, committed || attempt.retrying, || {
-            if !stream.get_static_schema_flag() {
-                stream.stage_schema_file(stream.get_schema().as_ref().clone())?;
-            }
-            Ok(())
-        })?;
-    }
+    // Always select/commit schemas under the metadata lock (including for
+    // single-event non-partitioned chunks) so a concurrent schema evolution
+    // race re-resolves/splits conflicted batches instead of skipping the entire
+    // chunk and committing offsets.
+    let (accepted, committed) = commit_events_with_split(
+        &stream.metadata,
+        events,
+        &stream_name,
+        &tenant_id,
+        &meta,
+        chunk_p_timestamp,
+    )?;
+    events = accepted;
+    // A previous attempt may have published the schema in memory and then
+    // failed to stage it. Re-stage the accepted schema before replay.
+    finish_schema_commit(&mut events, committed || attempt.retrying, || {
+        if !stream.get_static_schema_flag() {
+            stream.stage_schema_file(stream.get_schema().as_ref().clone())?;
+        }
+        Ok(())
+    })?;
     stage_chunk_events(events, |event| {
         event.process_without_field_limit_on_stream(&stream)
     })?;
@@ -936,6 +938,18 @@ fn partition_chunks(
     })
 }
 
+/// Arrow errors that can occur only because multiple callers' batches were
+/// combined into one larger push (and may succeed when retried separately).
+fn is_batch_size_dependent_arrow_error(err: &ArrowError) -> bool {
+    matches!(
+        err,
+        ArrowError::ArithmeticOverflow(_)
+            | ArrowError::DictionaryKeyOverflowError
+            | ArrowError::RunEndIndexOverflowError
+            | ArrowError::OffsetOverflowError(_)
+    )
+}
+
 /// Returns `true` only for deterministic Arrow data/schema/format errors that
 /// can never succeed on retry. I/O (`ENOSPC`/`EIO`), IPC (retired writer
 /// rotation), memory, and external errors are transient and must retry without
@@ -958,6 +972,25 @@ fn is_permanent_arrow_error(err: &ArrowError) -> bool {
     )
 }
 
+/// Unwraps any `StagingError::CombinedPush` wrappers and classifies whether the
+/// underlying staging failure is permanently unretryable. When the error came
+/// from a combined push, batch-size-dependent overflow errors remain retryable
+/// because the chunk may succeed when retried on its own.
+fn is_permanent_staging_error(mut err: &StagingError) -> bool {
+    let mut was_combined = false;
+    while let StagingError::CombinedPush(inner) = err {
+        was_combined = true;
+        err = inner.as_ref();
+    }
+    match err {
+        StagingError::Arrow(arrow_err) => {
+            is_permanent_arrow_error(arrow_err)
+                && !(was_combined && is_batch_size_dependent_arrow_error(arrow_err))
+        }
+        _ => false,
+    }
+}
+
 /// Distinguishes permanent payload/schema/limit rejections (which would never
 /// succeed on retry and would wedge the shared consumer poll loop) from
 /// transient storage, metastore, or I/O failures.
@@ -965,17 +998,12 @@ fn is_permanent_kafka_chunk_error(err: &anyhow::Error) -> bool {
     if let Some(event_err) = err.downcast_ref::<EventError>() {
         return match event_err {
             EventError::FieldsCountLimitExceeded(..) => true,
-            EventError::Staging(StagingError::Arrow(arrow_err)) => {
-                is_permanent_arrow_error(arrow_err)
-            }
+            EventError::Staging(staging_err) => is_permanent_staging_error(staging_err),
             _ => false,
         };
     }
     if let Some(staging_err) = err.downcast_ref::<StagingError>() {
-        return matches!(
-            staging_err,
-            StagingError::Arrow(arrow_err) if is_permanent_arrow_error(arrow_err)
-        );
+        return is_permanent_staging_error(staging_err);
     }
     if let Some(metastore_err) = err.downcast_ref::<crate::metastore::MetastoreError>() {
         return matches!(
@@ -1775,6 +1803,152 @@ mod tests {
         assert_eq!(stored.schema["y"].data_type(), &DataType::Float64);
         assert_eq!(stored.schema["good_field"].data_type(), &DataType::Boolean);
         assert!(!stored.schema.contains_key("rejected_field"));
+    }
+
+    #[test]
+    fn non_partitioned_chunk_schema_race_re_resolves_and_preserves_healthy_rows() {
+        let mut records = vec![
+            record(r#"{"y":1,"ok":"first"}"#),
+            record(r#"{"x":"bad-type","rejected_only":1}"#),
+            record(r#"{"y":2,"ok":"third"}"#),
+        ];
+        for (idx, rec) in records.iter_mut().enumerate() {
+            rec.offset = idx as i64 + 500;
+        }
+        // Non-partitioned stream with stale empty schema snapshot -> produces 1 multi-row event.
+        let meta = stream_meta(None);
+        assert!(!meta.is_partitioned());
+        let chunk_ts = Utc::now();
+        let events = build_events_at(&records, "test-non-part", &None, &meta, chunk_ts);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event.rb.num_rows(), 3);
+
+        // Concurrent worker evolved `x` to Float64 before this chunk commits.
+        let metadata = RwLock::new(LogStreamMetadata {
+            schema: HashMap::from([(
+                "x".to_owned(),
+                Arc::new(Field::new("x", DataType::Float64, true)),
+            )]),
+            ..Default::default()
+        });
+
+        let (accepted, committed) =
+            commit_events_with_split(&metadata, events, "test-non-part", &None, &meta, chunk_ts)
+                .unwrap();
+        assert!(committed);
+        let total_rows: usize = accepted.iter().map(|e| e.event.rb.num_rows()).sum();
+        assert_eq!(
+            total_rows, 2,
+            "healthy rows in a non-partitioned chunk must not be dropped on schema race"
+        );
+        let stored = metadata.read().unwrap();
+        assert_eq!(stored.schema["x"].data_type(), &DataType::Float64);
+        assert_eq!(stored.schema["y"].data_type(), &DataType::Float64);
+        assert_eq!(stored.schema["ok"].data_type(), &DataType::Utf8);
+        assert!(!stored.schema.contains_key("rejected_only"));
+    }
+
+    #[test]
+    fn build_and_process_event_non_partitioned_first_attempt_preserves_healthy_rows_on_schema_race()
+    {
+        crate::parseable::install_default_test_parseable();
+        let stream_name = format!(
+            "kafka-nonpart-race-{}",
+            ulid::Ulid::new().to_string().to_lowercase()
+        );
+        let stream = PARSEABLE.get_or_create_stream(&stream_name, &None);
+        {
+            let mut meta_guard = stream.metadata.write().unwrap();
+            meta_guard.schema_mut().insert(
+                "x".to_owned(),
+                Arc::new(Field::new("x", DataType::Float64, true)),
+            );
+        }
+
+        let mut records = vec![
+            record(r#"{"y":1,"ok":"first"}"#),
+            record(r#"{"x":"bad-type","rejected_only":1}"#),
+            record(r#"{"y":2,"ok":"third"}"#),
+        ];
+        for (idx, rec) in records.iter_mut().enumerate() {
+            rec.offset = idx as i64 + 900;
+        }
+        let attempt = BatchAttempt {
+            batch: Arc::new(PartitionBatch {
+                records,
+                _bytes: QueuePermit::test_permit(1),
+            }),
+            retrying: false,
+        };
+
+        // Stale empty snapshot on a non-partitioned stream with `retrying: false`:
+        // before the fix, line 159 skipped `commit_events_with_split` and dropped all rows.
+        let stale_meta = stream_meta(None);
+        build_and_process_event(attempt, stream_name.clone(), None, stale_meta).unwrap();
+
+        let schema = stream.get_schema();
+        let (capture, ()) = stream.capture_staging_sources(&schema, |_| ()).unwrap();
+        let staged_batches = capture.into_record_batches(&schema).unwrap();
+        let staged_rows: usize = staged_batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(
+            staged_rows, 2,
+            "build_and_process_event must stage both healthy rows on a non-partitioned schema race"
+        );
+
+        let data_path = stream.data_path.clone();
+        PARSEABLE.streams.delete(&stream_name, &None);
+        let _ = std::fs::remove_dir_all(data_path);
+    }
+
+    #[test]
+    fn combined_push_error_classification_unwraps_permanent_and_preserves_retryable() {
+        let schema_err = StagingError::CombinedPush(Arc::new(StagingError::Arrow(
+            ArrowError::SchemaError("incompatible type".into()),
+        )));
+        assert!(is_permanent_kafka_chunk_error(&anyhow::Error::from(
+            EventError::Staging(schema_err)
+        )));
+
+        let nested_cast_err =
+            StagingError::CombinedPush(Arc::new(StagingError::CombinedPush(Arc::new(
+                StagingError::Arrow(ArrowError::CastError("bad cast".into())),
+            ))));
+        assert!(is_permanent_kafka_chunk_error(&anyhow::Error::from(
+            nested_cast_err
+        )));
+
+        // Transient I/O and IPC errors inside CombinedPush MUST remain retryable.
+        let io_err = StagingError::CombinedPush(Arc::new(StagingError::Arrow(
+            ArrowError::IoError("ENOSPC".into(), std::io::Error::other("disk full")),
+        )));
+        assert!(!is_permanent_kafka_chunk_error(&anyhow::Error::from(
+            EventError::Staging(io_err)
+        )));
+        let ipc_err = StagingError::CombinedPush(Arc::new(StagingError::Arrow(
+            ArrowError::IpcError("retired writer".into()),
+        )));
+        assert!(!is_permanent_kafka_chunk_error(&anyhow::Error::from(
+            EventError::Staging(ipc_err)
+        )));
+
+        // Batch-size-dependent overflow errors inside CombinedPush MUST remain retryable,
+        // while an uncombined single-batch overflow remains permanent.
+        let combined_offset_overflow = StagingError::CombinedPush(Arc::new(StagingError::Arrow(
+            ArrowError::OffsetOverflowError(1024),
+        )));
+        assert!(!is_permanent_kafka_chunk_error(&anyhow::Error::from(
+            EventError::Staging(combined_offset_overflow)
+        )));
+        let combined_dict_overflow = StagingError::CombinedPush(Arc::new(StagingError::Arrow(
+            ArrowError::DictionaryKeyOverflowError,
+        )));
+        assert!(!is_permanent_kafka_chunk_error(&anyhow::Error::from(
+            EventError::Staging(combined_dict_overflow)
+        )));
+        let single_offset_overflow = StagingError::Arrow(ArrowError::OffsetOverflowError(1024));
+        assert!(is_permanent_kafka_chunk_error(&anyhow::Error::from(
+            EventError::Staging(single_offset_overflow)
+        )));
     }
 
     #[test]

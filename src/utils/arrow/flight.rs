@@ -94,6 +94,20 @@ pub async fn run_do_get_rpc(
     Ok(response.try_collect().await?)
 }
 
+/// Concatenates and aligns temporary batches returned by ingestors to the
+/// stream's persisted schema without mutating global stream staging.
+pub fn prepare_temporary_batch(
+    stream_name: &str,
+    minute_result: Vec<&RecordBatch>,
+) -> Result<RecordBatch, Status> {
+    let schema = PARSEABLE
+        .get_stream(stream_name, &None)
+        .map_err(|err| Status::failed_precondition(format!("Metadata Error: {err}")))?
+        .get_schema();
+    concat_ingestor_batches(&schema, minute_result)
+        .map_err(|err| Status::failed_precondition(format!("ArrowError: {err}")))
+}
+
 /// all the records from the ingesters are concatinated into one event and pushed to memory
 pub async fn append_temporary_events(
     stream_name: &str,

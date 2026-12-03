@@ -189,6 +189,37 @@ impl LocalFS {
         Self { root }
     }
 
+    /// Resolves legacy manifest paths stored as root-prefixed relative strings
+    /// (e.g. `tmp/data/logs/date=.../manifest.json` for `self.root = /tmp/data`).
+    /// Uses normalized component-wise prefix matching (`strip_prefix`) and
+    /// refuses parent traversal so a stream whose name merely contains the root
+    /// name as a substring (e.g. `metadata` under `/data`) can never resolve
+    /// outside `self.root`.
+    #[cfg(not(windows))]
+    fn rooted_manifest_fallback_path(&self, path: &RelativePath) -> Option<PathBuf> {
+        if self.root == Path::new("/") {
+            return None;
+        }
+        let mut normalized = PathBuf::new();
+        for comp in path.components() {
+            match comp {
+                relative_path::Component::Normal(part) => normalized.push(part),
+                relative_path::Component::CurDir => {}
+                relative_path::Component::ParentDir => return None,
+            }
+        }
+        let candidate = if self.root.is_absolute() {
+            PathBuf::from("/").join(&normalized)
+        } else {
+            normalized
+        };
+        let relative = candidate.strip_prefix(&self.root).ok()?;
+        if relative.as_os_str().is_empty() {
+            return None;
+        }
+        Some(self.root.join(relative))
+    }
+
     pub fn path_in_root(&self, path: &RelativePath) -> PathBuf {
         path.to_path(&self.root)
     }
@@ -523,31 +554,33 @@ impl ObjectStorage for LocalFS {
         path: &RelativePath,
         tenant_id: &Option<String>,
     ) -> Result<Bytes, ObjectStorageError> {
-        let file_path;
         let tenant_str = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
 
-        // this is for the `get_manifest()` function because inside a snapshot, we store the absolute path (without `/`) on linux based OS
-        // `home/user/.../manifest.json`
-        // on windows, the path is stored with the drive letter
-        // `D:\\parseable\\data..\\manifest.json`
-        // thus, we need to check if the root of localfs is already present in the path
+        // `get_manifest()` can pass a snapshot manifest path that already
+        // contains `self.root` (without the leading `/` on Unix, or with drive
+        // letter on Windows). Always try `self.path_in_root(path)` first, and on
+        // Unix fall back only when the normalized path has `self.root` as an
+        // exact component prefix.
         #[cfg(windows)]
-        {
-            // in windows the absolute path (self.root) doesn't matter because we store the complete path
-            file_path = path.to_path("");
-        }
+        let file_result = {
+            let file_path = path.to_path("");
+            fs::read(file_path).await
+        };
         #[cfg(not(windows))]
-        {
-            // absolute path (self.root) will always start with `/`
-            let root_str = self.root.to_str().unwrap();
-            file_path = if path.to_string().contains(&root_str[1..]) && root_str.len() > 1 {
-                path.to_path("/")
-            } else {
-                self.path_in_root(path)
-            };
-        }
-
-        let file_result = fs::read(file_path).await;
+        let file_result = {
+            let primary = self.path_in_root(path);
+            match fs::read(&primary).await {
+                Ok(bytes) => Ok(bytes),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    if let Some(rooted) = self.rooted_manifest_fallback_path(path) {
+                        fs::read(rooted).await
+                    } else {
+                        Err(err)
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        };
         let res: Result<Bytes, ObjectStorageError> = match file_result {
             Ok(x) => {
                 // Record single file accessed successfully
@@ -1059,7 +1092,7 @@ impl ObjectStorage for LocalFS {
         relative_path: &RelativePath,
         _tenant_id: &Option<String>,
     ) -> Result<Vec<String>, ObjectStorageError> {
-        let root = self.root.join(relative_path.as_str());
+        let root = self.path_in_root(relative_path);
 
         let result = fs::read_dir(root).await;
         let read_dir = match result {
@@ -1087,6 +1120,38 @@ impl ObjectStorage for LocalFS {
             .collect::<Vec<_>>();
 
         Ok(dirs)
+    }
+
+    async fn list_parquet_files_relative(
+        &self,
+        relative_path: &RelativePath,
+        _tenant_id: &Option<String>,
+    ) -> Result<Vec<String>, ObjectStorageError> {
+        let root = self.path_in_root(relative_path);
+
+        let read_dir = match fs::read_dir(root).await {
+            Ok(read_dir) => read_dir,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err.into()),
+        };
+
+        let entries = ReadDirStream::new(read_dir)
+            .try_collect::<Vec<DirEntry>>()
+            .await?;
+        let mut files = Vec::new();
+        for entry in entries {
+            let path = entry.path();
+            if is_upload_temp(&path) || is_legacy_metadata_temp(&path) {
+                continue;
+            }
+            if entry.file_type().await?.is_file()
+                && let Some(name) = entry.file_name().to_str()
+                && name.ends_with(".parquet")
+            {
+                files.push(name.to_owned());
+            }
+        }
+        Ok(files)
     }
 
     async fn list_dates(
@@ -1207,7 +1272,10 @@ impl ObjectStorage for LocalFS {
     fn query_prefixes(&self, prefixes: Vec<String>) -> Vec<ListingTableUrl> {
         prefixes
             .into_iter()
-            .filter_map(|prefix| ListingTableUrl::parse(format!("/{prefix}")).ok())
+            .filter_map(|prefix| {
+                let path = self.root.join(prefix.trim_start_matches('/'));
+                ListingTableUrl::parse(path.to_string_lossy()).ok()
+            })
             .collect()
     }
 
@@ -4845,5 +4913,77 @@ mod upload_multipart_tests {
             true
         )));
         assert!(recorded.contains(&(root.join("stream"), true)));
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn get_object_uses_exact_prefix_match_and_does_not_escape_root() {
+        let outer = tempfile::tempdir().unwrap();
+        let data_root = outer.path().join("data");
+        std::fs::create_dir_all(&data_root).unwrap();
+        let outside_secret = outer.path().join("outside.txt");
+        std::fs::write(&outside_secret, b"outside-secret").unwrap();
+
+        let storage = LocalFS::new(data_root.clone());
+
+        // Stream named `metadata` (whose name contains `data`) under `.../data`:
+        let metadata_key = RelativePath::new("metadata/.stream/.stream.json");
+        storage
+            .put_object(metadata_key, Bytes::from_static(b"metadata-stream"), &None)
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.get_object(metadata_key, &None).await.unwrap(),
+            Bytes::from_static(b"metadata-stream")
+        );
+
+        // Stream literally named `data` under `.../data`:
+        let data_stream_key = RelativePath::new("data/.stream/.stream.json");
+        storage
+            .put_object(data_stream_key, Bytes::from_static(b"data-stream"), &None)
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.get_object(data_stream_key, &None).await.unwrap(),
+            Bytes::from_static(b"data-stream")
+        );
+
+        // Missing key whose name contains `data` returns NoSuchKey (never resolves to `/metadata/...`).
+        assert!(matches!(
+            storage
+                .get_object(RelativePath::new("metadata/missing.json"), &None)
+                .await,
+            Err(ObjectStorageError::NoSuchKey(_))
+        ));
+
+        // Legacy rooted manifest path with exact `self.root` prefix still resolves.
+        let manifest_key = RelativePath::new("logs/date=2026-01-01/manifest.json");
+        storage
+            .put_object(manifest_key, Bytes::from_static(b"manifest-body"), &None)
+            .await
+            .unwrap();
+        let rooted_manifest = format!(
+            "{}/logs/date=2026-01-01/manifest.json",
+            data_root.to_string_lossy().trim_start_matches('/')
+        );
+        assert_eq!(
+            storage
+                .get_object(RelativePath::new(&rooted_manifest), &None)
+                .await
+                .unwrap(),
+            Bytes::from_static(b"manifest-body")
+        );
+
+        // Parent traversal cannot escape `self.root`.
+        let traversal = format!(
+            "{}/../outside.txt",
+            data_root.to_string_lossy().trim_start_matches('/')
+        );
+        assert!(matches!(
+            storage
+                .get_object(RelativePath::new(&traversal), &None)
+                .await,
+            Err(ObjectStorageError::NoSuchKey(_))
+        ));
     }
 }

@@ -130,6 +130,7 @@ pub trait ParseableServer {
 
         // Create the HTTP server
         let http_server = HttpServer::new(create_app_fn)
+            .disable_signals()
             .workers(PARSEABLE.options.num_workers.as_usize())
             .keep_alive(KeepAlive::Timeout(Duration::from_secs(
                 PARSEABLE.options.keep_alive,
@@ -137,7 +138,7 @@ pub trait ParseableServer {
             .client_request_timeout(Duration::from_secs(PARSEABLE.options.request_timeout))
             .backlog(PARSEABLE.options.connection_backlog)
             .max_connections(PARSEABLE.options.max_connections)
-            .shutdown_timeout(60);
+            .shutdown_timeout(health_check::HTTP_SHUTDOWN_DRAIN_TIMEOUT.as_secs());
         tracing::info!(
             "Starting server with-\nNum workers: {}\nKeep Alive: {}\nRequest timeout: {}\nConnection backlog: {}\nMax connections: {}",
             PARSEABLE.options.num_workers,
@@ -170,19 +171,30 @@ pub trait ParseableServer {
                 discovery.stop();
             }
 
-            health_check::shutdown().await;
-
-            // Shutdown resource monitor
-            let _ = resource_shutdown_tx.send(());
-
-            // Shutdown hottier
-            if let Some(htm) = GLOBAL_HOTTIER.get() {
-                htm.abort_all().await;
-            }
-
-            // Initiate graceful shutdown
+            // Flip readiness unhealthy, stop accepting new HTTP connections, and
+            // drain in-flight HTTP requests BEFORE executing the final staging
+            // flush + upload so no request receives 200 OK after the final flush.
             info!("Graceful shutdown of HTTP server triggered");
-            srv_handle.stop(true).await;
+            let force_stop_handle = srv_handle.clone();
+            health_check::execute_graceful_shutdown(
+                health_check::HTTP_SHUTDOWN_DRAIN_TIMEOUT + Duration::from_secs(5),
+                srv_handle.stop(true),
+                move || async move {
+                    force_stop_handle.stop(false).await;
+                },
+                || async move {
+                    // Shutdown resource monitor
+                    let _ = resource_shutdown_tx.send(());
+
+                    // Shutdown hottier
+                    if let Some(htm) = GLOBAL_HOTTIER.get() {
+                        htm.abort_all().await;
+                    }
+
+                    health_check::flush_and_sync_on_shutdown().await;
+                },
+            )
+            .await;
         });
 
         // Await the HTTP server to run

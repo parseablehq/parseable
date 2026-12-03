@@ -224,6 +224,16 @@ impl TargetConfigs {
         Ok(())
     }
 
+    pub async fn delete_tenant(&self, tenant_id: &str) {
+        let tenant = if tenant_id.is_empty() {
+            DEFAULT_TENANT
+        } else {
+            tenant_id
+        };
+        let _mutation = self.lock_tenant(&Some(tenant.to_owned())).await;
+        self.target_configs.write().await.remove(tenant);
+    }
+
     pub async fn list(&self, tenant_id: &Option<String>) -> Result<Vec<Target>, AlertError> {
         let tenant_id = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
         let targets = if let Some(targets) = self.target_configs.read().await.get(tenant_id) {
@@ -509,8 +519,9 @@ impl Target {
     pub fn call(&self, context: Context) {
         trace!("target.call context- {context:?}");
         let timeout = context.notification_config.clone();
+        let target_state = timeout.state_for_target(self.id);
         let resolves = context.alert_info.alert_state;
-        let mut state = timeout.state.lock().unwrap();
+        let mut state = target_state.lock().unwrap();
         trace!("target.call state- {state:?}");
         state.alert_state = resolves;
 
@@ -524,7 +535,7 @@ impl Target {
                     state.timed_out = true;
                     state.awaiting_resolve = true;
                     drop(state);
-                    self.spawn_timeout_task(&timeout, context.clone());
+                    self.spawn_timeout_task(&timeout, target_state, context.clone());
                 }
             }
             alert_state @ AlertState::NotTriggered => {
@@ -547,9 +558,13 @@ impl Target {
         }
     }
 
-    fn spawn_timeout_task(&self, target_timeout: &NotificationConfig, alert_context: Context) {
+    fn spawn_timeout_task(
+        &self,
+        target_timeout: &NotificationConfig,
+        state: Arc<Mutex<TimeoutState>>,
+        alert_context: Context,
+    ) {
         trace!("repeat-\n{target_timeout:?}");
-        let state = Arc::clone(&target_timeout.state);
         let retry = target_timeout.times;
         let timeout = target_timeout.interval;
         let target = self.target.clone();
@@ -606,7 +621,7 @@ impl Target {
                     }
                 },
                 Retry::Finite(times) => {
-                    for _ in 0..(times - 1) {
+                    for _ in 0..times.saturating_sub(1) {
                         let current_state = if let Ok(state) =
                             alerts.get_state(alert_id, &tenant_id).await
                         {
@@ -1022,7 +1037,16 @@ pub struct NotificationConfig {
     #[serde(skip)]
     pub times: Retry,
     #[serde(skip)]
-    pub state: Arc<Mutex<TimeoutState>>,
+    pub target_states: Arc<Mutex<HashMap<Ulid, Arc<Mutex<TimeoutState>>>>>,
+}
+
+impl NotificationConfig {
+    /// Returns the independent `TimeoutState` for a specific alert target so
+    /// notifying target #1 never puts targets #2..N into timeout.
+    pub fn state_for_target(&self, target_id: Ulid) -> Arc<Mutex<TimeoutState>> {
+        let mut states = self.target_states.lock().unwrap();
+        Arc::clone(states.entry(target_id).or_default())
+    }
 }
 
 impl Default for NotificationConfig {
@@ -1030,7 +1054,7 @@ impl Default for NotificationConfig {
         Self {
             interval: 1,
             times: Retry::default(),
-            state: Arc::<Mutex<TimeoutState>>::default(),
+            target_states: Arc::default(),
         }
     }
 }
@@ -2101,6 +2125,164 @@ mod tests {
                 "expected {bad_header} to be rejected"
             );
         }
+
+        remove_policy(&tenant).await;
+    }
+
+    #[tokio::test]
+    async fn multiple_targets_have_independent_timeout_state_on_trigger_and_resolve() {
+        let tenant = unique_tenant();
+        allow_loopback(&tenant).await;
+
+        let (port_a_trig, srv_a_trig) = serve_once("200 OK");
+        let (port_b_trig, srv_b_trig) = serve_once("200 OK");
+
+        let make_hook = |port: u16, name: &str| Target {
+            id: Ulid::new(),
+            name: name.to_owned(),
+            target: TargetType::Other(OtherWebHook {
+                endpoint: format!("http://127.0.0.1:{port}/hook").parse().unwrap(),
+                headers: HashMap::new(),
+                skip_tls_check: false,
+                signing_secret: None,
+                signing_header: None,
+            }),
+            tenant: Some(tenant.clone()),
+        };
+
+        let target_a = make_hook(port_a_trig, "target-a");
+        let target_b = make_hook(port_b_trig, "target-b");
+
+        let mut ctx = context();
+        ctx.alert_info.alert_state = AlertState::Triggered;
+        ctx.notification_config = NotificationConfig {
+            interval: 60,
+            times: Retry::Finite(2),
+            target_states: Arc::default(),
+        };
+
+        // Calling target A first must mark ONLY target A timed out and must NOT
+        // put target B into timeout.
+        target_a.call(ctx.clone());
+        assert!(
+            ctx.notification_config
+                .state_for_target(target_a.id)
+                .lock()
+                .unwrap()
+                .timed_out,
+            "target A must enter timeout after firing"
+        );
+        assert!(
+            !ctx.notification_config
+                .state_for_target(target_b.id)
+                .lock()
+                .unwrap()
+                .timed_out,
+            "target B must remain unaffected by target A's timeout state"
+        );
+
+        target_b.call(ctx.clone());
+        assert!(
+            ctx.notification_config
+                .state_for_target(target_b.id)
+                .lock()
+                .unwrap()
+                .timed_out,
+            "target B must independently enter timeout after firing"
+        );
+
+        let req_a = tokio::task::spawn_blocking(move || srv_a_trig.join().unwrap())
+            .await
+            .unwrap();
+        let req_b = tokio::task::spawn_blocking(move || srv_b_trig.join().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            req_a.contains("alert message"),
+            "target A must fire on trigger"
+        );
+        assert!(
+            req_b.contains("alert message"),
+            "target B must also fire on trigger"
+        );
+
+        // Ensure both targets are actively in timeout + awaiting_resolve, then
+        // resolve: target A clearing its own `awaiting_resolve` must NOT suppress
+        // target B's resolve notification.
+        for id in [target_a.id, target_b.id] {
+            let state = ctx.notification_config.state_for_target(id);
+            let mut guard = state.lock().unwrap();
+            guard.timed_out = true;
+            guard.awaiting_resolve = true;
+        }
+        let (port_a_res, srv_a_res) = serve_once("200 OK");
+        let (port_b_res, srv_b_res) = serve_once("200 OK");
+        let target_a_res = Target {
+            id: target_a.id,
+            name: target_a.name.clone(),
+            target: TargetType::Other(OtherWebHook {
+                endpoint: format!("http://127.0.0.1:{port_a_res}/hook")
+                    .parse()
+                    .unwrap(),
+                headers: HashMap::new(),
+                skip_tls_check: false,
+                signing_secret: None,
+                signing_header: None,
+            }),
+            tenant: Some(tenant.clone()),
+        };
+        let target_b_res = Target {
+            id: target_b.id,
+            name: target_b.name.clone(),
+            target: TargetType::Other(OtherWebHook {
+                endpoint: format!("http://127.0.0.1:{port_b_res}/hook")
+                    .parse()
+                    .unwrap(),
+                headers: HashMap::new(),
+                skip_tls_check: false,
+                signing_secret: None,
+                signing_header: None,
+            }),
+            tenant: Some(tenant.clone()),
+        };
+
+        let mut resolve_ctx = ctx.clone();
+        resolve_ctx.alert_info.alert_state = AlertState::NotTriggered;
+        target_a_res.call(resolve_ctx.clone());
+        assert!(
+            !resolve_ctx
+                .notification_config
+                .state_for_target(target_a.id)
+                .lock()
+                .unwrap()
+                .awaiting_resolve
+        );
+        assert!(
+            resolve_ctx
+                .notification_config
+                .state_for_target(target_b.id)
+                .lock()
+                .unwrap()
+                .awaiting_resolve,
+            "target A resolving must not clear target B's awaiting_resolve"
+        );
+        target_b_res.call(resolve_ctx.clone());
+
+        let res_a = tokio::task::spawn_blocking(move || srv_a_res.join().unwrap())
+            .await
+            .unwrap();
+        let res_b = tokio::task::spawn_blocking(move || srv_b_res.join().unwrap())
+            .await
+            .unwrap();
+        let expected_resolved = resolve_ctx.default_resolved_string();
+        assert!(
+            res_a.contains(&expected_resolved),
+            "target A must receive resolve, got: {res_a}"
+        );
+        assert!(
+            res_b.contains(&expected_resolved),
+            "target B must also receive resolve, got: {res_b}"
+        );
 
         remove_policy(&tenant).await;
     }

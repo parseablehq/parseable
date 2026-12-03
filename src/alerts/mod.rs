@@ -728,7 +728,16 @@ impl AlertConfig {
         context.message.clone_from(&message);
 
         for target_id in &self.targets {
-            let target = TARGETS.get_target_by_id(target_id, &self.tenant_id).await?;
+            let target = match TARGETS.get_target_by_id(target_id, &self.tenant_id).await {
+                Ok(target) => target,
+                Err(e) => {
+                    tracing::error!(
+                        "Failed to load alert target {target_id} for alert {}: {e}",
+                        self.id
+                    );
+                    continue;
+                }
+            };
             if let Err(e) = target.validate_outbound_policy().await {
                 tracing::error!("Target {} failed alert policy check- {e}", target.id);
                 continue;
@@ -1770,6 +1779,7 @@ impl AlertManagerTrait for Alerts {
         }
 
         self.alerts.write().await.remove(tenant);
+        alert_types::forget_persisted_alerts_for_tenant(tenant);
     }
 }
 
@@ -2157,5 +2167,102 @@ mod promql_alert_auth_tests {
             ephemeral_res.is_ok(),
             "ephemeral authorized reader failed: {ephemeral_res:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn trigger_notifications_continues_past_missing_target_and_notifies_remaining_targets() {
+        use crate::alerts::outbound_http_policy::{ALERT_TARGET_POLICY, AlertTargetPolicyConfig};
+        use crate::alerts::target::Target;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        crate::parseable::install_default_test_parseable();
+        crate::rbac::map::SESSIONS
+            .get_or_init(|| parking_lot::RwLock::new(crate::rbac::map::Sessions::default()));
+        if crate::storage::store_metadata::STORAGE_METADATA
+            .get()
+            .is_none()
+        {
+            crate::storage::StorageMetadata::default().set_global();
+        }
+
+        let tenant = format!("alert-fanout-{}", Ulid::new().to_string().to_lowercase());
+        ALERT_TARGET_POLICY.write().await.insert(
+            tenant.clone(),
+            AlertTargetPolicyConfig {
+                allow_private: true,
+                allowed_cidrs: vec!["127.0.0.1/32".to_owned()],
+                ..Default::default()
+            },
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+                    .await
+                    .expect("second target must connect within timeout")
+                    .unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+
+        let missing_target_id = Ulid::new();
+        let valid_target_id = Ulid::new();
+        let valid_target: Target = serde_json::from_value(serde_json::json!({
+            "id": valid_target_id,
+            "name": "second-target",
+            "type": "webhook",
+            "endpoint": format!("http://127.0.0.1:{port}/notify"),
+            "tenant": tenant,
+        }))
+        .unwrap();
+        TARGETS
+            .target_configs
+            .write()
+            .await
+            .entry(tenant.clone())
+            .or_default()
+            .insert(valid_target_id, valid_target);
+
+        let mut alert: AlertConfig = serde_json::from_value(serde_json::json!({
+            "version": "v2",
+            "id": Ulid::new(),
+            "severity": "high",
+            "title": "Fanout Alert",
+            "queryType": "code",
+            "query": "SELECT COUNT(*) FROM logs",
+            "datasets": ["logs"],
+            "alertType": "threshold",
+            "thresholdConfig": {"operator": ">", "value": 1.0},
+            "evalConfig": {"rollingWindow": {"evalStart": "5m", "evalEnd": "now", "evalFrequency": 1}},
+            "targets": [missing_target_id, valid_target_id],
+            "notificationState": "notify",
+            "notificationConfig": {"interval": 1},
+            "created": chrono::Utc::now()
+        }))
+        .unwrap();
+        alert.state = AlertState::Triggered;
+        alert.tenant_id = Some(tenant.clone());
+
+        alert
+            .trigger_notifications("fanout payload".to_owned())
+            .await
+            .expect("missing target #1 must not abort target #2");
+
+        let received = server.await.unwrap();
+        assert!(
+            received.contains("fanout payload"),
+            "second target must still be notified when first target is missing, got: {received}"
+        );
+
+        TARGETS.delete_tenant(&tenant).await;
+        ALERT_TARGET_POLICY.write().await.remove(&tenant);
     }
 }

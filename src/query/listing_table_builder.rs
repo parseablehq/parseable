@@ -218,16 +218,36 @@ impl ListingTableBuilder {
                 let storage = storage.clone();
                 async move {
                     // None because no new data will be created using this method
-                    let paths = storage
+                    let dirs = storage
                         .list_dirs_relative(&prefix, &None)
                         .await
                         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                    Ok::<_, DataFusionError>(
-                        paths
-                            .into_iter()
-                            .map(|p| prefix.join(p).to_string())
-                            .collect::<Vec<_>>(),
-                    )
+                    let mut entries: Vec<String> = dirs
+                        .into_iter()
+                        .map(|p| prefix.join(p).to_string())
+                        .collect();
+
+                    // Legacy sub-hour layouts store `.parquet` leaf files directly
+                    // under `minute=MM/` with no deeper subdirectories.
+                    let is_minute_prefix = prefix
+                        .as_str()
+                        .trim_end_matches('/')
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|segment| segment.starts_with("minute="));
+                    if is_minute_prefix {
+                        let parquet_files = storage
+                            .list_parquet_files_relative(&prefix, &None)
+                            .await
+                            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                        entries.extend(
+                            parquet_files
+                                .into_iter()
+                                .map(|f| prefix.join(f).to_string()),
+                        );
+                    }
+
+                    Ok::<_, DataFusionError>(entries)
                 }
             })
             .buffered(LEGACY_LISTING_CONCURRENCY)
@@ -537,6 +557,16 @@ mod tests {
                 .push(relative_path.to_string());
             self.inner
                 .list_dirs_relative(relative_path, tenant_id)
+                .await
+        }
+
+        async fn list_parquet_files_relative(
+            &self,
+            relative_path: &RelativePath,
+            tenant_id: &Option<String>,
+        ) -> Result<Vec<String>, ObjectStorageError> {
+            self.inner
+                .list_parquet_files_relative(relative_path, tenant_id)
                 .await
         }
 
@@ -994,5 +1024,74 @@ mod tests {
         assert!(builder.listing.is_empty());
         assert_eq!(empty_storage.list_dates_count(), 0);
         assert!(empty_storage.list_dirs_relative_prefixes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn sub_hour_minute_prefix_lists_and_scans_leaf_parquet_files_on_localfs() {
+        use arrow::array::Int64Array;
+        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow::record_batch::RecordBatch;
+        use datafusion::prelude::SessionContext;
+        use parquet::arrow::ArrowWriter;
+
+        let dir = TempDir::new().unwrap();
+        let minute_dir = dir.path().join("logs/date=2026-11-28/hour=12/minute=05");
+        std::fs::create_dir_all(&minute_dir).unwrap();
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![7, 8, 9]))],
+        )
+        .unwrap();
+        let pq_path = minute_dir.join("leaf.parquet");
+        let file = std::fs::File::create(&pq_path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, Arc::clone(&schema), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let storage: Arc<dyn ObjectStorage> = Arc::new(LocalFS::new(dir.path().to_path_buf()));
+        let filters = [
+            PartialTimeFilter::Low(Bound::Included(dt(2026, 11, 28, 12, 5, 0))),
+            PartialTimeFilter::High(Bound::Excluded(dt(2026, 11, 28, 12, 6, 0))),
+        ];
+
+        let builder = ListingTableBuilder::new("logs".to_owned())
+            .populate_via_listing(storage.clone(), &filters)
+            .await
+            .unwrap();
+        assert_eq!(
+            builder.listing,
+            vec!["logs/date=2026-11-28/hour=12/minute=05/leaf.parquet".to_owned()]
+        );
+
+        let table = builder
+            .build(Arc::clone(&schema), |prefixes| {
+                storage.query_prefixes(prefixes)
+            })
+            .unwrap()
+            .expect("leaf parquet under minute=05 must produce a ListingTable");
+
+        let ctx = SessionContext::new();
+        ctx.register_table("logs", table).unwrap();
+        let batches = ctx
+            .sql("SELECT id FROM logs ORDER BY id")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .iter()
+                    .flatten()
+            })
+            .collect();
+        assert_eq!(ids, vec![7, 8, 9]);
     }
 }

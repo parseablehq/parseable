@@ -78,13 +78,30 @@ super::document_metastore::document_metastore!(
         }
 
         async fn list_tenant_candidates(&self) -> Result<Vec<String>, MetastoreError> {
-            Ok(self
+            let dirs = self
                 .storage
                 .list_dirs_relative(&RelativePathBuf::from_iter([""]), &None)
-                .await?
-                .into_iter()
-                .filter(|d| !d.starts_with('.'))
-                .collect())
+                .await?;
+            let mut candidates = Vec::new();
+            for dir in dirs {
+                if dir.starts_with('.') {
+                    continue;
+                }
+                let is_default_stream = self.stream_exists(&dir, &None).await?
+                    || self.is_stream_deleting(&dir, &None).await?
+                    || super::document_metastore::has_default_tenant_stream_markers(
+                        |path| {
+                            let storage = &self.storage;
+                            async move { storage.get_object(&path, &None).await }
+                        },
+                        &dir,
+                    )
+                    .await?;
+                if !is_default_stream {
+                    candidates.push(dir);
+                }
+            }
+            Ok(candidates)
         }
     }
 );
@@ -172,17 +189,18 @@ mod boundary_compatibility_tests {
             .await
             .unwrap();
         assert!(metastore.is_stream_deleting("logs", &None).await.unwrap());
-        let mut expected: Vec<_> = storage
-            .list_dirs_relative(RelativePath::new(""), &None)
+        // Default-tenant streams (`logs/`) must never be reported as tenant candidates,
+        // while genuine tenant directories are still returned.
+        storage
+            .put_object(
+                RelativePath::new("tenant-a/.parseable.json"),
+                Bytes::from_static(b"{}"),
+                &None,
+            )
             .await
-            .unwrap()
-            .into_iter()
-            .filter(|d| !d.starts_with('.'))
-            .collect();
-        let mut actual = metastore.list_tenant_candidates().await.unwrap();
-        expected.sort();
-        actual.sort();
-        assert_eq!(actual, expected);
+            .unwrap();
+        let actual = metastore.list_tenant_candidates().await.unwrap();
+        assert_eq!(actual, vec!["tenant-a".to_owned()]);
         metastore.delete_stream("logs", &None).await.unwrap();
         assert!(!metastore.stream_exists("logs", &None).await.unwrap());
         // Historical prefix deletion leaves the separate marker untouched.
@@ -195,6 +213,104 @@ mod boundary_compatibility_tests {
         let trait_error = metastore.delete_stream("missing", &None).await.unwrap_err();
         assert!(
             matches!(trait_error, MetastoreError::ObjectStorageError(error) if error.to_string() == raw_error)
+        );
+    }
+
+    #[tokio::test]
+    async fn default_tenant_streams_are_excluded_from_tenant_candidates_and_protected_from_delete_tenant()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(LocalFS::new(dir.path().to_owned()));
+        let metastore = ObjectStoreMetastore {
+            storage: storage.clone(),
+        };
+
+        // Create default-tenant streams using modern, legacy, and tombstoned layouts.
+        for key in [
+            "logs/.stream/.stream.json",
+            "logs/date=2026-01-01/data.parquet",
+            "legacy_stream/.stream.json",
+            "legacy_stream/date=2026-01-01/data.parquet",
+            "legacy_schema/.schema",
+            "tombstoned/.stream/.deleting",
+            "acme/.parseable.json",
+            "acme/events/.stream/.stream.json",
+            "acme/events/date=2026-01-01/data.parquet",
+        ] {
+            storage
+                .put_object(
+                    RelativePath::new(key),
+                    Bytes::from_static(b"sentinel"),
+                    &None,
+                )
+                .await
+                .unwrap();
+        }
+
+        // Only genuine tenant directory `acme` is returned; default-tenant streams are excluded.
+        let candidates = metastore.list_tenant_candidates().await.unwrap();
+        assert_eq!(candidates, vec!["acme".to_owned()]);
+
+        // Direct `delete_tenant` calls targeting default-tenant streams or invalid names must be refused.
+        for protected in [
+            "logs",
+            "legacy_stream",
+            "legacy_schema",
+            "tombstoned",
+            "",
+            crate::parseable::DEFAULT_TENANT,
+            ".hidden",
+            "acme/events",
+            "../escape",
+        ] {
+            assert!(
+                metastore.delete_tenant(protected).await.is_err(),
+                "delete_tenant({protected:?}) must be refused"
+            );
+        }
+
+        // Default-tenant stream data must still be completely intact.
+        assert_eq!(
+            storage
+                .get_object(
+                    RelativePath::new("logs/date=2026-01-01/data.parquet"),
+                    &None
+                )
+                .await
+                .unwrap(),
+            Bytes::from_static(b"sentinel")
+        );
+        assert_eq!(
+            storage
+                .get_object(
+                    RelativePath::new("legacy_stream/date=2026-01-01/data.parquet"),
+                    &None
+                )
+                .await
+                .unwrap(),
+            Bytes::from_static(b"sentinel")
+        );
+
+        // Deleting a real tenant removes its prefix while leaving default-tenant streams untouched.
+        metastore.delete_tenant("acme").await.unwrap();
+        assert!(
+            storage
+                .get_object(
+                    RelativePath::new("acme/events/date=2026-01-01/data.parquet"),
+                    &None
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            storage
+                .get_object(
+                    RelativePath::new("logs/date=2026-01-01/data.parquet"),
+                    &None
+                )
+                .await
+                .unwrap(),
+            Bytes::from_static(b"sentinel")
         );
     }
 }

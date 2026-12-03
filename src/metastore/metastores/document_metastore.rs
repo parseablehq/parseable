@@ -1460,10 +1460,45 @@ impl Metastore for $name {
     }
 
     async fn delete_tenant(&self, tenant_id: &str) -> Result<(), MetastoreError> {
+        if tenant_id.is_empty()
+            || tenant_id == crate::parseable::DEFAULT_TENANT
+            || tenant_id.starts_with('.')
+            || tenant_id.contains('/')
+            || tenant_id.contains('\\')
+        {
+            return Err(MetastoreError::ObjectStorageError(
+                ObjectStorageError::UnhandledError(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "tenant deletion requires one valid nonempty path component",
+                ))),
+            ));
+        }
+        if self.stream_exists(tenant_id, &None).await?
+            || self.is_stream_deleting(tenant_id, &None).await?
+            || $crate::metastore::metastores::document_metastore::has_default_tenant_stream_markers(
+                |path| {
+                    let storage = &self.storage;
+                    async move { storage.get_object(&path, &None).await }
+                },
+                tenant_id,
+            )
+            .await?
+        {
+            return Err(MetastoreError::ObjectStorageError(
+                ObjectStorageError::UnhandledError(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "tenant {tenant_id} collides with a default-tenant stream; refusing data deletion"
+                    ),
+                ))),
+            ));
+        }
         self.storage
             .delete_prefix(&RelativePathBuf::from(tenant_id), &None)
             .await
-            .map_err(MetastoreError::ObjectStorageError)
+            .map_err(MetastoreError::ObjectStorageError)?;
+        crate::metastore::metadata_cache::METADATA_CACHE.invalidate_tenant(tenant_id);
+        Ok(())
     }
 
     async fn get_ingestor_metadata(&self) -> Result<Vec<Bytes>, MetastoreError> {
@@ -1659,6 +1694,37 @@ pub(crate) async fn collect_dataset_probes<T, E>(
         .buffer_unordered(16)
         .try_collect()
         .await
+}
+
+/// Returns `true` if `candidate` contains legacy or schema-only default-tenant
+/// stream markers at the bucket root (`<candidate>/.stream/.schema`,
+/// `<candidate>/.stream.json`, or `<candidate>/.schema`).
+pub(crate) async fn has_default_tenant_stream_markers<F, Fut>(
+    mut get_object: F,
+    candidate: &str,
+) -> Result<bool, crate::metastore::MetastoreError>
+where
+    F: FnMut(relative_path::RelativePathBuf) -> Fut,
+    Fut: std::future::Future<Output = Result<bytes::Bytes, crate::storage::ObjectStorageError>>,
+{
+    for parts in [
+        &[candidate, crate::storage::STREAM_ROOT_DIRECTORY, ".schema"][..],
+        &[
+            candidate,
+            crate::storage::STREAM_ROOT_DIRECTORY,
+            ".deleting",
+        ][..],
+        &[candidate, ".stream.json"][..],
+        &[candidate, ".schema"][..],
+    ] {
+        let path = relative_path::RelativePathBuf::from_iter(parts.iter().copied());
+        match get_object(path).await {
+            Ok(_) => return Ok(true),
+            Err(crate::storage::ObjectStorageError::NoSuchKey(_)) => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(false)
 }
 
 /// Classification belongs to the shared document layer. Never reconstruct a key.

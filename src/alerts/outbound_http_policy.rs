@@ -76,6 +76,16 @@ pub async fn replace_policy(
     Ok(())
 }
 
+/// Drops any cached outbound HTTP policy for a deleted tenant.
+pub async fn delete_tenant_policy(tenant_id: &str) {
+    let tenant = if tenant_id.is_empty() {
+        crate::parseable::DEFAULT_TENANT
+    } else {
+        tenant_id
+    };
+    ALERT_TARGET_POLICY.write().await.remove(tenant);
+}
+
 // Validate admin-supplied policy before it is stored or used for target checks.
 pub fn validate_policy(policy: &AlertTargetPolicyConfig) -> Result<(), OutboundPolicyError> {
     let allowed = parse_cidrs(&policy.allowed_cidrs)?;

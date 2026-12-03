@@ -1378,12 +1378,10 @@ impl ObjectStorage for S3 {
             }
         };
 
-        Ok(resp
-            .common_prefixes
-            .iter()
-            .flat_map(|path| path.parts())
-            .map(|name| name.as_ref().to_string())
-            .collect::<Vec<_>>())
+        Ok(crate::storage::object_storage::immediate_child_dirs(
+            &pre,
+            &resp.common_prefixes,
+        ))
     }
 
     async fn list_dirs_relative(
@@ -1416,12 +1414,10 @@ impl ObjectStorage for S3 {
             }
         };
 
-        Ok(resp
-            .common_prefixes
-            .iter()
-            .flat_map(|path| path.parts())
-            .map(|name| name.as_ref().to_string())
-            .collect::<Vec<_>>())
+        Ok(crate::storage::object_storage::immediate_child_dirs(
+            &prefix,
+            &resp.common_prefixes,
+        ))
     }
 
     fn get_bucket_name(&self) -> String {

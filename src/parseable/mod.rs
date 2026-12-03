@@ -1568,9 +1568,47 @@ impl Parseable {
     }
 
     pub async fn delete_tenant(&self, tenant_id: &str) -> Result<(), anyhow::Error> {
+        if tenant_id.is_empty()
+            || tenant_id == DEFAULT_TENANT
+            || tenant_id.starts_with('.')
+            || tenant_id.contains('/')
+            || tenant_id.contains('\\')
+        {
+            return Err(anyhow::anyhow!(
+                "Invalid tenant id for deletion: {tenant_id}"
+            ));
+        }
+
+        // Remove tenant from metadata/registry first so new hot-tier/request
+        // admissions immediately reject it.
+        if let Ok(mut tenants) = self.tenants.write() {
+            tenants.retain(|t| t != tenant_id);
+        }
+        TENANT_METADATA.delete_tenant(tenant_id);
+
         if let Some(hot_tier_manager) = GLOBAL_HOTTIER.get() {
             hot_tier_manager.cleanup_tenant(tenant_id).await;
         }
+
+        // Tear down tenant alert tasks, persisted-alert/target/policy caches,
+        // dashboards, filters, and metastore metadata caches.
+        let alerts_manager = crate::alerts::ALERTS.read().await.clone();
+        if let Some(alerts) = alerts_manager {
+            alerts.delete_all_for_tenant(tenant_id).await;
+        } else {
+            crate::alerts::alert_types::forget_persisted_alerts_for_tenant(tenant_id);
+        }
+        crate::alerts::target::TARGETS
+            .delete_tenant(tenant_id)
+            .await;
+        crate::alerts::outbound_http_policy::delete_tenant_policy(tenant_id).await;
+        crate::users::dashboards::DASHBOARDS
+            .delete_tenant(tenant_id)
+            .await;
+        crate::users::filters::FILTERS
+            .delete_tenant(tenant_id)
+            .await;
+        crate::metastore::metadata_cache::METADATA_CACHE.invalidate_tenant(tenant_id);
 
         // delete users and sessions
         let users = mut_users().remove(tenant_id);
@@ -1579,6 +1617,7 @@ impl Parseable {
                 Users.delete_user(&userid, &user.tenant);
             }
         }
+        crate::rbac::map::mut_sessions().remove_tenant_sessions(tenant_id);
 
         // delete roles
         mut_roles().remove(tenant_id);
@@ -1586,16 +1625,28 @@ impl Parseable {
         // delete user group
         write_user_groups().remove(tenant_id);
 
-        // delete streams
-        if let Ok(mut streams) = PARSEABLE.streams.write() {
-            streams.remove(tenant_id);
+        // Fence and remove all tenant stream writers before deleting local staging
+        // so in-flight writers or periodic sync cannot repopulate the directory.
+        let removed_streams = self.streams.delete_tenant(tenant_id);
+        let tenant_opt = Some(tenant_id.to_owned());
+        for stream_name in removed_streams {
+            let _ = crate::stats::delete_stats(&stream_name, "json", &tenant_opt);
         }
 
-        // delete from in-mem
-        if let Ok(mut tenants) = self.tenants.write() {
-            tenants.retain(|t| t != tenant_id);
+        // Remove `<local_staging>/<tenant>/` on disk so old staged rows cannot
+        // resurrect if a tenant with the same ID is recreated later.
+        let tenant_staging_dir = self.options.staging_dir().join(tenant_id);
+        if let Err(err) = std::fs::remove_dir_all(&tenant_staging_dir)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                tenant = tenant_id,
+                path = %tenant_staging_dir.display(),
+                %err,
+                "Failed to remove local staging directory for deleted tenant"
+            );
         }
-        TENANT_METADATA.delete_tenant(tenant_id);
+
         if let Some(hot_tier_manager) = GLOBAL_HOTTIER.get() {
             hot_tier_manager.finish_tenant_cleanup(tenant_id).await;
         }
@@ -2461,5 +2512,110 @@ mod tests {
             .unwrap();
         assert!(existed);
         assert!(Arc::ptr_eq(&created_stream, &existing_stream));
+    }
+
+    #[tokio::test]
+    async fn delete_tenant_fences_writers_removes_staging_and_clears_alert_and_target_caches() {
+        install_default_test_parseable();
+        crate::rbac::map::USERS
+            .get_or_init(|| parking_lot::RwLock::new(crate::rbac::map::Users::default()));
+        crate::rbac::map::SESSIONS
+            .get_or_init(|| parking_lot::RwLock::new(crate::rbac::map::Sessions::default()));
+        crate::rbac::map::USER_GROUPS
+            .get_or_init(|| parking_lot::RwLock::new(crate::rbac::map::UserGroups::default()));
+        crate::rbac::map::ROLES
+            .get_or_init(|| parking_lot::RwLock::new(crate::rbac::map::Roles::default()));
+
+        let tenant_id = format!(
+            "tenant-del-{}",
+            ulid::Ulid::new().to_string().to_lowercase()
+        );
+        let tenant_opt = Some(tenant_id.clone());
+
+        // Populate tenant stream + staged file on disk + in-flight cloned StreamRef.
+        let stream = PARSEABLE.get_or_create_stream("events", &tenant_opt);
+        std::fs::create_dir_all(&stream.data_path).unwrap();
+        let staged_file = stream.data_path.join("2026-01-01-00-00.arrows");
+        std::fs::write(&staged_file, b"stale-staged-rows").unwrap();
+        assert!(staged_file.exists());
+
+        // Populate tenant target and outbound policy caches.
+        let target_id = ulid::Ulid::new();
+        let target: crate::alerts::target::Target = serde_json::from_value(serde_json::json!({
+            "id": target_id,
+            "name": "hook",
+            "type": "slack",
+            "endpoint": "https://hooks.slack.com/services/T0/B0/XX",
+            "tenant": tenant_id,
+        }))
+        .unwrap();
+        {
+            let mut target_map = crate::alerts::target::TARGETS.target_configs.write().await;
+            target_map
+                .entry(tenant_id.clone())
+                .or_default()
+                .insert(target_id, target);
+        }
+        {
+            let mut policies = crate::alerts::outbound_http_policy::ALERT_TARGET_POLICY
+                .write()
+                .await;
+            policies.insert(
+                tenant_id.clone(),
+                crate::alerts::outbound_http_policy::AlertTargetPolicyConfig::default(),
+            );
+        }
+
+        // Delete the tenant.
+        PARSEABLE.delete_tenant(&tenant_id).await.unwrap();
+
+        // 1. Cloned in-flight stream writer is fenced and rejects further writes/schema staging.
+        assert!(stream.is_deleted());
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "msg",
+            arrow_schema::DataType::Utf8,
+            true,
+        )]));
+        let batch = arrow::record_batch::RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(arrow::array::StringArray::from(vec!["late"]))],
+        )
+        .unwrap();
+        assert!(matches!(
+            stream.push(
+                "k",
+                &batch,
+                chrono::Utc::now().naive_utc(),
+                &HashMap::new(),
+                StreamType::UserDefined,
+            ),
+            Err(crate::parseable::staging::StagingError::StreamNotFound(_))
+        ));
+        assert!(matches!(
+            stream.stage_schema_file(schema.as_ref().clone()),
+            Err(crate::parseable::staging::StagingError::StreamNotFound(_))
+        ));
+
+        // 2. `<local_staging>/<tenant>/` was completely deleted and NOT recreated by fenced writes.
+        let tenant_staging_dir = PARSEABLE.options.staging_dir().join(&tenant_id);
+        assert!(
+            !tenant_staging_dir.exists(),
+            "tenant staging dir must be removed and remain absent after fenced write attempts"
+        );
+
+        // 3. Target and outbound policy caches for the deleted tenant are torn down.
+        assert!(
+            crate::alerts::target::TARGETS
+                .list(&tenant_opt)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !crate::alerts::outbound_http_policy::ALERT_TARGET_POLICY
+                .read()
+                .await
+                .contains_key(&tenant_id)
+        );
     }
 }

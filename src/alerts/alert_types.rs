@@ -107,6 +107,17 @@ pub(crate) fn forget_persisted_alert(id: Ulid, tenant_id: &Option<String>) {
     PERSISTED_ALERTS.remove(&persisted_key(id, tenant_id));
 }
 
+/// Drops all cached persistence entries for a deleted tenant so a recreated
+/// tenant does not skip persisting freshly created alerts.
+pub(crate) fn forget_persisted_alerts_for_tenant(tenant_id: &str) {
+    let tenant = if tenant_id.is_empty() {
+        DEFAULT_TENANT
+    } else {
+        tenant_id
+    };
+    PERSISTED_ALERTS.retain(|(entry_tenant, _), _| entry_tenant != tenant);
+}
+
 /// Whether the config serialized as `bytes` was written by this process
 /// within the refresh window. Never holds a map guard past the call.
 fn config_already_persisted(key: &(String, Ulid), bytes: &[u8], now: DateTime<Utc>) -> bool {

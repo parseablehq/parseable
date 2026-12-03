@@ -1051,6 +1051,18 @@ pub trait ObjectStorage: std::any::Any + Debug + Send + Sync {
         relative_path: &RelativePath,
         tenant_id: &Option<String>,
     ) -> Result<Vec<String>, ObjectStorageError>;
+    /// Lists immediate `.parquet` leaf files directly beneath `relative_path`.
+    /// Used by legacy sub-hour `minute=MM/` listing where Parquet files live
+    /// directly under the minute directory with no further subdirectories.
+    async fn list_parquet_files_relative(
+        &self,
+        relative_path: &RelativePath,
+        _tenant_id: &Option<String>,
+    ) -> Result<Vec<String>, ObjectStorageError> {
+        let prefix = object_store::path::Path::from(relative_path.as_str());
+        let listing = self.list_with_delimiter(Some(prefix.clone())).await?;
+        Ok(immediate_parquet_files(&prefix, &listing.objects))
+    }
 
     async fn list_dates(
         &self,
@@ -2789,6 +2801,62 @@ pub fn target_json_path(target_id: &Ulid, tenant_id: &Option<String>) -> Relativ
 }
 
 /// Constructs the path for storing outbound HTTP policy JSON files
+/// Extracts only immediate child directory names beneath `prefix` from
+/// `ListResult::common_prefixes`, never leaking ancestor path segments.
+pub(crate) fn immediate_child_dirs(
+    prefix: &object_store::path::Path,
+    common_prefixes: &[object_store::path::Path],
+) -> Vec<String> {
+    let prefix_parts: Vec<_> = prefix.parts().collect();
+    let mut seen = HashSet::new();
+    let mut dirs = Vec::new();
+    for path in common_prefixes {
+        let mut parts = path.parts();
+        if !prefix_parts
+            .iter()
+            .all(|expected| parts.next().as_ref() == Some(expected))
+        {
+            continue;
+        }
+        if let Some(child) = parts.next() {
+            let name = child.as_ref().to_string();
+            if !name.is_empty() && seen.insert(name.clone()) {
+                dirs.push(name);
+            }
+        }
+    }
+    dirs
+}
+
+/// Extracts immediate `.parquet` leaf filenames directly beneath `prefix` from
+/// `ListResult::objects`.
+pub(crate) fn immediate_parquet_files(
+    prefix: &object_store::path::Path,
+    objects: &[object_store::ObjectMeta],
+) -> Vec<String> {
+    let prefix_parts: Vec<_> = prefix.parts().collect();
+    let mut seen = HashSet::new();
+    let mut files = Vec::new();
+    for obj in objects {
+        let mut parts = obj.location.parts();
+        if !prefix_parts
+            .iter()
+            .all(|expected| parts.next().as_ref() == Some(expected))
+        {
+            continue;
+        }
+        if let Some(file) = parts.next()
+            && parts.next().is_none()
+        {
+            let name = file.as_ref();
+            if name.ends_with(".parquet") && seen.insert(name.to_owned()) {
+                files.push(name.to_owned());
+            }
+        }
+    }
+    files
+}
+
 /// Format: "<tenant>/settings/outbound_http_policy.json"
 #[inline(always)]
 pub fn outbound_http_policy_json_path(tenant_id: &Option<String>) -> RelativePathBuf {
@@ -4750,5 +4818,49 @@ mod directory_marker_tests {
         assert!(common.is_empty());
         assert_eq!(objects.len(), 1);
         assert!(is_delimiter_listing_marker(Some(&prefix), &objects[0]));
+    }
+
+    #[test]
+    fn immediate_child_dirs_and_parquet_files_never_leak_ancestor_segments() {
+        use super::{immediate_child_dirs, immediate_parquet_files};
+        let prefix = Path::from("logs/date=2026-11-28/hour=12");
+        let common_prefixes = vec![
+            Path::from("logs/date=2026-11-28/hour=12/minute=00"),
+            Path::from("logs/date=2026-11-28/hour=12/minute=01"),
+            Path::from("logs/date=2026-11-28/hour=12/minute=01"),
+            Path::from("other/date=2026-11-28/hour=12/minute=99"),
+        ];
+        assert_eq!(
+            immediate_child_dirs(&prefix, &common_prefixes),
+            vec!["minute=00".to_owned(), "minute=01".to_owned()]
+        );
+
+        // Root listing returns only top-level directory names.
+        let root = Path::from("");
+        let root_prefixes = vec![Path::from("acme"), Path::from("logs")];
+        assert_eq!(
+            immediate_child_dirs(&root, &root_prefixes),
+            vec!["acme".to_owned(), "logs".to_owned()]
+        );
+
+        // Immediate parquet files exclude non-parquet files and deeper nested files.
+        let minute_prefix = Path::from("logs/date=2026-11-28/hour=12/minute=05");
+        let make_meta = |loc: &str| object_store::ObjectMeta {
+            location: Path::from(loc),
+            last_modified: chrono::Utc::now(),
+            size: 128,
+            e_tag: None,
+            version: None,
+        };
+        let objects = vec![
+            make_meta("logs/date=2026-11-28/hour=12/minute=05/a.parquet"),
+            make_meta("logs/date=2026-11-28/hour=12/minute=05/b.parquet"),
+            make_meta("logs/date=2026-11-28/hour=12/minute=05/manifest.json"),
+            make_meta("logs/date=2026-11-28/hour=12/minute=05/sub/nested.parquet"),
+        ];
+        assert_eq!(
+            immediate_parquet_files(&minute_prefix, &objects),
+            vec!["a.parquet".to_owned(), "b.parquet".to_owned()]
+        );
     }
 }

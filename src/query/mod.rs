@@ -202,7 +202,44 @@ fn get_schema_provider(
     }
 }
 
-fn request_context(state: SessionState) -> SessionContext {
+/// Per-request temporary record batches (e.g., recent ingestor batches fetched
+/// by Flight `DoGet` on a query node). Attached to a request's `SessionConfig`
+/// so concurrent requests stay completely isolated from global stream staging
+/// and automatically clean up on drop (both on success and error).
+#[derive(Debug, Default)]
+pub struct RequestScopedStaging {
+    batches: std::collections::HashMap<(String, Option<String>), Vec<RecordBatch>>,
+}
+
+impl RequestScopedStaging {
+    pub fn with_batch(stream_name: String, tenant_id: Option<String>, batch: RecordBatch) -> Self {
+        let mut staging = Self::default();
+        if batch.num_rows() > 0 {
+            staging
+                .batches
+                .entry((stream_name, tenant_id))
+                .or_default()
+                .push(batch);
+        }
+        staging
+    }
+
+    pub fn batches_for(&self, stream_name: &str, tenant_id: &Option<String>) -> &[RecordBatch] {
+        self.batches
+            .get(&(stream_name.to_owned(), tenant_id.clone()))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+}
+
+fn request_context(
+    state: SessionState,
+    temporary_staging: Option<Arc<RequestScopedStaging>>,
+) -> SessionContext {
+    let mut state = state;
+    if let Some(staging) = temporary_staging {
+        state.config_mut().set_extension(staging);
+    }
     request_context_with(state, PARSEABLE.options.small_file_cache_trust_immutable)
 }
 
@@ -572,6 +609,15 @@ fn query_disk_manager(spill_dir: Option<&Path>) -> Option<Arc<DiskManager>> {
 /// This function executes a query on the dedicated runtime, ensuring that the query is not isolated to a single thread/CPU
 /// at a time and has access to the entire thread pool, enabling better concurrent processing, and thus quicker results.
 pub async fn execute(query: Query, is_streaming: bool, tenant_id: &Option<String>) -> QueryResult {
+    execute_with_temporary_staging(query, is_streaming, tenant_id, None).await
+}
+
+pub async fn execute_with_temporary_staging(
+    query: Query,
+    is_streaming: bool,
+    tenant_id: &Option<String>,
+    temporary_staging: Option<Arc<RequestScopedStaging>>,
+) -> QueryResult {
     let id = tenant_id.clone();
 
     // before executing query, check whether enough memory is available or not
@@ -583,7 +629,7 @@ pub async fn execute(query: Query, is_streaming: bool, tenant_id: &Option<String
         let sql_timeout = sql_timeout_secs();
         tokio::time::timeout(
             std::time::Duration::from_secs(sql_timeout),
-            query.execute(is_streaming, &id),
+            query.execute_with_temporary_staging(is_streaming, &id, temporary_staging),
         )
         .await
         .map_err(|e| ExecuteError::Timeout(e, sql_timeout))?
@@ -790,12 +836,23 @@ impl Query {
         )
     )]
     pub async fn execute(&self, is_streaming: bool, tenant_id: &Option<String>) -> QueryResult {
+        self.execute_with_temporary_staging(is_streaming, tenant_id, None)
+            .await
+    }
+
+    pub async fn execute_with_temporary_staging(
+        &self,
+        is_streaming: bool,
+        tenant_id: &Option<String>,
+        temporary_staging: Option<Arc<RequestScopedStaging>>,
+    ) -> QueryResult {
         // Last line of defence for the read-only policy: whatever produced
         // this plan, nothing that writes or changes the session is executed.
         read_only::verify_read_only_plan(&self.raw_logical_plan)?;
         // The catalog session is process-wide. Attach a fresh validation view
-        // only to this execution, retaining it through planning and streaming.
-        let ctx = request_context(QUERY_SESSION.get_ctx().state());
+        // (and any request-scoped temporary staging) only to this execution,
+        // retaining it through planning and streaming.
+        let ctx = request_context(QUERY_SESSION.get_ctx().state(), temporary_staging);
         let mut logical_plan = self.final_logical_plan(tenant_id);
         let (hot_tier_guards, guarded_hot_tier_streams) =
             hot_tier_query_guards(&logical_plan, &self.time_range).await?;

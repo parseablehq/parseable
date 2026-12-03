@@ -188,7 +188,9 @@ impl ParseableServer for Server {
                     "Startup sync exited before signaling snapshot completion; starting periodic sync"
                 );
             }
-            sync::handler(cancel_rx)
+            if let Err(err) = sync::handler(cancel_rx) {
+                tracing::error!("Sync handler exited with error: {err:?}");
+            }
         });
 
         if PARSEABLE.options.send_analytics {

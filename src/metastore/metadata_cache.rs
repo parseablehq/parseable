@@ -192,7 +192,7 @@ impl CacheWeight for HashSet<String> {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) struct StreamKey {
-    tenant: Option<String>,
+    pub(super) tenant: Option<String>,
     stream: String,
 }
 
@@ -1007,6 +1007,85 @@ impl MetadataCache {
         self.invalidate_stream(stream, tenant);
         let old_listing = lock(&self.inner).listings.remove(&tenant_key(tenant));
         drop(old_listing);
+    }
+
+    /// Drop every cached entry belonging to a deleted tenant.
+    pub fn invalidate_tenant(&self, tenant: &str) {
+        let key = tenant_key(&Some(tenant.to_owned()));
+        if LazyLock::get(&METADATA_CACHE).is_some_and(|global| std::ptr::eq(self, global)) {
+            super::decoded_manifest_cache::DECODED_MANIFEST_CACHE.invalidate_tenant(&key);
+        }
+        let (old_formats, old_jsons, old_dates, old_manifests, old_listing) = {
+            let mut inner = lock(&self.inner);
+            let format_keys: Vec<_> = inner
+                .formats
+                .slots
+                .keys()
+                .filter(|k| k.tenant == key)
+                .cloned()
+                .collect();
+            let old_formats: Vec<_> = format_keys
+                .into_iter()
+                .filter_map(|k| inner.formats.remove(&k))
+                .collect();
+            let json_keys: Vec<_> = inner
+                .all_stream_jsons
+                .slots
+                .keys()
+                .filter(|k| k.tenant == key)
+                .cloned()
+                .collect();
+            let old_jsons: Vec<_> = json_keys
+                .into_iter()
+                .filter_map(|k| inner.all_stream_jsons.remove(&k))
+                .collect();
+            let date_keys: Vec<_> = inner
+                .stream_dates
+                .slots
+                .keys()
+                .filter(|k| k.tenant == key)
+                .cloned()
+                .collect();
+            let old_dates: Vec<_> = date_keys
+                .into_iter()
+                .filter_map(|k| inner.stream_dates.remove(&k))
+                .collect();
+            let manifest_stream_keys: Vec<_> = inner
+                .manifests
+                .index
+                .keys()
+                .filter(|k| k.tenant == key)
+                .cloned()
+                .collect();
+            let mut old_manifests = Vec::new();
+            for stream_key in manifest_stream_keys {
+                let manifest_keys = inner
+                    .manifests
+                    .index
+                    .remove(&stream_key)
+                    .unwrap_or_default();
+                for manifest_key in manifest_keys {
+                    if let Some(slot) = inner.manifests.remove(&manifest_key) {
+                        old_manifests.push(slot);
+                    }
+                }
+            }
+            let old_listing = inner.listings.remove(&key);
+            (
+                old_formats,
+                old_jsons,
+                old_dates,
+                old_manifests,
+                old_listing,
+            )
+        };
+        drop((
+            old_formats,
+            old_jsons,
+            old_dates,
+            old_manifests,
+            old_listing,
+        ));
     }
 }
 

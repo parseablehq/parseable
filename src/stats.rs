@@ -22,7 +22,7 @@ use std::sync::Arc;
 use once_cell::sync::Lazy;
 use prometheus::core::Collector;
 use prometheus::proto::MetricFamily;
-use prometheus::{IntCounterVec, IntGaugeVec};
+use prometheus::{IntCounterVec, IntGauge, IntGaugeVec};
 use tracing::warn;
 
 use crate::metrics::{
@@ -52,6 +52,33 @@ pub struct FullStats {
     pub deleted_stats: Stats,
 }
 
+#[inline]
+fn non_negative_gauge_u64(gauge: &IntGauge) -> u64 {
+    u64::try_from(gauge.get()).unwrap_or(0)
+}
+
+#[inline]
+fn saturating_add_gauge(gauge: &IntGauge, delta: u64) {
+    let current = gauge.get().max(0) as u64;
+    let headroom = (i64::MAX as u64).saturating_sub(current);
+    let add = delta.min(headroom) as i64;
+    if add > 0 {
+        gauge.add(add);
+    }
+}
+
+#[inline]
+fn saturating_sub_gauge(gauge: &IntGauge, delta: u64) {
+    let current = u64::try_from(gauge.get()).unwrap_or(0);
+    let sub = delta.min(current).min(i64::MAX as u64) as i64;
+    if sub > 0 {
+        gauge.sub(sub);
+    }
+    if gauge.get() < 0 {
+        gauge.set(0);
+    }
+}
+
 pub fn get_current_stats(
     stream_name: &str,
     format: &'static str,
@@ -60,42 +87,51 @@ pub fn get_current_stats(
     let event_labels = event_labels(stream_name, format, tenant_id);
     let storage_size_labels = storage_size_labels(stream_name, tenant_id);
 
-    let events_ingested = EVENTS_INGESTED
-        .get_metric_with_label_values(&event_labels)
-        .ok()?
-        .get() as u64;
-    let ingestion_size = EVENTS_INGESTED_SIZE
-        .get_metric_with_label_values(&event_labels)
-        .ok()?
-        .get() as u64;
-    let storage_size = STORAGE_SIZE
-        .get_metric_with_label_values(&storage_size_labels)
-        .ok()?
-        .get() as u64;
-    let events_deleted = EVENTS_DELETED
-        .get_metric_with_label_values(&event_labels)
-        .ok()?
-        .get() as u64;
-    let events_deleted_size = EVENTS_DELETED_SIZE
-        .get_metric_with_label_values(&event_labels)
-        .ok()?
-        .get() as u64;
-    let deleted_events_storage_size = DELETED_EVENTS_STORAGE_SIZE
-        .get_metric_with_label_values(&storage_size_labels)
-        .ok()?
-        .get() as u64;
-    let lifetime_events_ingested = LIFETIME_EVENTS_INGESTED
-        .get_metric_with_label_values(&event_labels)
-        .ok()?
-        .get() as u64;
-    let lifetime_ingestion_size = LIFETIME_EVENTS_INGESTED_SIZE
-        .get_metric_with_label_values(&event_labels)
-        .ok()?
-        .get() as u64;
-    let lifetime_events_storage_size = LIFETIME_EVENTS_STORAGE_SIZE
-        .get_metric_with_label_values(&storage_size_labels)
-        .ok()?
-        .get() as u64;
+    let events_ingested = non_negative_gauge_u64(
+        &EVENTS_INGESTED
+            .get_metric_with_label_values(&event_labels)
+            .ok()?,
+    );
+    let ingestion_size = non_negative_gauge_u64(
+        &EVENTS_INGESTED_SIZE
+            .get_metric_with_label_values(&event_labels)
+            .ok()?,
+    );
+    let storage_size = non_negative_gauge_u64(
+        &STORAGE_SIZE
+            .get_metric_with_label_values(&storage_size_labels)
+            .ok()?,
+    );
+    let events_deleted = non_negative_gauge_u64(
+        &EVENTS_DELETED
+            .get_metric_with_label_values(&event_labels)
+            .ok()?,
+    );
+    let events_deleted_size = non_negative_gauge_u64(
+        &EVENTS_DELETED_SIZE
+            .get_metric_with_label_values(&event_labels)
+            .ok()?,
+    );
+    let deleted_events_storage_size = non_negative_gauge_u64(
+        &DELETED_EVENTS_STORAGE_SIZE
+            .get_metric_with_label_values(&storage_size_labels)
+            .ok()?,
+    );
+    let lifetime_events_ingested = non_negative_gauge_u64(
+        &LIFETIME_EVENTS_INGESTED
+            .get_metric_with_label_values(&event_labels)
+            .ok()?,
+    );
+    let lifetime_ingestion_size = non_negative_gauge_u64(
+        &LIFETIME_EVENTS_INGESTED_SIZE
+            .get_metric_with_label_values(&event_labels)
+            .ok()?,
+    );
+    let lifetime_events_storage_size = non_negative_gauge_u64(
+        &LIFETIME_EVENTS_STORAGE_SIZE
+            .get_metric_with_label_values(&storage_size_labels)
+            .ok()?,
+    );
 
     Some(FullStats {
         lifetime_stats: Stats {
@@ -123,9 +159,9 @@ pub async fn update_deleted_stats(
     dates: Vec<String>,
     tenant_id: &Option<String>,
 ) -> Result<(), ObjectStorageError> {
-    let mut num_row: i64 = 0;
-    let mut storage_size: i64 = 0;
-    let mut ingestion_size: i64 = 0;
+    let mut num_row: u64 = 0;
+    let mut storage_size: u64 = 0;
+    let mut ingestion_size: u64 = 0;
     let tenant = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
     let mut manifests = meta.snapshot.manifest_list;
     manifests.retain(|item| dates.iter().any(|date| item.manifest_path.contains(date)));
@@ -152,29 +188,35 @@ pub async fn update_deleted_stats(
                 tenant,
             ]);
 
-            num_row += manifest.events_ingested as i64;
-            ingestion_size += manifest.ingestion_size as i64;
-            storage_size += manifest.storage_size as i64;
+            num_row = num_row.saturating_add(manifest.events_ingested);
+            ingestion_size = ingestion_size.saturating_add(manifest.ingestion_size);
+            storage_size = storage_size.saturating_add(manifest.storage_size);
         }
     }
-    EVENTS_DELETED
-        .with_label_values(&[stream_name, "json", tenant])
-        .add(num_row);
-    EVENTS_DELETED_SIZE
-        .with_label_values(&[stream_name, "json", tenant])
-        .add(ingestion_size);
-    DELETED_EVENTS_STORAGE_SIZE
-        .with_label_values(&["data", stream_name, "parquet", tenant])
-        .add(storage_size);
-    EVENTS_INGESTED
-        .with_label_values(&[stream_name, "json", tenant])
-        .sub(num_row);
-    EVENTS_INGESTED_SIZE
-        .with_label_values(&[stream_name, "json", tenant])
-        .sub(ingestion_size);
-    STORAGE_SIZE
-        .with_label_values(&["data", stream_name, "parquet", tenant])
-        .sub(storage_size);
+    saturating_add_gauge(
+        &EVENTS_DELETED.with_label_values(&[stream_name, "json", tenant]),
+        num_row,
+    );
+    saturating_add_gauge(
+        &EVENTS_DELETED_SIZE.with_label_values(&[stream_name, "json", tenant]),
+        ingestion_size,
+    );
+    saturating_add_gauge(
+        &DELETED_EVENTS_STORAGE_SIZE.with_label_values(&["data", stream_name, "parquet", tenant]),
+        storage_size,
+    );
+    saturating_sub_gauge(
+        &EVENTS_INGESTED.with_label_values(&[stream_name, "json", tenant]),
+        num_row,
+    );
+    saturating_sub_gauge(
+        &EVENTS_INGESTED_SIZE.with_label_values(&[stream_name, "json", tenant]),
+        ingestion_size,
+    );
+    saturating_sub_gauge(
+        &STORAGE_SIZE.with_label_values(&["data", stream_name, "parquet", tenant]),
+        storage_size,
+    );
     let stats = get_current_stats(stream_name, "json", tenant_id);
     if let Some(stats) = stats
         && let Err(e) = storage.put_stats(stream_name, &stats, tenant_id).await
@@ -210,9 +252,21 @@ pub fn delete_stats(
 
     remove_staged_schema_labels(stream_name, tenant_id);
 
-    delete_with_label_prefix(&EVENTS_INGESTED_DATE, &event_labels);
-    delete_with_label_prefix(&EVENTS_INGESTED_SIZE_DATE, &event_labels);
-    delete_with_label_prefix(&EVENTS_STORAGE_SIZE_DATE, &storage_size_labels);
+    let tenant = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
+    let event_label_pairs = [
+        ("stream", stream_name),
+        ("format", format),
+        ("tenant_id", tenant),
+    ];
+    let storage_label_pairs = [
+        ("type", "data"),
+        ("stream", stream_name),
+        ("format", "parquet"),
+        ("tenant_id", tenant),
+    ];
+    delete_with_label_pairs(&EVENTS_INGESTED_DATE, &event_label_pairs);
+    delete_with_label_pairs(&EVENTS_INGESTED_SIZE_DATE, &event_label_pairs);
+    delete_with_label_pairs(&EVENTS_STORAGE_SIZE_DATE, &storage_label_pairs);
 
     Ok(())
 }
@@ -238,7 +292,7 @@ fn remove_label_values(lazy_static: &Lazy<IntGaugeVec>, event_labels: &[&str]) {
     }
 }
 
-fn delete_with_label_prefix(metrics: &IntCounterVec, prefix: &[&str]) {
+fn delete_with_label_pairs(metrics: &IntCounterVec, expected_labels: &[(&str, &str)]) {
     let families: Vec<MetricFamily> = metrics.collect().into_iter().collect();
     for metric in families.iter().flat_map(|m| m.get_metric()) {
         let label_map: HashMap<&str, &str> = metric
@@ -247,10 +301,13 @@ fn delete_with_label_prefix(metrics: &IntCounterVec, prefix: &[&str]) {
             .map(|l| (l.get_name(), l.get_value()))
             .collect();
 
-        // Check if all prefix elements are present in label values
-        let all_prefixes_found = prefix.iter().all(|p| label_map.values().any(|v| v == p));
+        // Match exact (label_name, label_value) pairs so deleting a stream named
+        // e.g. `json`, `data`, or `parquet` never matches another stream's series.
+        let all_match = expected_labels
+            .iter()
+            .all(|(name, value)| label_map.get(name) == Some(value));
 
-        if all_prefixes_found && let Err(err) = metrics.remove(&label_map) {
+        if all_match && let Err(err) = metrics.remove(&label_map) {
             warn!("Error removing metric with labels {:?}: {err}", label_map);
         }
     }
@@ -339,5 +396,142 @@ mod tests {
         assert_eq!(series(), 0);
         // A stream without such series is not an error.
         remove_staged_schema_labels(name, &None);
+    }
+
+    #[tokio::test]
+    async fn update_deleted_stats_saturates_at_zero_and_never_wraps_to_u64_max() {
+        use crate::catalog::snapshot::ManifestItem;
+        use crate::storage::{LocalFS, ObjectStoreFormat};
+        use chrono::Utc;
+
+        crate::parseable::install_default_test_parseable();
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn ObjectStorage> = Arc::new(LocalFS::new(dir.path().to_path_buf()));
+        let stream = format!("stats-sat-{}", ulid::Ulid::new().to_string().to_lowercase());
+        let tenant_opt: Option<String> = None;
+        let tenant = DEFAULT_TENANT;
+
+        // Seed gauges with smaller values than the manifest being deleted.
+        EVENTS_INGESTED
+            .with_label_values(&[&stream, "json", tenant])
+            .set(5);
+        EVENTS_INGESTED_SIZE
+            .with_label_values(&[&stream, "json", tenant])
+            .set(50);
+        STORAGE_SIZE
+            .with_label_values(&["data", &stream, "parquet", tenant])
+            .set(25);
+        EVENTS_DELETED
+            .with_label_values(&[&stream, "json", tenant])
+            .set(0);
+        EVENTS_DELETED_SIZE
+            .with_label_values(&[&stream, "json", tenant])
+            .set(0);
+        DELETED_EVENTS_STORAGE_SIZE
+            .with_label_values(&["data", &stream, "parquet", tenant])
+            .set(0);
+        LIFETIME_EVENTS_INGESTED
+            .with_label_values(&[&stream, "json", tenant])
+            .set(100);
+        LIFETIME_EVENTS_INGESTED_SIZE
+            .with_label_values(&[&stream, "json", tenant])
+            .set(1000);
+        LIFETIME_EVENTS_STORAGE_SIZE
+            .with_label_values(&["data", &stream, "parquet", tenant])
+            .set(500);
+
+        let mut meta = ObjectStoreFormat::default();
+        meta.snapshot.manifest_list.push(ManifestItem {
+            manifest_path: format!("{stream}/date=2026-01-01/manifest.json"),
+            events_ingested: 100,
+            ingestion_size: 1000,
+            storage_size: 500,
+            time_lower_bound: Utc::now(),
+            time_upper_bound: Utc::now(),
+        });
+
+        update_deleted_stats(
+            &storage,
+            &stream,
+            meta,
+            vec!["date=2026-01-01".to_owned()],
+            &tenant_opt,
+        )
+        .await
+        .unwrap();
+
+        let stats = get_current_stats(&stream, "json", &tenant_opt).unwrap();
+        assert_eq!(stats.current_stats.events, 0);
+        assert_eq!(stats.current_stats.ingestion, 0);
+        assert_eq!(stats.current_stats.storage, 0);
+        assert_eq!(stats.deleted_stats.events, 100);
+        assert_eq!(stats.deleted_stats.ingestion, 1000);
+        assert_eq!(stats.deleted_stats.storage, 500);
+
+        let _ = delete_stats(&stream, "json", &tenant_opt);
+    }
+
+    #[test]
+    fn deleting_stream_named_json_or_data_preserves_other_streams_date_metrics() {
+        let tenant = format!("stats-t-{}", ulid::Ulid::new().to_string().to_lowercase());
+        let date = "2026-12-03";
+        let survivor = "prod_logs";
+
+        for stream in [survivor, "json", "data"] {
+            EVENTS_INGESTED_DATE
+                .with_label_values(&[stream, "json", date, &tenant])
+                .inc_by(42);
+            EVENTS_INGESTED_SIZE_DATE
+                .with_label_values(&[stream, "json", date, &tenant])
+                .inc_by(420);
+            EVENTS_STORAGE_SIZE_DATE
+                .with_label_values(&["data", stream, "parquet", date, &tenant])
+                .inc_by(210);
+        }
+
+        // Delete date metrics for streams named `json` and `data`.
+        for victim in ["json", "data"] {
+            let event_pairs = [
+                ("stream", victim),
+                ("format", "json"),
+                ("tenant_id", tenant.as_str()),
+            ];
+            let storage_pairs = [
+                ("type", "data"),
+                ("stream", victim),
+                ("format", "parquet"),
+                ("tenant_id", tenant.as_str()),
+            ];
+            delete_with_label_pairs(&EVENTS_INGESTED_DATE, &event_pairs);
+            delete_with_label_pairs(&EVENTS_INGESTED_SIZE_DATE, &event_pairs);
+            delete_with_label_pairs(&EVENTS_STORAGE_SIZE_DATE, &storage_pairs);
+        }
+
+        // `prod_logs` series MUST still be intact with their original values.
+        assert_eq!(
+            EVENTS_INGESTED_DATE
+                .with_label_values(&[survivor, "json", date, &tenant])
+                .get(),
+            42
+        );
+        assert_eq!(
+            EVENTS_INGESTED_SIZE_DATE
+                .with_label_values(&[survivor, "json", date, &tenant])
+                .get(),
+            420
+        );
+        assert_eq!(
+            EVENTS_STORAGE_SIZE_DATE
+                .with_label_values(&["data", survivor, "parquet", date, &tenant])
+                .get(),
+            210
+        );
+
+        // Clean up survivor test series.
+        let _ = EVENTS_INGESTED_DATE.remove_label_values(&[survivor, "json", date, &tenant]);
+        let _ = EVENTS_INGESTED_SIZE_DATE.remove_label_values(&[survivor, "json", date, &tenant]);
+        let _ = EVENTS_STORAGE_SIZE_DATE
+            .remove_label_values(&["data", survivor, "parquet", date, &tenant]);
     }
 }

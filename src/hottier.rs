@@ -838,6 +838,27 @@ impl HotTierManager {
             .lock()
             .await
             .retain(|(state_tenant, _), _| state_tenant != &tenant);
+
+        // Remove the tenant's on-disk hot-tier directory while the tenant gate
+        // is closed so stale cached files cannot resurrect if the tenant is recreated.
+        if !tenant_id.is_empty()
+            && tenant_id != DEFAULT_TENANT
+            && !tenant_id.starts_with('.')
+            && !tenant_id.contains('/')
+            && !tenant_id.contains('\\')
+        {
+            let tenant_dir = self.hot_tier_path.join(tenant_id);
+            if let Err(err) = tokio::fs::remove_dir_all(&tenant_dir).await
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(
+                    tenant = tenant_id,
+                    path = %tenant_dir.display(),
+                    %err,
+                    "Failed to remove hot-tier directory for deleted tenant"
+                );
+            }
+        }
     }
 
     /// Remove the closed admission gate after tenant metadata is gone.
@@ -2333,6 +2354,38 @@ mod tests {
             },
             80.0,
         )
+    }
+
+    #[tokio::test]
+    async fn cleanup_tenant_removes_tenant_hot_tier_directory_and_preserves_other_tenants() {
+        let dir = tempfile::tempdir().unwrap();
+        let root: &'static std::path::Path = Box::leak(dir.path().to_path_buf().into_boxed_path());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let manager = HotTierManager::new(root, sender);
+
+        let victim_file = root.join("acme/logs/date=2026-01-01/data.parquet");
+        let sibling_file = root.join("other/logs/date=2026-01-01/data.parquet");
+        let default_file = root.join("logs/date=2026-01-01/data.parquet");
+        for path in [&victim_file, &sibling_file, &default_file] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"parquet-bytes").unwrap();
+        }
+
+        manager.cleanup_tenant("acme").await;
+        manager.finish_tenant_cleanup("acme").await;
+
+        assert!(
+            !root.join("acme").exists(),
+            "deleted tenant's hot-tier directory must be removed from disk"
+        );
+        assert!(
+            sibling_file.exists(),
+            "other tenant's hot-tier data must survive"
+        );
+        assert!(
+            default_file.exists(),
+            "default-tenant hot-tier data must survive"
+        );
     }
 
     #[tokio::test]

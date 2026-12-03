@@ -179,6 +179,19 @@ impl DecodedManifestCache {
         drop(removed);
     }
 
+    pub(super) fn invalidate_tenant(&self, tenant: &Option<String>) {
+        let mut state = self.state.lock();
+        let keys: Vec<_> = state
+            .slots
+            .keys()
+            .filter(|key| &key.stream.tenant == tenant)
+            .cloned()
+            .collect();
+        let removed: Vec<_> = keys.iter().filter_map(|key| state.remove(key)).collect();
+        drop(state);
+        drop(removed);
+    }
+
     /// Drop resident values and detach in-flight loads from future lookups.
     pub fn evict_under_pressure(&self) -> Evicted {
         let state = std::mem::take(&mut *self.state.lock());

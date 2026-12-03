@@ -1291,6 +1291,10 @@ pub struct Stream {
     #[cfg(test)]
     journal_fault: Mutex<Option<conversion_journal::JournalFault>>,
     pub ingestor_id: Option<String>,
+    /// Set to `true` when the stream (or its owning tenant) is deleted so any
+    /// in-flight writer, schema stage, or background sync is fenced off and
+    /// cannot recreate or repopulate `data_path`.
+    deleted: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     conversion_hook: Mutex<Option<ConversionHook>>,
     #[cfg(test)]
@@ -1936,6 +1940,7 @@ impl Stream {
             #[cfg(test)]
             journal_fault: Mutex::default(),
             ingestor_id,
+            deleted: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             lifecycle_hook: Mutex::new(None),
             #[cfg(test)]
@@ -1955,6 +1960,30 @@ impl Stream {
         }
     }
 
+    /// Returns `true` once this stream (or its tenant) has been deleted and fenced.
+    pub fn is_deleted(&self) -> bool {
+        self.deleted.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Fences this stream against any future writes, flushes, schema stages, or
+    /// conversions, waits for in-flight pushes/flushes/schema writes to finish,
+    /// and closes all open staging disk writers and memory buffers.
+    pub fn fence_deleted(&self) {
+        self.deleted
+            .store(true, std::sync::atomic::Ordering::Release);
+        let _lifecycle = self
+            .part_lifecycle
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _admission = self.push_queue.pause();
+        if let Ok(mut writer) = self.writer.lock() {
+            *writer = Writer::default();
+        }
+        if let Ok(mut schema_writer) = self.schema_writer.lock() {
+            *schema_writer = None;
+        }
+    }
+
     // Concatenates record batches and puts them in memory store for each event.
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub fn push(
@@ -1965,6 +1994,11 @@ impl Stream {
         custom_partition_values: &HashMap<String, String>,
         stream_type: StreamType,
     ) -> Result<(), StagingError> {
+        if self.is_deleted() {
+            return Err(StagingError::StreamNotFound(StreamNotFound(
+                self.stream_name.clone(),
+            )));
+        }
         let _span = info_span!(
             "stream_push",
             stream_name = %self.stream_name,
@@ -2019,6 +2053,11 @@ impl Stream {
         custom_partition_values: &HashMap<String, String>,
         stream_type: StreamType,
     ) -> Result<(), StagingError> {
+        if self.is_deleted() {
+            return Err(StagingError::StreamNotFound(StreamNotFound(
+                self.stream_name.clone(),
+            )));
+        }
         let span = info_span!(
             "stream_push",
             stream_name = %self.stream_name,
@@ -2107,6 +2146,16 @@ impl Stream {
                 }
             }
         };
+        if self.is_deleted() {
+            return pushes
+                .iter()
+                .map(|_| {
+                    Err(StagingError::StreamNotFound(StreamNotFound(
+                        self.stream_name.clone(),
+                    )))
+                })
+                .collect();
+        }
         // The writer may route a batch to a sibling file; its rows in memory
         // then belong to that file, not to the push's own. Rows are cached
         // only while the memory staging budget allows; the rest are served
@@ -2797,6 +2846,11 @@ impl Stream {
                 self.stream_name, poisoned
             )))
         })?;
+        if self.is_deleted() {
+            return Err(StagingError::StreamNotFound(StreamNotFound(
+                self.stream_name.clone(),
+            )));
+        }
         let file_name = self.ingestor_id.as_ref().map_or_else(
             || ".schema".to_owned(),
             |id| format!(".ingestor.{id}.schema"),
@@ -3022,6 +3076,9 @@ impl Stream {
                     self.stream_name, poisoned
                 )))
             })?;
+            if self.is_deleted() {
+                return Ok(());
+            }
 
             writer.detach_flushable_disk_deferred_at(forced, clock(), &mut detached_cache)
         };
@@ -5713,6 +5770,9 @@ impl Stream {
         shutdown_signal: bool,
         tenant_id: &Option<String>,
     ) -> Result<Option<Result<(), StagingError>>, StagingError> {
+        if self.is_deleted() {
+            return Ok(None);
+        }
         // Init must resolve journals before orphan cleanup. Reuse that result
         // for conversion below instead of inventorying the root a second time.
         let recovery = if init_signal {
@@ -5884,14 +5944,35 @@ impl Streams {
         plans
     }
 
-    /// TODO: validate possibility of stream continuing to exist despite being deleted
+    /// Remove a stream from memory and fence its staging writers.
     pub fn delete(&self, stream_name: &str, tenant_id: &Option<String>) {
         let tenant_id = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
-        let mut guard = self.write().expect(LOCK_EXPECT);
-        if let Some(tenant_streams) = guard.get_mut(tenant_id) {
-            tenant_streams.remove(stream_name);
+        let removed = {
+            let mut guard = self.write().expect(LOCK_EXPECT);
+            guard
+                .get_mut(tenant_id)
+                .and_then(|tenant_streams| tenant_streams.remove(stream_name))
+        };
+        if let Some(stream) = removed {
+            stream.fence_deleted();
         }
-        // self.write().expect(LOCK_EXPECT).remove(stream_name);
+    }
+
+    /// Remove every stream belonging to `tenant_id`, fencing all active writers
+    /// and returning the removed stream names for metrics/cleanup.
+    pub fn delete_tenant(&self, tenant_id: &str) -> Vec<String> {
+        let removed = {
+            let mut guard = self.write().expect(LOCK_EXPECT);
+            guard.remove(tenant_id)
+        };
+        let mut names = Vec::new();
+        if let Some(tenant_streams) = removed {
+            for (name, stream) in tenant_streams {
+                stream.fence_deleted();
+                names.push(name);
+            }
+        }
+        names
     }
 
     pub fn contains(&self, stream_name: &str, tenant_id: &Option<String>) -> bool {
@@ -5968,9 +6049,16 @@ impl Streams {
                     let mut ready = Vec::new();
                     let mut failure = None;
                     for (tenant, stream) in streams {
+                        if stream.is_deleted() {
+                            continue;
+                        }
                         let tenant = Some(tenant);
                         match stream.flush_for_conversion(init_signal, shutdown_signal, &tenant) {
-                            Ok(recovery) => ready.push((tenant, stream, recovery)),
+                            Ok(recovery) => {
+                                if !stream.is_deleted() {
+                                    ready.push((tenant, stream, recovery));
+                                }
+                            }
                             Err(err) => {
                                 error!(stream = %stream.stream_name, %err, "Writer rotation failed");
                                 failure.get_or_insert(err);
@@ -6002,6 +6090,9 @@ impl Streams {
                 LOG_CONVERSION_THREADPOOL.spawn_fifo(move || {
                     let _permit = permit;
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if stream.is_deleted() {
+                            return Ok(());
+                        }
                         stream.convert_flushed(shutdown_signal, &tenant, recovery)
                     }))
                     .unwrap_or_else(|_| {

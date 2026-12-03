@@ -1193,12 +1193,10 @@ impl ObjectStorage for BlobStore {
             }
         };
 
-        Ok(resp
-            .common_prefixes
-            .iter()
-            .flat_map(|path| path.parts())
-            .map(|name| name.as_ref().to_string())
-            .collect::<Vec<_>>())
+        Ok(crate::storage::object_storage::immediate_child_dirs(
+            &prefix,
+            &resp.common_prefixes,
+        ))
     }
 
     async fn metadata_hidden_prefix(
