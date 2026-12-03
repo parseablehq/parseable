@@ -52,4 +52,16 @@ pub enum StagingError {
     PoisonError(#[from] PoisonError<String>),
     #[error("JSON Error {0}")]
     Json(#[from] serde_json::Error),
+    #[error("Ingest staging queue overloaded: {0}")]
+    Overloaded(String),
+}
+
+impl StagingError {
+    pub fn is_overloaded(&self) -> bool {
+        match self {
+            StagingError::Overloaded(_) => true,
+            StagingError::CombinedPush(inner) => inner.is_overloaded(),
+            _ => false,
+        }
+    }
 }

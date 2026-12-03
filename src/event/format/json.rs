@@ -90,7 +90,12 @@ impl PartitionedEvents {
             |event| event.clone().stage_without_observers(),
             |event, offset, size, timestamp| {
                 totals.add(event, size, timestamp);
-                crate::livetail::LIVETAIL.process_row(&event.stream_name, &event.rb, offset);
+                crate::livetail::LIVETAIL.process_row(
+                    event.tenant_id.as_deref(),
+                    &event.stream_name,
+                    &event.rb,
+                    offset,
+                );
             },
         );
         totals.observe();
@@ -2721,13 +2726,18 @@ mod partition_batching_tests {
         assert_eq!(new.len(), 2);
         assert_eq!(observe(&old), observe(&new));
         let tail = crate::livetail::LiveTail::default();
-        let mut receiver = tail.new_pipe("test".into(), "partition_order_regression".into());
+        let mut receiver = tail.new_pipe("test".into(), None, "partition_order_regression".into());
         let mut accounting = Vec::new();
         new.process_with(
             |_| Ok::<_, ()>(()),
             |event, offset, size, timestamp| {
                 accounting.push((size, timestamp));
-                tail.process_row(&event.stream_name, &event.rb, offset);
+                tail.process_row(
+                    event.tenant_id.as_deref(),
+                    &event.stream_name,
+                    &event.rb,
+                    offset,
+                );
             },
         )
         .unwrap();

@@ -69,7 +69,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 
 pub const CLUSTER_SECRET_HEADER: &str = "x-p-cluster-secret";
-const INTRA_CLUSTER_TENANT_HEADER: &str = "intra-cluster-tenant";
+pub const INTRA_CLUSTER_TENANT_HEADER: &str = "intra-cluster-tenant";
 const INTRA_CLUSTER_USERID_HEADER: &str = "intra-cluster-userid";
 /// Sent, with the value [`INTRA_CLUSTER_SERVICE_CALL`], by a peer that forwards
 /// a request on no user's behalf (a scheduled alert's query). Such a request

@@ -183,13 +183,7 @@ fn action_applies_to_resource(
     match resource_type {
         Some(ParseableResourceType::Llm(_)) => matches!(
             action,
-            Action::Login
-                | Action::GetAbout
-                | Action::GetLLM
-                | Action::QueryLLM
-                | Action::ListLLM
-                | Action::GetUserRoles
-                | Action::PatchUser
+            Action::Login | Action::GetAbout | Action::GetLLM | Action::QueryLLM | Action::ListLLM
         ),
         Some(ParseableResourceType::Stream(_)) => !matches!(
             action,
@@ -198,6 +192,8 @@ fn action_applies_to_resource(
                 | Action::GetLLM
                 | Action::QueryLLM
                 | Action::ListLLM
+                | Action::GetUserRoles
+                | Action::PatchUser
         ),
         Some(ParseableResourceType::All) | None => true,
     }
@@ -400,8 +396,6 @@ pub mod model {
                 Action::GetDashboard,
                 Action::CreateDashboard,
                 Action::DeleteDashboard,
-                Action::GetUserRoles,
-                Action::PatchUser,
             ],
             resource_type: Some(ParseableResourceType::All),
         }
@@ -438,8 +432,6 @@ pub mod model {
                 Action::CreateFilter,
                 Action::UpdateFilter,
                 Action::DeleteFilter,
-                Action::GetUserRoles,
-                Action::PatchUser,
             ],
             resource_type: None,
         }
@@ -469,8 +461,6 @@ pub mod model {
                 Action::GetRetention,
                 Action::GetHotTierEnabled,
                 Action::GetStreamInfo,
-                Action::GetUserRoles,
-                Action::PatchUser,
                 Action::GetAlert,
             ],
             resource_type: None,
@@ -576,5 +566,42 @@ mod tests {
                 _
             )
         )));
+    }
+
+    #[test]
+    fn scoped_and_non_admin_roles_do_not_grant_global_patch_user_or_get_user_roles() {
+        let privileges = [
+            DefaultPrivilege::Editor,
+            DefaultPrivilege::Writer { resource: None },
+            DefaultPrivilege::Reader { resource: None },
+            DefaultPrivilege::Writer {
+                resource: Some(ParseableResourceType::Stream("logs".to_owned())),
+            },
+            DefaultPrivilege::Reader {
+                resource: Some(ParseableResourceType::Stream("logs".to_owned())),
+            },
+            DefaultPrivilege::Writer {
+                resource: Some(ParseableResourceType::Llm("openai".to_owned())),
+            },
+            DefaultPrivilege::Reader {
+                resource: Some(ParseableResourceType::Llm("openai".to_owned())),
+            },
+        ];
+
+        for privilege in privileges {
+            let permissions = RoleBuilder::from(&privilege).build();
+            assert!(
+                !permissions.contains(&Permission::Unit(Action::PatchUser)),
+                "{privilege:?} must not grant global Permission::Unit(PatchUser)"
+            );
+            assert!(
+                !permissions.contains(&Permission::Unit(Action::GetUserRoles)),
+                "{privilege:?} must not grant global Permission::Unit(GetUserRoles)"
+            );
+            assert!(
+                permissions.contains(&Permission::SelfUser),
+                "{privilege:?} should retain self-scoped Permission::SelfUser"
+            );
+        }
     }
 }

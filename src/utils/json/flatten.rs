@@ -188,8 +188,54 @@ impl JsonFlattenError {
 
 // Recursively flattens JSON objects and arrays, e.g. with the separator `.`, starting from the TOP
 // `{"key": "value", "nested_key": {"key":"value"}}` becomes `{"key": "value", "nested_key.key": "value"}`
+//
+// Enforces `budget` (row and expanded byte limits) on every object before building
+// flattened keys or maps. Callers that already pre-charged the structural output via
+// `pipeline_flattening*` use `flatten_precharged` to avoid double-charging.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub fn flatten(
+    nested_value: &mut Value,
+    separator: &str,
+    time_partition: Option<&String>,
+    time_partition_limit: Option<NonZeroU32>,
+    custom_partition: Option<&String>,
+    validation_required: bool,
+    budget: &mut FlattenBudget,
+) -> Result<(), JsonFlattenError> {
+    flatten_inner::<true>(
+        nested_value,
+        separator,
+        time_partition,
+        time_partition_limit,
+        custom_partition,
+        validation_required,
+        budget,
+    )
+}
+
+/// Structural flattening for rows already charged via `pipeline_flattening*`.
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
+pub(super) fn flatten_precharged(
+    nested_value: &mut Value,
+    separator: &str,
+    time_partition: Option<&String>,
+    time_partition_limit: Option<NonZeroU32>,
+    custom_partition: Option<&String>,
+    validation_required: bool,
+    budget: &mut FlattenBudget,
+) -> Result<(), JsonFlattenError> {
+    flatten_inner::<false>(
+        nested_value,
+        separator,
+        time_partition,
+        time_partition_limit,
+        custom_partition,
+        validation_required,
+        budget,
+    )
+}
+
+fn flatten_inner<const CHARGE_STRUCTURAL: bool>(
     nested_value: &mut Value,
     separator: &str,
     time_partition: Option<&String>,
@@ -204,6 +250,9 @@ pub fn flatten(
                 validate_time_partition(nested_dict, time_partition, time_partition_limit)?;
                 validate_custom_partition(nested_dict, custom_partition)?;
             }
+            if CHARGE_STRUCTURAL {
+                charge_structural_object(nested_dict, separator, budget)?;
+            }
             // Rebuilding a map without nested objects or arrays of objects re-inserts every
             // key unchanged and in the same order, so skip it.
             if !object_needs_flattening(nested_dict) {
@@ -217,7 +266,7 @@ pub fn flatten(
         Value::Array(arr) => {
             for nested_value in arr {
                 // Recursively flatten each element, ONLY in the TOP array
-                flatten(
+                flatten_inner::<CHARGE_STRUCTURAL>(
                     nested_value,
                     separator,
                     time_partition,
@@ -232,6 +281,138 @@ pub fn flatten(
     }
 
     Ok(())
+}
+
+fn bounded_value_json_len(
+    value: &Value,
+    limits: &FlattenLimits,
+) -> Result<usize, JsonFlattenError> {
+    if let Some(len) = scalar_json_len(value) {
+        return limits.check_bytes(Some(len));
+    }
+    match value {
+        Value::Array(items) => {
+            let mut total = limits.check_bytes(Some(2 + items.len().saturating_sub(1)))?;
+            for item in items {
+                let item_len = bounded_value_json_len(item, limits)?;
+                total = limits.check_bytes(total.checked_add(item_len))?;
+            }
+            Ok(total)
+        }
+        Value::Object(map) => {
+            let mut total = limits.check_bytes(Some(2 + map.len().saturating_sub(1)))?;
+            for (k, v) in map {
+                let key_len =
+                    limits.check_bytes(string_json_len(k).and_then(|l| l.checked_add(1)))?;
+                let val_len = bounded_value_json_len(v, limits)?;
+                total = limits.check_bytes(
+                    total
+                        .checked_add(key_len)
+                        .and_then(|t| t.checked_add(val_len)),
+                )?;
+            }
+            Ok(total)
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn accumulate_structural_object_bytes(
+    map: &Map<String, Value>,
+    prefix_escaped_len: usize,
+    has_parent: bool,
+    sep_escaped_len: usize,
+    limits: &FlattenLimits,
+    fields: &mut usize,
+    total_bytes: &mut usize,
+) -> Result<(), JsonFlattenError> {
+    for (key, value) in map {
+        let key_escaped = limits.check_bytes(string_json_len(key).map(|l| l - 2))?;
+        let joined_len = if has_parent {
+            limits.check_bytes(
+                prefix_escaped_len
+                    .checked_add(sep_escaped_len)
+                    .and_then(|l| l.checked_add(key_escaped)),
+            )?
+        } else {
+            key_escaped
+        };
+        match value {
+            Value::Object(nested) => {
+                accumulate_structural_object_bytes(
+                    nested,
+                    joined_len,
+                    true,
+                    sep_escaped_len,
+                    limits,
+                    fields,
+                    total_bytes,
+                )?;
+            }
+            Value::Array(arr) if arr.iter().any(Value::is_object) => {
+                for elem in arr {
+                    match elem {
+                        Value::Object(nested) => {
+                            accumulate_structural_object_bytes(
+                                nested,
+                                joined_len,
+                                true,
+                                sep_escaped_len,
+                                limits,
+                                fields,
+                                total_bytes,
+                            )?;
+                        }
+                        Value::Null => {
+                            *total_bytes =
+                                limits.check_bytes(total_bytes.checked_add(NULL_JSON_LEN))?;
+                        }
+                        _ => return Err(JsonFlattenError::NonObjectInArray),
+                    }
+                }
+            }
+            leaf => {
+                let val_len = bounded_value_json_len(leaf, limits)?;
+                let entry_bytes = limits.check_bytes(
+                    joined_len
+                        .checked_add(val_len)
+                        .and_then(|l| l.checked_add(4)),
+                )?;
+                *fields = fields.saturating_add(1);
+                *total_bytes = limits.check_bytes(total_bytes.checked_add(entry_bytes))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn charge_structural_object(
+    map: &Map<String, Value>,
+    separator: &str,
+    budget: &mut FlattenBudget,
+) -> Result<(), JsonFlattenError> {
+    let limits = *budget.limits();
+    let sep_escaped_len = limits.check_bytes(string_json_len(separator).map(|l| l - 2))?;
+    let mut fields = 0usize;
+    let mut total_bytes = 0usize;
+    accumulate_structural_object_bytes(
+        map,
+        0,
+        false,
+        sep_escaped_len,
+        &limits,
+        &mut fields,
+        &mut total_bytes,
+    )?;
+    let row_bytes = if fields == 0 {
+        2
+    } else {
+        limits.check_bytes(total_bytes.checked_add(1))?
+    };
+    budget.charge_event(FlattenCost {
+        rows: 1,
+        bytes: row_bytes,
+    })
 }
 
 // Validates the presence and content of custom partition fields, that it is
@@ -417,8 +598,7 @@ fn flatten_object_with_prefix(
             }
             _ => {
                 let new_key = if has_parent {
-                    let mut joined =
-                        String::with_capacity(base_len + separator.len() + key.len());
+                    let mut joined = String::with_capacity(base_len + separator.len() + key.len());
                     joined.push_str(prefix);
                     joined.push_str(separator);
                     joined.push_str(&key);

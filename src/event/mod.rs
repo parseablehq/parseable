@@ -222,7 +222,11 @@ impl Event {
 
         if observers {
             self.observe(self.origin_size, self.rb.num_rows(), self.parsed_timestamp);
-            crate::livetail::LIVETAIL.process(&self.stream_name, &self.rb);
+            crate::livetail::LIVETAIL.process(
+                self.tenant_id.as_deref(),
+                &self.stream_name,
+                &self.rb,
+            );
         }
         Ok(())
     }
@@ -306,7 +310,11 @@ impl PreparedEventPush {
                 self.event.rb.num_rows(),
                 self.event.parsed_timestamp,
             );
-            crate::livetail::LIVETAIL.process(&self.event.stream_name, &self.event.rb);
+            crate::livetail::LIVETAIL.process(
+                self.event.tenant_id.as_deref(),
+                &self.event.stream_name,
+                &self.event.rb,
+            );
         }
         Ok(())
     }

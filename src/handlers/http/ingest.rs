@@ -19,12 +19,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use actix_web::error::JsonPayloadError;
+use actix_web::error::{InternalError, JsonPayloadError, PayloadError};
 use actix_web::http::StatusCode;
 use actix_web::web::{self, Path};
 use actix_web::{
     HttpMessage, HttpRequest, HttpResponse,
-    http::header::{ContentType, HeaderMap},
+    http::header::{ContentType, HeaderMap, RETRY_AFTER},
 };
 use arrow_array::RecordBatch;
 use arrow_schema::Field;
@@ -137,7 +137,7 @@ struct FlatBody {
 
 /// Configuration for `JsonBytes`, matching `actix_web::web::JsonConfig`'s
 /// payload limit while letting `/api/v1/ingest` and `/api/v1/logstream/{logstream}`
-/// parse JSON off the worker thread.
+/// decompress and parse JSON off the worker thread.
 #[derive(Clone, Copy, Debug)]
 pub struct JsonBytesConfig {
     pub limit: usize,
@@ -151,17 +151,40 @@ impl Default for JsonBytesConfig {
     }
 }
 
+/// Configuration for `BoundedBytes`, enforcing payload size limits on raw and
+/// decoded bodies for OTLP HTTP routes (`/v1/logs`, `/v1/metrics`, `/v1/traces`)
+/// while offloading bounded decompression onto the ingest CPU worker pool.
+#[derive(Clone, Copy, Debug)]
+pub struct BoundedBytesConfig {
+    pub limit: usize,
+}
+
+impl Default for BoundedBytesConfig {
+    fn default() -> Self {
+        Self {
+            limit: crate::handlers::http::max_event_payload_size(),
+        }
+    }
+}
+
 /// Raw JSON request body extractor that preserves Actix's exact `Json<T>`
 /// extraction precedence (`ContentType` checked before reading payload bytes,
-/// then `OverflowKnownLength` / `Overflow` / `Payload`) without deserializing
-/// JSON on the Actix worker thread.
+/// then `OverflowKnownLength` / `Overflow` / `Payload`) without decompressing
+/// or deserializing JSON on the Actix worker thread.
 pub struct JsonBytes(pub web::Bytes);
+
+/// Bounded raw/decompressed request body extractor for non-JSON-only routes
+/// (such as OTLP HTTP endpoints accepting both Protobuf and JSON). Uncompressed
+/// requests read directly with zero extra hops; encoded bodies are read up to
+/// the limit and decompressed on `FutexWorkerPool` with a strict bounded reader.
+pub struct BoundedBytes(pub web::Bytes);
 
 /// The most a declared `Content-Length` reserves for a body before any of it
 /// beyond the first chunk has arrived. A longer body grows the buffer as it
 /// comes in, so a header that declares more than is sent reserves no more
 /// than this.
 const BODY_RESERVE_MAX_BYTES: usize = 2 * 1024 * 1024;
+const DECOMPRESS_SCRATCH_BYTES: usize = 32 * 1024;
 
 /// Capacity of the buffer that joins the chunks of a body, of which `arrived`
 /// bytes are here: the declared length, so that the buffer is allocated once
@@ -173,7 +196,183 @@ fn body_buffer_capacity(declared: Option<usize>, arrived: usize) -> usize {
         .max(arrived)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyEncoding {
+    Identity,
+    Gzip,
+    Deflate,
+    Zstd,
+    Brotli,
+}
+
+#[derive(Debug)]
+enum BoundedBodyError {
+    Overflow,
+    Payload(PayloadError),
+    Overloaded(String),
+}
+
+fn parse_body_encoding(headers: &HeaderMap) -> Result<BodyEncoding, PayloadError> {
+    let mut selected = BodyEncoding::Identity;
+    for value in headers.get_all(actix_web::http::header::CONTENT_ENCODING) {
+        let Ok(raw) = value.to_str() else {
+            return Err(PayloadError::EncodingCorrupted);
+        };
+        for token in raw.split(',') {
+            let trimmed = token.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("identity") {
+                continue;
+            }
+            if selected != BodyEncoding::Identity {
+                // Reject stacked / multi-layer encodings to prevent nested bombs.
+                return Err(PayloadError::EncodingCorrupted);
+            }
+            selected =
+                if trimmed.eq_ignore_ascii_case("gzip") || trimmed.eq_ignore_ascii_case("x-gzip") {
+                    BodyEncoding::Gzip
+                } else if trimmed.eq_ignore_ascii_case("deflate") {
+                    BodyEncoding::Deflate
+                } else if trimmed.eq_ignore_ascii_case("zstd") {
+                    BodyEncoding::Zstd
+                } else if trimmed.eq_ignore_ascii_case("br") {
+                    BodyEncoding::Brotli
+                } else {
+                    return Err(PayloadError::EncodingCorrupted);
+                };
+        }
+    }
+    Ok(selected)
+}
+
+fn read_bounded_reader<R: std::io::Read>(
+    mut reader: R,
+    limit: usize,
+    capacity_hint: usize,
+) -> Result<web::Bytes, BoundedBodyError> {
+    let mut out = Vec::with_capacity(capacity_hint.min(limit).min(BODY_RESERVE_MAX_BYTES));
+    let mut scratch = [0u8; DECOMPRESS_SCRATCH_BYTES];
+    loop {
+        let remaining = limit.saturating_sub(out.len());
+        // Ask for at most `remaining + 1` bytes (clamped to `scratch.len()`) so
+        // any decompression bomb aborts on the very chunk that crosses `limit`.
+        let to_read = remaining.saturating_add(1).min(scratch.len());
+        let n = reader
+            .read(&mut scratch[..to_read])
+            .map_err(|_| BoundedBodyError::Payload(PayloadError::EncodingCorrupted))?;
+        if n == 0 {
+            break;
+        }
+        if out.len().saturating_add(n) > limit {
+            return Err(BoundedBodyError::Overflow);
+        }
+        out.extend_from_slice(&scratch[..n]);
+    }
+    Ok(web::Bytes::from(out))
+}
+
+fn decompress_bounded_sync(
+    encoding: BodyEncoding,
+    compressed: web::Bytes,
+    limit: usize,
+) -> Result<web::Bytes, BoundedBodyError> {
+    let capacity_hint = compressed.len().saturating_mul(4);
+    let cursor = std::io::Cursor::new(compressed.as_ref());
+    match encoding {
+        BodyEncoding::Identity => Ok(compressed),
+        BodyEncoding::Gzip => {
+            let decoder = flate2::read::MultiGzDecoder::new(cursor);
+            read_bounded_reader(decoder, limit, capacity_hint)
+        }
+        BodyEncoding::Deflate => {
+            let decoder = flate2::read::ZlibDecoder::new(cursor);
+            read_bounded_reader(decoder, limit, capacity_hint)
+        }
+        BodyEncoding::Zstd => {
+            let decoder = zstd::stream::read::Decoder::new(cursor)
+                .map_err(|_| BoundedBodyError::Payload(PayloadError::EncodingCorrupted))?;
+            read_bounded_reader(decoder, limit, capacity_hint)
+        }
+        BodyEncoding::Brotli => {
+            let decoder = brotli::Decompressor::new(cursor, 4096);
+            read_bounded_reader(decoder, limit, capacity_hint)
+        }
+    }
+}
+
+async fn read_raw_payload(
+    mut stream: actix_web::dev::Payload,
+    limit: usize,
+    reserve_hint: Option<usize>,
+) -> Result<web::Bytes, BoundedBodyError> {
+    use futures_util::StreamExt;
+    // A body that arrives in one chunk is that chunk, not a copy of
+    // it. The chunks of any other body are joined in a buffer, which
+    // is allocated when the second one arrives.
+    let mut body = web::Bytes::new();
+    let mut joined: Option<actix_web::web::BytesMut> = None;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(BoundedBodyError::Payload)?;
+        if chunk.is_empty() {
+            continue;
+        }
+        let len = joined.as_ref().map_or(body.len(), |buf| buf.len());
+        if len.saturating_add(chunk.len()) > limit {
+            return Err(BoundedBodyError::Overflow);
+        }
+        if let Some(buf) = joined.as_mut() {
+            buf.extend_from_slice(&chunk);
+        } else if body.is_empty() {
+            body = chunk;
+        } else {
+            let mut buf = actix_web::web::BytesMut::with_capacity(body_buffer_capacity(
+                reserve_hint,
+                len + chunk.len(),
+            ));
+            buf.extend_from_slice(&body);
+            buf.extend_from_slice(&chunk);
+            body = web::Bytes::new();
+            joined = Some(buf);
+        }
+    }
+    Ok(joined.map_or(body, |buf| buf.freeze()))
+}
+
+async fn read_and_decode_payload(
+    payload: actix_web::dev::Payload,
+    encoding: BodyEncoding,
+    limit: usize,
+    declared: Option<usize>,
+) -> Result<web::Bytes, BoundedBodyError> {
+    // Fast uncompressed path: zero CPU pool hop, zero Decompress wrapper.
+    let raw = read_raw_payload(payload, limit, declared).await?;
+    if encoding == BodyEncoding::Identity {
+        return Ok(raw);
+    }
+    let (tx, rx) = oneshot::channel();
+    crate::utils::cpu_pool::try_spawn_ingest(move || {
+        let result = decompress_bounded_sync(encoding, raw, limit);
+        let _ = tx.send(result);
+    })
+    .map_err(|e| BoundedBodyError::Overloaded(e.to_string()))?;
+    rx.await
+        .map_err(|e| BoundedBodyError::Overloaded(e.to_string()))?
+}
+
+fn overloaded_actix_error(message: String) -> actix_web::Error {
+    let response = HttpResponse::ServiceUnavailable()
+        .insert_header((RETRY_AFTER, "1"))
+        .insert_header(ContentType::plaintext())
+        .body(message.clone());
+    InternalError::from_response(message, response).into()
+}
+
 impl From<web::Bytes> for JsonBytes {
+    fn from(bytes: web::Bytes) -> Self {
+        Self(bytes)
+    }
+}
+
+impl From<web::Bytes> for BoundedBytes {
     fn from(bytes: web::Bytes) -> Self {
         Self(bytes)
     }
@@ -204,51 +403,54 @@ impl actix_web::FromRequest for JsonBytes {
                 Err(JsonPayloadError::OverflowKnownLength { length: len, limit }.into())
             });
         }
-        let is_encoded = req
-            .headers()
-            .get(actix_web::http::header::CONTENT_ENCODING)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|enc| {
-                !enc.trim().is_empty() && !enc.trim().eq_ignore_ascii_case("identity")
-            });
-        let reserve_hint = if is_encoded {
-            declared.map(|len| len.saturating_mul(4).min(limit))
-        } else {
-            declared
+        let encoding = match parse_body_encoding(req.headers()) {
+            Ok(enc) => enc,
+            Err(err) => return Box::pin(async move { Err(JsonPayloadError::Payload(err).into()) }),
         };
-        let mut stream = actix_web::dev::Decompress::from_headers(payload.take(), req.headers());
+        let payload = payload.take();
         Box::pin(async move {
-            use futures_util::StreamExt;
-            // A body that arrives in one chunk is that chunk, not a copy of
-            // it. The chunks of any other body are joined in a buffer, which
-            // is allocated when the second one arrives.
-            let mut body = web::Bytes::new();
-            let mut joined: Option<actix_web::web::BytesMut> = None;
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(JsonPayloadError::Payload)?;
-                if chunk.is_empty() {
-                    continue;
-                }
-                let len = joined.as_ref().map_or(body.len(), |buf| buf.len());
-                if len.saturating_add(chunk.len()) > limit {
-                    return Err(JsonPayloadError::Overflow { limit }.into());
-                }
-                if let Some(buf) = joined.as_mut() {
-                    buf.extend_from_slice(&chunk);
-                } else if body.is_empty() {
-                    body = chunk;
-                } else {
-                    let mut buf = actix_web::web::BytesMut::with_capacity(body_buffer_capacity(
-                        reserve_hint,
-                        len + chunk.len(),
-                    ));
-                    buf.extend_from_slice(&body);
-                    buf.extend_from_slice(&chunk);
-                    body = web::Bytes::new();
-                    joined = Some(buf);
-                }
+            match read_and_decode_payload(payload, encoding, limit, declared).await {
+                Ok(bytes) => Ok(JsonBytes(bytes)),
+                Err(BoundedBodyError::Overflow) => Err(JsonPayloadError::Overflow { limit }.into()),
+                Err(BoundedBodyError::Payload(err)) => Err(JsonPayloadError::Payload(err).into()),
+                Err(BoundedBodyError::Overloaded(msg)) => Err(overloaded_actix_error(msg)),
             }
-            Ok(JsonBytes(joined.map_or(body, |buf| buf.freeze())))
+        })
+    }
+}
+
+impl actix_web::FromRequest for BoundedBytes {
+    type Error = actix_web::Error;
+    type Future = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self, Self::Error>>>>;
+
+    fn from_request(req: &HttpRequest, payload: &mut actix_web::dev::Payload) -> Self::Future {
+        let limit = req
+            .app_data::<BoundedBytesConfig>()
+            .map_or_else(crate::handlers::http::max_event_payload_size, |cfg| {
+                cfg.limit
+            });
+        let declared = req
+            .headers()
+            .get(actix_web::http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<usize>().ok());
+        if let Some(len) = declared
+            && len > limit
+        {
+            return Box::pin(async { Err(PayloadError::Overflow.into()) });
+        }
+        let encoding = match parse_body_encoding(req.headers()) {
+            Ok(enc) => enc,
+            Err(err) => return Box::pin(async move { Err(err.into()) }),
+        };
+        let payload = payload.take();
+        Box::pin(async move {
+            match read_and_decode_payload(payload, encoding, limit, declared).await {
+                Ok(bytes) => Ok(BoundedBytes(bytes)),
+                Err(BoundedBodyError::Overflow) => Err(PayloadError::Overflow.into()),
+                Err(BoundedBodyError::Payload(err)) => Err(err.into()),
+                Err(BoundedBodyError::Overloaded(msg)) => Err(overloaded_actix_error(msg)),
+            }
         })
     }
 }
@@ -374,10 +576,11 @@ async fn parse_body_off_worker(
         return Ok((parsed, p_custom_fields));
     }
     let (s, r) = oneshot::channel();
-    crate::utils::cpu_pool::spawn_ingest(move || {
+    crate::utils::cpu_pool::try_spawn_ingest(move || {
         let parsed = parse_body(bytes, flat_stream, &p_custom_fields);
         let _ = s.send((parsed, p_custom_fields));
-    });
+    })
+    .map_err(|e| PostError::Overloaded(e.to_string()))?;
     r.await.map_err(|e| PostError::CustomError(e.to_string()))
 }
 
@@ -415,7 +618,7 @@ async fn stage_json_body_async(
 ) -> Result<(), PostError> {
     let stream_for_cpu = stream.clone();
     let (s, r) = oneshot::channel();
-    crate::utils::cpu_pool::spawn_ingest(move || {
+    crate::utils::cpu_pool::try_spawn_ingest(move || {
         let res = prepare_json_push_with_stream(
             stream_for_cpu,
             &tenant_id,
@@ -426,7 +629,8 @@ async fn stage_json_body_async(
             time_partition,
         );
         let _ = s.send(res);
-    });
+    })
+    .map_err(|e| PostError::Overloaded(e.to_string()))?;
     if let Some(prepared_events) = r
         .await
         .map_err(|e| PostError::CustomError(e.to_string()))??
@@ -475,7 +679,7 @@ async fn stage_flat_body_async(
     if !still_valid {
         let stream_for_cpu = stream.clone();
         let (s, r) = oneshot::channel();
-        crate::utils::cpu_pool::spawn_ingest(move || {
+        crate::utils::cpu_pool::try_spawn_ingest(move || {
             let res = serde_json::from_slice::<StrictValue>(&bytes)
                 .map_err(PostError::from)
                 .and_then(|json| {
@@ -490,7 +694,8 @@ async fn stage_flat_body_async(
                     )
                 });
             let _ = s.send(res);
-        });
+        })
+        .map_err(|e| PostError::Overloaded(e.to_string()))?;
         if let Some(prepared_events) = r
             .await
             .map_err(|e| PostError::CustomError(e.to_string()))??
@@ -821,8 +1026,9 @@ pub async fn setup_otel_stream(
 // creates if stream does not exist
 pub async fn handle_otel_logs_ingestion(
     req: HttpRequest,
-    body: web::Bytes,
+    body: BoundedBytes,
 ) -> Result<HttpResponse, PostError> {
+    let body = body.0;
     let (stream_name, log_source, ..) = setup_otel_stream(
         &req,
         LogSource::OtelLogs,
@@ -848,8 +1054,9 @@ pub async fn handle_otel_logs_ingestion(
 // creates if stream does not exist
 pub async fn handle_otel_metrics_ingestion(
     req: HttpRequest,
-    body: web::Bytes,
+    body: BoundedBytes,
 ) -> Result<HttpResponse, PostError> {
+    let body = body.0;
     let (stream_name, log_source, ..) = setup_otel_stream(
         &req,
         LogSource::OtelMetrics,
@@ -881,8 +1088,9 @@ pub async fn handle_otel_metrics_ingestion(
 // creates if stream does not exist
 pub async fn handle_otel_traces_ingestion(
     req: HttpRequest,
-    body: web::Bytes,
+    body: BoundedBytes,
 ) -> Result<HttpResponse, PostError> {
+    let body = body.0;
     let (stream_name, log_source, ..) = setup_otel_stream(
         &req,
         LogSource::OtelTraces,
@@ -1123,6 +1331,8 @@ pub enum PostError {
     MetastoreError(#[from] MetastoreError),
     #[error("Stream {0} is being deleted, please retry after some time")]
     StreamBeingDeleted(String),
+    #[error("Ingest pipeline overloaded, please retry: {0}")]
+    Overloaded(String),
 }
 
 impl From<EventError> for PostError {
@@ -1131,6 +1341,9 @@ impl From<EventError> for PostError {
             // A client error, so it must not surface as a generic event failure
             EventError::FieldsCountLimitExceeded(stream_name, count, limit) => {
                 PostError::FieldsCountLimitExceeded(stream_name, count, limit)
+            }
+            EventError::Staging(err) if err.is_overloaded() => {
+                PostError::Overloaded(err.to_string())
             }
             err => PostError::Event(err),
         }
@@ -1178,6 +1391,8 @@ impl actix_web::ResponseError for PostError {
 
             StreamBeingDeleted(_) => StatusCode::CONFLICT,
 
+            Overloaded(_) => StatusCode::SERVICE_UNAVAILABLE,
+
             MetastoreError(e) => e.status_code(),
         }
     }
@@ -1189,6 +1404,10 @@ impl actix_web::ResponseError for PostError {
                     .insert_header(ContentType::json())
                     .json(metastore_error.to_detail())
             }
+            PostError::Overloaded(_) => actix_web::HttpResponse::build(self.status_code())
+                .insert_header((RETRY_AFTER, "1"))
+                .insert_header(ContentType::plaintext())
+                .body(self.to_string()),
             _ => actix_web::HttpResponse::build(self.status_code())
                 .insert_header(ContentType::plaintext())
                 .body(self.to_string()),
@@ -2247,9 +2466,9 @@ mod dataset_tag_tests {
         body: web::Bytes,
     ) -> Result<HttpResponse, PostError> {
         match signal {
-            "logs" => handle_otel_logs_ingestion(req, body).await,
-            "metrics" => handle_otel_metrics_ingestion(req, body).await,
-            "traces" => handle_otel_traces_ingestion(req, body).await,
+            "logs" => handle_otel_logs_ingestion(req, body.into()).await,
+            "metrics" => handle_otel_metrics_ingestion(req, body.into()).await,
+            "traces" => handle_otel_traces_ingestion(req, body.into()).await,
             signal => unreachable!("no OTLP route for {signal}"),
         }
     }
@@ -2276,7 +2495,7 @@ mod dataset_tag_tests {
         // Traces may be tagged as agent observability
         let stream = new_stream_name("tagsagent");
         let request = otel_request(&stream, Some("agent-observability"));
-        handle_otel_traces_ingestion(request, web::Bytes::from_static(b"{}"))
+        handle_otel_traces_ingestion(request, web::Bytes::from_static(b"{}").into())
             .await
             .unwrap();
         assert_eq!(
@@ -2286,9 +2505,12 @@ mod dataset_tag_tests {
 
         // Without the header the stream is created without tags, as before
         let stream = new_stream_name("tagsnone");
-        handle_otel_logs_ingestion(otel_request(&stream, None), web::Bytes::from_static(b"{}"))
-            .await
-            .unwrap();
+        handle_otel_logs_ingestion(
+            otel_request(&stream, None),
+            web::Bytes::from_static(b"{}").into(),
+        )
+        .await
+        .unwrap();
         assert_eq!(stream_tags(&stream).as_deref(), Some(&[][..]));
     }
 
@@ -2394,7 +2616,7 @@ mod dataset_tag_tests {
         let send = |tags: Option<&'static str>| {
             handle_otel_traces_ingestion(
                 otel_request(&stream, tags),
-                web::Bytes::from_static(b"{}"),
+                web::Bytes::from_static(b"{}").into(),
             )
         };
         send(Some("agent-observability")).await.unwrap();
@@ -3724,10 +3946,9 @@ mod ingest_body_tests {
 
         let app = init_service(
             App::new()
-                .app_data(
-                    web::PayloadConfig::default()
-                        .limit(crate::handlers::http::max_event_payload_size()),
-                )
+                .app_data(BoundedBytesConfig {
+                    limit: crate::handlers::http::max_event_payload_size(),
+                })
                 .route("/v1/logs", web::post().to(handle_otel_logs_ingestion))
                 .route("/v1/metrics", web::post().to(handle_otel_metrics_ingestion))
                 .route("/v1/traces", web::post().to(handle_otel_traces_ingestion)),
@@ -3914,7 +4135,7 @@ mod ingest_body_tests {
         const SMALL_LIMIT: usize = 256;
         let limited_otel = init_service(
             App::new()
-                .app_data(web::PayloadConfig::default().limit(SMALL_LIMIT))
+                .app_data(BoundedBytesConfig { limit: SMALL_LIMIT })
                 .route("/v1/logs", web::post().to(handle_otel_logs_ingestion)),
         )
         .await;
@@ -3969,5 +4190,125 @@ mod ingest_body_tests {
         )
         .await;
         assert_eq!(corrupt_gz.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// Synthetic decompression bomb (64 MiB of zeros compressed to a few KiB with zstd RLE)
+    /// must abort immediately with 413 Payload Too Large on both `JsonBytes` and OTLP
+    /// `BoundedBytes` without expanding unboundedly in memory. Also verifies `deflate`,
+    /// `br` (brotli), and stacked `Content-Encoding` rejection.
+    #[actix_web::test]
+    async fn bounded_off_worker_decompression_stops_zstd_bomb_and_supports_all_encodings() {
+        use std::io::Write;
+
+        const LIMIT: usize = 64 * 1024;
+        // 64 MiB of zeros compresses via zstd RLE to < 4 KiB on the wire.
+        let bomb_raw = vec![0u8; 64 * 1024 * 1024];
+        let zstd_bomb = zstd::stream::encode_all(bomb_raw.as_slice(), 3).unwrap();
+        assert!(
+            zstd_bomb.len() < LIMIT,
+            "compressed zstd bomb ({} bytes) must fit under LIMIT ({LIMIT})",
+            zstd_bomb.len()
+        );
+        drop(bomb_raw);
+
+        // 1. JsonBytes rejects the zstd bomb with 413 Payload Too Large.
+        let (req, mut payload) = TestRequest::post()
+            .app_data(JsonBytesConfig { limit: LIMIT })
+            .insert_header((CONTENT_TYPE, "application/json"))
+            .insert_header(("content-encoding", "zstd"))
+            .insert_header(("content-length", zstd_bomb.len().to_string()))
+            .set_payload(zstd_bomb.clone())
+            .to_http_parts();
+        let err = JsonBytes::from_request(&req, &mut payload)
+            .await
+            .err()
+            .expect("zstd bomb must be rejected by JsonBytes");
+        assert_eq!(
+            err.as_response_error().status_code(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+
+        // 2. OTLP BoundedBytes rejects the zstd bomb with 413 Payload Too Large.
+        let (req, mut payload) = TestRequest::post()
+            .app_data(BoundedBytesConfig { limit: LIMIT })
+            .insert_header((CONTENT_TYPE, "application/x-protobuf"))
+            .insert_header(("content-encoding", "zstd"))
+            .insert_header(("content-length", zstd_bomb.len().to_string()))
+            .set_payload(zstd_bomb)
+            .to_http_parts();
+        let err = BoundedBytes::from_request(&req, &mut payload)
+            .await
+            .err()
+            .expect("zstd bomb must be rejected by BoundedBytes");
+        assert_eq!(
+            err.as_response_error().status_code(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+
+        // 3. Valid deflate and brotli payloads decode identically on JsonBytes & BoundedBytes.
+        let sample = br#"[{"msg":"compressed deflate and brotli"}]"#;
+        let mut zlib_enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        zlib_enc.write_all(sample).unwrap();
+        let deflate_bytes = zlib_enc.finish().unwrap();
+
+        let mut br_bytes = Vec::new();
+        {
+            let mut br_enc = brotli::CompressorWriter::new(&mut br_bytes, 4096, 4, 22);
+            br_enc.write_all(sample).unwrap();
+        }
+
+        for (enc, wire) in [("deflate", deflate_bytes), ("br", br_bytes)] {
+            let (req, mut payload) = TestRequest::post()
+                .app_data(JsonBytesConfig { limit: LIMIT })
+                .insert_header((CONTENT_TYPE, "application/json"))
+                .insert_header(("content-encoding", enc))
+                .set_payload(wire.clone())
+                .to_http_parts();
+            let decoded = JsonBytes::from_request(&req, &mut payload).await.unwrap();
+            assert_eq!(decoded.0.as_ref(), sample, "JsonBytes encoding={enc}");
+
+            let (req, mut payload) = TestRequest::post()
+                .app_data(BoundedBytesConfig { limit: LIMIT })
+                .insert_header((CONTENT_TYPE, "application/x-protobuf"))
+                .insert_header(("content-encoding", enc))
+                .set_payload(wire)
+                .to_http_parts();
+            let decoded = BoundedBytes::from_request(&req, &mut payload)
+                .await
+                .unwrap();
+            assert_eq!(decoded.0.as_ref(), sample, "BoundedBytes encoding={enc}");
+        }
+
+        // 4. Stacked/unknown Content-Encoding is rejected with 400 Bad Request.
+        for bad_enc in ["gzip, gzip", "unknown-codec"] {
+            let (req, mut payload) = TestRequest::post()
+                .app_data(JsonBytesConfig { limit: LIMIT })
+                .insert_header((CONTENT_TYPE, "application/json"))
+                .insert_header(("content-encoding", bad_enc))
+                .set_payload(b"{}".to_vec())
+                .to_http_parts();
+            let err = JsonBytes::from_request(&req, &mut payload)
+                .await
+                .err()
+                .expect("unsupported/stacked encoding must fail");
+            assert_eq!(
+                err.as_response_error().status_code(),
+                StatusCode::BAD_REQUEST,
+                "encoding={bad_enc}"
+            );
+        }
+
+        // 5. Overloaded staging errors map to 503 Service Unavailable with Retry-After.
+        let overloaded = PostError::from(EventError::Staging(
+            crate::parseable::StagingError::Overloaded("queue full".to_owned()),
+        ));
+        let resp = actix_web::ResponseError::error_response(&overloaded);
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.headers()
+                .get(RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
     }
 }

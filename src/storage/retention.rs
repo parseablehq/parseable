@@ -276,11 +276,14 @@ mod action {
             .filter(|date| string_to_date(date) < retain_until)
             .collect_vec();
         let mut failed_deletions = std::collections::HashSet::new();
-        let dates = dates_to_delete.clone();
-        if !dates.is_empty() {
+        let cleanup_dates = dates_to_delete
+            .iter()
+            .map(|date| string_to_date(date).format("%Y-%m-%d").to_string())
+            .collect_vec();
+        if !cleanup_dates.is_empty() {
             let delete_tasks = FuturesUnordered::new();
             if let Err(err) =
-                remove_manifest_from_snapshot(&store, &stream_name, dates.clone(), tenant_id).await
+                remove_manifest_from_snapshot(&store, &stream_name, cleanup_dates, tenant_id).await
             {
                 error!(
                     "Failed to update snapshot for retention cleanup (stream={}): {}. Aborting delete.",

@@ -35,7 +35,7 @@ pub const HOME_QUERY_PARAM: &str = "includeInternal";
 /// A JSONified version of the `HomeResponse` struct.
 pub async fn home_api(req: HttpRequest) -> Result<impl Responder, PrismHomeError> {
     let key = extract_session_key_from_req(&req)
-        .map_err(|err| PrismHomeError::Anyhow(anyhow::Error::msg(err.to_string())))?;
+        .map_err(|err| PrismHomeError::Unauthorized(err.to_string()))?;
     let query_map = web::Query::<HashMap<String, String>>::from_query(req.query_string())
         .map_err(|_| PrismHomeError::InvalidQueryParameter(HOME_QUERY_PARAM.to_string()))?;
 
@@ -47,7 +47,7 @@ pub async fn home_api(req: HttpRequest) -> Result<impl Responder, PrismHomeError
 
 pub async fn home_search(req: HttpRequest) -> Result<impl Responder, PrismHomeError> {
     let key = extract_session_key_from_req(&req)
-        .map_err(|err| PrismHomeError::Anyhow(anyhow::Error::msg(err.to_string())))?;
+        .map_err(|err| PrismHomeError::Unauthorized(err.to_string()))?;
     let query_map = web::Query::<HashMap<String, String>>::from_query(req.query_string())
         .map_err(|_| PrismHomeError::InvalidQueryParameter(HOME_SEARCH_QUERY_PARAM.to_string()))?;
 

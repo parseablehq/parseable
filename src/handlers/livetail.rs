@@ -105,18 +105,16 @@ impl FlightService for FlightServiceImpl {
             .map_err(|err| Status::internal(err.to_string()))?;
         let stream = extract_stream(&ticket).map_err(|e| *e)?;
         info!("livetail requested for stream {}", stream);
-        // Admission only: the live-tail registry is still keyed by stream name
-        // alone, so the schema lookup stays on the default tenant until the
-        // registry itself is tenant-scoped.
-        admit_grpc_caller(&key, rbac::role::Action::Query, Some(stream))?;
+        let caller = admit_grpc_caller(&key, rbac::role::Action::Query, Some(stream))?;
 
         let schema = PARSEABLE
-            .get_stream(stream, &None)
+            .get_stream(stream, &caller.tenant_id)
             .map_err(|err| Status::failed_precondition(err.to_string()))?
             .get_schema();
 
         let rx = LIVETAIL.new_pipe(
             Alphanumeric.sample_string(&mut rand::thread_rng(), 32),
+            caller.tenant_id.clone(),
             stream.to_string(),
         );
 

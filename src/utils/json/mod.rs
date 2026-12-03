@@ -73,20 +73,31 @@ fn flatten_json_body_inner(
     validation_required: bool,
     budget: &mut FlattenBudget,
 ) -> Result<Value, anyhow::Error> {
-    let mut nested_value = if apply_generic_flattening {
-        convert_to_array(pipeline_flattening_owned(body, budget)?)?
+    let nested_value = if apply_generic_flattening {
+        let mut value = convert_to_array(pipeline_flattening_owned(body, budget)?)?;
+        flatten::flatten_precharged(
+            &mut value,
+            "_",
+            time_partition,
+            time_partition_limit,
+            custom_partition,
+            validation_required,
+            budget,
+        )?;
+        value
     } else {
-        body
+        let mut value = body;
+        flatten::flatten(
+            &mut value,
+            "_",
+            time_partition,
+            time_partition_limit,
+            custom_partition,
+            validation_required,
+            budget,
+        )?;
+        value
     };
-    flatten::flatten(
-        &mut nested_value,
-        "_",
-        time_partition,
-        time_partition_limit,
-        custom_partition,
-        validation_required,
-        budget,
-    )?;
     Ok(nested_value)
 }
 
@@ -115,7 +126,7 @@ pub fn apply_generic_flattening_for_partition(
     if flattened_json.len() == 1 {
         // Single result - process normally
         let mut nested_value = flattened_json.into_iter().next().unwrap();
-        flatten::flatten(
+        flatten::flatten_precharged(
             &mut nested_value,
             "_",
             time_partition,
@@ -130,7 +141,7 @@ pub fn apply_generic_flattening_for_partition(
         let mut result = Vec::new();
         for item in flattened_json {
             let mut processed_item = item;
-            flatten::flatten(
+            flatten::flatten_precharged(
                 &mut processed_item,
                 "_",
                 time_partition,
@@ -785,9 +796,21 @@ mod tests {
             )),
             JsonFlattenError::RowsPerRequestLimitExceeded(11)
         ));
-        // Bodies too deeply nested for generic flattening are not charged
+        // Bodies that skip generic flattening (e.g. V0 or >P_MAX_FLATTEN_LEVEL) are still
+        // charged against the request's row and byte budgets during structural flattening.
         let mut budget = limits(1, 1, 1);
-        flatten_json_body_inner(body, false, None, None, None, false, &mut budget).unwrap();
+        assert!(matches!(
+            limit_error(flatten_json_body_inner(
+                body,
+                false,
+                None,
+                None,
+                None,
+                false,
+                &mut budget,
+            )),
+            JsonFlattenError::BytesPerRequestLimitExceeded(1)
+        ));
         assert_eq!(budget.used(), flatten::FlattenCost::default());
     }
 
@@ -958,6 +981,131 @@ mod tests {
             JsonFlattenError::BytesPerRequestLimitExceeded(4096)
         ));
         assert_eq!(budget.used(), flatten::FlattenCost { rows: 4, bytes });
+    }
+
+    #[test]
+    fn flatten_budget_enforced_for_v0_and_deep_nested_v1_batches() {
+        // Build a 12-level nested object (> default P_MAX_FLATTEN_LEVEL of 10) with
+        // long outer key prefixes and many leaf keys so structural flattening amplifies
+        // a small payload past `max_bytes_per_request` even though generic flattening is skipped.
+        let make_deep_amplifying = |depth: usize, leaves: usize, key_len: usize| -> Value {
+            let mut inner = serde_json::Map::new();
+            for i in 0..leaves {
+                inner.insert(format!("leaf{i}"), json!(i));
+            }
+            let mut current = Value::Object(inner);
+            let segment = "k".repeat(key_len);
+            for level in (0..depth).rev() {
+                let mut wrapper = serde_json::Map::new();
+                wrapper.insert(format!("{segment}{level}"), current);
+                current = Value::Object(wrapper);
+            }
+            current
+        };
+
+        let limits = FlattenLimits {
+            max_rows_per_event: 16,
+            max_rows_per_request: 8,
+            max_bytes_per_request: 4096,
+        };
+
+        // 1. V1 >10-deep nested object: generic flattening is skipped, yet byte budget MUST trigger.
+        let deep_v1 = make_deep_amplifying(12, 32, 32);
+        assert!(
+            !should_apply_generic_flattening(&deep_v1, SchemaVersion::V1, &LogSource::Json),
+            "12-deep object must skip generic flattening to test structural budget enforcement"
+        );
+        let mut budget = FlattenBudget::new(limits);
+        assert!(matches!(
+            limit_error(flatten_json_body(
+                deep_v1.clone(),
+                None,
+                None,
+                None,
+                SchemaVersion::V1,
+                false,
+                &LogSource::Json,
+                &mut budget,
+            )),
+            JsonFlattenError::BytesPerRequestLimitExceeded(4096)
+        ));
+
+        // 2. V0 nested object: generic flattening is skipped, yet byte budget MUST trigger.
+        let shallow_v0 = make_deep_amplifying(3, 64, 64);
+        assert!(!should_apply_generic_flattening(
+            &shallow_v0,
+            SchemaVersion::V0,
+            &LogSource::Json
+        ));
+        let mut budget = FlattenBudget::new(limits);
+        assert!(matches!(
+            limit_error(flatten_json_body(
+                shallow_v0,
+                None,
+                None,
+                None,
+                SchemaVersion::V0,
+                false,
+                &LogSource::Json,
+                &mut budget,
+            )),
+            JsonFlattenError::BytesPerRequestLimitExceeded(4096)
+        ));
+
+        // 3. Row budget is enforced on V0 arrays and V1 arrays containing a >10-deep element.
+        let v0_many_rows = Value::Array((0..12).map(|i| json!({"i": i})).collect());
+        let mut budget = FlattenBudget::new(limits);
+        assert!(matches!(
+            limit_error(flatten_json_body(
+                v0_many_rows,
+                None,
+                None,
+                None,
+                SchemaVersion::V0,
+                false,
+                &LogSource::Json,
+                &mut budget,
+            )),
+            JsonFlattenError::RowsPerRequestLimitExceeded(8)
+        ));
+
+        let mut v1_deep_rows: Vec<Value> = vec![make_deep_amplifying(12, 1, 2)];
+        v1_deep_rows.extend((0..10).map(|i| json!({"i": i})));
+        let v1_deep_array = Value::Array(v1_deep_rows);
+        assert!(!should_apply_generic_flattening(
+            &v1_deep_array,
+            SchemaVersion::V1,
+            &LogSource::Json
+        ));
+        let mut budget = FlattenBudget::new(limits);
+        assert!(matches!(
+            limit_error(flatten_json_body(
+                v1_deep_array,
+                None,
+                None,
+                None,
+                SchemaVersion::V1,
+                false,
+                &LogSource::Json,
+                &mut budget,
+            )),
+            JsonFlattenError::RowsPerRequestLimitExceeded(8)
+        ));
+
+        // 4. Partitioned >10-deep V1 element enforces byte budget too.
+        let mut budget = FlattenBudget::new(limits);
+        assert!(matches!(
+            limit_error(process_partitioned_element(
+                deep_v1,
+                None,
+                None,
+                None,
+                SchemaVersion::V1,
+                &LogSource::Json,
+                &mut budget,
+            )),
+            JsonFlattenError::BytesPerRequestLimitExceeded(4096)
+        ));
     }
 }
 

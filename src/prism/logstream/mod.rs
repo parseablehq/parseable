@@ -306,15 +306,21 @@ impl PrismDatasetRequest {
         }
     }
 
-    fn is_authorized(&self, stream: &str, key: &SessionKey) -> bool {
-        if Users.authorize(key.clone(), Action::ListStream, Some(stream), None)
-            != crate::rbac::Response::Authorized
-        {
-            warn!("Unauthorized access requested for stream: {stream}");
-            false
-        } else {
-            true
+    pub(crate) fn is_authorized(&self, stream: &str, key: &SessionKey) -> bool {
+        const REQUIRED_ACTIONS: [Action; 3] = [
+            Action::GetStreamInfo,
+            Action::GetStats,
+            Action::GetRetention,
+        ];
+        for action in REQUIRED_ACTIONS {
+            if Users.authorize(key.clone(), action, Some(stream), None)
+                != crate::rbac::Response::Authorized
+            {
+                warn!("Unauthorized access ({action:?}) requested for stream: {stream}");
+                return false;
+            }
         }
+        true
     }
 
     async fn build_dataset_response(
@@ -537,5 +543,85 @@ mod header_error_tests {
             PrismLogstreamError::from(QueryError::EmptyQuery).status_code(),
             StatusCode::INTERNAL_SERVER_ERROR
         );
+    }
+
+    #[test]
+    fn datasets_enforces_per_stream_info_stats_and_retention_rbac() {
+        use chrono::{TimeDelta, Utc};
+        use ulid::Ulid;
+
+        use crate::parseable::DEFAULT_TENANT;
+        use crate::rbac::map::{
+            EphemeralSession, ROLES, Roles, SESSIONS, Sessions, USER_GROUPS, USERS, UserGroups,
+            Users as UserMap,
+        };
+        use crate::rbac::role::{
+            ParseableResourceType, Permission, RoleBuilder, model::DefaultPrivilege,
+        };
+
+        crate::parseable::install_default_test_parseable();
+        USERS.get_or_init(|| parking_lot::RwLock::new(UserMap::default()));
+        SESSIONS.get_or_init(|| parking_lot::RwLock::new(Sessions::default()));
+        USER_GROUPS.get_or_init(|| parking_lot::RwLock::new(UserGroups::default()));
+        ROLES.get_or_init(|| parking_lot::RwLock::new(Roles::default()));
+        let req = PrismDatasetRequest::default();
+
+        let make_key = |permissions: Vec<Permission>| {
+            SessionKey::Ephemeral(Arc::new(EphemeralSession {
+                id: Ulid::new(),
+                userid: "dataset-rbac-user".to_owned(),
+                tenant: DEFAULT_TENANT.to_owned(),
+                expires_at: Utc::now() + TimeDelta::minutes(5),
+                permissions,
+            }))
+        };
+
+        // Stream-scoped Reader on "allowed" can access "allowed", NOT "secret".
+        let reader_allowed = make_key(
+            RoleBuilder::from(&DefaultPrivilege::Reader {
+                resource: Some(ParseableResourceType::Stream("allowed".to_owned())),
+            })
+            .build(),
+        );
+        assert!(req.is_authorized("allowed", &reader_allowed));
+        assert!(!req.is_authorized("secret", &reader_allowed));
+
+        // Having only ListStream on "secret" is insufficient without GetStreamInfo/GetStats/GetRetention.
+        let list_only = make_key(vec![Permission::Resource(
+            Action::ListStream,
+            Some(ParseableResourceType::Stream("secret".to_owned())),
+        )]);
+        assert!(!req.is_authorized("secret", &list_only));
+
+        // Missing any single one of GetStreamInfo / GetStats / GetRetention denies access.
+        let missing_retention = make_key(vec![
+            Permission::Resource(
+                Action::GetStreamInfo,
+                Some(ParseableResourceType::Stream("secret".to_owned())),
+            ),
+            Permission::Resource(
+                Action::GetStats,
+                Some(ParseableResourceType::Stream("secret".to_owned())),
+            ),
+        ]);
+        assert!(!req.is_authorized("secret", &missing_retention));
+
+        // Having all three on "secret" authorizes "secret" only, not "other".
+        let full_secret = make_key(vec![
+            Permission::Resource(
+                Action::GetStreamInfo,
+                Some(ParseableResourceType::Stream("secret".to_owned())),
+            ),
+            Permission::Resource(
+                Action::GetStats,
+                Some(ParseableResourceType::Stream("secret".to_owned())),
+            ),
+            Permission::Resource(
+                Action::GetRetention,
+                Some(ParseableResourceType::Stream("secret".to_owned())),
+            ),
+        ]);
+        assert!(req.is_authorized("secret", &full_secret));
+        assert!(!req.is_authorized("other", &full_secret));
     }
 }

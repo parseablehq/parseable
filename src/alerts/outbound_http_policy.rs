@@ -398,7 +398,9 @@ async fn resolve_endpoint_addrs(
     Ok(addrs)
 }
 
-// Private/internal targets must match admin-owned allowlists before they may be used.
+// Private/internal targets and credentialed egress must match admin-owned
+// allowlists across every resolved IP (never exempting all IPs when only one
+// IP matches a CIDR allowlist).
 fn operator_allowlist_matches(
     host: &str,
     addrs: &[SocketAddr],
@@ -406,27 +408,31 @@ fn operator_allowlist_matches(
 ) -> Result<bool, OutboundPolicyError> {
     let allowed_cidrs = parse_cidrs(&policy.allowed_cidrs)?;
     let domain_allowed = matches_domain_list(host, &policy.allowed_domains);
-    let cidrs_allowed = addrs
-        .iter()
-        .any(|addr| allowed_cidrs.iter().any(|cidr| cidr.contains(&addr.ip())));
+    let cidrs_allowed = !addrs.is_empty()
+        && addrs
+            .iter()
+            .all(|addr| allowed_cidrs.iter().any(|cidr| cidr.contains(&addr.ip())));
     Ok(domain_allowed || cidrs_allowed)
 }
 
-// Fail closed for multi-address DNS responses. If any resolved address is
-// denied or non-public without an allowlist match, reject the target.
+// Fail closed for multi-address DNS responses. Check EVERY resolved IP
+// individually against denied CIDRs and the private-IP allowlist so a single
+// allowlisted IP can never exempt another private/metadata IP.
 fn validate_resolved_addrs(
     host: &str,
     addrs: &[SocketAddr],
     policy: &AlertTargetPolicyConfig,
 ) -> Result<(), OutboundPolicyError> {
     let denied_cidrs = parse_cidrs(&policy.denied_cidrs)?;
-    let explicitly_allowlisted = operator_allowlist_matches(host, addrs, policy)?;
+    let allowed_cidrs = parse_cidrs(&policy.allowed_cidrs)?;
+    let domain_allowed = matches_domain_list(host, &policy.allowed_domains);
     for addr in addrs {
         let ip = addr.ip();
         if denied_cidrs.iter().any(|cidr| cidr.contains(&ip)) {
             return Err(OutboundPolicyError::DeniedAddress(ip));
         }
-        if builtin_denied_ip(ip) && !(policy.allow_private && explicitly_allowlisted) {
+        let ip_allowlisted = domain_allowed || allowed_cidrs.iter().any(|cidr| cidr.contains(&ip));
+        if builtin_denied_ip(ip) && !(policy.allow_private && ip_allowlisted) {
             return Err(OutboundPolicyError::PrivateAddressNotAllowed(ip));
         }
     }
@@ -861,5 +867,59 @@ mod tests {
         assert!(loaded[crate::parseable::DEFAULT_TENANT].allow_private);
         assert!(!loaded.contains_key(""));
         assert!(!loaded.contains_key("invalid"));
+    }
+
+    #[test]
+    fn mixed_allowlisted_and_unallowlisted_private_ips_are_rejected() {
+        let policy = AlertTargetPolicyConfig {
+            allow_private: true,
+            allowed_cidrs: vec!["10.0.0.0/8".to_string()],
+            ..Default::default()
+        };
+
+        // An allowlisted IP paired with cloud metadata (IMDS) must fail closed.
+        let imds_mix = vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 80),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), 80),
+        ];
+        let err = validate_resolved_addrs("dual.attacker.example", &imds_mix, &policy).unwrap_err();
+        assert!(matches!(
+            err,
+            OutboundPolicyError::PrivateAddressNotAllowed(ip)
+                if ip == IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))
+        ));
+
+        // An allowlisted IP paired with loopback must also fail closed.
+        let loopback_mix = vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 80),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 80),
+        ];
+        let err =
+            validate_resolved_addrs("dual.attacker.example", &loopback_mix, &policy).unwrap_err();
+        assert!(matches!(
+            err,
+            OutboundPolicyError::PrivateAddressNotAllowed(ip)
+                if ip == IpAddr::V4(Ipv4Addr::LOCALHOST)
+        ));
+
+        // Allowlisted private IP + unallowlisted public IP: private IP is allowed,
+        // but credentialed Authorization forwarding must NOT be enabled because not
+        // every resolved IP is allowlisted.
+        let private_and_public = vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 443),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443),
+        ];
+        validate_resolved_addrs("mixed.example", &private_and_public, &policy).unwrap();
+        assert!(
+            !operator_allowlist_matches("mixed.example", &private_and_public, &policy).unwrap()
+        );
+
+        // When every resolved IP is within the allowlisted CIDR, both succeed.
+        let all_allowlisted = vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 443),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 6)), 443),
+        ];
+        validate_resolved_addrs("internal.example", &all_allowlisted, &policy).unwrap();
+        assert!(operator_allowlist_matches("internal.example", &all_allowlisted, &policy).unwrap());
     }
 }

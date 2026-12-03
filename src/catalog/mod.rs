@@ -18,7 +18,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use chrono::{DateTime, Local, NaiveTime, Utc};
+use chrono::{DateTime, Local, NaiveDate, NaiveTime, Utc};
 use column::Column;
 use manifest::Manifest;
 use rayon::prelude::*;
@@ -508,6 +508,48 @@ pub(crate) fn ingestor_cleanup_reaches_tenant(tenant_id: &Option<String>) -> boo
         .is_none_or(|tenant| tenant.is_empty() || tenant == DEFAULT_TENANT)
 }
 
+/// Validates that `raw` is a strict `YYYY-MM-DD` calendar date string.
+/// Rejects empty strings, prefixes like `date=`, extra path segments, non-ASCII,
+/// and invalid calendar dates such as `2025-02-30`.
+pub fn validate_retention_date(raw: &str) -> Result<NaiveDate, String> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes[..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return Err(format!(
+            "invalid retention date '{raw}': expected strict YYYY-MM-DD format"
+        ));
+    }
+    NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| {
+        format!("invalid retention date '{raw}': expected a valid YYYY-MM-DD calendar date")
+    })
+}
+
+/// Validates every entry in `dates` as a strict `YYYY-MM-DD` calendar date and
+/// returns the canonical `date=YYYY-MM-DD` partition segment names.
+pub fn retention_date_segments(dates: &[String]) -> Result<Vec<String>, String> {
+    dates
+        .iter()
+        .map(|raw| {
+            let parsed = validate_retention_date(raw)?;
+            Ok(format!("date={}", parsed.format("%Y-%m-%d")))
+        })
+        .collect()
+}
+
+/// Matches a manifest's path against exact `date=YYYY-MM-DD` path segments rather
+/// than arbitrary substring containment (which allowed `""` or partial dates to
+/// wipe unrelated manifests).
+pub fn manifest_matches_retention_segments(manifest_path: &str, date_segments: &[String]) -> bool {
+    manifest_path
+        .split('/')
+        .any(|segment| date_segments.iter().any(|target| segment == target))
+}
+
 pub async fn remove_manifest_from_snapshot(
     storage: &Arc<dyn ObjectStorage>,
     stream_name: &str,
@@ -515,6 +557,7 @@ pub async fn remove_manifest_from_snapshot(
     tenant_id: &Option<String>,
 ) -> Result<(), ObjectStorageError> {
     if !dates.is_empty() {
+        let date_segments = retention_date_segments(&dates).map_err(ObjectStorageError::Custom)?;
         // get current snapshot
         let mut meta: ObjectStoreFormat = serde_json::from_slice(
             &PARSEABLE
@@ -534,8 +577,10 @@ pub async fn remove_manifest_from_snapshot(
         )
         .await?;
         let manifests = &mut meta.snapshot.manifest_list;
-        // Filter out items whose manifest_path contains any of the dates_to_delete
-        manifests.retain(|item| !dates.iter().any(|date| item.manifest_path.contains(date)));
+        // Filter out items whose exact date partition segment matches any validated retention date
+        manifests.retain(|item| {
+            !manifest_matches_retention_segments(&item.manifest_path, &date_segments)
+        });
         PARSEABLE
             .get_stream(stream_name, tenant_id)?
             .reset_first_event_at();
@@ -607,8 +652,12 @@ pub fn partition_path(
 
 #[cfg(test)]
 mod ingestor_cleanup_tests {
-    use super::ingestor_cleanup_reaches_tenant;
+    use super::{
+        ingestor_cleanup_reaches_tenant, manifest_matches_retention_segments,
+        retention_date_segments, validate_retention_date,
+    };
     use crate::parseable::DEFAULT_TENANT;
+    use chrono::NaiveDate;
 
     #[test]
     fn only_the_default_tenant_is_forwarded() {
@@ -618,5 +667,65 @@ mod ingestor_cleanup_tests {
         )));
         assert!(ingestor_cleanup_reaches_tenant(&Some(String::new())));
         assert!(!ingestor_cleanup_reaches_tenant(&Some("acme".to_owned())));
+    }
+
+    #[test]
+    fn retention_date_validation_enforces_strict_calendar_format() {
+        assert_eq!(
+            validate_retention_date("2025-01-15").unwrap(),
+            NaiveDate::from_ymd_opt(2025, 1, 15).unwrap()
+        );
+        assert_eq!(
+            validate_retention_date("2024-02-29").unwrap(),
+            NaiveDate::from_ymd_opt(2024, 2, 29).unwrap()
+        );
+
+        for invalid in [
+            "",
+            " ",
+            "/",
+            "2025",
+            "2025-01",
+            "2025-1-5",
+            "2025-02-29",
+            "2025-02-30",
+            "2025-13-01",
+            "date=2025-01-15",
+            "../2025-01-15",
+            "2025-01-15/extra",
+            "2025-01-15 ",
+        ] {
+            assert!(
+                validate_retention_date(invalid).is_err(),
+                "expected invalid retention date to be rejected: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_matching_uses_exact_date_segment_not_substring() {
+        let segments = retention_date_segments(&["2025-01-15".to_owned()]).unwrap();
+        assert_eq!(segments, vec!["date=2025-01-15"]);
+
+        // Exact date segment matches.
+        assert!(manifest_matches_retention_segments(
+            "s3://bucket/my-stream/date=2025-01-15/manifest.json.zst",
+            &segments,
+        ));
+        // A stream literally named after the date with a different partition date must NOT match.
+        assert!(!manifest_matches_retention_segments(
+            "s3://bucket/2025-01-15/date=2025-02-01/manifest.json.zst",
+            &segments,
+        ));
+        // Different date segment must NOT match.
+        assert!(!manifest_matches_retention_segments(
+            "s3://bucket/my-stream/date=2025-01-16/manifest.json.zst",
+            &segments,
+        ));
+        // Range or suffixed segment must NOT match by substring.
+        assert!(!manifest_matches_retention_segments(
+            "s3://bucket/my-stream/date=2025-01-150/manifest.json.zst",
+            &segments,
+        ));
     }
 }

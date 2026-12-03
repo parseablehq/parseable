@@ -127,8 +127,12 @@ pub async fn update_deleted_stats(
     let mut storage_size: i64 = 0;
     let mut ingestion_size: i64 = 0;
     let tenant = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
+    let date_segments =
+        crate::catalog::retention_date_segments(&dates).map_err(ObjectStorageError::Custom)?;
     let mut manifests = meta.snapshot.manifest_list;
-    manifests.retain(|item| dates.iter().any(|date| item.manifest_path.contains(date)));
+    manifests.retain(|item| {
+        crate::catalog::manifest_matches_retention_segments(&item.manifest_path, &date_segments)
+    });
     if !manifests.is_empty() {
         for manifest in manifests {
             let manifest_date = manifest.time_lower_bound.date_naive().to_string();

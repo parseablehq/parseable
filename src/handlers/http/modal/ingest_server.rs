@@ -30,6 +30,7 @@ use serde_json::Value;
 use tokio::sync::OnceCell;
 use tokio::sync::oneshot;
 
+use crate::handlers::http::max_event_payload_size;
 use crate::handlers::http::middleware::IntraClusterRequest;
 use crate::handlers::http::modal::NodeType;
 use crate::handlers::http::resource_check;
@@ -248,7 +249,10 @@ impl IngestServer {
                                 .wrap(from_fn(
                                     resource_check::check_resource_utilization_middleware,
                                 )),
-                        ),
+                        )
+                        .app_data(ingest::JsonBytesConfig {
+                            limit: max_event_payload_size(),
+                        }),
                 )
                 .service(
                     web::resource("/sync")
@@ -288,7 +292,8 @@ impl IngestServer {
                         web::resource("/cleanup").route(
                             web::post()
                                 .to(ingestor_logstream::retention_cleanup)
-                                .authorize_for_resource(Action::PutRetention),
+                                .authorize_for_resource(Action::PutRetention)
+                                .wrap(IntraClusterRequest),
                         ),
                     ),
                 ),

@@ -105,13 +105,13 @@ fn flat_batch_matches_full_pipeline_at_each_flatten_level() {
                 let mut fast_budget = FlattenBudget::new(limits);
                 match (full(&mut full_budget), fast(&mut fast_budget)) {
                     (Ok(expected), Ok((batches, compact_len))) => {
-                        prop_assert!(level == 1 || index == 0);
+                        prop_assert!(index == 0);
                         let len = serde_json::to_vec(&expected).unwrap().len() as u64;
                         prop_assert_eq!(batches, vec![expected]);
                         prop_assert_eq!(compact_len, (level >= 2).then_some(len));
                     }
                     (Err(expected), Err(actual)) => {
-                        prop_assert!(level == 2 && index > 0);
+                        prop_assert!(index > 0);
                         prop_assert_eq!(actual.to_string(), expected.to_string())
                     }
                     (expected, actual) => {

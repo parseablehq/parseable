@@ -24,7 +24,8 @@ use crate::{
     },
     option::Mode,
     parseable::PARSEABLE,
-    utils::get_tenant_id_from_request,
+    rbac::{Users, role::Action},
+    utils::{actix::extract_session_key_from_req, get_tenant_id_from_request},
 };
 use actix_web::{HttpRequest, HttpResponse, web};
 use std::{collections::HashMap, fs, process::Command};
@@ -37,6 +38,12 @@ use std::os::unix::fs::PermissionsExt;
 const DEMO_SCRIPT: &str = include_str!("../../../resources/ingest_demo_data.sh");
 
 pub async fn get_demo_data(req: HttpRequest) -> Result<HttpResponse, PostError> {
+    let Ok(session_key) = extract_session_key_from_req(&req) else {
+        return Ok(HttpResponse::Unauthorized().finish());
+    };
+    if Users.authorize(session_key, Action::All, None, None) != crate::rbac::Response::Authorized {
+        return Ok(HttpResponse::Forbidden().finish());
+    }
     let query_map = web::Query::<HashMap<String, String>>::from_query(req.query_string())
         .map_err(|_| PostError::InvalidQueryParameter)?;
 
@@ -207,6 +214,90 @@ mod auth_tests {
             status,
             StatusCode::UNAUTHORIZED,
             "an unauthenticated demodata request must not reach the handler"
+        );
+    }
+
+    #[actix_web::test]
+    async fn demodata_rejects_non_admin_and_zero_role_users_and_allows_admin() {
+        use chrono::{TimeDelta, Utc};
+        use ulid::Ulid;
+
+        use crate::rbac::map::{
+            ROLES, Roles, SESSIONS, SessionKey, Sessions, USER_GROUPS, USERS, UserGroups,
+            Users as UserMap, mut_sessions,
+        };
+        use crate::rbac::role::{RoleBuilder, model::DefaultPrivilege};
+
+        crate::parseable::install_default_test_parseable();
+        USERS.get_or_init(|| parking_lot::RwLock::new(UserMap::default()));
+        SESSIONS.get_or_init(|| parking_lot::RwLock::new(Sessions::default()));
+        USER_GROUPS.get_or_init(|| parking_lot::RwLock::new(UserGroups::default()));
+        ROLES.get_or_init(|| parking_lot::RwLock::new(Roles::default()));
+
+        let app = actix_test::init_service(
+            App::new().service(web::scope(&base_path()).service(Server::get_demo_data_webscope())),
+        )
+        .await;
+
+        let track_cookie = |userid: &str, perms: Vec<crate::rbac::role::Permission>| -> String {
+            let id = Ulid::new();
+            let key = SessionKey::SessionId(id);
+            mut_sessions().track_new(
+                userid.to_owned(),
+                key,
+                Utc::now() + TimeDelta::minutes(5),
+                perms,
+                &None,
+            );
+            format!("session={id}")
+        };
+
+        // Zero-role, Reader, and Editor users must all receive 403 Forbidden.
+        for (label, perms) in [
+            ("zero-role", Vec::new()),
+            (
+                "reader",
+                RoleBuilder::from(&DefaultPrivilege::Reader { resource: None }).build(),
+            ),
+            (
+                "editor",
+                RoleBuilder::from(&DefaultPrivilege::Editor).build(),
+            ),
+        ] {
+            let cookie = track_cookie(&format!("demo-{label}"), perms);
+            let req = actix_test::TestRequest::get()
+                .uri("/api/v1/demodata?action=unsupported")
+                .insert_header(("cookie", cookie.as_str()))
+                .to_request();
+            let status = match actix_test::try_call_service(&app, req).await {
+                Ok(resp) => resp.status(),
+                Err(err) => err.as_response_error().status_code(),
+            };
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{label} user must not be allowed to call /api/v1/demodata"
+            );
+        }
+
+        // Admin user passes authorization and reaches the handler (which returns 400
+        // for action=unsupported without spawning any script).
+        let admin_cookie = track_cookie(
+            "demo-admin",
+            RoleBuilder::from(&DefaultPrivilege::Admin).build(),
+        );
+        let req = actix_test::TestRequest::get()
+            .uri("/api/v1/demodata?action=unsupported")
+            .insert_header(("cookie", admin_cookie.as_str()))
+            .to_request();
+        let status = match actix_test::try_call_service(&app, req).await {
+            Ok(resp) => resp.status(),
+            Err(err) => err.as_response_error().status_code(),
+        };
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "admin user should pass auth and hit action validation"
         );
     }
 }

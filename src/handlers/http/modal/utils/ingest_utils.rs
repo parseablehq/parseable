@@ -229,7 +229,7 @@ pub async fn process_otel_content(
     let stream_name = stream_name.to_string();
     let log_source = log_source.clone();
 
-    crate::utils::cpu_pool::spawn_ingest(move || {
+    crate::utils::cpu_pool::try_spawn_ingest(move || {
         let r = handle_otel_ingestion(
             body,
             p_custom_fields,
@@ -240,7 +240,8 @@ pub async fn process_otel_content(
             tenant_id,
         );
         let _ = s.send(r);
-    });
+    })
+    .map_err(|e| PostError::Overloaded(e.to_string()))?;
 
     r.await.map_err(|e| PostError::CustomError(e.to_string()))?
 }
@@ -1334,6 +1335,7 @@ impl<'a> Staging<'a> {
             PARSEABLE.options.partitioned_ingest_batching,
             PARSEABLE.options.mode,
             &crate::livetail::LIVETAIL,
+            tenant_id.as_deref(),
             &stream.stream_name,
         );
         Self {
@@ -1842,9 +1844,10 @@ fn use_partitioned_ingest_batching(
     enabled: bool,
     mode: crate::option::Mode,
     tail: &crate::livetail::LiveTail,
+    tenant_id: Option<&str>,
     stream_name: &str,
 ) -> bool {
-    enabled && mode != crate::option::Mode::Query && !tail.has_subscribers(stream_name)
+    enabled && mode != crate::option::Mode::Query && !tail.has_subscribers(tenant_id, stream_name)
 }
 
 /// Byte length of `value` as compact JSON, exactly `json_byte_size(value)`, by
@@ -2080,39 +2083,52 @@ mod tests {
             args.options.partitioned_ingest_batching,
             Mode::All,
             &tail,
+            None,
             "test"
         ));
         assert!(use_partitioned_ingest_batching(
             true,
             Mode::All,
             &tail,
+            None,
             "test"
         ));
         assert!(!use_partitioned_ingest_batching(
             true,
             Mode::Query,
             &tail,
+            None,
             "test"
         ));
-        let receiver = tail.new_pipe("subscriber".into(), "test".into());
+        let receiver = tail.new_pipe("subscriber".into(), None, "test".into());
         assert!(!use_partitioned_ingest_batching(
             true,
             Mode::All,
             &tail,
+            None,
             "test"
         ));
-        // Registry keys are stream names, not tenant-prefixed names.
+        // Another stream or another tenant with the same stream name is unaffected.
         assert!(use_partitioned_ingest_batching(
             true,
             Mode::All,
             &tail,
+            None,
             "other"
+        ));
+        assert!(use_partitioned_ingest_batching(
+            true,
+            Mode::All,
+            &tail,
+            Some("acme"),
+            "test"
         ));
         drop(receiver);
         assert!(use_partitioned_ingest_batching(
             true,
             Mode::All,
             &tail,
+            None,
             "test"
         ));
     }

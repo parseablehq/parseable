@@ -828,10 +828,10 @@ impl Processor<BatchAttempt, ()> for ParseableSinkProcessor {
         let meta = self.prepare_stream(&stream_name, &tenant_id).await?;
 
         let (tx, rx) = tokio::sync::oneshot::channel();
-        crate::utils::cpu_pool::spawn_ingest(move || {
+        crate::utils::cpu_pool::try_spawn_ingest(move || {
             let res = build_and_process_event(attempt, stream_name, tenant_id, meta);
             let _ = tx.send(res);
-        });
+        })?;
         rx.await??;
 
         debug!("Processed {len} records");

@@ -26,6 +26,30 @@ const MAX_BYTES: usize = 64 << 20;
 const TURN_JOBS: usize = 8;
 const TURN_BYTES: usize = 16 << 20;
 
+const PUSH_QUEUE_MAX_WAITERS_VAR: &str = "P_INGEST_PUSH_QUEUE_MAX_WAITERS";
+const PUSH_QUEUE_MAX_WAIT_BYTES_VAR: &str = "P_INGEST_PUSH_QUEUE_MAX_WAIT_BYTES";
+/// Default per-stream cap on parked push waiters. Generous enough never to trip
+/// under high-concurrency benchmarks (`c4`/`c16`+) while preventing unbounded OOM.
+pub const DEFAULT_MAX_WAITERS: usize = 1024;
+/// Default per-stream cap on bytes held by parked async waiters (256 MiB).
+pub const DEFAULT_MAX_WAIT_BYTES: usize = 256 << 20;
+
+fn resolve_max_waiters() -> usize {
+    std::env::var(PUSH_QUEUE_MAX_WAITERS_VAR)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_WAITERS)
+}
+
+fn resolve_max_wait_bytes() -> usize {
+    std::env::var(PUSH_QUEUE_MAX_WAIT_BYTES_VAR)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_WAIT_BYTES)
+}
+
 #[derive(Default)]
 pub(super) struct PushQueue {
     state: Mutex<State>,
@@ -35,13 +59,16 @@ pub(super) struct PushQueue {
     idle: Condvar,
 }
 
-#[derive(Default)]
 struct State {
     busy: bool,
     bytes: usize,
     jobs: VecDeque<Job>,
     // Callers the queue has no room for yet, oldest first.
     line: VecDeque<Waiter>,
+    // Total bytes held by `Waiter::Async` jobs currently parked in `line`.
+    line_bytes: usize,
+    max_waiters: usize,
+    max_wait_bytes: usize,
     next_waiter: u64,
     // Admitted pushes whose turn has not ended: the leader's own batch and
     // every job queued or being written.
@@ -49,6 +76,23 @@ struct State {
     // Flushes waiting for `active` to reach zero or detaching writers. No
     // push is admitted meanwhile.
     flushes: usize,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            busy: false,
+            bytes: 0,
+            jobs: VecDeque::new(),
+            line: VecDeque::new(),
+            line_bytes: 0,
+            max_waiters: resolve_max_waiters(),
+            max_wait_bytes: resolve_max_wait_bytes(),
+            next_waiter: 0,
+            active: 0,
+            flushes: 0,
+        }
+    }
 }
 
 /// A caller waiting for admission.
@@ -89,6 +133,19 @@ impl State {
         matches!(self.line.front(), Some(Waiter::Blocking(head)) if *head == id)
     }
 
+    fn can_wait_blocking(&self) -> bool {
+        self.line.len() < self.max_waiters
+    }
+
+    fn can_wait_async(&self, bytes: usize) -> bool {
+        if self.line.len() >= self.max_waiters {
+            return false;
+        }
+        // Like `admits`, allow a single large batch to park when the wait line
+        // is empty so legitimate oversized payloads are not falsely rejected.
+        self.line.is_empty() || bytes <= self.max_wait_bytes.saturating_sub(self.line_bytes)
+    }
+
     /// Admits the async jobs at the head of the line while there is room.
     /// Stops at a blocked caller, who admits itself. Whoever calls this
     /// makes sure the queue has a leader afterwards.
@@ -98,6 +155,7 @@ impl State {
                 return;
             }
             if let Some(Waiter::Async(_, job)) = self.line.pop_front() {
+                self.line_bytes = self.line_bytes.saturating_sub(job.bytes);
                 self.enqueue(*job);
             }
         }
@@ -345,6 +403,9 @@ impl Drop for Parked<'_> {
         let Some(waiter) = position.and_then(|position| state.line.remove(position)) else {
             return;
         };
+        if let Waiter::Async(_, ref job) = waiter {
+            state.line_bytes = state.line_bytes.saturating_sub(job.bytes);
+        }
         self.queue.admit_waiters(state);
         drop(waiter);
     }
@@ -410,6 +471,13 @@ impl Stream {
             0
         };
         if waiting || !state.admits(bytes) {
+            if !state.can_wait_blocking() {
+                let limit = state.max_waiters;
+                drop(state);
+                return Err(StagingError::Overloaded(format!(
+                    "push queue waiter limit reached ({limit} waiters)"
+                )));
+            }
             // Admit backpressured callers in order. An input larger than the
             // entire byte budget must eventually get an idle, direct turn.
             let id = state.next_waiter();
@@ -515,9 +583,20 @@ impl Stream {
                 }
                 None
             } else {
+                if !state.can_wait_async(bytes) {
+                    let max_waiters = state.max_waiters;
+                    let max_wait_bytes = state.max_wait_bytes;
+                    let current_waiters = state.line.len();
+                    let current_wait_bytes = state.line_bytes;
+                    drop(state);
+                    return Err(StagingError::Overloaded(format!(
+                        "push queue overloaded ({current_waiters}/{max_waiters} waiters, {current_wait_bytes}/{max_wait_bytes} bytes)"
+                    )));
+                }
                 // The job waits in line on its own. Leaders, flushes and
                 // other callers move it on; this task only awaits the answer.
                 let id = state.next_waiter();
+                state.line_bytes = state.line_bytes.saturating_add(bytes);
                 state.line.push_back(Waiter::Async(id, Box::new(job)));
                 Some(Parked { queue, id })
             }
@@ -679,6 +758,17 @@ impl PushQueue {
 impl PushQueue {
     pub(super) fn queued(&self) -> usize {
         self.lock().jobs.len()
+    }
+
+    pub(super) fn set_wait_limits(&self, max_waiters: usize, max_wait_bytes: usize) {
+        let mut state = self.lock();
+        state.max_waiters = max_waiters;
+        state.max_wait_bytes = max_wait_bytes;
+    }
+
+    pub(super) fn line_stats(&self) -> (usize, usize) {
+        let state = self.lock();
+        (state.line.len(), state.line_bytes)
     }
 }
 
@@ -1467,5 +1557,86 @@ mod track_e {
         }
         let (capture, ()) = stream.capture_staging_sources(&schema, |_| ()).unwrap();
         assert_eq!(capture.into_record_batches(&schema).unwrap(), records);
+    }
+
+    #[tokio::test]
+    async fn push_queue_bounds_async_waiters_by_count_and_bytes_and_reclaims_on_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let stream = Arc::new(Stream::new(
+            Arc::new(Options {
+                local_staging_path: dir.path().to_owned(),
+                ..Default::default()
+            }),
+            "bounded-wait-line",
+            LogStreamMetadata::default(),
+            None,
+            &None,
+        ));
+        let make_batch = |n: usize| {
+            let values: Vec<i32> = (0..n as i32).collect();
+            RecordBatch::try_from_iter([(
+                "v",
+                Arc::new(arrow_array::Int32Array::from(values)) as arrow_array::ArrayRef,
+            )])
+            .unwrap()
+        };
+        let small = make_batch(16);
+        let ts = Utc::now().naive_utc();
+
+        // 1. Waiter count bound + cancellation byte reclamation.
+        stream.push_queue.set_wait_limits(2, 1 << 20);
+        let paused = stream.push_queue.pause();
+
+        let f1 = stream.combined_push_async(None, "k", &small, None, ts);
+        let f2 = stream.combined_push_async(None, "k", &small, None, ts);
+        tokio::pin!(f1);
+        tokio::pin!(f2);
+        assert!(futures::poll!(f1.as_mut()).is_pending());
+        assert!(futures::poll!(f2.as_mut()).is_pending());
+        let (waiters_before, bytes_before) = stream.push_queue.line_stats();
+        assert_eq!(waiters_before, 2);
+        assert!(bytes_before > 0);
+
+        // 3rd waiter must be rejected immediately with StagingError::Overloaded.
+        let err = stream
+            .combined_push_async(None, "k", &small, None, ts)
+            .await
+            .unwrap_err();
+        assert!(err.is_overloaded(), "expected Overloaded, got {err:?}");
+
+        // Cancelling a parked future must free its slot and byte count.
+        drop(paused);
+        f1.await.unwrap();
+        f2.await.unwrap();
+        assert_eq!(stream.push_queue.line_stats(), (0, 0));
+
+        // 2. Waiter byte bound when line is non-empty.
+        let big = make_batch(2048);
+        let small_bytes = job_bytes(&small, None);
+        let big_bytes = job_bytes(&big, None);
+        assert!(big_bytes > small_bytes);
+        stream
+            .push_queue
+            .set_wait_limits(16, small_bytes.saturating_add(1));
+        let paused = stream.push_queue.pause();
+
+        {
+            let first = stream.combined_push_async(None, "k", &small, None, ts);
+            tokio::pin!(first);
+            assert!(futures::poll!(first.as_mut()).is_pending());
+            assert_eq!(stream.push_queue.line_stats(), (1, small_bytes));
+
+            let err = stream
+                .combined_push_async(None, "k", &big, None, ts)
+                .await
+                .unwrap_err();
+            assert!(
+                err.is_overloaded(),
+                "expected Overloaded on byte cap, got {err:?}"
+            );
+            // Dropping `first` cancels the parked waiter and reclaims line_bytes.
+        }
+        assert_eq!(stream.push_queue.line_stats(), (0, 0));
+        drop(paused);
     }
 }

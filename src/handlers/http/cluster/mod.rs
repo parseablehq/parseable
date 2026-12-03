@@ -41,7 +41,10 @@ use url::Url;
 use utils::{IngestionStats, QueriedStats, StorageStats, check_liveness, to_url_string};
 
 use crate::INTRA_CLUSTER_CLIENT;
-use crate::handlers::http::middleware::{CLUSTER_SECRET_HEADER, INTRA_CLUSTER_SERVICE_HEADER};
+use crate::handlers::http::middleware::{
+    CLUSTER_SECRET, CLUSTER_SECRET_HEADER, INTRA_CLUSTER_SERVICE_CALL,
+    INTRA_CLUSTER_SERVICE_HEADER, INTRA_CLUSTER_TENANT_HEADER,
+};
 use crate::handlers::http::modal::ingest::SyncRole;
 use crate::handlers::http::modal::ingest_server::INGESTOR_META;
 use crate::handlers::http::modal::query_server::QUERIER_META;
@@ -1046,16 +1049,49 @@ pub async fn send_stream_delete_request(
     Ok(())
 }
 
+pub(crate) fn build_retention_cleanup_headers(
+    ingestor_token: &str,
+    cluster_secret_hash: Option<&str>,
+) -> Result<reqwest::header::HeaderMap, ObjectStorageError> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::CONTENT_TYPE,
+        reqwest::header::HeaderValue::from_static("application/json"),
+    );
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        generated_text_reqwest_header_value(ingestor_token, "ingestor token")
+            .map_err(|e| ObjectStorageError::Custom(e.to_string()))?,
+    );
+    if let Some(secret_hash) = cluster_secret_hash {
+        headers.insert(
+            reqwest::header::HeaderName::from_static(CLUSTER_SECRET_HEADER),
+            generated_text_reqwest_header_value(secret_hash, "cluster secret hash")
+                .map_err(|e| ObjectStorageError::Custom(e.to_string()))?,
+        );
+        headers.insert(
+            reqwest::header::HeaderName::from_static(INTRA_CLUSTER_TENANT_HEADER),
+            reqwest::header::HeaderValue::from_static(DEFAULT_TENANT),
+        );
+        headers.insert(
+            reqwest::header::HeaderName::from_static(INTRA_CLUSTER_SERVICE_HEADER),
+            reqwest::header::HeaderValue::from_static(INTRA_CLUSTER_SERVICE_CALL),
+        );
+    }
+    Ok(headers)
+}
+
 /// send a retention cleanup request to all ingestors
 pub async fn send_retention_cleanup_request(
     url: &str,
     ingestor: IngestorMetadata,
     dates: &[String],
 ) -> Result<(), ObjectStorageError> {
+    let secret_hash = CLUSTER_SECRET.get().map(|(_, hash)| hash.as_str());
+    let headers = build_retention_cleanup_headers(&ingestor.token, secret_hash)?;
     let resp = INTRA_CLUSTER_CLIENT
         .post(url)
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::AUTHORIZATION, ingestor.token)
+        .headers(headers)
         .json(dates)
         .send()
         .await

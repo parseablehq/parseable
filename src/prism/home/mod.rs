@@ -29,7 +29,7 @@ use crate::{
     parseable::{DEFAULT_TENANT, PARSEABLE},
     rbac::{
         Users,
-        map::{SessionKey, users},
+        map::{SessionKey, sessions, users},
         role::Action,
     },
     storage::{ObjectStorageError, ObjectStoreFormat, StreamType},
@@ -101,10 +101,27 @@ pub struct HomeSearchResponse {
     resources: Vec<Resource>,
 }
 
+fn validate_active_session(key: &SessionKey) -> Result<(String, String), PrismHomeError> {
+    let Some(identity) = Users.get_userid_from_session(key) else {
+        return Err(PrismHomeError::Unauthorized(
+            "Your session has expired or is no longer valid. Please re-authenticate to access this resource."
+                .to_string(),
+        ));
+    };
+    if sessions().is_session_expired(key) {
+        return Err(PrismHomeError::Unauthorized(
+            "Your session has expired or is no longer valid. Please re-authenticate to access this resource."
+                .to_string(),
+        ));
+    }
+    Ok(identity)
+}
+
 pub async fn generate_home_response(
     key: &SessionKey,
     include_internal: bool,
 ) -> Result<HomeResponse, PrismHomeError> {
+    let _ = validate_active_session(key)?;
     let tenant_id = &get_tenant_id_from_key(key);
     // Execute these operations concurrently
     let all_streams = PARSEABLE.metastore.list_streams(tenant_id).await?;
@@ -255,9 +272,7 @@ pub async fn generate_home_search_response(
 ) -> Result<HomeSearchResponse, PrismHomeError> {
     let mut resources = Vec::new();
     let tenant_id = &get_tenant_id_from_key(key);
-    let (user_id, _) = Users
-        .get_userid_from_session(key)
-        .expect("Should be a valid user session");
+    let (user_id, _) = validate_active_session(key)?;
     let (alert_titles, dashboard_titles, filter_titles, stream_titles) = tokio::join!(
         get_alert_titles(key, query_value),
         get_dashboard_titles(user_id, query_value, tenant_id),
@@ -409,6 +424,8 @@ pub enum PrismHomeError {
     ObjectStorageError(#[from] ObjectStorageError),
     #[error("Invalid query parameter: {0}")]
     InvalidQueryParameter(String),
+    #[error("Unauthorized: {0}")]
+    Unauthorized(String),
     #[error(transparent)]
     MetastoreError(#[from] MetastoreError),
 }
@@ -421,6 +438,7 @@ impl actix_web::ResponseError for PrismHomeError {
             PrismHomeError::StreamError(e) => e.status_code(),
             PrismHomeError::ObjectStorageError(_) => StatusCode::INTERNAL_SERVER_ERROR,
             PrismHomeError::InvalidQueryParameter(_) => StatusCode::BAD_REQUEST,
+            PrismHomeError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             PrismHomeError::MetastoreError(e) => e.status_code(),
         }
     }
@@ -434,5 +452,109 @@ impl actix_web::ResponseError for PrismHomeError {
                 .insert_header(ContentType::plaintext())
                 .body(self.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use actix_web::{App, ResponseError, http::StatusCode, test as actix_test, web};
+    use base64::Engine;
+    use chrono::{TimeDelta, Utc};
+    use ulid::Ulid;
+
+    use super::{PrismHomeError, generate_home_response, generate_home_search_response};
+    use crate::handlers::http::{modal::server::Server, prism_base_path};
+    use crate::rbac::map::{
+        ROLES, Roles, SESSIONS, SessionKey, Sessions, USER_GROUPS, USERS, UserGroups,
+        Users as UserMap, mut_sessions,
+    };
+
+    #[actix_web::test]
+    async fn prism_home_routes_reject_unauthenticated_invalid_and_expired_sessions() {
+        crate::parseable::install_default_test_parseable();
+        USERS.get_or_init(|| parking_lot::RwLock::new(UserMap::default()));
+        SESSIONS.get_or_init(|| parking_lot::RwLock::new(Sessions::default()));
+        USER_GROUPS.get_or_init(|| parking_lot::RwLock::new(UserGroups::default()));
+        ROLES.get_or_init(|| parking_lot::RwLock::new(Roles::default()));
+
+        let app = actix_test::init_service(
+            App::new().service(web::scope(&prism_base_path()).service(Server::get_prism_home())),
+        )
+        .await;
+
+        // 1. Unauthenticated requests to /home and /home/search must return 401, never panic or 500.
+        for uri in [
+            "/api/prism/v1/home",
+            "/api/prism/v1/home/search",
+            "/api/prism/v1/home/search?key=logs",
+        ] {
+            let req = actix_test::TestRequest::get().uri(uri).to_request();
+            let status = match actix_test::try_call_service(&app, req).await {
+                Ok(resp) => resp.status(),
+                Err(err) => err.as_response_error().status_code(),
+            };
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "uri={uri}");
+        }
+
+        // 2. Invalid Basic credentials must return 401.
+        let bad_basic = format!(
+            "Basic {}",
+            base64::prelude::BASE64_STANDARD.encode("nobody:wrong-password")
+        );
+        for uri in ["/api/prism/v1/home", "/api/prism/v1/home/search?key=logs"] {
+            let req = actix_test::TestRequest::get()
+                .uri(uri)
+                .insert_header(("authorization", bad_basic.as_str()))
+                .to_request();
+            let status = match actix_test::try_call_service(&app, req).await {
+                Ok(resp) => resp.status(),
+                Err(err) => err.as_response_error().status_code(),
+            };
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "bad basic uri={uri}");
+        }
+
+        // 3. Expired session cookie must return 401 (never succeed or panic).
+        let expired_id = Ulid::new();
+        let expired_key = SessionKey::SessionId(expired_id);
+        {
+            let mut guard = mut_sessions();
+            guard.track_new(
+                "expired-home-user".to_owned(),
+                expired_key.clone(),
+                Utc::now() - TimeDelta::seconds(5),
+                Vec::new(),
+                &None,
+            );
+        }
+        let cookie_header = format!("session={expired_id}");
+        for uri in ["/api/prism/v1/home", "/api/prism/v1/home/search?key=logs"] {
+            let req = actix_test::TestRequest::get()
+                .uri(uri)
+                .insert_header(("cookie", cookie_header.as_str()))
+                .to_request();
+            let status = match actix_test::try_call_service(&app, req).await {
+                Ok(resp) => resp.status(),
+                Err(err) => err.as_response_error().status_code(),
+            };
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "expired session uri={uri}"
+            );
+        }
+
+        // 4. Direct helper calls with unknown or expired sessions return Unauthorized (401), never panic.
+        let unknown_key = SessionKey::SessionId(Ulid::new());
+        let search_err = generate_home_search_response(&unknown_key, "logs")
+            .await
+            .unwrap_err();
+        assert!(matches!(search_err, PrismHomeError::Unauthorized(_)));
+        assert_eq!(search_err.status_code(), StatusCode::UNAUTHORIZED);
+
+        let home_err = generate_home_response(&expired_key, false)
+            .await
+            .unwrap_err();
+        assert!(matches!(home_err, PrismHomeError::Unauthorized(_)));
+        assert_eq!(home_err.status_code(), StatusCode::UNAUTHORIZED);
     }
 }

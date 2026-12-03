@@ -28,7 +28,7 @@ use tracing::warn;
 
 use crate::option::Mode;
 use crate::{
-    catalog::remove_manifest_from_snapshot,
+    catalog::{remove_manifest_from_snapshot, validate_retention_date},
     handlers::http::logstream::error::StreamError,
     parseable::{PARSEABLE, StreamNotFound},
     stats,
@@ -40,6 +40,14 @@ pub async fn retention_cleanup(
     stream_name: Path<String>,
     Json(date_list): Json<Vec<String>>,
 ) -> Result<impl Responder, StreamError> {
+    for date in &date_list {
+        if let Err(msg) = validate_retention_date(date) {
+            return Err(StreamError::Custom {
+                msg,
+                status: StatusCode::BAD_REQUEST,
+            });
+        }
+    }
     let stream_name = stream_name.into_inner();
     let storage = PARSEABLE.storage().get_object_store();
     let tenant_id = get_tenant_id_from_request(&req)?;
@@ -111,4 +119,161 @@ pub async fn put_stream(
         .await?;
 
     Ok(("Log stream created", StatusCode::OK))
+}
+
+#[cfg(test)]
+mod tests {
+    use actix_web::{App, http::StatusCode, test as actix_test, web};
+
+    use super::retention_cleanup;
+    use crate::handlers::http::cluster::build_retention_cleanup_headers;
+    use crate::handlers::http::middleware::{
+        CLUSTER_SECRET_HEADER, INTRA_CLUSTER_SERVICE_CALL, INTRA_CLUSTER_SERVICE_HEADER,
+        INTRA_CLUSTER_TENANT_HEADER,
+    };
+    use crate::parseable::DEFAULT_TENANT;
+
+    #[actix_web::test]
+    async fn retention_cleanup_rejects_empty_and_malformed_dates_with_400() {
+        crate::parseable::install_default_test_parseable();
+        let app = actix_test::init_service(App::new().route(
+            "/api/v1/logstream/{logstream}/retention/cleanup",
+            web::post().to(retention_cleanup),
+        ))
+        .await;
+
+        for payload in [
+            serde_json::json!([""]),
+            serde_json::json!(["2025-01-15", ""]),
+            serde_json::json!(["date=2025-01-15"]),
+            serde_json::json!(["2025-02-30"]),
+            serde_json::json!(["2025"]),
+        ] {
+            let req = actix_test::TestRequest::post()
+                .uri("/api/v1/logstream/app/retention/cleanup")
+                .set_json(&payload)
+                .to_request();
+            let status = match actix_test::try_call_service(&app, req).await {
+                Ok(resp) => resp.status(),
+                Err(err) => err.as_response_error().status_code(),
+            };
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "payload={payload} must be rejected with 400"
+            );
+        }
+    }
+
+    #[test]
+    fn retention_cleanup_headers_include_intra_cluster_service_headers_when_secret_configured() {
+        let headers =
+            build_retention_cleanup_headers("Basic dXNlcjpwYXNz", Some("$argon2id$hash")).unwrap();
+        assert_eq!(
+            headers
+                .get(CLUSTER_SECRET_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("$argon2id$hash")
+        );
+        assert_eq!(
+            headers
+                .get(INTRA_CLUSTER_TENANT_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some(DEFAULT_TENANT)
+        );
+        assert_eq!(
+            headers
+                .get(INTRA_CLUSTER_SERVICE_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some(INTRA_CLUSTER_SERVICE_CALL)
+        );
+        assert_eq!(
+            headers
+                .get(reqwest::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("Basic dXNlcjpwYXNz")
+        );
+
+        let no_secret = build_retention_cleanup_headers("Basic dXNlcjpwYXNz", None).unwrap();
+        assert!(no_secret.get(CLUSTER_SECRET_HEADER).is_none());
+        assert!(no_secret.get(INTRA_CLUSTER_SERVICE_HEADER).is_none());
+    }
+
+    #[actix_web::test]
+    async fn retention_cleanup_route_requires_intra_cluster_headers() {
+        use argon2::{
+            Argon2,
+            password_hash::{PasswordHasher, SaltString},
+        };
+        use chrono::{TimeDelta, Utc};
+        use ulid::Ulid;
+
+        use crate::handlers::http::{
+            base_path, middleware::CLUSTER_SECRET, modal::ingest_server::IngestServer,
+        };
+        use crate::rbac::map::{
+            ROLES, Roles, SESSIONS, SessionKey, Sessions, USER_GROUPS, USERS, UserGroups,
+            Users as UserMap, mut_sessions,
+        };
+        use crate::rbac::role::{RoleBuilder, model::DefaultPrivilege};
+
+        crate::parseable::install_default_test_parseable();
+        USERS.get_or_init(|| parking_lot::RwLock::new(UserMap::default()));
+        SESSIONS.get_or_init(|| parking_lot::RwLock::new(Sessions::default()));
+        USER_GROUPS.get_or_init(|| parking_lot::RwLock::new(UserGroups::default()));
+        ROLES.get_or_init(|| parking_lot::RwLock::new(Roles::default()));
+
+        let (_, secret_hash) = CLUSTER_SECRET.get_or_init(|| {
+            let secret = "retention-cleanup-test-secret";
+            let salt = SaltString::encode_b64(b"retention-cleanup-salt").unwrap();
+            let hash = Argon2::default()
+                .hash_password(secret.as_bytes(), &salt)
+                .unwrap()
+                .to_string();
+            (secret.to_owned(), hash)
+        });
+
+        let session_id = Ulid::new();
+        mut_sessions().track_new(
+            "retention-admin".to_owned(),
+            SessionKey::SessionId(session_id),
+            Utc::now() + TimeDelta::minutes(5),
+            RoleBuilder::from(&DefaultPrivilege::Admin).build(),
+            &None,
+        );
+        let cookie = format!("session={session_id}");
+
+        let app = actix_test::init_service(
+            App::new().service(web::scope(&base_path()).service(IngestServer::logstream_api())),
+        )
+        .await;
+
+        // Without intra-cluster headers, even an Admin session must be rejected with 401.
+        let unguarded_req = actix_test::TestRequest::post()
+            .uri("/api/v1/logstream/app/retention/cleanup")
+            .insert_header(("cookie", cookie.as_str()))
+            .set_json(serde_json::json!(["2025-01-15"]))
+            .to_request();
+        let status = match actix_test::try_call_service(&app, unguarded_req).await {
+            Ok(resp) => resp.status(),
+            Err(err) => err.as_response_error().status_code(),
+        };
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // With valid intra-cluster service headers + Admin session, the request passes
+        // middleware and hits strict date validation (returning 400 on [""]).
+        let req = actix_test::TestRequest::post()
+            .uri("/api/v1/logstream/app/retention/cleanup")
+            .insert_header(("cookie", cookie.as_str()))
+            .insert_header((CLUSTER_SECRET_HEADER, secret_hash.as_str()))
+            .insert_header((INTRA_CLUSTER_TENANT_HEADER, DEFAULT_TENANT))
+            .insert_header((INTRA_CLUSTER_SERVICE_HEADER, INTRA_CLUSTER_SERVICE_CALL))
+            .set_json(serde_json::json!([""]))
+            .to_request();
+        let status = match actix_test::try_call_service(&app, req).await {
+            Ok(resp) => resp.status(),
+            Err(err) => err.as_response_error().status_code(),
+        };
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
 }
