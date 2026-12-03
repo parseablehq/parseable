@@ -29,7 +29,7 @@ use crate::metrics::increment_parquets_stored_size_by_date;
 use crate::metrics::{EVENTS_STORAGE_SIZE_DATE, LIFETIME_EVENTS_STORAGE_SIZE, STORAGE_SIZE};
 use crate::option::Mode;
 use crate::parseable::DEFAULT_TENANT;
-use crate::parseable::{LogStream, PARSEABLE, Stream};
+use crate::parseable::{LogStream, PARSEABLE, Stream, StreamNotFound};
 use crate::stats;
 use crate::stats::FullStats;
 use crate::storage::SETTINGS_ROOT_DIRECTORY;
@@ -899,6 +899,20 @@ pub trait ObjectStorage: Debug + Send + Sync + 'static {
         } else {
             None
         };
+
+        // The stream may have been deleted while this reload waited for the
+        // authority lock. Do not recreate its schema after deletion.
+        if is_tombstoned(self, stream_name, tenant_id).await?
+            || !PARSEABLE
+                .metastore
+                .list_streams(tenant_id)
+                .await
+                .map_err(|e| ObjectStorageError::MetastoreError(Box::new(e.to_detail())))?
+                .contains(stream_name)
+        {
+            return Err(StreamNotFound(stream_name.to_owned()).into());
+        }
+
         let schema = fetch_schema(stream_name, tenant_id).await?;
         let schema_bytes = Bytes::from(serde_json::to_vec(&schema)?);
         // convert to bytes
