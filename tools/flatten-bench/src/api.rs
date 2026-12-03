@@ -157,11 +157,12 @@ pub fn current_pipeline_charge(
 /// Structural flattening the entry point applies to the generic rows: objects get their
 /// nested fields joined with `_`, other rows stay as they are.
 pub fn current_structural(rows: &[Value]) -> Vec<Value> {
+    let mut budget = FlattenBudget::new(UNLIMITED);
     rows.iter()
         .map(|row| {
             let mut row = row.clone();
             if row.is_object() {
-                cur::flatten::flatten(&mut row, "_", None, None, None, false)
+                cur::flatten::flatten(&mut row, "_", None, None, None, false, &mut budget)
                     .expect("generic rows have no arrays");
             }
             row

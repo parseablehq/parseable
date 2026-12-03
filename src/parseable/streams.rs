@@ -106,7 +106,7 @@ use super::{
         StagingCapture, StagingError, memory_budget,
         reader::{
             ForwardFilePlan, ForwardStreamReader, MergedForwardRecordReader,
-            MergedReverseRecordReader, get_reverse_reader,
+            MergedReverseRecordReader, get_reverse_reader, validated_complete_prefix_len,
         },
         writer::{DiskWriter, Writer},
     },
@@ -5416,15 +5416,15 @@ impl Stream {
                         }
 
                         // Validate Arrow IPC structure without decoding every
-                        // record batch. get_reverse_reader scans all message
-                        // boundaries, excludes a crash-truncated tail, and
-                        // requires a complete schema and record batch. Full
-                        // body decoding happens once during Parquet conversion.
+                        // record batch. validated_complete_prefix_len scans
+                        // all message boundaries, excludes a crash-truncated
+                        // tail, requires a complete schema and record batch,
+                        // and returns the exact complete IPC prefix length for
+                        // immediate disk-backed query visibility. Full body
+                        // decoding happens once during Parquet conversion.
                         match File::open(&path) {
-                            Ok(file) => {
-                                let validation = get_reverse_reader(file);
-
-                                if let Err(e) = validation {
+                            Ok(file) => match validated_complete_prefix_len(file) {
+                                Err(e) => {
                                     warn!(
                                         "Removing invalid/corrupted .part file: {:?} for stream {}, size_bytes={}: {e}",
                                         path,
@@ -5439,11 +5439,12 @@ impl Stream {
                                             path
                                         );
                                     }
-                                } else {
-                                    // File has at least one structurally complete batch.
-                                    self.publish_recovered_part(&path);
                                 }
-                            }
+                                Ok(complete_len) => {
+                                    // File has at least one structurally complete batch.
+                                    self.publish_recovered_part(&path, complete_len);
+                                }
+                            },
                             Err(e) => {
                                 error!("Failed to open .part file {:?} for validation: {e}", path);
                             }
@@ -5463,7 +5464,7 @@ impl Stream {
     /// every other writer is dropped by a flush, which recovery excludes. So
     /// no other publisher can take the same name between the check and the
     /// rename, and nothing already published is replaced.
-    fn publish_recovered_part(&self, path: &Path) {
+    fn publish_recovered_part(&self, path: &Path, complete_len: u64) {
         let mut arrow_path = if path
             .file_name()
             .and_then(|name| name.to_str())
@@ -5505,18 +5506,126 @@ impl Stream {
             "Recovering orphaned .part file: {:?} -> {:?} for stream {}",
             path, arrow_path, self.stream_name
         );
-        // Keep pending rows keyed to the visible file, without re-locking writer.
-        if let Some(mem) = writer.mem.as_mut() {
-            mem.rekey_pending(path, &arrow_path);
-        }
         if let Err(e) = std::fs::rename(path, &arrow_path) {
-            if let Some(mem) = writer.mem.as_mut() {
-                mem.rekey_pending(&arrow_path, path);
-            }
             error!(
                 "Failed to rename .part file {:?} to {:?}: {e}",
                 path, arrow_path
             );
+            return;
+        }
+        // Keep pending rows keyed to the visible file, or register the
+        // recovered crash orphan so queries immediately see its rows before
+        // Parquet conversion runs. Both the rename and pending update happen
+        // under `writer`, so neither query capture nor `move_arrow_files` can
+        // observe the renamed file without its pending entry.
+        if let Some(mem) = writer.mem.as_mut()
+            && !mem.rekey_pending(path, &arrow_path)
+        {
+            mem.register_recovered_pending(arrow_path, complete_len);
+        }
+    }
+
+    /// Registers pre-existing root `.arrows` files not yet tracked in
+    /// `writer.mem.pending` (e.g. files sealed before a crash/restart) so SQL
+    /// queries immediately see their rows before periodic or shutdown Parquet
+    /// conversion runs.
+    ///
+    /// Lock order: `part_lifecycle` (exclusive) -> `root_move_lock` -> `writer`.
+    /// Holding `part_lifecycle` and `root_move_lock` prevents concurrent
+    /// `flush`/`seal_detached` and `move_arrow_files` from creating, renaming,
+    /// or moving root `.arrows` files while we validate them outside `writer`,
+    /// guaranteeing zero missing-file races and zero double-counting with
+    /// Parquet conversion.
+    fn register_untracked_root_arrow_files(&self) {
+        let _lifecycle = self.lock_part_lifecycle_for_recovery();
+        let _root_move = self
+            .root_move_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        let memory_enabled = match self.writer.lock() {
+            Ok(writer) => writer.mem.is_some(),
+            Err(poisoned) => {
+                error!(
+                    "Writer lock poisoned; skipping root .arrows registration for stream {} - {poisoned}",
+                    self.stream_name
+                );
+                return;
+            }
+        };
+        if !memory_enabled {
+            return;
+        }
+
+        let root_files = self.arrow_files();
+        if root_files.is_empty() {
+            return;
+        }
+
+        let untracked: Vec<PathBuf> = {
+            let writer = match self.writer.lock() {
+                Ok(writer) => writer,
+                Err(poisoned) => {
+                    error!(
+                        "Writer lock poisoned; skipping root .arrows registration for stream {} - {poisoned}",
+                        self.stream_name
+                    );
+                    return;
+                }
+            };
+            let Some(mem) = writer.mem.as_ref() else {
+                return;
+            };
+            root_files
+                .into_iter()
+                .filter(|path| !mem.has_pending_path(path))
+                .collect()
+        };
+
+        if untracked.is_empty() {
+            return;
+        }
+
+        let mut validated = Vec::with_capacity(untracked.len());
+        for path in untracked {
+            match File::open(&path).and_then(validated_complete_prefix_len) {
+                Ok(complete_len) if complete_len > 0 => {
+                    validated.push((path, complete_len));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(
+                        "Skipping invalid root Arrow file {:?} during startup query registration for stream {}: {err}",
+                        path, self.stream_name
+                    );
+                }
+            }
+        }
+
+        if validated.is_empty() {
+            return;
+        }
+
+        let mut writer = match self.writer.lock() {
+            Ok(writer) => writer,
+            Err(poisoned) => {
+                error!(
+                    "Writer lock poisoned; skipping root .arrows registration for stream {} - {poisoned}",
+                    self.stream_name
+                );
+                return;
+            }
+        };
+        if let Some(mem) = writer.mem.as_mut() {
+            for (path, complete_len) in validated {
+                if path.exists() {
+                    info!(
+                        "Registering pre-existing root Arrow file {:?} ({} bytes) for query visibility on stream {}",
+                        path, complete_len, self.stream_name
+                    );
+                    mem.register_recovered_pending(path, complete_len);
+                }
+            }
         }
     }
 
@@ -5546,6 +5655,7 @@ impl Stream {
         self.defer_unowned_inprocess_dirs();
         let _ = self.resolve_conversion_journals(&tenant_id);
         self.recover_orphan_part_files();
+        self.register_untracked_root_arrow_files();
         // Report what earlier runs left in quarantine.
         self.refresh_quarantine_gauges(&tenant_id);
         #[cfg(test)]
@@ -5609,6 +5719,7 @@ impl Stream {
             self.defer_unowned_inprocess_dirs();
             let recovery = self.resolve_conversion_journals(tenant_id);
             self.recover_orphan_part_files();
+            self.register_untracked_root_arrow_files();
             Some(recovery)
         } else {
             // If a prior transient write/seal failure retired a `.part` file

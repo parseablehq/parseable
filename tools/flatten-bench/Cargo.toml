@@ -22,6 +22,7 @@ serde = { version = "1.0.228", features = ["derive"] }
 # The server binary gets `preserve_order` through feature unification (serde_json
 # depends on indexmap in the root Cargo.lock), so Map behaves the same here.
 serde_json = { version = "1.0.150", features = ["preserve_order"] }
+simdutf8 = "0.1.5"
 thiserror = "2.0"
 tracing = "0.1.44"
 

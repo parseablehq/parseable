@@ -1800,7 +1800,8 @@ impl<const N: usize> MemWriter<N> {
     }
 
     /// Moves pending rows to the new path of their staging file.
-    pub(crate) fn rekey_pending(&mut self, from: &Path, to: &Path) {
+    /// Returns `true` if `from` had pending entries that were moved.
+    pub(crate) fn rekey_pending(&mut self, from: &Path, to: &Path) -> bool {
         if let Some(mut sources) = self.pending.remove(from) {
             for source in &mut sources {
                 source.previous = Some(from.to_path_buf());
@@ -1809,7 +1810,33 @@ impl<const N: usize> MemWriter<N> {
                 .entry(to.to_path_buf())
                 .or_default()
                 .extend(sources);
+            true
+        } else {
+            false
         }
+    }
+
+    /// Whether `path` is already tracked in `self.pending`.
+    pub(crate) fn has_pending_path(&self, path: &Path) -> bool {
+        self.pending.contains_key(path)
+    }
+
+    /// Registers a recovered or pre-existing root staging file as a pending
+    /// disk source so queries immediately see its rows before Parquet
+    /// conversion runs. No-op if `len == 0` or `path` is already tracked.
+    pub(crate) fn register_recovered_pending(&mut self, path: PathBuf, len: u64) {
+        if len == 0 || self.pending.contains_key(&path) {
+            return;
+        }
+        self.pending.insert(
+            path,
+            vec![PendingSource {
+                index: None,
+                start: 0,
+                len,
+                previous: None,
+            }],
+        );
     }
 
     /// Drops pending rows whose staging files were published or discarded.
