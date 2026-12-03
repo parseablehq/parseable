@@ -3282,6 +3282,46 @@ pub fn get_reverse_reader<T: Read + Seek>(
     get_reverse_reader_with_buffer_capacity(reader, MESSAGE_READ_BUFFER_BYTES)
 }
 
+/// Validates an Arrow IPC stream without decoding record batch bodies: scans
+/// all message boundaries, excludes a crash-truncated tail, verifies the
+/// schema message parses and at least one complete record batch exists, and
+/// returns the exact byte length of the complete IPC prefix (excluding any EOS
+/// marker or truncated tail) expected by `plan_exact_prefix`.
+pub(crate) fn validated_complete_prefix_len<T: Read + Seek>(mut reader: T) -> io::Result<u64> {
+    let (messages, complete_len, _) = scan_complete_messages(&mut reader, 0)?;
+    for msg in messages.iter().skip(1) {
+        if !matches!(
+            msg.header,
+            MessageHeader::RecordBatch | MessageHeader::DictionaryBatch
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Unsupported Arrow IPC message header in staging file: {:?}",
+                    msg.header
+                ),
+            ));
+        }
+    }
+    let schema_range = (messages[0].offset as u64, messages[0].size);
+    let schema_size = messages[0].size;
+    reader.rewind()?;
+    StreamReader::try_new(
+        BufReader::with_capacity(
+            schema_size.clamp(4096, MESSAGE_READ_BUFFER_BYTES),
+            MessageRangeReader::new(reader, vec![schema_range]),
+        ),
+        None,
+    )
+    .map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid arrow stream: {e}"),
+        )
+    })?;
+    Ok(complete_len)
+}
+
 fn get_reverse_reader_with_buffer_capacity<T: Read + Seek>(
     mut reader: T,
     buffer_bytes: usize,

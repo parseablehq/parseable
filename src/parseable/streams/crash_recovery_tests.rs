@@ -2281,3 +2281,328 @@ fn zstd_parquet_and_compressed_staging_zero_memory_recovers_every_boundary() {
         }
     }
 }
+
+fn push_id_range_at(stream: &Stream, key: &str, ids: std::ops::Range<i32>, at: DateTime<Utc>) {
+    let count = ids.len();
+    let batch = RecordBatch::try_new(
+        Arc::new(schema(false)),
+        vec![
+            Arc::new(TimestampMillisecondArray::from(vec![
+                at.timestamp_millis();
+                count
+            ])),
+            Arc::new(Int32Array::from(ids.collect::<Vec<_>>())),
+        ],
+    )
+    .unwrap();
+    stream
+        .push(
+            key,
+            &batch,
+            at.naive_utc(),
+            &HashMap::new(),
+            StreamType::UserDefined,
+        )
+        .unwrap();
+}
+
+#[test]
+fn sigkill_orphan_part_in_current_minute_is_immediately_queryable_and_converts_once() {
+    for (use_init_flush, append_truncated_tail) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let dir = TempDir::new().unwrap();
+        let options = Arc::new(Options {
+            local_staging_path: dir.path().to_path_buf(),
+            row_group_size: 1048576,
+            ..Default::default()
+        });
+        let stream = fresh(Arc::clone(&options));
+        stream.writer.lock().unwrap().mem = Some(Default::default());
+        stream.stage_schema_file(schema(false)).unwrap();
+
+        // Stage both a compressed batch (>= 100 rows) and a small uncompressed batch
+        // in the current wall-clock minute.
+        let now = Utc::now();
+        push_id_range_at(&stream, "schema-a", 0..120, now);
+        push_id_range_at(&stream, "schema-a", 120..135, now);
+
+        // Simulate SIGKILL: Drop (EOS marker + rename) never runs, leaving an
+        // open `.data.arrows.part` file in the root staging directory.
+        let leaked = stream.writer.lock().unwrap().take_flushable_disk(true);
+        assert_eq!(leaked.len(), 1);
+        let part_path = leaked.values().next().unwrap().path().to_path_buf();
+        std::mem::forget(leaked);
+        drop(stream);
+
+        if append_truncated_tail {
+            // Simulate a crash mid-write of an unacknowledged batch after the
+            // last flushed IPC message boundary.
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(&part_path)
+                .unwrap();
+            f.write_all(&[0xff, 0xff, 0xff, 0xff, 0x40, 0x00, 0x00, 0x00, 0xde, 0xad])
+                .unwrap();
+        }
+        assert!(part_path.exists());
+
+        // Restart inside the SAME minute with a fresh Stream (empty mem.pending).
+        let restarted = fresh(Arc::clone(&options));
+        restarted.writer.lock().unwrap().mem = Some(Default::default());
+        if use_init_flush {
+            restarted.flush_and_convert(true, false, &None).unwrap();
+        } else {
+            restarted
+                .prepare_startup_sync(None)
+                .unwrap()
+                .execute()
+                .unwrap();
+        }
+
+        // The orphan `.part` was renamed to root `.arrows`, and NOT yet converted
+        // to Parquet because startup init skips root `.arrows` files.
+        assert!(!part_path.exists());
+        assert_eq!(restarted.arrow_files().len(), 1);
+        assert!(restarted.parquet_files().is_empty());
+
+        let expected: Vec<Pair> = (0..135).map(|id| (id, None)).collect();
+
+        // Immediately queryable BEFORE minute rollover or shutdown!
+        assert_eq!(
+            capture_pairs(&restarted),
+            (expected.clone(), vec![]),
+            "recovered rows must be visible immediately (init={use_init_flush}, tail={append_truncated_tail})"
+        );
+
+        // Also exercise the DataFusion disk-source path (`capture_staging_sources`).
+        let (capture, parquet) = restarted
+            .capture_staging_sources(&Arc::new(schema(false)), |dir| listed_parquet(dir))
+            .unwrap();
+        assert!(parquet.is_empty());
+        assert_eq!(capture.disk.len(), 1);
+        let plan = capture.disk[0].plan_prefix().unwrap();
+        assert_eq!(plan.messages.len(), 2);
+
+        // A second startup recovery pass must be idempotent (no duplicate pending entry).
+        restarted
+            .prepare_startup_sync(None)
+            .unwrap()
+            .execute()
+            .unwrap();
+        assert_eq!(capture_pairs(&restarted), (expected.clone(), vec![]));
+
+        // Periodic sync inside the same minute keeps the file in root, still visible once.
+        restarted.prepare_parquet(false, false, &None).unwrap();
+        assert_eq!(restarted.arrow_files().len(), 1);
+        assert_eq!(capture_pairs(&restarted), (expected.clone(), vec![]));
+
+        // Minute rollover (periodic sync) converts to Parquet and releases pending atomically.
+        next_periodic_cycle(&restarted);
+        restarted.prepare_parquet(false, false, &None).unwrap();
+        assert_eq!(capture_pairs(&restarted), (vec![], expected));
+        assert_clean_residue(&restarted);
+    }
+}
+
+#[test]
+fn preexisting_root_arrow_on_restart_is_immediately_queryable_and_converts_once() {
+    for shutdown_convert in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let options = Arc::new(Options {
+            local_staging_path: dir.path().to_path_buf(),
+            row_group_size: 1048576,
+            ..Default::default()
+        });
+        let stream = fresh(Arc::clone(&options));
+        stream.writer.lock().unwrap().mem = Some(Default::default());
+        stream.stage_schema_file(schema(false)).unwrap();
+
+        let now = Utc::now();
+        push_id_range_at(&stream, "schema-a", 0..110, now);
+        push_id_range_at(&stream, "schema-b", 110..125, now);
+        // Flush seals `.part` -> `.arrows` (with 8-byte EOS marker) in root/.
+        stream.flush_with_clock(true, || now).unwrap();
+        assert_eq!(stream.arrow_files().len(), 2);
+        assert!(stream.parquet_files().is_empty());
+        drop(stream);
+
+        // Restart with a fresh Stream while sealed `.arrows` already sit in root/.
+        let restarted = fresh(Arc::clone(&options));
+        restarted.writer.lock().unwrap().mem = Some(Default::default());
+        restarted
+            .prepare_startup_sync(None)
+            .unwrap()
+            .execute()
+            .unwrap();
+
+        assert_eq!(restarted.arrow_files().len(), 2);
+        assert!(restarted.parquet_files().is_empty());
+
+        let expected: Vec<Pair> = (0..125).map(|id| (id, None)).collect();
+        // Immediately queryable before rollover or shutdown!
+        assert_eq!(
+            capture_pairs(&restarted),
+            (expected.clone(), vec![]),
+            "pre-existing root .arrows must be queryable immediately"
+        );
+
+        // Idempotent across repeated init passes.
+        restarted.flush_and_convert(true, false, &None).unwrap();
+        assert_eq!(capture_pairs(&restarted), (expected.clone(), vec![]));
+
+        // Convert via either periodic rollover or shutdown sync: zero duplicates.
+        if shutdown_convert {
+            restarted.prepare_parquet(false, true, &None).unwrap();
+        } else {
+            next_periodic_cycle(&restarted);
+            restarted.prepare_parquet(false, false, &None).unwrap();
+        }
+        assert_eq!(capture_pairs(&restarted), (vec![], expected));
+        assert_clean_residue(&restarted);
+    }
+
+    // With memory staging disabled (`writer.mem = None`), unconverted rows
+    // remain intentionally unqueried until Parquet conversion.
+    let dir = TempDir::new().unwrap();
+    let options = Arc::new(Options {
+        local_staging_path: dir.path().to_path_buf(),
+        row_group_size: 1048576,
+        ..Default::default()
+    });
+    let stream = fresh(Arc::clone(&options));
+    stream.stage_schema_file(schema(false)).unwrap();
+    let now = Utc::now();
+    push_id_range_at(&stream, "schema-a", 0..10, now);
+    stream.flush_with_clock(true, || now).unwrap();
+    drop(stream);
+
+    let restarted = fresh(Arc::clone(&options));
+    restarted.writer.lock().unwrap().mem = None;
+    restarted
+        .prepare_startup_sync(None)
+        .unwrap()
+        .execute()
+        .unwrap();
+    assert_eq!(capture_pairs(&restarted), (vec![], vec![]));
+    restarted.prepare_parquet(false, true, &None).unwrap();
+    assert_eq!(
+        capture_pairs(&restarted),
+        (vec![], (0..10).map(|id| (id, None)).collect())
+    );
+}
+
+#[test]
+fn same_minute_ingestion_after_restart_coexists_with_recovered_rows_without_collision_or_loss() {
+    // Part 1: Subsequent ingest into the exact same key and minute AFTER startup recovery,
+    // plus pre-existing root .arrows + recovered .part + concurrent query capture during conversion.
+    {
+        let dir = TempDir::new().unwrap();
+        let options = Arc::new(Options {
+            local_staging_path: dir.path().to_path_buf(),
+            row_group_size: 1048576,
+            ..Default::default()
+        });
+        let stream = fresh(Arc::clone(&options));
+        stream.writer.lock().unwrap().mem = Some(Default::default());
+        stream.stage_schema_file(schema(false)).unwrap();
+
+        let now = Utc::now();
+        // Sealed root `.arrows` holding 0..50
+        push_id_range_at(&stream, "schema-a", 0..50, now);
+        stream.flush_with_clock(true, || now).unwrap();
+        // Open `.part` (SIGKILL orphan) holding 50..200 for the exact same key and minute
+        push_id_range_at(&stream, "schema-a", 50..200, now);
+        let leaked = stream.writer.lock().unwrap().take_flushable_disk(true);
+        std::mem::forget(leaked);
+        drop(stream);
+
+        let restarted = fresh(Arc::clone(&options));
+        restarted.writer.lock().unwrap().mem = Some(Default::default());
+        restarted
+            .prepare_startup_sync(None)
+            .unwrap()
+            .execute()
+            .unwrap();
+
+        let recovered_expected: Vec<Pair> = (0..200).map(|id| (id, None)).collect();
+        assert_eq!(capture_pairs(&restarted), (recovered_expected, vec![]));
+
+        // Subsequent ingestion into the exact same schema key and minute.
+        push_id_range_at(&restarted, "schema-a", 200..350, now);
+        let all_expected: Vec<Pair> = (0..350).map(|id| (id, None)).collect();
+        assert_eq!(capture_pairs(&restarted), (all_expected.clone(), vec![]));
+
+        // Flush the new writer (must not clobber recovered `.arrows`), still visible once.
+        restarted.flush_with_clock(true, || now).unwrap();
+        assert_eq!(restarted.arrow_files().len(), 3);
+        assert_eq!(capture_pairs(&restarted), (all_expected.clone(), vec![]));
+
+        // Concurrent queries during conversion must observe exact-once handoff
+        // (zero gaps and zero duplicates at every point in time).
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_reader = Arc::clone(&done);
+        let reader_stream = Arc::clone(&restarted);
+        let expected_for_reader = all_expected.clone();
+        let querier = std::thread::spawn(move || {
+            let mut checks = 0usize;
+            while !done_reader.load(std::sync::atomic::Ordering::Acquire) || checks == 0 {
+                let (staged, parquet) = capture_pairs(&reader_stream);
+                let mut combined = staged;
+                combined.extend(parquet);
+                combined.sort();
+                assert_eq!(
+                    combined, expected_for_reader,
+                    "query capture must see every row exactly once during conversion"
+                );
+                checks += 1;
+            }
+            checks
+        });
+
+        restarted.prepare_parquet(false, true, &None).unwrap();
+        done.store(true, std::sync::atomic::Ordering::Release);
+        assert!(querier.join().unwrap() > 0);
+        assert_eq!(capture_pairs(&restarted), (vec![], all_expected));
+        assert_clean_residue(&restarted);
+    }
+
+    // Part 2: Concurrent/early ingestion into the exact same key and minute BEFORE
+    // startup recovery reaches the stream.
+    {
+        let dir = TempDir::new().unwrap();
+        let options = Arc::new(Options {
+            local_staging_path: dir.path().to_path_buf(),
+            row_group_size: 1048576,
+            ..Default::default()
+        });
+        let stream = fresh(Arc::clone(&options));
+        stream.writer.lock().unwrap().mem = Some(Default::default());
+        stream.stage_schema_file(schema(false)).unwrap();
+
+        let now = Utc::now();
+        push_id_range_at(&stream, "schema-a", 0..150, now);
+        let leaked = stream.writer.lock().unwrap().take_flushable_disk(true);
+        std::mem::forget(leaked);
+        drop(stream);
+
+        let restarted = fresh(Arc::clone(&options));
+        restarted.writer.lock().unwrap().mem = Some(Default::default());
+        // Ingest arrives for the same key and minute BEFORE startup recovery runs.
+        push_id_range_at(&restarted, "schema-a", 150..300, now);
+
+        restarted
+            .prepare_startup_sync(None)
+            .unwrap()
+            .execute()
+            .unwrap();
+
+        let all_expected: Vec<Pair> = (0..300).map(|id| (id, None)).collect();
+        assert_eq!(capture_pairs(&restarted), (all_expected.clone(), vec![]));
+
+        restarted.prepare_parquet(false, true, &None).unwrap();
+        assert_eq!(capture_pairs(&restarted), (vec![], all_expected));
+        assert_clean_residue(&restarted);
+    }
+}
