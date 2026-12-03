@@ -887,7 +887,10 @@ pub trait ObjectStorage: Debug + Send + Sync + 'static {
     ) -> Result<Bytes, ObjectStorageError> {
         // On the schema authority, serialise this writer of the stream-level `.schema`
         // with resolutions, and make the authority re-read it afterwards.
-        let _authority_guard = if matches!(PARSEABLE.options.mode, Mode::Query | Mode::Prism) {
+        let _authority_guard = if matches!(
+            PARSEABLE.options.mode,
+            Mode::All | Mode::Query | Mode::Prism
+        ) {
             Some(
                 crate::schema_registry::authority::SCHEMA_AUTHORITY
                     .lock_and_invalidate(tenant_id, stream_name)
