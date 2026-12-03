@@ -79,6 +79,9 @@ COPY resources ./resources
 
 # Build the actual binary with kafka feature
 # Invalidate the dummy crate even when COPY preserves older source timestamps.
+# Pass VERGEN_GIT_SHA via --build-arg so /api/v1/about reports the real commit
+# even though .git is intentionally excluded from this build stage.
+ARG VERGEN_GIT_SHA
 RUN touch src/main.rs src/lib.rs && ./scripts/build-release.sh --features kafka
 
 # final stage

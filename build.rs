@@ -25,6 +25,7 @@ pub fn main() -> Result<()> {
     ui::setup()?;
 
     // Init vergen
+    println!("cargo:rerun-if-env-changed=VERGEN_GIT_SHA");
     Emitter::default()
         .add_instructions(&BuildBuilder::all_build()?)?
         .add_instructions(&CargoBuilder::all_cargo()?)?

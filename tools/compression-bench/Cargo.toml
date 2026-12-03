@@ -7,10 +7,10 @@ publish = false
 [workspace]
 
 [dependencies]
-arrow-array = "=59.2.0"
-arrow-schema = "=59.2.0"
-arrow-ipc = "=59.2.0"
-parquet = "=59.2.0"
+arrow-array = "=59.3.2"
+arrow-schema = "=59.3.2"
+arrow-ipc = "=59.3.2"
+parquet = "=59.3.0"
 # Match codec feature unification from the server's direct zstd dependency.
 zstd = "=0.13.3"
 libc = "0.2"

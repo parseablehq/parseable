@@ -60,7 +60,7 @@ rdkafka = { version = "0.39.0", optional = true, features = [
     "tracing",
     "libz-static",
 ] }
-sasl2-sys = { version = "0.1.22+2.1.28", optional = true, features = ["vendored"] }
+sasl2-sys = { version = "0.1.22", optional = true, features = ["vendored"] }
 # AWS MSK IAM authentication for Kafka (SASL/OAUTHBEARER token signing)
 aws-msk-iam-sasl-signer = { version = "1.0.1", optional = true }
 aws-types = { version = "1.4.0", optional = true }
@@ -208,7 +208,6 @@ simdutf8 = "0.1.5"
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = { version = "0.7.0", features = [
-    "profiling",
     "stats",
     "background_threads",
 ] }
@@ -236,6 +235,7 @@ temp-dir = "0.1.14"
 
 [features]
 debug = []
+jemalloc-profiling = ["tikv-jemallocator/profiling"]
 hotpath = [
     "dep:hotpath",
     "hotpath/hotpath",

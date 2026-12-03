@@ -44,3 +44,5 @@ jobs:
           push: true
           tags: quay.io/parseablehq/parseable:edge
           platforms: linux/amd64,linux/arm64
+          build-args: |
+            VERGEN_GIT_SHA=${{ github.sha }}

@@ -17,11 +17,11 @@
 
 //! Bounded codec-only experiment; no server, S3 or catalog dependencies.
 use arrow_array::{
-    ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
-    TimestampMillisecondArray,
+    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
+    StringViewArray, TimestampMillisecondArray,
 };
 use arrow_ipc::{reader::FileReader, writer::FileWriter};
-use arrow_schema::{DataType, Field, Schema, TimeUnit};
+use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use parquet::{
     arrow::{
         ArrowWriter,
@@ -30,7 +30,7 @@ use parquet::{
     basic::{Compression, Encoding, ZstdLevel},
     file::{
         metadata::{PageIndexPolicy, SortingColumn},
-        properties::WriterProperties,
+        properties::{WriterProperties, WriterPropertiesBuilder, WriterVersion},
     },
     schema::types::ColumnPath,
 };
@@ -215,65 +215,133 @@ fn fixture(kind: &str, n: usize) -> RecordBatch {
     }
     RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).unwrap()
 }
+const DICTIONARY_PAGE_SIZE_LIMIT: usize = 256 * 1024;
+const READ_BATCH_SIZE: usize = 20_000;
+
+fn parquet_field_encodings(
+    mut props: WriterPropertiesBuilder,
+    field: &Field,
+) -> WriterPropertiesBuilder {
+    let path = ColumnPath::new(vec![field.name().clone()]);
+    match field.data_type() {
+        DataType::Utf8 | DataType::LargeUtf8 => {
+            props = props.set_column_encoding(path, Encoding::DELTA_LENGTH_BYTE_ARRAY);
+        }
+        DataType::Timestamp(_, _) => {
+            props = props.set_column_encoding(path, Encoding::DELTA_BINARY_PACKED);
+        }
+        _ => {}
+    }
+    props
+}
+
+fn parquet_view_schema(schema: &Schema) -> SchemaRef {
+    let fields: Vec<Arc<Field>> = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            if field.data_type() == &DataType::Utf8 {
+                Arc::new(field.as_ref().clone().with_data_type(DataType::Utf8View))
+            } else {
+                Arc::clone(field)
+            }
+        })
+        .collect();
+    Arc::new(Schema::new_with_metadata(fields, schema.metadata.clone()))
+}
+
+fn batch_to_utf8_view(batch: &RecordBatch) -> Result<RecordBatch> {
+    let view_schema = parquet_view_schema(&batch.schema());
+    let columns: Vec<ArrayRef> = batch
+        .columns()
+        .iter()
+        .map(|col| {
+            if col.data_type() == &DataType::Utf8 {
+                let strings = col.as_any().downcast_ref::<StringArray>().unwrap();
+                Arc::new(StringViewArray::from_iter(strings.iter())) as ArrayRef
+            } else {
+                Arc::clone(col)
+            }
+        })
+        .collect();
+    Ok(RecordBatch::try_new(view_schema, columns)?)
+}
+
 fn convert(ipc: &Path, path: &Path, codec: Compression, rg: usize) -> Result<()> {
     let input = FileReader::try_new(File::open(ipc)?, None)?;
-    // Mirrors parquet_writer_props for ordinary unclustered logs: no custom partition,
-    // no opt-in bloom filters. All unspecified Parquet 59.2.0 defaults are shared.
-    let props = WriterProperties::builder()
+    let schema = input.schema();
+    // Mirrors parquet_writer_props in src/parseable/streams.rs for ordinary
+    // unclustered logs: PARQUET_1_0, 256 KiB dictionary limit, DELTA_BINARY_PACKED
+    // on timestamps, DELTA_LENGTH_BYTE_ARRAY on Utf8, descending p_timestamp sort.
+    let mut builder = WriterProperties::builder()
+        .set_writer_version(WriterVersion::PARQUET_1_0)
+        .set_dictionary_page_size_limit(DICTIONARY_PAGE_SIZE_LIMIT)
         .set_max_row_group_row_count(Some(rg))
         .set_compression(codec)
-        .set_column_encoding(
-            ColumnPath::new(vec!["p_timestamp".into()]),
-            Encoding::DELTA_BINARY_PACKED,
-        )
         .set_sorting_columns(Some(vec![SortingColumn {
             column_idx: 0,
             descending: true,
             nulls_first: false,
-        }]))
-        .build();
+        }]));
+    for field in schema.fields() {
+        builder = parquet_field_encodings(builder, field);
+    }
+    let props = builder.build();
     let time_column = ColumnPath::new(vec!["p_timestamp".into()]);
+    let message_column = ColumnPath::new(vec!["message".into()]);
+    assert_eq!(props.writer_version(), WriterVersion::PARQUET_1_0);
+    assert_eq!(
+        props.dictionary_page_size_limit(),
+        DICTIONARY_PAGE_SIZE_LIMIT
+    );
     assert_eq!(
         props.encoding(&time_column),
         Some(Encoding::DELTA_BINARY_PACKED)
     );
+    assert_eq!(
+        props.encoding(&message_column),
+        Some(Encoding::DELTA_LENGTH_BYTE_ARRAY)
+    );
     assert!(props.dictionary_enabled(&time_column));
-    let mut writer = ArrowWriter::try_new(File::create(path)?, input.schema(), Some(props))?;
+    let mut writer = ArrowWriter::try_new(File::create(path)?, schema, Some(props))?;
     for batch in input {
         writer.write(&batch?)?;
     }
     writer.close()?;
     Ok(())
 }
-fn read(path: &Path, projection: bool) -> Result<Vec<RecordBatch>> {
-    let mut builder = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?;
+fn read(path: &Path, schema: &Schema, projection: bool) -> Result<Vec<RecordBatch>> {
+    let options = ArrowReaderOptions::new().with_schema(parquet_view_schema(schema));
+    let mut builder =
+        ParquetRecordBatchReaderBuilder::try_new_with_options(File::open(path)?, options)?;
     if projection {
         let mask = parquet::arrow::ProjectionMask::roots(builder.parquet_schema(), [0, 1, 5]);
         builder = builder.with_projection(mask);
     }
     Ok(builder
-        .with_batch_size(8192)
+        .with_batch_size(READ_BATCH_SIZE)
         .build()?
         .collect::<std::result::Result<Vec<_>, _>>()?)
 }
 fn verify(path: &Path, expected: &RecordBatch, codec: Compression) -> Result<Value> {
+    let expected_view = batch_to_utf8_view(expected)?;
     for projected in [false, true] {
-        let expected = if projected {
-            expected.project(&[0, 1, 5])?
+        let expected_slice_source = if projected {
+            expected_view.project(&[0, 1, 5])?
         } else {
-            expected.clone()
+            expected_view.clone()
         };
         let mut offset = 0;
-        for batch in read(path, projected)? {
-            assert_eq!(batch.schema(), expected.schema());
+        for batch in read(path, &expected.schema(), projected)? {
+            assert_eq!(batch.schema(), expected_slice_source.schema());
             assert_eq!(
                 batch,
-                expected.slice(offset, batch.num_rows()),
+                expected_slice_source.slice(offset, batch.num_rows()),
                 "values/nulls/timestamps differ"
             );
             offset += batch.num_rows();
         }
-        assert_eq!(offset, expected.num_rows());
+        assert_eq!(offset, expected_slice_source.num_rows());
     }
     let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required);
     let builder =
@@ -308,8 +376,8 @@ fn verify(path: &Path, expected: &RecordBatch, codec: Compression) -> Result<Val
             assert!(
                 time_column
                     .encodings()
-                    .any(|e| e == Encoding::RLE_DICTIONARY),
-                "expected dictionary encoding for this bounded timestamp fixture"
+                    .any(|e| matches!(e, Encoding::RLE_DICTIONARY | Encoding::DELTA_BINARY_PACKED)),
+                "expected RLE_DICTIONARY or DELTA_BINARY_PACKED fallback for timestamp column"
             );
         }
     }
@@ -342,7 +410,20 @@ fn main() -> Result<()> {
     fs::create_dir(out)?;
     println!(
         "{}",
-        json!({"type":"environment", "arrow":"59.2.0", "parquet":"59.2.0", "rows":rows, "repeats":repeats, "row_group_rows":rg, "write_output_reuse":"unlink_before_timing", "loadavg":fs::read_to_string("/proc/loadavg")?})
+        json!({
+            "type": "environment",
+            "arrow": "59.3.2",
+            "parquet": "59.3.0",
+            "writer_version": "PARQUET_1_0",
+            "dictionary_page_size_limit": DICTIONARY_PAGE_SIZE_LIMIT,
+            "read_batch_size": READ_BATCH_SIZE,
+            "read_string_type": "Utf8View",
+            "rows": rows,
+            "repeats": repeats,
+            "row_group_rows": rg,
+            "write_output_reuse": "unlink_before_timing",
+            "loadavg": fs::read_to_string("/proc/loadavg")?
+        })
     );
     for kind in ["app", "wide", "otel"] {
         let batch = fixture(kind, rows);
@@ -378,10 +459,11 @@ fn main() -> Result<()> {
                     out.join(format!("{kind}-statistics.json")),
                     serde_json::to_vec_pretty(&stats)?,
                 )?;
-                let (full, read_wall, read_cpu) = measure(|| read(&path, false))?;
+                let (full, read_wall, read_cpu) = measure(|| read(&path, &batch.schema(), false))?;
                 assert_eq!(full.iter().map(|b| b.num_rows()).sum::<usize>(), rows);
                 drop(full);
-                let (projected, proj_wall, proj_cpu) = measure(|| read(&path, true))?;
+                let (projected, proj_wall, proj_cpu) =
+                    measure(|| read(&path, &batch.schema(), true))?;
                 assert_eq!(projected.iter().map(|b| b.num_rows()).sum::<usize>(), rows);
                 drop(projected);
                 println!(
@@ -392,4 +474,50 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn production_mirror_roundtrip_utf8_view() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("compression-bench-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+
+        let rows = 512;
+        for kind in ["app", "wide", "otel"] {
+            let batch = fixture(kind, rows);
+            let ipc = dir.join(format!("{kind}.arrow"));
+            let mut writer = FileWriter::try_new(File::create(&ipc)?, &batch.schema())?;
+            writer.write(&batch)?;
+            writer.finish()?;
+            drop(writer);
+
+            let mut baseline = None;
+            for (name, codec) in [
+                ("lz4_raw", Compression::LZ4_RAW),
+                ("zstd", Compression::ZSTD(ZstdLevel::default())),
+            ] {
+                let path = dir.join(format!("{kind}-{name}.parquet"));
+                convert(&ipc, &path, codec, 256)?;
+                let stats = verify(&path, &batch, codec)?;
+                if let Some(ref expected) = baseline {
+                    assert_eq!(&stats, expected);
+                } else {
+                    baseline = Some(stats);
+                }
+                let batches = read(&path, &batch.schema(), false)?;
+                assert!(batches.iter().all(|b| {
+                    b.schema().field_with_name("severity").unwrap().data_type()
+                        == &DataType::Utf8View
+                }));
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

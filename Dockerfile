@@ -34,6 +34,7 @@ COPY . .
 COPY --from=frontend /frontend/dist /parseable/frontend/dist
 ENV NEXT_ASSETS_PATH=/parseable/frontend/dist
 ARG PARSEABLE_TARGET_CPU=portable
+ARG VERGEN_GIT_SHA
 RUN ./scripts/build-release.sh
 
 # final stage

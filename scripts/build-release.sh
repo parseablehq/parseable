@@ -3,7 +3,8 @@
 # TARGETPLATFORM, so its rustc host triple also identifies the image architecture.
 set -euo pipefail
 
-target=${CARGO_BUILD_TARGET:-$(rustc --print host-tuple)}
+host=$(rustc --print host-tuple)
+target=${CARGO_BUILD_TARGET:-$host}
 cpu=${PARSEABLE_TARGET_CPU:-portable}
 case "$target/$cpu" in
     x86_64-unknown-linux-gnu/portable) cpu=x86-64; cflag=-march=x86-64 ;;
@@ -11,7 +12,15 @@ case "$target/$cpu" in
     # Linux ARMv8.0 uses outlined atomics and selects LSE at runtime.
     aarch64-unknown-linux-gnu/portable) cpu=generic; cflag=-march=armv8-a ;;
     aarch64-unknown-linux-gnu/neoverse-n1) cflag=-mcpu=neoverse-n1 ;;
-    aarch64-apple-darwin/portable) cpu=apple-m1; cflag=-mcpu=apple-m1 ;;
+    aarch64-apple-darwin/portable|aarch64-apple-darwin/apple-m1) cpu=apple-m1; cflag=-mcpu=apple-m1 ;;
+    x86_64-unknown-linux-gnu/native|aarch64-unknown-linux-gnu/native|aarch64-apple-darwin/native|x86_64-apple-darwin/native)
+        if [[ "$target" != "$host" ]]; then
+            echo "PARSEABLE_TARGET_CPU=native requires target ($target) to match host ($host)" >&2
+            exit 1
+        fi
+        cpu=native
+        cflag=-march=native
+        ;;
     x86_64-pc-windows-msvc/portable) cflag='' ;;
     *) echo "Unsupported release target/CPU: $target/$cpu" >&2; exit 1 ;;
 esac
@@ -36,14 +45,35 @@ append_rustflag() {
     fi
 }
 
+append_env_flag() {
+    local var=$1 flag=$2
+    case " ${!var:-} " in
+        *" $flag "*) ;;
+        *) export "$var=${!var:+${!var} }$flag" ;;
+    esac
+}
+
 if [[ -n "$cflag" ]]; then
     # With an explicit --target Cargo compiles Rust build scripts and proc
-    # macros for the host. cc-rs and cmake-rs read target-qualified C/C++ flags.
+    # macros for the host. cc-rs and cmake-rs read target-qualified C/C++ flags,
+    # while autotools-based vendored deps (e.g. jemalloc, cyrus-sasl) read plain
+    # CFLAGS/CXXFLAGS during native host builds.
     append_rustflag "-Ctarget-cpu=$cpu"
     for flags in CFLAGS CXXFLAGS; do
         key="${flags}_${target//-/_}"
-        export "$key=${!key:+${!key} }$cflag"
+        append_env_flag "$key" "$cflag"
+        if [[ "$target" == "$host" ]]; then
+            append_env_flag "$flags" "$cflag"
+        fi
     done
+fi
+
+if [[ "${PARSEABLE_USE_LLD:-0}" == "1" ]]; then
+    append_rustflag "-Clink-arg=-fuse-ld=lld"
+fi
+
+if [[ "${PARSEABLE_EMIT_RELOCS:-0}" == "1" ]]; then
+    append_rustflag "-Clink-arg=-Wl,--emit-relocs"
 fi
 
 if [[ -n "$pgo_generate" ]]; then

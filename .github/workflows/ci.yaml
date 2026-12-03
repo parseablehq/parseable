@@ -45,6 +45,7 @@ jobs:
             rust:
               - 'src/**'
               - 'resources/**'
+              - 'tools/**'
               - 'Cargo.*'
               - 'rust-toolchain.toml'
               - '.cargo/**'

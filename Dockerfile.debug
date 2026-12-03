@@ -56,6 +56,9 @@ ENV NEXT_ASSETS_PATH=/parseable/frontend/dist
 COPY src ./src
 COPY resources ./resources
 # Invalidate the dummy crate even when COPY preserves older source timestamps.
+# Pass VERGEN_GIT_SHA via --build-arg so /api/v1/about reports the real commit
+# even though .git is intentionally excluded from this build stage.
+ARG VERGEN_GIT_SHA
 RUN touch src/main.rs src/lib.rs && cargo build
 
 # final stage

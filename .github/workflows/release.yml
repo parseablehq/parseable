@@ -28,6 +28,11 @@ on:
         options:
           - release-lto
           - release-thin-lto
+      pgo:
+        description: 'Build Linux binaries with profile-guided optimization via scripts/pgo-train.sh'
+        required: false
+        type: boolean
+        default: false
 
 # Never cancel a release mid-publish; a second run for the same tag waits.
 concurrency:
@@ -128,7 +133,10 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: .release-tools
-          sparse-checkout: /scripts/build-release.sh
+          sparse-checkout: |
+            /scripts/build-release.sh
+            /scripts/pgo-train.sh
+            /scripts/ingest-performance
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
@@ -170,14 +178,20 @@ jobs:
         with:
           toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           targets: ${{ matrix.target }}
+          components: ${{ inputs.pgo && 'llvm-tools-preview' || '' }}
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}-${{ matrix.cpu }}-default-${{ env.RELEASE_PROFILE }}
+          key: ${{ matrix.target }}-${{ matrix.cpu }}-default-${{ env.RELEASE_PROFILE }}${{ inputs.pgo && '-pgo' || '' }}
 
       - name: Build native
-        run: ./.release-tools/scripts/build-release.sh
+        run: |
+          if [ "${{ inputs.pgo }}" = "true" ]; then
+            ./.release-tools/scripts/pgo-train.sh
+          else
+            ./.release-tools/scripts/build-release.sh
+          fi
 
       - name: Rename binary
         run: |
@@ -435,11 +449,12 @@ jobs:
         with:
           toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           targets: x86_64-unknown-linux-gnu
+          components: ${{ inputs.pgo && 'llvm-tools-preview' || '' }}
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
-          key: x86_64-unknown-linux-gnu-${{ matrix.cpu }}-kafka-${{ env.RELEASE_PROFILE }}
+          key: x86_64-unknown-linux-gnu-${{ matrix.cpu }}-kafka-${{ env.RELEASE_PROFILE }}${{ inputs.pgo && '-pgo' || '' }}
 
       - name: Find and fix librdkafka CMakeLists.txt
         run: |
@@ -462,7 +477,12 @@ jobs:
           CC: gcc-11
           CXX: g++-11
           LIBRDKAFKA_SSL_VENDORED: "1"
-        run: ./.release-tools/scripts/build-release.sh --features kafka
+        run: |
+          if [ "${{ inputs.pgo }}" = "true" ]; then
+            ./.release-tools/scripts/pgo-train.sh --features kafka
+          else
+            ./.release-tools/scripts/build-release.sh --features kafka
+          fi
 
       - name: Rename binary
         run: |
@@ -636,6 +656,10 @@ jobs:
         with:
           ref: ${{ inputs.build-profile == 'release-thin-lto' && inputs.tag || format('refs/tags/{0}', inputs.tag) }}
 
+      - name: Record checked-out commit SHA
+        id: git-sha
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
         with:
@@ -667,6 +691,8 @@ jobs:
             quay.io/parseablehq/parseable:${{ inputs.tag }}
             quay.io/parseablehq/parseable:latest
           platforms: linux/amd64,linux/arm64
+          build-args: |
+            VERGEN_GIT_SHA=${{ steps.git-sha.outputs.sha }}
       
       - name: Build and push kafka amd64
         uses: docker/build-push-action@v6
@@ -678,6 +704,7 @@ jobs:
           platforms: linux/amd64
           build-args: |
             LIB_DIR=x86_64-linux-gnu
+            VERGEN_GIT_SHA=${{ steps.git-sha.outputs.sha }}
 
       - name: Build and push kafka arm64
         uses: docker/build-push-action@v6
@@ -689,6 +716,7 @@ jobs:
           platforms: linux/arm64
           build-args: |
             LIB_DIR=aarch64-linux-gnu
+            VERGEN_GIT_SHA=${{ steps.git-sha.outputs.sha }}
       
       - name: Clean up builder cache
         run: docker builder prune -f

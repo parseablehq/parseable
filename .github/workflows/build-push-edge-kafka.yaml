@@ -46,6 +46,7 @@ jobs:
           platforms: linux/amd64
           build-args: |
             LIB_DIR=x86_64-linux-gnu
+            VERGEN_GIT_SHA=${{ github.sha }}
 
       # The Dockerfile builds frontend/ with Node 24 before embedding it in Rust.
       - name: Build and push aarch64
@@ -58,3 +59,4 @@ jobs:
           platforms: linux/arm64
           build-args: |
             LIB_DIR=aarch64-linux-gnu
+            VERGEN_GIT_SHA=${{ github.sha }}

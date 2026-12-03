@@ -42,13 +42,24 @@ jobs:
         with:
           cache-key: rust-clippy
           components: clippy
-      # `debug` gates no code, and `hotpath-alloc`/`hotpath-cpu` only enable
-      # `hotpath`. `hotpath` and `kafka` share no cfg, so the feature-free
-      # build plus the all-features build reach every feature-gated branch.
+      # `debug` gates no code, `hotpath-alloc`/`hotpath-cpu` only enable
+      # `hotpath`, and `jemalloc-profiling` only adds `tikv-jemallocator/profiling`.
+      # `hotpath` and `kafka` share no cfg, so the feature-free build plus the
+      # all-features build reach every feature-gated branch.
+      - name: Check release and PGO shell scripts
+        run: bash -n scripts/build-release.sh scripts/pgo-train.sh
       - name: Clippy without optional features
         run: cargo clippy --locked --no-default-features -- -D warnings
       - name: Clippy with all features
         run: cargo clippy --locked --all-features -- -D warnings
+      - name: Check benchmark tool crates
+        run: |
+          cargo check --locked --manifest-path tools/compression-bench/Cargo.toml
+          cargo check --locked --manifest-path tools/s3-wire-bench/Cargo.toml
+          if ! git cat-file -e 547c5118583b8e3884a2b6920c3b5a0ffa675f87^{commit} 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin 547c5118583b8e3884a2b6920c3b5a0ffa675f87
+          fi
+          cargo check --locked --manifest-path tools/flatten-bench/Cargo.toml
 
   tests:
     runs-on: ubuntu-24.04
