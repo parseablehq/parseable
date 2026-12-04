@@ -1144,7 +1144,7 @@ pub fn staging_arrow_exec(
     files: Vec<PathBuf>,
     schema: SchemaRef,
     predicate: Option<Arc<dyn PhysicalExpr>>,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
     limit: Option<usize>,
 ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
     let partitions = files
@@ -1178,7 +1178,7 @@ pub fn staging_arrow_exec(
     )?);
     Ok(Arc::new(
         FilterExecBuilder::new(predicate, scan)
-            .apply_projection(projection.cloned())?
+            .apply_projection(projection.map(<[usize]>::to_vec))?
             .build()?,
     ))
 }
