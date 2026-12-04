@@ -17,7 +17,8 @@
  */
 
 use clap::{Parser, value_parser};
-use std::{env, fs, ops::Mul, path::PathBuf};
+use std::{env, fs, path::PathBuf};
+use sysinfo::System;
 
 use url::Url;
 
@@ -37,6 +38,22 @@ pub const DEFAULT_PASSWORD: &str = "admin";
 
 pub const DATASET_FIELD_COUNT_LIMIT: usize = 1000;
 const DEFAULT_PARQUET_METADATA_CACHE_SIZE: usize = 50 * 1024 * 1024; // 50 MB
+const MEMORY_PER_TARGET_PARTITION: u64 = 256 * 1024 * 1024;
+
+fn target_partitions_for_resources(cpus: usize, total_memory: u64) -> u64 {
+    let cpu_limit = cpus.saturating_mul(4).max(1);
+    let memory_limit = (total_memory / MEMORY_PER_TARGET_PARTITION).max(1) as usize;
+    cpu_limit.min(memory_limit) as u64
+}
+
+fn default_target_partitions() -> u64 {
+    let mut system = System::new();
+    system.refresh_memory();
+    let total_memory = system
+        .cgroup_limits()
+        .map_or_else(|| system.total_memory(), |cgroup| cgroup.total_memory);
+    target_partitions_for_resources(num_cpus::get(), total_memory)
+}
 #[derive(Parser)]
 #[command(
     name = "parseable",
@@ -222,7 +239,7 @@ pub struct Options {
     #[arg(
         long,
         env = "P_DATAFUSION_TARGET_PARTITIONS",
-        default_value_t = num_cpus::get().mul(4).max(1) as u64,
+        default_value_t = default_target_partitions(),
         value_parser = value_parser!(u64).range(1..),
         help = "Number of partitions for DF to split execution into"
     )]
@@ -484,7 +501,7 @@ pub struct Options {
     #[arg(
         long,
         env = "P_EXECUTION_BATCH_SIZE",
-        default_value = "20000",
+        default_value = "8192",
         help = "batch size for query execution"
     )]
     pub execution_batch_size: usize,
@@ -896,5 +913,24 @@ impl Options {
                     "{err}, failed to parse `{address}` as Url. Please set the environment variable `P_ADDR` to `<ip address>:<port>` without the scheme (e.g., 192.168.1.1:8000). Please refer to the documentation: https://logg.ing/env for more details."
                 );
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::target_partitions_for_resources;
+
+    #[test]
+    fn target_partitions_are_bounded_by_memory() {
+        assert_eq!(target_partitions_for_resources(16, 1024 * 1024 * 1024), 4);
+        assert_eq!(
+            target_partitions_for_resources(16, 16 * 1024 * 1024 * 1024),
+            64
+        );
+    }
+
+    #[test]
+    fn target_partitions_never_reach_zero() {
+        assert_eq!(target_partitions_for_resources(0, 0), 1);
     }
 }

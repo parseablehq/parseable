@@ -90,6 +90,38 @@ type BoxedBatchStream = SendableRecordBatchStream;
 /// Result type returned by query execution: either collected batches or a streaming adapter, plus field names.
 type QueryResult = Result<(Either<Vec<RecordBatch>, BoxedBatchStream>, Vec<String>), ExecuteError>;
 const DEFAULT_COUNTS_TOP_K: usize = 10;
+const DEFAULT_QUERY_MEMORY_DIVISOR: u64 = 8;
+const MEMORY_PER_CONCURRENT_QUERY: u64 = 1024 * 1024 * 1024;
+const MAX_CONCURRENT_QUERIES: usize = 4;
+const QUERY_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn detected_memory_limit() -> u64 {
+    let mut system = System::new();
+    system.refresh_memory();
+    system
+        .cgroup_limits()
+        .map_or_else(|| system.total_memory(), |cgroup| cgroup.total_memory)
+}
+
+fn default_query_memory_pool_size(total_memory: u64) -> usize {
+    usize::try_from(total_memory / DEFAULT_QUERY_MEMORY_DIVISOR)
+        .unwrap_or(usize::MAX)
+        .max(1)
+}
+
+fn max_concurrent_queries(total_memory: u64) -> usize {
+    usize::try_from(total_memory / MEMORY_PER_CONCURRENT_QUERY)
+        .unwrap_or(usize::MAX)
+        .clamp(1, MAX_CONCURRENT_QUERIES)
+}
+
+fn is_count_projection(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column(column) => column.name.eq_ignore_ascii_case("count(*)"),
+        Expr::Alias(alias) => is_count_projection(&alias.expr),
+        _ => false,
+    }
+}
 
 pub static SCHEMA_PROVIDER: OnceCell<Box<dyn ParseableSchemaProvider>> = OnceCell::new();
 
@@ -105,6 +137,12 @@ pub static QUERY_SESSION_STATE: Lazy<SessionState> =
 /// Dedicated multi-threaded runtime to run all queries on
 pub static QUERY_RUNTIME: Lazy<Runtime> =
     Lazy::new(|| Runtime::new().expect("Runtime should be constructible"));
+
+static QUERY_ADMISSION: Lazy<Arc<tokio::sync::Semaphore>> = Lazy::new(|| {
+    Arc::new(tokio::sync::Semaphore::new(max_concurrent_queries(
+        detected_memory_limit(),
+    )))
+});
 
 /// A dropped caller must not leave query planning running on QUERY_RUNTIME.
 struct AbortQueryOnDrop<T>(tokio::task::JoinHandle<T>);
@@ -230,8 +268,11 @@ async fn enough_available_memory() -> Result<(), ExecuteError> {
             tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
         }
     };
-    if let Err(e) = tokio::time::timeout(tokio::time::Duration::from_secs(10), f).await {
-        Err(ExecuteError::ServerBusy(e))
+    if tokio::time::timeout(tokio::time::Duration::from_secs(10), f)
+        .await
+        .is_err()
+    {
+        Err(ExecuteError::ServerBusy)
     } else {
         Ok(())
     }
@@ -327,21 +368,12 @@ impl Query {
             .with_disk_manager_builder(DiskManager::builder())
             .with_metadata_cache_limit(PARSEABLE.options.parquet_metadata_cache_size);
 
-        let (pool_size, fraction) = match PARSEABLE.options.query_memory_pool_size {
-            Some(size) => (size, 1.),
-            None => {
-                let mut system = System::new();
-                system.refresh_memory();
-                let available_mem = if let Some(cgroup) = system.cgroup_limits() {
-                    cgroup.total_memory
-                } else {
-                    system.total_memory()
-                };
-                (available_mem as usize, 0.85)
-            }
-        };
+        let pool_size = PARSEABLE
+            .options
+            .query_memory_pool_size
+            .unwrap_or_else(|| default_query_memory_pool_size(detected_memory_limit()));
 
-        let runtime_config = runtime_config.with_memory_limit(pool_size, fraction);
+        let runtime_config = runtime_config.with_memory_limit(pool_size, 1.0);
         let runtime = Arc::new(runtime_config.build().unwrap());
 
         // All the config options are explained here -
@@ -351,7 +383,7 @@ impl Query {
             .with_prefer_existing_sort(true)
             .with_collect_statistics(true)
             //batch size has been made configurable via environment variable
-            //default value is 20000
+            // default value is 8192
             .with_batch_size(PARSEABLE.options.execution_batch_size)
             .with_target_partitions(PARSEABLE.options.target_partitions as usize);
 
@@ -434,6 +466,15 @@ impl Query {
         )
     )]
     pub async fn execute(&self, is_streaming: bool, tenant_id: &Option<String>) -> QueryResult {
+        let mut query_admission = Some(
+            tokio::time::timeout(
+                QUERY_ADMISSION_WAIT,
+                QUERY_ADMISSION.clone().acquire_owned(),
+            )
+            .await
+            .map_err(|_| ExecuteError::ServerBusy)?
+            .map_err(|_| ExecuteError::ServerBusy)?,
+        );
         let ctx = QUERY_SESSION.get_ctx();
         let mut logical_plan = self.final_logical_plan(tenant_id);
         let (hot_tier_guards, guarded_hot_tier_streams) =
@@ -483,6 +524,7 @@ impl Query {
                 plan: plan.clone(),
                 active_streams: AtomicUsize::new(output_partitions),
                 _hot_tier_guards: hot_tier_guards,
+                _query_admission: query_admission.take(),
             });
 
             let partition_streams = execute_stream_partitioned(plan.clone(), task_ctx.clone())?;
@@ -592,14 +634,7 @@ impl Query {
                 expr: inner_expr,
                 name: alias_name,
                 ..
-            }) => {
-                if let Expr::Column(Column { name, .. }) = &**inner_expr
-                    && name.to_lowercase() == "count(*)"
-                {
-                    return Some(alias_name);
-                }
-                None
-            }
+            }) if is_count_projection(inner_expr) => Some(alias_name),
             // Unsupported expression type
             _ => None,
         }
@@ -1191,8 +1226,8 @@ pub mod error {
         StreamNotFound(#[from] StreamNotFound),
         #[error("{0}: {1}s")]
         Timeout(Elapsed, u64),
-        #[error("{0}: Not enough memory available to serve the request")]
-        ServerBusy(Elapsed),
+        #[error("Not enough memory available to serve the request")]
+        ServerBusy,
     }
 
     impl actix_web::ResponseError for ExecuteError {
@@ -1202,7 +1237,7 @@ pub mod error {
                 ExecuteError::Datafusion(_) => StatusCode::INTERNAL_SERVER_ERROR,
                 ExecuteError::StreamNotFound(_) => StatusCode::NOT_FOUND,
                 ExecuteError::Timeout(_, _) => StatusCode::REQUEST_TIMEOUT,
-                ExecuteError::ServerBusy(_) => StatusCode::SERVICE_UNAVAILABLE,
+                ExecuteError::ServerBusy => StatusCode::SERVICE_UNAVAILABLE,
             }
         }
 
@@ -1219,6 +1254,7 @@ struct MonitorState {
     plan: Arc<dyn ExecutionPlan>,
     active_streams: AtomicUsize,
     _hot_tier_guards: Vec<HotTierQueryGuard>,
+    _query_admission: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 /// A wrapper that monitors the ExecutionPlan and logs metrics when the stream finishes.
@@ -1308,11 +1344,34 @@ mod tests {
 
     use super::{
         AbortQueryOnDrop, DataFusionError, RecordBatch, RecordBatchStreamAdapter,
-        forward_partition_batches,
+        default_query_memory_pool_size, forward_partition_batches, is_count_projection,
+        max_concurrent_queries,
     };
     use crate::query::{
         CountConditions, CountsRequest, flatten_objects_for_count, resolve_stream_names,
     };
+
+    #[test]
+    fn default_query_pool_keeps_server_headroom() {
+        assert_eq!(
+            default_query_memory_pool_size(1024 * 1024 * 1024),
+            128 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn query_concurrency_is_bounded_by_memory() {
+        assert_eq!(max_concurrent_queries(1024 * 1024 * 1024), 1);
+        assert_eq!(max_concurrent_queries(16 * 1024 * 1024 * 1024), 4);
+    }
+
+    #[test]
+    fn nested_count_alias_is_still_a_count_projection() {
+        let expr = datafusion::prelude::col("count(*)")
+            .alias("count(*)")
+            .alias("rows");
+        assert!(is_count_projection(&expr));
+    }
 
     #[tokio::test]
     async fn test_partition_scan_stops_when_receiver_drops() {
