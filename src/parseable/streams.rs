@@ -790,13 +790,7 @@ impl Stream {
                 metadata.schema.insert(field.name().clone(), field);
             }
         }
-        // The in-memory staging buffer only serves queries, which ingestors never run, and
-        // it cannot merge batches across a resolved type change.
-        let writer = if resolving {
-            Writer::without_memory()
-        } else {
-            Writer::default()
-        };
+        let writer = Writer::default();
 
         Arc::new(Self {
             stream_name: stream_name.clone(),
@@ -1011,9 +1005,6 @@ impl Stream {
                             disk.range.clone(),
                         )?;
                     }
-                    if let Some(mem) = writer.mem.as_mut() {
-                        mem.push(&group[0].schema_key, &record)?;
-                    }
                     Ok(())
                 })
                 .map_err(|err| err.to_string());
@@ -1069,6 +1060,31 @@ impl Stream {
             .filter(|file| {
                 file.extension()
                     .is_some_and(|ext| ext.eq(ARROW_FILE_EXTENSION))
+            })
+            .filter_map(|f| {
+                let modified = f.metadata().ok().and_then(|m| m.modified().ok());
+                modified.map(|modified_time| (f, modified_time))
+            })
+            .sorted_by_key(|(_, modified_time)| *modified_time)
+            .map(|(f, _)| f)
+            .collect()
+    }
+
+    pub fn all_arrow_files(&self) -> Vec<PathBuf> {
+        let Ok(dir) = self.data_path.read_dir() else {
+            return vec![];
+        };
+
+        dir.flatten()
+            .map(|file| file.path())
+            .filter(|file| {
+                // `extension()` of `x.arrows.part` is `part`, so match on the name.
+                file.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.ends_with(&format!(".{ARROW_FILE_EXTENSION}"))
+                            || name.ends_with(ARROW_PART_FILE_SUFFIX)
+                    })
             })
             .filter_map(|f| {
                 let modified = f.metadata().ok().and_then(|m| m.modified().ok());
@@ -1586,42 +1602,6 @@ impl Stream {
         Ok(())
     }
 
-    pub fn recordbatches_cloned(
-        &self,
-        schema: &Arc<Schema>,
-    ) -> Result<Vec<RecordBatch>, StagingError> {
-        let mut writer = self.writer.lock().map_err(|poisoned| {
-            StagingError::PoisonError(PoisonError::new(format!(
-                "Writer lock poisoned while cloning record batches for stream {} - {}",
-                self.stream_name, poisoned
-            )))
-        })?;
-
-        if let Some(mem) = writer.mem.as_mut() {
-            mem.recordbatch_cloned(schema)
-        } else {
-            Ok(Vec::new())
-        }
-    }
-
-    pub fn clear(&self) -> Result<(), StagingError> {
-        if let Some(m) = self
-            .writer
-            .lock()
-            .map_err(|poisoned| {
-                StagingError::PoisonError(PoisonError::new(format!(
-                    "Writer lock poisoned while clearing stream {} - {}",
-                    self.stream_name, poisoned
-                )))
-            })?
-            .mem
-            .as_mut()
-        {
-            m.clear()
-        }
-        Ok(())
-    }
-
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub fn flush(&self, forced: bool) -> Result<(), StagingError> {
         let _span = info_span!("flush", stream_name = %self.stream_name, forced).entered();
@@ -1648,10 +1628,6 @@ impl Stream {
                 self.stream_name, poisoned
             )))
         })?;
-
-        if let Some(mem) = writer.mem.as_mut() {
-            mem.clear();
-        }
 
         // Finalize and rename files while holding the writer lock so staging
         // deletion cannot remove them before DiskWriter::drop completes.

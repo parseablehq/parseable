@@ -16,11 +16,9 @@
  *
  */
 
-use arrow_array::RecordBatch;
 use arrow_flight::PollInfo;
 use arrow_flight::flight_service_server::FlightServiceServer;
 use arrow_schema::ArrowError;
-use serde_json::json;
 use std::net::SocketAddr;
 use std::time::Instant;
 use tonic::codec::CompressionEncoding;
@@ -31,18 +29,12 @@ use futures_util::{Future, TryFutureExt};
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 use tonic_web::GrpcWebLayer;
 
-use crate::handlers::http::cluster::get_node_info;
-use crate::handlers::http::modal::{NodeMetadata, NodeType};
 use crate::handlers::http::query::into_query;
 use crate::handlers::livetail::cross_origin_config;
 use crate::metrics::QUERY_EXECUTE_TIME;
-use crate::option::Mode;
 use crate::parseable::{DEFAULT_TENANT, PARSEABLE};
 use crate::query::{QUERY_SESSION, execute, resolve_stream_names};
-use crate::utils::arrow::flight::{
-    append_temporary_events, get_query_from_ticket, into_flight_data, run_do_get_rpc,
-    send_to_ingester,
-};
+use crate::utils::arrow::flight::{get_query_from_ticket, into_flight_data};
 use crate::utils::time::TimeRange;
 use crate::utils::{get_tenant_id_from_key, user_auth_for_datasets};
 use arrow_flight::{
@@ -178,38 +170,6 @@ impl FlightService for AirServiceImpl {
             .await
             .map_err(|_| Status::internal("Failed to parse query"))?;
 
-        let event = if PARSEABLE.options.mode != Mode::All
-            && send_to_ingester(
-                query.time_range.start.timestamp_millis(),
-                query.time_range.end.timestamp_millis(),
-            ) {
-            let sql = format!("select * from \"{}\"", stream_name);
-            let start_time = ticket.start_time.clone();
-            let end_time = ticket.end_time.clone();
-            let out_ticket = json!({
-                "query": sql,
-                "startTime": start_time,
-                "endTime": end_time
-            })
-            .to_string();
-
-            let ingester_metadatas: Vec<NodeMetadata> = get_node_info(NodeType::Ingestor, &None)
-                .await
-                .map_err(|err| Status::failed_precondition(err.to_string()))?;
-            let mut minute_result: Vec<RecordBatch> = vec![];
-
-            for im in ingester_metadatas {
-                if let Ok(mut batches) = run_do_get_rpc(im, out_ticket.clone()).await {
-                    minute_result.append(&mut batches);
-                }
-            }
-            let mr = minute_result.iter().collect::<Vec<_>>();
-            let event = append_temporary_events(&stream_name, mr).await?;
-            Some(event)
-        } else {
-            None
-        };
-
         // try authorize
         match Users.authorize(key.clone(), rbac::role::Action::Query, None, None) {
             rbac::Response::Authorized => (),
@@ -259,11 +219,6 @@ impl FlightService for AirServiceImpl {
          */
         // Taxi out airplane
         let out = into_flight_data(records);
-
-        if event.is_some() {
-            // Clear staging of stream once airplane has taxied
-            let _ = PARSEABLE.get_or_create_stream(&stream_name, &None).clear();
-        }
 
         let time = time.elapsed().as_secs_f64();
         let tenant_id = get_tenant_id_from_key(&key);
