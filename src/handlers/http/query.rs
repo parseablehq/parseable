@@ -650,13 +650,10 @@ pub async fn create_streams_for_distributed(
     streams: Vec<String>,
     tenant_id: &Option<String>,
 ) -> Result<(), QueryError> {
-    // A stream that's already resident in memory but flagged `deleting`
-    // must reject the query outright. Checked unconditionally, since this
-    // function backs every query-side call site (ad-hoc queries, alerts,
-    // saved query context, traces), not just the querier's own reload path.
+    // Reject the whole request before starting any reload if one of its
+    // resident streams is being deleted.
     for stream_name in &streams {
-        if PARSEABLE.streams.contains(stream_name, tenant_id)
-            && let Ok(stream) = PARSEABLE.get_stream(stream_name, tenant_id)
+        if let Ok(stream) = PARSEABLE.get_stream(stream_name, tenant_id)
             && stream.is_deleting()
         {
             return Err(QueryError::StreamNotFound(StreamNotFound(
