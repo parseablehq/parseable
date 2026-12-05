@@ -52,13 +52,18 @@ use rayon::{
 };
 use relative_path::RelativePathBuf;
 use std::sync::PoisonError;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::{self, File, OpenOptions, remove_file, write},
     io::{Read, Write},
     num::NonZeroU32,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Condvar, Mutex, RwLock,
+        mpsc::{Sender, SyncSender, channel, sync_channel},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::task::JoinSet;
@@ -78,6 +83,12 @@ use crate::{
     metrics,
     option::Mode,
     parseable::{DEFAULT_TENANT, PARSEABLE},
+    schema_registry::{
+        client::resolve_blocking,
+        ingestor::{ResolutionOutcome, ResolutionState, ResolveContext, schema_overrides},
+        merge_schemas_tolerant,
+        view::{ResolvedView, rename_batch},
+    },
     storage::{StreamType, object_storage::to_bytes, retention::Retention},
     sync::FLUSH_AND_CONVERT_RUNTIME,
     utils::{
@@ -88,7 +99,7 @@ use crate::{
 
 use super::{
     ARROW_FILE_EXTENSION, ARROW_PART_FILE_SUFFIX, LogStream, PARQUET_PART_FILE_SUFFIX,
-    PART_FILE_EXTENSION,
+    PART_FILE_EXTENSION, StreamCreationGuard,
     staging::{
         StagingError,
         reader::{
@@ -105,6 +116,28 @@ static METRIC_PARQUET_THREADPOOL: Lazy<rayon::ThreadPool> = Lazy::new(|| {
         .thread_name(|index| format!("metric-parquet-{index}"))
         .build()
         .expect("Metric Parquet thread pool should be constructible")
+});
+static INGEST_WRITER_THREADPOOL: Lazy<rayon::ThreadPool> = Lazy::new(|| {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(num_cpus::get().max(2))
+        .thread_name(|index| format!("ingest-writer-{index}"))
+        .build()
+        .expect("ingestion writer thread pool should be constructible")
+});
+static INGEST_WRITER_SCHEDULER: Lazy<Sender<Arc<Stream>>> = Lazy::new(|| {
+    let (sender, receiver) = channel::<Arc<Stream>>();
+    std::thread::Builder::new()
+        .name("ingest-writer-scheduler".to_owned())
+        .spawn(move || {
+            while let Ok(stream) = receiver.recv() {
+                // This dispatcher is outside the Rayon pool, so every drain is
+                // injected into the shared queue instead of a worker's private
+                // FIFO. Hot streams therefore cannot hide other streams' work.
+                INGEST_WRITER_THREADPOOL.spawn_fifo(move || stream.drain_push_queue());
+            }
+        })
+        .expect("ingestion writer scheduler should be constructible");
+    sender
 });
 
 const INPROCESS_DIR_PREFIX: &str = "processing_";
@@ -379,8 +412,36 @@ pub struct Stream {
     pub data_path: PathBuf,
     pub options: Arc<Options>,
     pub writer: Mutex<Writer>,
+    push_queue: Mutex<PushQueue>,
+    push_queue_empty: Condvar,
+    #[cfg(test)]
+    push_drain_tasks: AtomicUsize,
     schema_writer: Mutex<()>,
     pub ingestor_id: Option<String>,
+    // Ingestion/local sync hold read access; staging cleanup holds write access.
+    // Acquire before schema_writer or writer when an operation needs both.
+    staging_activity: RwLock<()>,
+    /// Cluster-wide schema resolution state (distributed ingestors only).
+    pub resolution: ResolutionState,
+}
+
+#[derive(Default)]
+struct PushQueue {
+    scheduled: bool,
+    jobs: VecDeque<QueuedPush>,
+}
+
+struct QueuedPush {
+    schema_key: String,
+    record: RecordBatch,
+    disk: Option<QueuedDiskPush>,
+    result: SyncSender<Result<(), StagingError>>,
+}
+
+struct QueuedDiskPush {
+    filename: String,
+    file_path: PathBuf,
+    range: TimeRange,
 }
 
 /// Startup conversion owns this immutable processing-file snapshot. Periodic
@@ -422,10 +483,13 @@ struct ActiveMetricForwardFile {
     lanes: Vec<MetricForwardReaderLane>,
     next_batch: usize,
     total_batches: usize,
+    /// Schema with resolved column names, applied to every batch before adapting it.
+    renamed: Option<Arc<Schema>>,
 }
 
 impl ActiveMetricForwardFile {
     fn try_new(plan: ForwardFilePlan, readers_per_file: usize) -> Result<Self, ArrowError> {
+        let renamed = plan.renamed_schema();
         let readers = plan
             .open_lanes(readers_per_file)
             .map_err(|err| ArrowError::IoError(err.to_string(), err))?;
@@ -448,6 +512,7 @@ impl ActiveMetricForwardFile {
             lanes,
             next_batch: 0,
             total_batches,
+            renamed,
         })
     }
 
@@ -571,7 +636,12 @@ impl Iterator for MetricForwardRecordIterator {
             match &mut queued.state {
                 MetricForwardFileState::Ready(active) => {
                     if let Some(batch) = active.next_batch() {
-                        return Some(batch.map(|batch| adapt_batch(self.schema.clone(), &batch)));
+                        let renamed = &active.renamed;
+                        return Some(
+                            batch
+                                .and_then(|batch| rename_batch(renamed, batch))
+                                .map(|batch| adapt_batch(self.schema.clone(), &batch)),
+                        );
                     }
                 }
                 MetricForwardFileState::Failed(_) => {}
@@ -595,11 +665,22 @@ impl Iterator for MetricForwardRecordIterator {
 }
 
 impl ConversionRecordReader {
-    fn for_stream(file_paths: &[PathBuf], forward: bool) -> Self {
+    fn for_stream(file_paths: &[PathBuf], forward: bool, view: &ResolvedView) -> Self {
         if forward {
-            Self::Forward(MergedForwardRecordReader::try_new(file_paths))
+            Self::Forward(MergedForwardRecordReader::try_new_with_view(
+                file_paths, view,
+            ))
         } else {
-            Self::Reverse(MergedReverseRecordReader::try_new(file_paths))
+            Self::Reverse(MergedReverseRecordReader::try_new_with_view(
+                file_paths, view,
+            ))
+        }
+    }
+
+    fn unrenameable_files(&self) -> &[PathBuf] {
+        match self {
+            Self::Forward(reader) => &reader.unrenameable_files,
+            Self::Reverse(reader) => &reader.unrenameable_files,
         }
     }
 
@@ -624,7 +705,7 @@ impl ConversionRecordReader {
         }
     }
 
-    fn merged_schema(&self) -> Schema {
+    fn merged_schema(&self) -> Result<Schema, ArrowError> {
         match self {
             Self::Forward(reader) => reader.merged_schema(),
             Self::Reverse(reader) => reader.merged_schema(),
@@ -655,10 +736,27 @@ impl ArrowFileConversionOutcome {
 
 impl StartupSyncPlan {
     pub(crate) fn execute(self) -> Result<(), StagingError> {
+        // Preparation and execution are separate: reacquire activity access and
+        // recheck deletion before using the captured files. Hold through schema
+        // finalization so cleanup cannot remove staging during conversion.
+        let _staging_activity = self.stream.staging_activity.read().map_err(|err| {
+            StagingError::PoisonError(PoisonError::new(format!(
+                "Staging activity lock poisoned during startup conversion for {} - {}",
+                self.stream.stream_name, err
+            )))
+        })?;
+
+        if self.stream.is_deleting() {
+            return Ok(());
+        }
+
         let time_partition = self.stream.get_time_partition();
         let custom_partition = self.stream.get_custom_partition();
+        let staging_files = self
+            .stream
+            .resolve_inprocess_groups(self.staging_files, &self.tenant_id);
         let outcome = self.stream.convert_arrow_file_groups_to_parquet(
-            self.staging_files,
+            staging_files,
             time_partition.as_ref(),
             custom_partition.as_ref(),
             &self.tenant_id,
@@ -678,22 +776,43 @@ impl Stream {
     ) -> StreamRef {
         let stream_name = stream_name.into();
         let data_path = options.local_stream_data_path(&stream_name, tenant_id);
+        let resolving = options.mode == Mode::Ingest && options.schema_resolution;
+        let resolution = if resolving {
+            ResolutionState::load(&data_path)
+        } else {
+            ResolutionState::default()
+        };
+        let mut metadata = metadata;
+        // Re-apply decisions made before a restart, so stale local types are not used
+        // for conflict detection of new events.
+        for field in schema_overrides(&resolution.view(), &metadata.schema) {
+            if metadata.schema.contains_key(field.name()) {
+                metadata.schema.insert(field.name().clone(), field);
+            }
+        }
+        let writer = Writer::default();
 
         Arc::new(Self {
             stream_name: stream_name.clone(),
             metadata: RwLock::new(metadata),
             data_path,
             options,
-            writer: Mutex::new(Writer::default()),
+            writer: Mutex::new(writer),
+            push_queue: Mutex::new(PushQueue::default()),
+            push_queue_empty: Condvar::default(),
+            #[cfg(test)]
+            push_drain_tasks: AtomicUsize::new(0),
             schema_writer: Mutex::new(()),
             ingestor_id,
+            staging_activity: RwLock::new(()),
+            resolution,
         })
     }
 
     // Concatenates record batches and puts them in memory store for each event.
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub fn push(
-        &self,
+        self: &Arc<Self>,
         schema_key: &str,
         record: &RecordBatch,
         parsed_timestamp: NaiveDateTime,
@@ -707,24 +826,7 @@ impl Stream {
         )
         .entered();
 
-        let mut guard = {
-            let _lock_span = info_span!("acquire_writer_lock").entered();
-            match self.writer.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => {
-                    error!(
-                        "Writer lock poisoned while ingesting data for stream {}",
-                        self.stream_name
-                    );
-
-                    return Err(StagingError::PoisonError(PoisonError::new(format!(
-                        "Writer lock poisoned while ingesting data for stream {} - {}",
-                        self.stream_name, poisoned
-                    ))));
-                }
-            }
-        };
-        if self.options.mode != Mode::Query || stream_type == StreamType::Internal {
+        let disk = if self.options.mode != Mode::Query || stream_type == StreamType::Internal {
             let filename =
                 self.filename_by_partition(schema_key, parsed_timestamp, custom_partition_values);
             let range = TimeRange::granularity_range(
@@ -732,15 +834,187 @@ impl Stream {
                 OBJECT_STORE_DATA_GRANULARITY,
             );
             let file_path = self.data_path.join(&filename);
+            Some(QueuedDiskPush {
+                filename,
+                file_path,
+                range,
+            })
+        } else {
+            None
+        };
 
-            guard.push_disk(filename, record, file_path, range)?;
+        let (sender, receiver) = sync_channel(1);
+        let should_schedule = {
+            let mut queue = self.push_queue.lock().map_err(|poisoned| {
+                StagingError::PoisonError(PoisonError::new(format!(
+                    "Push queue lock poisoned for stream {} - {}",
+                    self.stream_name, poisoned
+                )))
+            })?;
+            queue.jobs.push_back(QueuedPush {
+                schema_key: schema_key.to_owned(),
+                record: record.clone(),
+                disk,
+                result: sender,
+            });
+            if queue.scheduled {
+                false
+            } else {
+                queue.scheduled = true;
+                true
+            }
+        };
+
+        if should_schedule {
+            let stream = Arc::clone(self);
+            INGEST_WRITER_SCHEDULER
+                .send(stream)
+                .expect("ingestion writer scheduler should remain available");
         }
 
-        if let Some(mem) = guard.mem.as_mut() {
-            mem.push(schema_key, record)?;
+        receiver
+            .recv()
+            .map_err(|err| StagingError::QueuedWrite(err.to_string()))?
+    }
+
+    /// Flat-combines concurrent writes for this stream. Compatible record
+    /// batches become one Arrow IPC write and one flush, while each request is
+    /// acknowledged only after the combined write succeeds.
+    fn drain_push_queue(self: Arc<Self>) {
+        const MAX_COMBINED_PUSHES: usize = 8;
+
+        #[cfg(test)]
+        self.push_drain_tasks.fetch_add(1, AtomicOrdering::Relaxed);
+
+        // Give requests already racing for the stream a chance to join this
+        // write without adding a fixed batching delay.
+        std::thread::yield_now();
+
+        let jobs = {
+            let mut queue = match self.push_queue.lock() {
+                Ok(queue) => queue,
+                Err(poisoned) => {
+                    error!(
+                        "Push queue lock poisoned for stream {} - {}",
+                        self.stream_name, poisoned
+                    );
+                    return;
+                }
+            };
+            if queue.jobs.is_empty() {
+                queue.scheduled = false;
+                self.push_queue_empty.notify_all();
+                return;
+            }
+            let count = queue.jobs.len().min(MAX_COMBINED_PUSHES);
+            queue.jobs.drain(..count).collect_vec()
+        };
+
+        self.write_queued_pushes(jobs);
+
+        let should_reschedule = {
+            let mut queue = match self.push_queue.lock() {
+                Ok(queue) => queue,
+                Err(poisoned) => {
+                    error!(
+                        "Push queue lock poisoned for stream {} - {}",
+                        self.stream_name, poisoned
+                    );
+                    return;
+                }
+            };
+            if queue.jobs.is_empty() {
+                queue.scheduled = false;
+                self.push_queue_empty.notify_all();
+                false
+            } else {
+                true
+            }
+        };
+        if should_reschedule {
+            let stream = Arc::clone(&self);
+            INGEST_WRITER_SCHEDULER
+                .send(stream)
+                .expect("ingestion writer scheduler should remain available");
+        }
+    }
+
+    fn write_queued_pushes(&self, jobs: Vec<QueuedPush>) {
+        let mut groups: Vec<Vec<QueuedPush>> = Vec::new();
+        for job in jobs {
+            let group_index = groups.iter().position(|group| {
+                let first = &group[0];
+                let same_disk = match (&first.disk, &job.disk) {
+                    (Some(left), Some(right)) => left.filename == right.filename,
+                    (None, None) => true,
+                    _ => false,
+                };
+                same_disk
+                    && first.schema_key == job.schema_key
+                    && first.record.schema() == job.record.schema()
+            });
+            if let Some(index) = group_index {
+                groups[index].push(job);
+            } else {
+                groups.push(vec![job]);
+            }
         }
 
-        Ok(())
+        let mut writer = match self.writer.lock() {
+            Ok(writer) => writer,
+            Err(poisoned) => {
+                let message = format!(
+                    "Writer lock poisoned while ingesting data for stream {} - {}",
+                    self.stream_name, poisoned
+                );
+                for job in groups.into_iter().flatten() {
+                    let _ = job
+                        .result
+                        .send(Err(StagingError::QueuedWrite(message.clone())));
+                }
+                return;
+            }
+        };
+
+        // Recheck after waiting for the writer lock: an earlier validation may
+        // predate deletion. Cleanup takes this same lock before removing files.
+        if self.is_deleting() {
+            for job in groups.into_iter().flatten() {
+                let _ = job
+                    .result
+                    .send(Err(StagingError::StreamDeleting(self.stream_name.clone())));
+            }
+            return;
+        }
+
+        for group in groups {
+            let schema = group[0].record.schema();
+            let combined = if group.len() == 1 {
+                Ok(group[0].record.clone())
+            } else {
+                arrow::compute::concat_batches(&schema, group.iter().map(|job| &job.record))
+            };
+            let result = combined
+                .map_err(StagingError::Arrow)
+                .and_then(|record| {
+                    if let Some(disk) = &group[0].disk {
+                        writer.push_disk(
+                            disk.filename.clone(),
+                            &record,
+                            disk.file_path.clone(),
+                            disk.range.clone(),
+                        )?;
+                    }
+                    Ok(())
+                })
+                .map_err(|err| err.to_string());
+
+            for job in group {
+                let _ = job
+                    .result
+                    .send(result.clone().map_err(StagingError::QueuedWrite));
+            }
+        }
     }
 
     pub fn filename_by_partition(
@@ -796,6 +1070,31 @@ impl Stream {
             .collect()
     }
 
+    pub fn all_arrow_files(&self) -> Vec<PathBuf> {
+        let Ok(dir) = self.data_path.read_dir() else {
+            return vec![];
+        };
+
+        dir.flatten()
+            .map(|file| file.path())
+            .filter(|file| {
+                // `extension()` of `x.arrows.part` is `part`, so match on the name.
+                file.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.ends_with(&format!(".{ARROW_FILE_EXTENSION}"))
+                            || name.ends_with(ARROW_PART_FILE_SUFFIX)
+                    })
+            })
+            .filter_map(|f| {
+                let modified = f.metadata().ok().and_then(|m| m.modified().ok());
+                modified.map(|modified_time| (f, modified_time))
+            })
+            .sorted_by_key(|(_, modified_time)| *modified_time)
+            .map(|(f, _)| f)
+            .collect()
+    }
+
     pub fn inprocess_arrow_files(&self) -> Vec<PathBuf> {
         let Ok(dir) = self.data_path.read_dir() else {
             return vec![];
@@ -841,13 +1140,41 @@ impl Stream {
         init_signal: bool,
         shutdown_signal: bool,
     ) -> Vec<(PathBuf, Vec<PathBuf>)> {
+        self.arrow_files_grouped_for_conversion(
+            exclude,
+            group_minute,
+            init_signal,
+            shutdown_signal,
+            &None,
+        )
+    }
+
+    fn arrow_files_grouped_for_conversion(
+        &self,
+        exclude: SystemTime,
+        group_minute: u128,
+        init_signal: bool,
+        shutdown_signal: bool,
+        tenant_id: &Option<String>,
+    ) -> Vec<(PathBuf, Vec<PathBuf>)> {
         if init_signal {
             // Startup owns only this one-time snapshot of processing files.
             // Root Arrow files are left for regular sync so startup never
             // races a live writer or a periodic cycle for the same file.
-            self.group_inprocess_arrow_files(&Ulid::new().to_string())
+            let groups = self.group_inprocess_arrow_files(&Ulid::new().to_string());
+            self.resolve_inprocess_groups(groups, tenant_id)
         } else {
             let arrow_files = self.fetch_arrow_files_for_conversion(exclude, shutdown_signal);
+            if arrow_files.is_empty() {
+                return Vec::new();
+            }
+            // Resolve before moving: deferred files must stay in the root directory so
+            // the next periodic cycle picks them up again.
+            let arrow_files = if self.schema_resolution_enabled() {
+                self.resolve_arrow_files(arrow_files, tenant_id).ready
+            } else {
+                arrow_files
+            };
             if arrow_files.is_empty() {
                 return Vec::new();
             }
@@ -874,6 +1201,128 @@ impl Stream {
                 );
             }
             groups
+        }
+    }
+
+    /// True when this stream reconciles new field types with the cluster's schema authority.
+    pub fn schema_resolution_enabled(&self) -> bool {
+        self.options.mode == Mode::Ingest
+            && self.options.schema_resolution
+            && !self.get_static_schema_flag()
+            && self.get_stream_type() != StreamType::Internal
+    }
+
+    /// Rejects ingestion while the stream's schema cannot be reconciled with the cluster.
+    pub fn check_schema_resolution(&self) -> Result<(), String> {
+        if self.resolution.is_blocked() {
+            Err(self
+                .resolution
+                .last_error()
+                .unwrap_or_else(|| "schema resolution pending".to_owned()))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Asks the schema authority about fields in `files` it has not resolved yet and
+    /// aligns the in-memory and staged schemas with the answer. Blocking: call only from
+    /// conversion (blocking) threads.
+    fn resolve_arrow_files(
+        &self,
+        files: Vec<PathBuf>,
+        tenant_id: &Option<String>,
+    ) -> ResolutionOutcome {
+        let resolver = |req| resolve_blocking(req);
+        let node_id = self
+            .ingestor_id
+            .clone()
+            .unwrap_or_else(|| PARSEABLE.options.address.clone());
+        let ctx = ResolveContext {
+            stream: &self.stream_name,
+            tenant_id,
+            node_id,
+            data_path: &self.data_path,
+            max_deferred_cycles: self.options.schema_resolve_max_deferred_cycles,
+            resolver: &resolver,
+        };
+        self.resolution.ensure_resolved(&ctx, files, |view| {
+            let overrides = schema_overrides(view, &self.get_schema_raw());
+            if !overrides.is_empty() {
+                self.overwrite_schema_fields(&overrides);
+            }
+            if let Err(err) = self.stage_schema_file(self.get_schema().as_ref().clone()) {
+                warn!(
+                    "failed to stage resolved schema for stream {}: {err}",
+                    self.stream_name
+                );
+            }
+        })
+    }
+
+    /// Startup path: files are already inside processing directories, so deferred ones
+    /// are moved back to the root directory for the periodic cycle to retry.
+    fn resolve_inprocess_groups(
+        &self,
+        groups: Vec<(PathBuf, Vec<PathBuf>)>,
+        tenant_id: &Option<String>,
+    ) -> Vec<(PathBuf, Vec<PathBuf>)> {
+        if groups.is_empty() || !self.schema_resolution_enabled() {
+            return groups;
+        }
+        let files: Vec<PathBuf> = groups.iter().flat_map(|(_, f)| f.clone()).collect();
+        let outcome = self.resolve_arrow_files(files, tenant_id);
+        if outcome.deferred.is_empty() {
+            return groups;
+        }
+        self.return_files_to_root(&outcome.deferred);
+        let ready: HashSet<PathBuf> = outcome.ready.into_iter().collect();
+        groups
+            .into_iter()
+            .map(|(parquet, files)| {
+                (
+                    parquet,
+                    files.into_iter().filter(|f| ready.contains(f)).collect(),
+                )
+            })
+            .filter(|(_, files): &(PathBuf, Vec<PathBuf>)| !files.is_empty())
+            .collect()
+    }
+
+    fn return_files_to_root(&self, files: &[PathBuf]) {
+        for file in files {
+            let Some(name) = file.file_name() else {
+                continue;
+            };
+            let mut target = self.data_path.join(name);
+            if target.exists()
+                && let Some(stem) = file.file_stem().and_then(|s| s.to_str())
+            {
+                target = self
+                    .data_path
+                    .join(format!("{stem}.{}.{ARROW_FILE_EXTENSION}", Ulid::new()));
+            }
+            if let Err(err) = fs::rename(file, &target) {
+                error!(
+                    "Failed to return deferred arrow file {} to {}: {err}",
+                    file.display(),
+                    target.display()
+                );
+                continue;
+            }
+            if let Some(dir) = file.parent()
+                && dir != self.data_path
+            {
+                let _ = fs::remove_dir(dir);
+            }
+        }
+    }
+
+    /// Replaces field types in the in-memory schema (no merge): used when the schema
+    /// authority decided a different type than this node inferred.
+    pub fn overwrite_schema_fields(&self, fields: &[Arc<Field>]) {
+        let mut metadata = self.metadata.write().expect(LOCK_EXPECT);
+        for field in fields {
+            metadata.schema.insert(field.name().clone(), field.clone());
         }
     }
 
@@ -1101,7 +1550,12 @@ impl Stream {
             )))
         })?;
 
-        // schema is dynamic, read from staging and merge if present
+        if self.is_deleting() {
+            return Err(StagingError::StreamDeleting(self.stream_name.clone()));
+        }
+
+        // The deletion check above runs under the schema lock shared with
+        // cleanup, preventing a late schema write from recreating staging.
         fs::create_dir_all(&self.data_path)?;
 
         // need to add something before .schema to make the file have an extension of type `schema`
@@ -1113,7 +1567,27 @@ impl Stream {
         let tmp_path = path.with_extension("schema.tmp");
 
         let staging_schemas = self.get_schemas_if_present()?;
-        if !staging_schemas.is_empty() {
+        if self.schema_resolution_enabled() {
+            // Advertise only what the schema authority accepted: an unresolved type in the
+            // per-node schema file would surface the very conflict resolution prevents.
+            let view = self.resolution.view();
+            let keep = |s: Schema| {
+                let fields: Vec<Arc<Field>> = s
+                    .fields()
+                    .iter()
+                    .filter(|f| {
+                        view.fields
+                            .get(f.name())
+                            .is_some_and(|t| t == f.data_type())
+                    })
+                    .cloned()
+                    .collect();
+                Schema::new(fields)
+            };
+            let mut schemas = vec![keep(schema)];
+            schemas.extend(staging_schemas.into_iter().map(keep));
+            schema = merge_schemas_tolerant(&self.stream_name, schemas);
+        } else if !staging_schemas.is_empty() {
             let mut staging_schemas = staging_schemas;
             staging_schemas.push(schema);
             schema = Schema::try_merge(staging_schemas)?;
@@ -1128,63 +1602,37 @@ impl Stream {
         Ok(())
     }
 
-    pub fn recordbatches_cloned(
-        &self,
-        schema: &Arc<Schema>,
-    ) -> Result<Vec<RecordBatch>, StagingError> {
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
+    pub fn flush(&self, forced: bool) -> Result<(), StagingError> {
+        let _span = info_span!("flush", stream_name = %self.stream_name, forced).entered();
+        if forced {
+            let queue = self.push_queue.lock().map_err(|poisoned| {
+                StagingError::PoisonError(PoisonError::new(format!(
+                    "Push queue lock poisoned while flushing stream {} - {}",
+                    self.stream_name, poisoned
+                )))
+            })?;
+            let _queue = self
+                .push_queue_empty
+                .wait_while(queue, |queue| queue.scheduled || !queue.jobs.is_empty())
+                .map_err(|poisoned| {
+                    StagingError::PoisonError(PoisonError::new(format!(
+                        "Push queue lock poisoned while flushing stream {} - {}",
+                        self.stream_name, poisoned
+                    )))
+                })?;
+        }
         let mut writer = self.writer.lock().map_err(|poisoned| {
             StagingError::PoisonError(PoisonError::new(format!(
-                "Writer lock poisoned while cloning record batches for stream {} - {}",
+                "Writer lock poisoned while flushing data for stream {} - {}",
                 self.stream_name, poisoned
             )))
         })?;
 
-        if let Some(mem) = writer.mem.as_mut() {
-            mem.recordbatch_cloned(schema)
-        } else {
-            Ok(Vec::new())
-        }
-    }
+        // Finalize and rename files while holding the writer lock so staging
+        // deletion cannot remove them before DiskWriter::drop completes.
+        drop(writer.take_flushable_disk(forced));
 
-    pub fn clear(&self) -> Result<(), StagingError> {
-        if let Some(m) = self
-            .writer
-            .lock()
-            .map_err(|poisoned| {
-                StagingError::PoisonError(PoisonError::new(format!(
-                    "Writer lock poisoned while clearing stream {} - {}",
-                    self.stream_name, poisoned
-                )))
-            })?
-            .mem
-            .as_mut()
-        {
-            m.clear()
-        }
-        Ok(())
-    }
-
-    #[cfg_attr(feature = "hotpath", hotpath::measure)]
-    pub fn flush(&self, forced: bool) -> Result<(), StagingError> {
-        let _span = info_span!("flush", stream_name = %self.stream_name, forced).entered();
-        // Swap out stale writers under the lock, drop them after releasing it.
-        // DiskWriter::Drop does I/O (IPC finish + file rename) so dropping
-        // outside the lock avoids blocking concurrent push() calls.
-        let stale_writers = {
-            let mut writer = self.writer.lock().map_err(|poisoned| {
-                StagingError::PoisonError(PoisonError::new(format!(
-                    "Writer lock poisoned while flushing data for stream {} - {}",
-                    self.stream_name, poisoned
-                )))
-            })?;
-
-            if let Some(mem) = writer.mem.as_mut() {
-                mem.clear();
-            }
-            writer.take_flushable_disk(forced)
-        };
-        // DiskWriter::Drop I/O happens here, outside the lock
-        drop(stale_writers);
         Ok(())
     }
 
@@ -1753,8 +2201,13 @@ impl Stream {
 
         let now = SystemTime::now();
         let group_minute = minute_from_system_time(now) - 1;
-        let staging_files =
-            self.arrow_files_grouped_exclude_time(now, group_minute, init_signal, shutdown_signal);
+        let staging_files = self.arrow_files_grouped_for_conversion(
+            now,
+            group_minute,
+            init_signal,
+            shutdown_signal,
+            tenant_id,
+        );
         span.record("file_group_count", staging_files.len());
         self.convert_arrow_file_groups_to_parquet(
             staging_files,
@@ -1871,15 +2324,35 @@ impl Stream {
     ) -> Result<Option<Schema>, StagingError> {
         // Metrics sort every output row group explicitly, so reading their IPC
         // streams forward avoids reverse seeks and a full-column row reversal.
+        // Renames decided by the schema authority are applied per file before merging.
+        // Renames are append-only, so every file converts under the current view exactly
+        // as it did under the view that accepted it.
+        let view = self.resolution.view();
         let record_reader =
-            ConversionRecordReader::for_stream(&arrow_files, self.is_otel_metrics());
+            ConversionRecordReader::for_stream(&arrow_files, self.is_otel_metrics(), &view);
         self.remove_invalid_arrow_files(record_reader.invalid_files(), tenant_id);
+        for file in record_reader.unrenameable_files() {
+            error!(
+                "Arrow file {} of stream {} cannot be renamed to the resolved schema; keeping it unconverted",
+                file.display(),
+                self.stream_name
+            );
+        }
         let readable_arrow_files = record_reader.readable_files().to_vec();
         if record_reader.reader_count() == 0 {
             return Ok(None);
         }
 
-        let merged_schema = record_reader.merged_schema();
+        // A type conflict across files must never panic the conversion thread; keep the
+        // files for a later cycle instead.
+        let merged_schema = record_reader.merged_schema().map_err(|err| {
+            error!(
+                "Schema merge failed for {} of stream {}; arrow files kept for retry: {err}",
+                parquet_path.display(),
+                self.stream_name
+            );
+            StagingError::Arrow(err)
+        })?;
         let props = self.parquet_writer_props(&merged_schema, time_partition, custom_partition);
         let schema = Arc::new(merged_schema.clone());
         let mut part_path = parquet_path.clone();
@@ -2287,6 +2760,76 @@ impl Stream {
         self.cleanup_arrow_files_and_dir(arrow_files, tenant_id);
     }
 
+    /// Drains participating local work, finalizes disk writers, and removes
+    /// staging and dataset stats. The stream must already be marked deleting;
+    /// callers must prevent recreation while cleaning and evicting this entry.
+    /// Does not delete object storage or evict the entry itself. Callers must
+    /// share their creation guard with the blocking task, which retains it even
+    /// if this future is cancelled. Lock acquisition and filesystem work run on
+    /// the blocking pool, not the async worker.
+    pub async fn remove_staging(
+        self: &Arc<Self>,
+        tenant_id: &Option<String>,
+        creation_guard: &StreamCreationGuard,
+    ) -> Result<(), StagingError> {
+        let stream = Arc::clone(self);
+        let tenant_id = tenant_id.clone();
+        let creation_guard = Arc::clone(creation_guard);
+        tokio::task::spawn_blocking(move || {
+            let _creation_guard = creation_guard;
+            stream.remove_staging_blocking(&tenant_id)
+        })
+        .await
+        .map_err(|err| std::io::Error::other(format!("Staging cleanup task failed: {err}")))?
+    }
+
+    fn remove_staging_blocking(&self, tenant_id: &Option<String>) -> Result<(), StagingError> {
+        // Keep the order activity -> schema -> writer. Exclusive activity access
+        // waits for ingestion (including stats updates) and local conversion.
+        let _staging_activity = self.staging_activity.write().map_err(|err| {
+            StagingError::PoisonError(PoisonError::new(format!(
+                "Staging activity lock poisoned while deleting stream {} - {}",
+                self.stream_name, err
+            )))
+        })?;
+        let _schema_writer = self.schema_writer.lock().map_err(|poisoned| {
+            StagingError::PoisonError(PoisonError::new(format!(
+                "Schema writer lock poisoned while deleting stream {} - {}",
+                self.stream_name, poisoned
+            )))
+        })?;
+        let mut writer = self.writer.lock().map_err(|poisoned| {
+            StagingError::PoisonError(PoisonError::new(format!(
+                "Writer lock poisoned while deleting stream {} - {}",
+                self.stream_name, poisoned
+            )))
+        })?;
+        // Disk writers finish and rename their files when dropped.
+        drop(writer.take_flushable_disk(true));
+
+        match fs::remove_dir_all(&self.data_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+
+        // Reset under exclusive activity access so an old Event::process cannot
+        // update counters after cleanup has reset them.
+        if let Err(err) = crate::stats::delete_stats_for_mode(
+            self.options.mode,
+            &self.stream_name,
+            "json",
+            tenant_id,
+        ) {
+            warn!(
+                "failed to clear stats for deleted stream {}: {err}",
+                self.stream_name
+            );
+        }
+
+        Ok(())
+    }
+
     pub fn updated_schema(&self, current_schema: Schema) -> Schema {
         let staging_files = self.arrow_files();
         let record_reader = MergedReverseRecordReader::try_new(&staging_files);
@@ -2294,9 +2837,15 @@ impl Stream {
             return current_schema;
         }
 
-        let schema = record_reader.merged_schema();
+        let Ok(schema) = record_reader.merged_schema() else {
+            warn!(
+                "staged arrow files of stream {} have conflicting schemas; keeping current schema",
+                self.stream_name
+            );
+            return current_schema;
+        };
 
-        Schema::try_merge(vec![schema, current_schema]).unwrap()
+        Schema::try_merge(vec![schema, current_schema.clone()]).unwrap_or(current_schema)
     }
 
     /// Stores the provided stream metadata in memory mapping
@@ -2439,11 +2988,36 @@ impl Stream {
         self.metadata.read().expect(LOCK_EXPECT).hot_tier_enabled
     }
 
-    /// Marks this stream as being deleted. Once set, this flag is never
-    /// cleared for this in-memory entry — a deletion in progress runs to
-    /// completion (or is resumed on restart), it is never cancelled.
+    /// Blocks new ingestion on this object. After a durable deletion starts,
+    /// keep the flag set even after eviction so outstanding handles stay blocked.
+    /// Only roll it back if persisting the deletion tombstone fails.
     pub fn mark_deleting(&self) {
         self.metadata.write().expect(LOCK_EXPECT).deleting = true;
+    }
+    /// Holds shared activity access through an event's writes and stats updates.
+    /// Check deletion after acquiring access; do not reacquire this activity lock
+    /// in nested calls, as a waiting cleanup writer can make that deadlock.
+    pub(crate) fn ingestion_guard(
+        &self,
+    ) -> Result<std::sync::RwLockReadGuard<'_, ()>, StagingError> {
+        let guard = self.staging_activity.read().map_err(|err| {
+            StagingError::PoisonError(PoisonError::new(format!(
+                "Staging activity lock poisoned during ingestion for {} - {}",
+                self.stream_name, err
+            )))
+        })?;
+
+        if self.is_deleting() {
+            return Err(StagingError::StreamDeleting(self.stream_name.clone()));
+        }
+
+        Ok(guard)
+    }
+    /// Rolls back this request's deletion flag when its tombstone write fails.
+    /// Do not use to reactivate an old entry after completed deletion: clean and
+    /// evict it instead. Never clear another request's ongoing deletion flag.
+    pub fn clear_deleting(&self) {
+        self.metadata.write().expect(LOCK_EXPECT).deleting = false;
     }
 
     pub fn is_deleting(&self) -> bool {
@@ -2681,6 +3255,21 @@ impl Stream {
         self: &Arc<Self>,
         tenant_id: Option<String>,
     ) -> Result<StartupSyncPlan, StagingError> {
+        // Protect recovery, flushing, and the file snapshot from staging cleanup.
+        // The returned plan reacquires access when executed; no guard spans tasks.
+        let _staging_activity = self.staging_activity.read().map_err(|err| {
+            StagingError::PoisonError(PoisonError::new(format!(
+                "Staging activity lock poisoned for stream {} - {}",
+                self.stream_name, err
+            )))
+        })?;
+        if self.is_deleting() {
+            return Ok(StartupSyncPlan {
+                stream: Arc::clone(self),
+                tenant_id,
+                staging_files: Vec::new(),
+            });
+        }
         self.recover_orphan_part_files();
 
         let start_flush = Instant::now();
@@ -2720,6 +3309,17 @@ impl Stream {
         shutdown_signal: bool,
         tenant_id: &Option<String>,
     ) -> Result<(), StagingError> {
+        // Cover the entire local sync, not just flush: conversion and schema
+        // finalization also touch staging after the writer mutex is released.
+        let _staging_activity = self.staging_activity.read().map_err(|err| {
+            StagingError::PoisonError(PoisonError::new(format!(
+                "Staging activity lock poisoned for stream {} - {}",
+                self.stream_name, err
+            )))
+        })?;
+        if self.is_deleting() {
+            return Ok(());
+        }
         // On init, recover any orphaned .part files from previous interrupted runs
         if init_signal {
             self.recover_orphan_part_files();
@@ -2823,14 +3423,32 @@ impl Streams {
         plans
     }
 
-    /// TODO: validate possibility of stream continuing to exist despite being deleted
     pub fn delete(&self, stream_name: &str, tenant_id: &Option<String>) {
         let tenant_id = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
         let mut guard = self.write().expect(LOCK_EXPECT);
         if let Some(tenant_streams) = guard.get_mut(tenant_id) {
             tenant_streams.remove(stream_name);
         }
-        // self.write().expect(LOCK_EXPECT).remove(stream_name);
+    }
+
+    /// Removes a stream's entry only if it's still flagged `deleting`.
+    /// A background deletion job finalizes by name, not by holding a
+    /// reference to the specific `Stream` instance it started deleting --
+    /// so without this check, a client that recreates the same name while
+    /// the job's finalization is still in flight (e.g. right after a
+    /// concurrent self-heal cleared a stale flag and inserted a fresh
+    /// entry) would have that brand-new entry silently evicted instead of
+    /// the stale one the job actually meant to clean up.
+    pub fn delete_if_still_deleting(&self, stream_name: &str, tenant_id: &Option<String>) {
+        let tenant_id = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
+        let mut guard = self.write().expect(LOCK_EXPECT);
+        if let Some(tenant_streams) = guard.get_mut(tenant_id)
+            && tenant_streams
+                .get(stream_name)
+                .is_some_and(|stream| stream.is_deleting())
+        {
+            tenant_streams.remove(stream_name);
+        }
     }
 
     pub fn contains(&self, stream_name: &str, tenant_id: &Option<String>) -> bool {
@@ -2966,6 +3584,112 @@ mod tests {
     use tokio::time::sleep;
 
     use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn remove_staging_wait_does_not_block_async_worker() {
+        let temp_dir = TempDir::new().unwrap();
+        let options = Arc::new(Options {
+            local_staging_path: temp_dir.path().to_path_buf(),
+            ..Default::default()
+        });
+        let stream = Arc::new(Stream::new(
+            options,
+            "cleanup_async_worker",
+            LogStreamMetadata::default(),
+            None,
+            &None,
+        ));
+        stream.mark_deleting();
+        fs::create_dir_all(stream.data_path.parent().unwrap()).unwrap();
+        // Force an I/O error after acquiring the locks, without global stats setup.
+        fs::write(&stream.data_path, b"not a directory").unwrap();
+
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let active_stream = Arc::clone(&stream);
+        let active_conversion = spawn(move || {
+            let _activity = active_stream.staging_activity.read().unwrap();
+            ready_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5))
+        });
+        ready_rx.await.unwrap();
+
+        static CREATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let creation_lock = &CREATION_LOCK;
+        let creation_guard = Arc::new(creation_lock.lock().await);
+        let cleanup = async move { stream.remove_staging(&None, &creation_guard).await };
+        let unrelated_request = async {
+            tokio::task::yield_now().await;
+            assert!(creation_lock.try_lock().is_err());
+            release_tx.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(cleanup, unrelated_request);
+
+        active_conversion.join().unwrap().unwrap();
+        assert!(matches!(result, Err(StagingError::ObjectStorage(_))));
+        assert!(creation_lock.try_lock().is_ok());
+    }
+
+    #[test]
+    fn remove_staging_cancelled_caller_keeps_creation_locked_until_cleanup_finishes() {
+        static CREATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let temp_dir = TempDir::new().unwrap();
+            let stream = Arc::new(Stream::new(
+                Arc::new(Options {
+                    local_staging_path: temp_dir.path().to_path_buf(),
+                    ..Default::default()
+                }),
+                "cleanup_cancelled_caller",
+                LogStreamMetadata::default(),
+                None,
+                &None,
+            ));
+            stream.mark_deleting();
+            fs::create_dir_all(stream.data_path.parent().unwrap()).unwrap();
+            // Fail before global stats access, after the queued cleanup starts.
+            fs::write(&stream.data_path, b"not a directory").unwrap();
+
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let blocker = runtime.spawn_blocking(move || {
+                ready_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+            ready_rx.await.unwrap();
+
+            let creation_guard = Arc::new(CREATION_LOCK.lock().await);
+            let caller_guard = Arc::clone(&creation_guard);
+            let cleanup =
+                tokio::spawn(async move { stream.remove_staging(&None, &caller_guard).await });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                // The third reference belongs to the queued blocking task.
+                while Arc::strong_count(&creation_guard) != 3 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            cleanup.abort();
+            assert!(cleanup.await.unwrap_err().is_cancelled());
+            drop(creation_guard);
+            assert!(CREATION_LOCK.try_lock().is_err());
+
+            release_tx.send(()).unwrap();
+            let replacement_guard =
+                tokio::time::timeout(Duration::from_secs(5), CREATION_LOCK.lock())
+                    .await
+                    .unwrap();
+            blocker.await.unwrap();
+            drop(replacement_guard);
+            assert!(CREATION_LOCK.try_lock().is_ok());
+        });
+    }
 
     #[test]
     fn parallel_metric_writer_creates_valid_ordered_row_groups() {
@@ -3107,7 +3831,7 @@ mod tests {
 
         let record_reader =
             ConversionRecordReader::Forward(MergedForwardRecordReader::try_new(&arrow_files));
-        let merged_schema = Arc::new(record_reader.merged_schema());
+        let merged_schema = Arc::new(record_reader.merged_schema().unwrap());
         let props = WriterProperties::builder()
             .set_max_row_group_row_count(Some(5))
             .build();
@@ -3246,6 +3970,222 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_push_group_is_written_as_one_arrow_batch() {
+        let temp_dir = TempDir::new().unwrap();
+        let options = Arc::new(Options {
+            local_staging_path: temp_dir.path().to_path_buf(),
+            ..Default::default()
+        });
+        let stream = Stream::new(
+            options,
+            "combined_pushes",
+            LogStreamMetadata::default(),
+            None,
+            &None,
+        );
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1, 2, 3]))]).unwrap();
+        let filename = "schema.date=2026-11-10.hour=12.minute=00.test.data.arrows";
+        let file_path = stream.data_path.join(filename);
+        let range = TimeRange::granularity_range(Utc::now(), OBJECT_STORE_DATA_GRANULARITY);
+        let (first_tx, first_rx) = sync_channel(1);
+        let (second_tx, second_rx) = sync_channel(1);
+
+        stream.write_queued_pushes(vec![
+            QueuedPush {
+                schema_key: "schema".to_owned(),
+                record: batch.clone(),
+                disk: Some(QueuedDiskPush {
+                    filename: filename.to_owned(),
+                    file_path: file_path.clone(),
+                    range: range.clone(),
+                }),
+                result: first_tx,
+            },
+            QueuedPush {
+                schema_key: "schema".to_owned(),
+                record: batch,
+                disk: Some(QueuedDiskPush {
+                    filename: filename.to_owned(),
+                    file_path,
+                    range,
+                }),
+                result: second_tx,
+            },
+        ]);
+
+        assert!(first_rx.recv().unwrap().is_ok());
+        assert!(second_rx.recv().unwrap().is_ok());
+        stream.flush(true).unwrap();
+
+        let arrow_file = stream.arrow_files().pop().unwrap();
+        let mut reader =
+            arrow_ipc::reader::StreamReader::try_new(File::open(arrow_file).unwrap(), None)
+                .unwrap();
+        let combined = reader.next().unwrap().unwrap();
+        assert_eq!(combined.num_rows(), 6);
+        assert!(reader.next().is_none());
+    }
+
+    #[test]
+    fn push_queue_reschedules_after_bounded_batch() {
+        let stream = Stream::new(
+            Arc::new(Options::default()),
+            "fair_push_queue",
+            LogStreamMetadata::default(),
+            None,
+            &None,
+        );
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1]))]).unwrap();
+        let mut receivers = Vec::new();
+
+        {
+            let mut queue = stream.push_queue.lock().unwrap();
+            queue.scheduled = true;
+            for _ in 0..9 {
+                let (sender, receiver) = sync_channel(1);
+                queue.jobs.push_back(QueuedPush {
+                    schema_key: "schema".to_owned(),
+                    record: batch.clone(),
+                    disk: None,
+                    result: sender,
+                });
+                receivers.push(receiver);
+            }
+        }
+
+        Arc::clone(&stream).drain_push_queue();
+        for receiver in receivers {
+            assert!(
+                receiver
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .is_ok()
+            );
+        }
+
+        let queue = stream.push_queue.lock().unwrap();
+        let (queue, wait_result) = stream
+            .push_queue_empty
+            .wait_timeout_while(queue, Duration::from_secs(5), |queue| queue.scheduled)
+            .unwrap();
+        assert!(
+            !wait_result.timed_out(),
+            "push queue did not finish draining"
+        );
+        assert!(!queue.scheduled);
+        assert!(queue.jobs.is_empty());
+        assert_eq!(stream.push_drain_tasks.load(AtomicOrdering::Relaxed), 2);
+    }
+
+    #[test]
+    fn push_queue_rejects_pending_writes_after_deletion_starts() {
+        let temp_dir = TempDir::new().unwrap();
+        let stream = Stream::new(
+            Arc::new(Options {
+                local_staging_path: temp_dir.path().to_path_buf(),
+                ..Default::default()
+            }),
+            "deleting_push_queue",
+            LogStreamMetadata::default(),
+            None,
+            &None,
+        );
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1]))]).unwrap();
+        let filename = "schema.date=2026-11-10.hour=12.minute=00.test.data.arrows";
+        let mut receivers = Vec::new();
+        {
+            let mut queue = stream.push_queue.lock().unwrap();
+            queue.scheduled = true;
+            for _ in 0..9 {
+                let (sender, receiver) = sync_channel(1);
+                queue.jobs.push_back(QueuedPush {
+                    schema_key: "schema".to_owned(),
+                    record: batch.clone(),
+                    disk: Some(QueuedDiskPush {
+                        filename: filename.to_owned(),
+                        file_path: stream.data_path.join(filename),
+                        range: TimeRange::granularity_range(
+                            Utc::now(),
+                            OBJECT_STORE_DATA_GRANULARITY,
+                        ),
+                    }),
+                    result: sender,
+                });
+                receivers.push(receiver);
+            }
+        }
+
+        stream.mark_deleting();
+        Arc::clone(&stream).drain_push_queue();
+
+        for receiver in receivers {
+            assert!(matches!(
+                receiver.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Err(StagingError::StreamDeleting(name)) if name == stream.stream_name
+            ));
+        }
+        stream.flush(true).unwrap();
+        assert!(!stream.data_path.exists());
+    }
+
+    #[test]
+    fn queued_push_errors_preserve_http_status() {
+        use actix_web::{ResponseError, http::StatusCode};
+
+        for deleting in [true, false] {
+            let temp_dir = TempDir::new().unwrap();
+            let stream = Stream::new(
+                Arc::new(Options {
+                    local_staging_path: temp_dir.path().to_path_buf(),
+                    ..Default::default()
+                }),
+                "queued_push_error",
+                LogStreamMetadata::default(),
+                None,
+                &None,
+            );
+            if deleting {
+                stream.mark_deleting();
+            } else {
+                fs::create_dir_all(stream.data_path.parent().unwrap()).unwrap();
+                fs::write(&stream.data_path, b"not a directory").unwrap();
+            }
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+            let batch =
+                RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1]))]).unwrap();
+            let error = stream
+                .push(
+                    "schema",
+                    &batch,
+                    Utc::now().naive_utc(),
+                    &HashMap::new(),
+                    StreamType::UserDefined,
+                )
+                .unwrap_err();
+            let expected = if deleting {
+                assert!(
+                    matches!(&error, StagingError::StreamDeleting(name) if name == &stream.stream_name)
+                );
+                StatusCode::CONFLICT
+            } else {
+                assert!(matches!(&error, StagingError::QueuedWrite(_)));
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            let response_error = crate::handlers::http::ingest::PostError::Event(
+                crate::event::error::EventError::Staging(error),
+            );
+            assert_eq!(response_error.status_code(), expected);
+            assert_eq!(response_error.error_response().status(), expected);
+        }
+    }
+
+    #[test]
     fn test_mark_deleting_sets_is_deleting() {
         let options = Arc::new(Options::default());
         let stream = Stream::new(
@@ -3259,6 +4199,75 @@ mod tests {
         assert!(!stream.is_deleting());
         stream.mark_deleting();
         assert!(stream.is_deleting());
+    }
+
+    #[test]
+    fn test_clear_deleting_resets_is_deleting() {
+        let options = Arc::new(Options::default());
+        let stream = Stream::new(
+            options,
+            "test_stream",
+            LogStreamMetadata::default(),
+            None,
+            &None,
+        );
+
+        stream.mark_deleting();
+        assert!(stream.is_deleting());
+        stream.clear_deleting();
+        assert!(!stream.is_deleting());
+    }
+
+    fn insert_stream(streams: &Streams, stream_name: &str, deleting: bool) {
+        let options = Arc::new(Options::default());
+        let stream = Stream::new(
+            options,
+            stream_name,
+            LogStreamMetadata::default(),
+            None,
+            &None,
+        );
+        if deleting {
+            stream.mark_deleting();
+        }
+        streams
+            .write()
+            .expect(LOCK_EXPECT)
+            .entry(DEFAULT_TENANT.to_string())
+            .or_default()
+            .insert(stream_name.to_string(), stream);
+    }
+
+    #[test]
+    fn delete_if_still_deleting_removes_a_stream_still_flagged_deleting() {
+        let streams = Streams::default();
+        insert_stream(&streams, "doomed", true);
+
+        streams.delete_if_still_deleting("doomed", &None);
+
+        assert!(!streams.contains("doomed", &None));
+    }
+
+    #[test]
+    fn delete_if_still_deleting_leaves_a_recreated_stream_untouched() {
+        let streams = Streams::default();
+        // Simulates a background deletion job finalizing by name after a
+        // concurrent self-heal already cleared the stale flag and inserted
+        // a fresh, non-deleting entry under the same name.
+        insert_stream(&streams, "recreated", false);
+
+        streams.delete_if_still_deleting("recreated", &None);
+
+        assert!(streams.contains("recreated", &None));
+    }
+
+    #[test]
+    fn delete_if_still_deleting_is_a_no_op_for_an_absent_stream() {
+        let streams = Streams::default();
+
+        streams.delete_if_still_deleting("never-existed", &None);
+
+        assert!(!streams.contains("never-existed", &None));
     }
 
     #[test]

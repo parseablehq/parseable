@@ -27,7 +27,7 @@ use actix_web::dev::ServiceRequest;
 use actix_web::http::header::{HeaderName, HeaderValue};
 use chrono::{DateTime, Duration, TimeDelta, Utc};
 use itertools::Itertools;
-use rayon::iter::{IntoParallelRefIterator, ParallelBridge, ParallelIterator};
+use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use serde::Serialize;
 use url::Url;
 
@@ -36,7 +36,7 @@ use crate::handlers::http::rbac::RBACError;
 use crate::parseable::DEFAULT_TENANT;
 use crate::rbac::map::{mut_sessions, mut_users, read_user_groups, roles, sessions, users};
 use crate::rbac::role::Action;
-use crate::rbac::role::model::{Role, RoleUI};
+use crate::rbac::role::model::{Role, RoleType, RoleUI};
 use crate::rbac::user::User;
 use crate::utils::get_tenant_id_from_key;
 
@@ -65,7 +65,7 @@ pub fn system_role(name: &str) -> Option<Role> {
 }
 
 pub fn is_system_role(name: &str) -> bool {
-    matches!(name, GLOBAL_INGESTOR_ROLE | GLOBAL_QUERIER_ROLE)
+    system_role(name).is_some()
 }
 
 pub fn role_for(tenant_id: &str, name: &str) -> Option<Role> {
@@ -81,6 +81,16 @@ pub fn role_exists(tenant_id: &str, name: &str) -> bool {
         || roles()
             .get(tenant_id)
             .is_some_and(|roles| roles.contains_key(name))
+}
+
+/// Whether a role can be assigned to a user group. System roles are
+/// assignable, while other server-internal roles remain protected.
+pub fn role_assignable_to_group(tenant_id: &str, name: &str) -> bool {
+    is_system_role(name)
+        || roles()
+            .get(tenant_id)
+            .and_then(|roles| roles.get(name))
+            .is_some_and(|role| role.role_type().eq(&RoleType::User))
 }
 
 #[derive(PartialEq, Debug)]
@@ -260,12 +270,10 @@ impl Users {
                 && let Some(group) = groups.get(&group)
             {
                 let group_roles = &group.roles;
-                for role in group_roles {
-                    if let Some(roles) = roles().get(&tenant_id)
-                        && let Some(privilege_list) = roles.get(role)
-                    {
-                        for privelege in privilege_list.privileges() {
-                            permissions.extend(RoleBuilder::from(privelege).build());
+                for role_name in group_roles {
+                    if let Some(role) = role_for(&tenant_id, role_name) {
+                        for privilege in role.privileges() {
+                            permissions.extend(RoleBuilder::from(privilege).build());
                         }
                     }
                 }
@@ -353,17 +361,47 @@ impl Users {
         password: &str,
         tenant_id: &str,
     ) -> bool {
-        users()
-            .get(tenant_id)
-            .is_some_and(|tenant_users| {
-                tenant_users
-                    .values()
-                    .par_bridge()
-                    .find_any(|user| {
-                        matches!(&user.ty, UserType::Native(basic) if basic.username.eq(username) && basic.verify_password(password))
-                    })
-                    .is_some()
+        let key = SessionKey::BasicAuth {
+            username: username.to_owned(),
+            password: password.to_owned(),
+        };
+
+        // Basic credentials are the session key already. Reuse a successful
+        // authentication until the user/password is changed, at which point
+        // the user mutation paths remove its sessions.
+        if sessions()
+            .get_user_and_tenant_id(&key)
+            .is_some_and(|(_, active_tenant)| active_tenant == tenant_id)
+        {
+            return true;
+        }
+
+        // Keep the users guard until the session is saved. User mutation paths
+        // take the users lock before removing sessions, so a password change or
+        // deletion cannot slip between verification and caching the credentials.
+        let users = users();
+        let authenticated_user = users.get(tenant_id).and_then(|tenant_users| {
+            tenant_users.values().find_map(|user| {
+                matches!(
+                    &user.ty,
+                    UserType::Native(basic)
+                        if basic.username == username && basic.verify_password(password)
+                )
+                .then(|| user.clone())
             })
+        });
+
+        let Some(user) = authenticated_user else {
+            return false;
+        };
+        mut_sessions().track_new(
+            user.userid().to_owned(),
+            key,
+            DateTime::<Utc>::MAX_UTC,
+            roles_to_permission(user.roles(), tenant_id),
+            &user.tenant,
+        );
+        true
     }
 
     pub fn mutate_request_with_basic_user(
@@ -452,4 +490,74 @@ pub fn roles_to_permission(roles: Vec<String>, tenant_id: &str) -> Vec<Permissio
         };
     }
     perms.into_iter().collect()
+}
+
+#[cfg(test)]
+mod system_role_tests {
+    use super::*;
+
+    #[test]
+    fn system_roles_are_assignable_to_groups() {
+        for role in [GLOBAL_INGESTOR_ROLE, GLOBAL_QUERIER_ROLE] {
+            assert!(role_assignable_to_group("tenant-without-a-role-map", role));
+        }
+    }
+
+    #[test]
+    fn global_querier_grants_query_access_to_all_streams() {
+        let permissions = roles_to_permission(
+            vec![GLOBAL_QUERIER_ROLE.to_string()],
+            "tenant-without-a-role-map",
+        );
+
+        assert!(permissions.contains(&Permission::Resource(
+            Action::Query,
+            Some(ParseableResourceType::Stream("*".to_string())),
+        )));
+    }
+
+    #[test]
+    fn group_only_global_querier_is_included_in_get_permissions() {
+        let tenant = "group-only-system-role-test".to_string();
+        let group_name = "global-query-group".to_string();
+        let (mut user, _) =
+            User::new_basic("group-query-user".to_string(), Some(tenant.clone()), false);
+        user.user_groups.insert(group_name.clone());
+
+        map::ROLES
+            .set(parking_lot::RwLock::new(HashMap::from([(
+                tenant.clone(),
+                HashMap::new(),
+            )])))
+            .expect("roles map should be uninitialized");
+        map::USERS
+            .set(parking_lot::RwLock::new(map::Users::from(vec![
+                user.clone(),
+            ])))
+            .expect("users map should be uninitialized");
+        map::SESSIONS
+            .set(parking_lot::RwLock::new(map::Sessions::default()))
+            .expect("sessions map should be uninitialized");
+        map::USER_GROUPS
+            .set(parking_lot::RwLock::new(map::UserGroups::default()))
+            .expect("user groups map should be uninitialized");
+
+        map::write_user_groups().insert(
+            user::UserGroup::new(
+                group_name,
+                HashSet::from([GLOBAL_QUERIER_ROLE.to_string()]),
+                HashSet::new(),
+            ),
+            &tenant,
+        );
+
+        let session = SessionKey::SessionId(ulid::Ulid::new());
+        Users.new_session(&user, session.clone(), TimeDelta::hours(1));
+
+        let permissions = Users.get_permissions(&session);
+        assert!(permissions.contains(&Permission::Resource(
+            Action::Query,
+            Some(ParseableResourceType::Stream("*".to_string())),
+        )));
+    }
 }

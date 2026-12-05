@@ -53,7 +53,7 @@ pub async fn start_otel_generator(
 ) -> HttpResponse {
     let tenant_id = match request_tenant(&req) {
         Ok(tenant_id) => tenant_id,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let duration_secs = body
         .as_ref()
@@ -73,7 +73,7 @@ pub async fn start_otel_generator(
         Mode::Ingest | Mode::All => {
             let auth = match generator_authorization(&req) {
                 Ok(auth) => auth,
-                Err(response) => return response,
+                Err(response) => return *response,
             };
             let endpoint = PARSEABLE
                 .options
@@ -108,7 +108,7 @@ pub async fn start_otel_generator(
 pub async fn stop_otel_generator(req: HttpRequest) -> HttpResponse {
     let tenant_id = match request_tenant(&req) {
         Ok(tenant_id) => tenant_id,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     match PARSEABLE.options.mode {
         Mode::Query | Mode::Prism => {
@@ -124,7 +124,7 @@ pub async fn stop_otel_generator(req: HttpRequest) -> HttpResponse {
 pub async fn get_otel_generator_status(req: HttpRequest) -> HttpResponse {
     let tenant_id = match request_tenant(&req) {
         Ok(tenant_id) => tenant_id,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     match PARSEABLE.options.mode {
         Mode::Query | Mode::Prism => forward_to_ingestor(&req, Method::GET, None, tenant_id).await,
@@ -135,12 +135,14 @@ pub async fn get_otel_generator_status(req: HttpRequest) -> HttpResponse {
     }
 }
 
-fn request_tenant(req: &HttpRequest) -> Result<Option<String>, HttpResponse> {
+fn request_tenant(req: &HttpRequest) -> Result<Option<String>, Box<HttpResponse>> {
     let tenant_id = get_tenant_id_from_request(req);
     if PARSEABLE.options.is_multi_tenant() && tenant_id.is_none() {
-        return Err(HttpResponse::BadRequest().json(OtelGeneratorErrorResponse {
-            error: "X-P-Tenant header is required when multi-tenancy is enabled".to_string(),
-        }));
+        return Err(Box::new(HttpResponse::BadRequest().json(
+            OtelGeneratorErrorResponse {
+                error: "X-P-Tenant header is required when multi-tenancy is enabled".to_string(),
+            },
+        )));
     }
     Ok(tenant_id)
 }
@@ -252,7 +254,7 @@ async fn forward_to_ingestor(
     forwarded.body(response_body)
 }
 
-fn generator_authorization(req: &HttpRequest) -> Result<String, HttpResponse> {
+fn generator_authorization(req: &HttpRequest) -> Result<String, Box<HttpResponse>> {
     let header = if PARSEABLE.options.mode == Mode::Ingest {
         FORWARDED_AUTHORIZATION
     } else {
@@ -276,9 +278,11 @@ fn generator_authorization(req: &HttpRequest) -> Result<String, HttpResponse> {
         ));
     }
 
-    Err(HttpResponse::BadRequest().json(OtelGeneratorErrorResponse {
-        error: "Authorization header is required to export generated telemetry".to_string(),
-    }))
+    Err(Box::new(HttpResponse::BadRequest().json(
+        OtelGeneratorErrorResponse {
+            error: "Authorization header is required to export generated telemetry".to_string(),
+        },
+    )))
 }
 
 fn unavailable_in_mode() -> HttpResponse {

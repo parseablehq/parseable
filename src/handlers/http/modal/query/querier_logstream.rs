@@ -17,7 +17,7 @@
  */
 
 use core::str;
-use std::{collections::HashMap, fs};
+use std::{collections::HashMap, sync::Arc};
 
 use actix_web::http::StatusCode;
 use actix_web::{
@@ -29,6 +29,8 @@ use chrono::Utc;
 use tokio::sync::Mutex;
 use tracing::{error, warn};
 
+// Serializes creation/update and deletion cleanup on this querier. Background
+// deletion and reconciliation use the same lock before local cleanup.
 pub static CREATE_STREAM_LOCK: Mutex<()> = Mutex::const_new(());
 
 use crate::handlers::http::middleware::{CLUSTER_SECRET, CLUSTER_SECRET_HEADER};
@@ -45,12 +47,16 @@ use crate::{
                 utils::{IngestionStats, QueriedStats, StorageStats, merge_queried_stats},
             },
             logstream::error::StreamError,
-            modal::{NodeMetadata, NodeType},
         },
     },
     parseable::{PARSEABLE, StreamNotFound},
     stats,
-    storage::{ObjectStoreFormat, StreamType},
+    storage::{
+        ObjectStoreFormat, StreamType,
+        object_storage::{
+            is_tombstoned, spawn_stream_deletion, stream_json_path, to_bytes, tombstone_path,
+        },
+    },
     utils::get_tenant_id_from_request,
 };
 const STATS_DATE_QUERY_PARAM: &str = "date";
@@ -61,64 +67,142 @@ pub async fn delete(
 ) -> Result<impl Responder, StreamError> {
     let stream_name = stream_name.into_inner();
     let tenant_id = get_tenant_id_from_request(&req);
-    // if the stream not found in memory map,
-    //check if it exists in the storage
-    //create stream and schema from storage
-    if !PARSEABLE.streams.contains(&stream_name, &tenant_id)
-        && !PARSEABLE
-            .create_stream_and_schema_from_storage(&stream_name, &tenant_id)
+    // Hold through ingestor notification and local/hot-tier cleanup. A background
+    // job must wait for this guard, so it cannot finish deletion and permit
+    // recreation while this handler still has cleanup left to perform.
+    let creation_guard = Arc::new(CREATE_STREAM_LOCK.lock().await);
+
+    let stream = {
+        // A querier may not have this dataset resident; try loading its metadata
+        // from object storage before treating it as missing.
+        if !PARSEABLE.streams.contains(&stream_name, &tenant_id)
+            && !PARSEABLE
+                .create_stream_and_schema_from_storage(&stream_name, &tenant_id)
+                .await
+                .unwrap_or(false)
+        {
+            // create_stream_and_schema_from_storage returns false both for
+            // "genuinely doesn't exist" and "exists but is tombstoned" --
+            // check the tombstone directly so a retried DELETE against a
+            // replica that hasn't resumed this stream yet reports the
+            // deletion as already accepted instead of a plain 404
+            // indistinguishable from the stream never having existed. Real
+            // storage errors propagate instead of being folded into "not
+            // tombstoned", which would otherwise misreport them as 404.
+            if is_tombstoned(
+                PARSEABLE.storage.get_object_store().as_ref(),
+                &stream_name,
+                &tenant_id,
+            )
+            .await?
+            {
+                return Ok((
+                    format!("log stream {stream_name} deletion already in progress"),
+                    StatusCode::ACCEPTED,
+                ));
+            }
+            return Err(StreamNotFound(stream_name.clone()).into());
+        }
+
+        let stream = PARSEABLE.get_stream(&stream_name, &tenant_id)?;
+
+        // Do not rewrite an existing deletion's tombstone: failure would reach
+        // clear_deleting() and incorrectly roll back another request's deletion.
+        if stream.is_deleting() {
+            return Ok((
+                format!("log stream {stream_name} deletion already in progress"),
+                StatusCode::ACCEPTED,
+            ));
+        }
+        // Block new local operations before awaiting the durable tombstone.
+        // Ingestors receive their own local guard via the notification below.
+        stream.mark_deleting();
+
+        let objectstore = PARSEABLE.storage.get_object_store();
+
+        // Durable marker first: if the process crashes anywhere after this
+        // point, restart-recovery resumes the deletion instead of silently
+        // leaving the stream half-deleted with no record of it.
+        if let Err(e) = objectstore
+            .put_object(
+                &tombstone_path(&stream_name, &tenant_id),
+                to_bytes(&()),
+                &tenant_id,
+            )
             .await
-            .unwrap_or(false)
-    {
-        return Err(StreamNotFound(stream_name.clone()).into());
-    }
+        {
+            // Nothing durable happened -- undo the in-memory flag so the stream
+            // isn't left permanently blocked by a transient write failure.
+            stream.clear_deleting();
+            return Err(e.into());
+        }
+
+        stream
+    };
 
     let objectstore = PARSEABLE.storage.get_object_store();
-    // Delete from storage
-    objectstore.delete_stream(&stream_name, &tenant_id).await?;
-    let stream_dir = PARSEABLE.get_or_create_stream(&stream_name, &tenant_id);
-    if let Err(err) = fs::remove_dir_all(&stream_dir.data_path) {
+
+    // Best-effort: makes the stream vanish from listings almost
+    // immediately, without touching every listing endpoint individually.
+    // Not fatal if it fails -- is_deleting()/is_tombstoned() checks already
+    // block reads and writes regardless of whether this file is gone yet.
+    if let Err(e) = objectstore
+        .delete_object(&stream_json_path(&stream_name, &tenant_id), &tenant_id)
+        .await
+    {
+        warn!(
+            "failed to eagerly delete stream.json for {stream_name}, will be removed with the rest of the prefix: {e}"
+        );
+    }
+
+    // Notify live ingestors to stop local ingestion and clean their staging.
+    // Failure is best-effort because deletion is already durable. An ingestor
+    // that misses notification can discover the marker through sync's tombstone
+    // directory scan while the tombstone remains present.
+    let fanout_stream_name = stream_name.clone();
+    if let Err(e) = cluster::for_each_live_node(&tenant_id, move |node| {
+        let url = format!(
+            "{}{}/logstream/{}/sync",
+            node.domain_name,
+            base_path_without_preceding_slash(),
+            fanout_stream_name
+        );
+        async move { cluster::send_stream_delete_request(&url, node).await }
+    })
+    .await
+    {
+        warn!("failed to notify all ingestors of deletion of {stream_name}: {e}");
+    }
+
+    // Drain participating local work and finalize writers before removing this
+    // querier's staging. The background job retries local cleanup if it fails.
+    if let Err(err) = stream.remove_staging(&tenant_id, &creation_guard).await {
         warn!(
             "failed to delete local data for stream {} with error {err}. Clean {} manually",
             stream_name,
-            stream_dir.data_path.to_string_lossy()
+            stream.data_path.to_string_lossy()
         )
     }
 
+    // Hot-tier cleanup is best-effort; failure does not undo a durable deletion.
     if let Some(hot_tier_manager) = GLOBAL_HOTTIER.get()
         && hot_tier_manager.check_stream_hot_tier_exists(&stream_name, &tenant_id)
-    {
-        hot_tier_manager
+        && let Err(e) = hot_tier_manager
             .delete_hot_tier(&stream_name, &tenant_id)
-            .await?;
-    }
-
-    let ingestor_metadata: Vec<NodeMetadata> =
-        cluster::get_node_info(NodeType::Ingestor, &tenant_id)
             .await
-            .map_err(|err| {
-                error!("Fatal: failed to get ingestor info: {:?}", err);
-                err
-            })?;
-
-    for ingestor in ingestor_metadata {
-        let url = format!(
-            "{}{}/logstream/{}/sync",
-            ingestor.domain_name,
-            base_path_without_preceding_slash(),
-            stream_name
-        );
-
-        // delete the stream
-        cluster::send_stream_delete_request(&url, ingestor.clone()).await?;
+    {
+        warn!("failed to delete hot tier for stream {stream_name}: {e}");
     }
 
-    // Delete from memory
-    PARSEABLE.streams.delete(&stream_name, &tenant_id);
-    stats::delete_stats(&stream_name, "json", &tenant_id)
-        .unwrap_or_else(|e| warn!("failed to delete stats for stream {}: {:?}", stream_name, e));
+    // Schedule bulk object-storage deletion without waiting for completion.
+    // Jobs also acquire the creation lock, including those already scheduled by
+    // reconciliation, so their protected cleanup waits until this handler exits.
+    spawn_stream_deletion(stream_name.clone(), tenant_id.clone());
 
-    Ok((format!("log stream {stream_name} deleted"), StatusCode::OK))
+    Ok((
+        format!("log stream {stream_name} deletion started"),
+        StatusCode::ACCEPTED,
+    ))
 }
 
 pub async fn put_stream(
@@ -128,9 +212,15 @@ pub async fn put_stream(
 ) -> Result<impl Responder, StreamError> {
     let stream_name = stream_name.into_inner();
     let tenant_id = get_tenant_id_from_request(&req);
-    let _guard = CREATE_STREAM_LOCK.lock().await;
+    let creation_guard = Arc::new(CREATE_STREAM_LOCK.lock().await);
     let mut headers = PARSEABLE
-        .create_update_stream(req.headers(), &body, &stream_name, &tenant_id)
+        .create_update_stream(
+            req.headers(),
+            &body,
+            &stream_name,
+            &tenant_id,
+            &creation_guard,
+        )
         .await?;
 
     let is_update = if let Some(val) = headers.get(UPDATE_STREAM_KEY) {
@@ -207,6 +297,13 @@ pub async fn get_stats_internal(
             .create_stream_and_schema_from_storage(stream_name, tenant_id)
             .await
             .unwrap_or(false)
+    {
+        return Err(StreamNotFound(stream_name.to_owned()).into());
+    }
+
+    if PARSEABLE
+        .get_stream(stream_name, tenant_id)
+        .is_ok_and(|stream| stream.is_deleting())
     {
         return Err(StreamNotFound(stream_name.to_owned()).into());
     }

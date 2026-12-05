@@ -28,7 +28,12 @@ use crate::rbac::Users;
 use crate::rbac::role::Action;
 use crate::stats::{Stats, event_labels_date, storage_size_labels_date};
 use crate::storage::retention::Retention;
-use crate::storage::{ObjectStoreFormat, StreamInfo, StreamType};
+use crate::storage::{
+    ObjectStoreFormat, StreamInfo, StreamType,
+    object_storage::{
+        is_tombstoned, spawn_stream_deletion, stream_json_path, to_bytes, tombstone_path,
+    },
+};
 use crate::tenants::TenantNotFound;
 use crate::utils::actix::extract_session_key_from_req;
 use crate::utils::get_tenant_id_from_request;
@@ -47,52 +52,136 @@ use chrono::Utc;
 use itertools::Itertools;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::fs;
 use std::sync::Arc;
+use tokio::sync::Mutex;
 use tracing::{Instrument, warn};
+
+// Serializes dataset creation/update and deletion cleanup on this process.
+// Background deletion and reconciliation also acquire this lock before local
+// cleanup, preventing old cleanup from removing a recreated dataset's files.
+pub static CREATE_STREAM_LOCK: Mutex<()> = Mutex::const_new(());
 
 pub async fn delete(
     req: HttpRequest,
     logstream: Path<String>,
 ) -> Result<impl Responder, StreamError> {
     let stream_name = logstream.into_inner();
-    // Error out if stream doesn't exist in memory, or in the case of query node, in storage as well
     let tenant_id = get_tenant_id_from_request(&req);
-    if !PARSEABLE
-        .check_or_load_stream(&stream_name, &tenant_id)
-        .await
-    {
-        return Err(StreamNotFound(stream_name).into());
-    }
+
+    // Hold through local and hot-tier cleanup, not just the tombstone write.
+    // A job started by reconciliation must wait here too, so it cannot finish
+    // deletion and permit recreation while this handler still has cleanup left.
+    let creation_guard = Arc::new(CREATE_STREAM_LOCK.lock().await);
+    let stream = {
+        if !PARSEABLE
+            .check_or_load_stream(&stream_name, &tenant_id)
+            .await
+        {
+            // check_or_load_stream returning false is also what a retried
+            // DELETE sees once the background job has evicted this name
+            // from memory but hasn't cleared its tombstone yet (see
+            // spawn_stream_deletion's cleanup order) -- check the tombstone
+            // directly so that narrow window reports "already in progress"
+            // instead of a misleading "not found".
+            if is_tombstoned(
+                PARSEABLE.storage.get_object_store().as_ref(),
+                &stream_name,
+                &tenant_id,
+            )
+            .await?
+            {
+                return Ok((
+                    format!("log stream {stream_name} deletion already in progress"),
+                    StatusCode::ACCEPTED,
+                ));
+            }
+            return Err(StreamNotFound(stream_name).into());
+        }
+
+        let stream = PARSEABLE.get_stream(&stream_name, &tenant_id)?;
+
+        // Do not rewrite an existing deletion's tombstone: a failed rewrite
+        // would otherwise reach clear_deleting() and re-enable ingestion.
+        if stream.is_deleting() {
+            return Ok((
+                format!("log stream {stream_name} deletion already in progress"),
+                StatusCode::ACCEPTED,
+            ));
+        }
+
+        // Reject new local ingestion before awaiting the durable tombstone.
+        // Existing operations are drained by remove_staging() below.
+        stream.mark_deleting();
+
+        let objectstore = PARSEABLE.storage.get_object_store();
+
+        // Durable marker first: if the process crashes anywhere after this
+        // point, restart-recovery resumes the deletion instead of silently
+        // leaving the stream half-deleted with no record of it.
+        if let Err(e) = objectstore
+            .put_object(
+                &tombstone_path(&stream_name, &tenant_id),
+                to_bytes(&()),
+                &tenant_id,
+            )
+            .await
+        {
+            // Nothing durable happened -- undo the in-memory flag so the stream
+            // isn't left permanently blocked by a transient write failure.
+            stream.clear_deleting();
+            return Err(e.into());
+        }
+
+        stream
+    };
 
     let objectstore = PARSEABLE.storage.get_object_store();
 
-    // Delete from storage
-    objectstore.delete_stream(&stream_name, &tenant_id).await?;
-    // Delete from staging
-    let stream_dir = PARSEABLE.get_or_create_stream(&stream_name, &tenant_id);
-    if let Err(err) = fs::remove_dir_all(&stream_dir.data_path) {
+    // Best-effort: makes the stream vanish from listings almost
+    // immediately. Not fatal if it fails -- is_deleting()/is_tombstoned()
+    // checks already block reads and writes regardless of whether this file
+    // is gone yet.
+    if let Err(e) = objectstore
+        .delete_object(&stream_json_path(&stream_name, &tenant_id), &tenant_id)
+        .await
+    {
+        warn!(
+            "failed to eagerly delete stream.json for {stream_name}, will be removed with the rest of the prefix: {e}"
+        );
+    }
+
+    // Wait for participating ingestion/sync, finalize disk writers, then remove
+    // staging and reset stats under the stream's cleanup locks. The background
+    // job retries local cleanup before deleting object storage if this fails.
+    if let Err(err) = stream.remove_staging(&tenant_id, &creation_guard).await {
         warn!(
             "failed to delete local data for stream {} with error {err}. Clean {} manually",
             stream_name,
-            stream_dir.data_path.to_string_lossy()
+            stream.data_path.to_string_lossy()
         )
     }
 
+    // Best-effort: the tombstone is already durable and the stream is
+    // already flagged, so a hot-tier cleanup failure must not turn an
+    // already-accepted deletion into an error response.
     if let Some(hot_tier_manager) = GLOBAL_HOTTIER.get()
         && hot_tier_manager.check_stream_hot_tier_exists(&stream_name, &tenant_id)
-    {
-        hot_tier_manager
+        && let Err(e) = hot_tier_manager
             .delete_hot_tier(&stream_name, &tenant_id)
-            .await?;
+            .await
+    {
+        warn!("failed to delete hot tier for stream {stream_name}: {e}");
     }
 
-    // Delete from memory
-    PARSEABLE.streams.delete(&stream_name, &tenant_id);
-    stats::delete_stats(&stream_name, "json", &tenant_id)
-        .unwrap_or_else(|e| warn!("failed to delete stats for stream {}: {:?}", stream_name, e));
+    // Schedule bulk deletion without waiting for it. The job acquires the same
+    // creation lock, so even one already scheduled by reconciliation cannot
+    // begin its protected cleanup until this handler releases the guard.
+    spawn_stream_deletion(stream_name.clone(), tenant_id.clone());
 
-    Ok((format!("log stream {stream_name} deleted"), StatusCode::OK))
+    Ok((
+        format!("log stream {stream_name} deletion started"),
+        StatusCode::ACCEPTED,
+    ))
 }
 
 pub async fn list(req: HttpRequest) -> Result<impl Responder, StreamError> {
@@ -331,8 +420,15 @@ pub async fn put_stream(
     let stream_name = logstream.into_inner();
     let tenant_id = get_tenant_id_from_request(&req);
 
+    let creation_guard = Arc::new(CREATE_STREAM_LOCK.lock().await);
     PARSEABLE
-        .create_update_stream(req.headers(), &body, &stream_name, &tenant_id)
+        .create_update_stream(
+            req.headers(),
+            &body,
+            &stream_name,
+            &tenant_id,
+            &creation_guard,
+        )
         .await?;
 
     Ok(("Log stream created", StatusCode::OK))
@@ -360,10 +456,12 @@ pub async fn get_retention_internal(
         return Err(StreamNotFound(stream_name.to_owned()).into());
     }
 
-    Ok(PARSEABLE
-        .get_stream(stream_name, tenant_id)?
-        .get_retention()
-        .unwrap_or_default())
+    let stream = PARSEABLE.get_stream(stream_name, tenant_id)?;
+    if stream.is_deleting() {
+        return Err(StreamNotFound(stream_name.to_owned()).into());
+    }
+
+    Ok(stream.get_retention().unwrap_or_default())
 }
 
 pub async fn put_retention(
@@ -383,15 +481,18 @@ pub async fn put_retention(
         return Err(StreamNotFound(stream_name).into());
     }
 
+    let stream = PARSEABLE.get_stream(&stream_name, &tenant_id)?;
+    if stream.is_deleting() {
+        return Err(StreamNotFound(stream_name).into());
+    }
+
     PARSEABLE
         .storage
         .get_object_store()
         .put_retention(&stream_name, &retention, &tenant_id)
         .await?;
 
-    PARSEABLE
-        .get_stream(&stream_name, &tenant_id)?
-        .set_retention(retention);
+    stream.set_retention(retention);
 
     Ok((
         format!("set retention configuration for log stream {stream_name}"),
@@ -583,6 +684,10 @@ pub async fn put_stream_hot_tier(
 
     let stream = PARSEABLE.get_stream(&stream_name, &tenant_id)?;
 
+    if stream.is_deleting() {
+        return Err(StreamNotFound(stream_name).into());
+    }
+
     if stream.get_stream_type() == StreamType::Internal {
         return Err(StreamError::Custom {
             msg: "Hot tier can not be updated for internal stream".to_string(),
@@ -660,6 +765,13 @@ pub async fn get_stream_hot_tier_internal(
         return Err(StreamNotFound(stream_name.to_owned()).into());
     }
 
+    if PARSEABLE
+        .get_stream(stream_name, tenant_id)
+        .is_ok_and(|stream| stream.is_deleting())
+    {
+        return Err(StreamNotFound(stream_name.to_owned()).into());
+    }
+
     let Some(hot_tier_manager) = GLOBAL_HOTTIER.get() else {
         return Err(StreamError::HotTierNotEnabled(stream_name.to_owned()));
     };
@@ -694,11 +806,13 @@ pub async fn delete_stream_hot_tier(
         return Err(StreamNotFound(stream_name).into());
     }
 
-    if PARSEABLE
-        .get_stream(&stream_name, &tenant_id)?
-        .get_stream_type()
-        == StreamType::Internal
-    {
+    let stream = PARSEABLE.get_stream(&stream_name, &tenant_id)?;
+
+    if stream.is_deleting() {
+        return Err(StreamNotFound(stream_name).into());
+    }
+
+    if stream.get_stream_type() == StreamType::Internal {
         return Err(StreamError::Custom {
             msg: "Hot tier can not be deleted for internal stream".to_string(),
             status: StatusCode::BAD_REQUEST,

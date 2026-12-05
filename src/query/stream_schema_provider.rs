@@ -16,10 +16,13 @@
  *
  */
 
-use std::{any::Any, cmp::Reverse, collections::HashMap, ops::Bound, sync::Arc};
+use std::{
+    any::Any, cmp::Reverse, collections::HashMap, io::BufReader, ops::Bound, path::PathBuf,
+    sync::Arc,
+};
 
-use arrow_array::RecordBatch;
-use arrow_schema::{Schema, SchemaRef, SortOptions};
+use arrow_ipc::reader::StreamReader;
+use arrow_schema::{SchemaRef, SortOptions};
 use chrono::{DateTime, NaiveDateTime, TimeDelta, Timelike, Utc};
 use datafusion::{
     catalog::{SchemaProvider, Session},
@@ -30,7 +33,7 @@ use datafusion::{
     },
     config::ConfigOptions,
     datasource::{
-        DefaultTableSource, MemTable, TableProvider,
+        DefaultTableSource, TableProvider,
         file_format::{FileFormat, parquet::ParquetFormat},
         listing::PartitionedFile,
         physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource},
@@ -50,8 +53,11 @@ use datafusion::{
         DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
         SendableRecordBatchStream, Statistics,
         empty::EmptyExec,
+        filter::FilterExecBuilder,
         filter_pushdown::{FilterDescription, FilterPushdownPhase},
         statistics::{ChildStats, StatisticsArgs},
+        stream::RecordBatchStreamAdapter,
+        streaming::{PartitionStream, StreamingTableExec},
         union::UnionExec,
     },
     prelude::Expr,
@@ -83,6 +89,7 @@ use crate::{
     option::Mode,
     parseable::{DEFAULT_TENANT, PARSEABLE, STREAM_EXISTS},
     storage::{ObjectStorage, ObjectStoreFormat},
+    utils::arrow::batch_adapter::adapt_batch_fallible,
 };
 
 use super::listing_table_builder::ListingTableBuilder;
@@ -168,6 +175,55 @@ pub fn exact_source_filters(filters: &[Expr]) -> Vec<Expr> {
         .filter(|filter| expr_in_boundary(filter))
         .cloned()
         .collect()
+}
+
+/// Filters for staging scans. The query end is truncated to the minute, which would drop
+/// rows still arriving in the current minute, so an exact (minute-aligned) upper time
+/// bound near now is pushed to the next minute. Older bounds (explicit SQL cutoffs) stay
+/// exact. Staging only; object-store scans keep the bound as is.
+pub fn staging_filters(filters: &[Expr]) -> Vec<Expr> {
+    staging_filters_at(filters, Utc::now())
+}
+
+fn staging_filters_at(filters: &[Expr], now: DateTime<Utc>) -> Vec<Expr> {
+    // One minute of slack covers a minute rollover between parsing and scanning
+    // (e.g. querier parses at 12:00:59, ingestor scans at 12:01:00).
+    let cutoff = (now - TimeDelta::minutes(1))
+        .with_second(0)
+        .and_then(|t| t.with_nanosecond(0))
+        .expect("zeroed value is valid")
+        .naive_utc();
+    filters
+        .iter()
+        .map(|filter| round_up_end_bound(filter, cutoff).unwrap_or_else(|| filter.clone()))
+        .collect()
+}
+
+fn round_up_end_bound(filter: &Expr, cutoff: NaiveDateTime) -> Option<Expr> {
+    let Expr::BinaryExpr(binexpr) = filter else {
+        return None;
+    };
+    if !expr_in_boundary(filter) || !matches!(binexpr.op, Operator::Lt | Operator::LtEq) {
+        return None;
+    }
+    let (_, time) = extract_timestamp_bound(binexpr, &None)?;
+    if time < cutoff {
+        return None;
+    }
+    let value = match binexpr.right.as_ref() {
+        Expr::Literal(ScalarValue::TimestampMillisecond(Some(v), tz), None) => {
+            ScalarValue::TimestampMillisecond(Some(v.saturating_add(60_000)), tz.clone())
+        }
+        Expr::Literal(ScalarValue::TimestampNanosecond(Some(v), tz), None) => {
+            ScalarValue::TimestampNanosecond(Some(v.saturating_add(60_000_000_000)), tz.clone())
+        }
+        _ => return None,
+    };
+    Some(Expr::BinaryExpr(BinaryExpr::new(
+        binexpr.left.clone(),
+        Operator::Lt,
+        Box::new(Expr::Literal(value, None)),
+    )))
 }
 
 pub fn build_parquet_scan_components(
@@ -365,7 +421,7 @@ impl StandardTableProvider {
         object_store_url: ObjectStoreUrl,
         partitions: Vec<Vec<PartitionedFile>>,
         statistics: Statistics,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
         state: &dyn Session,
@@ -406,7 +462,7 @@ impl StandardTableProvider {
 
         // Set projection if provided
         if let Some(proj_indices) = projection {
-            conf_builder = conf_builder.with_projection_indices(Some(proj_indices.clone()))?;
+            conf_builder = conf_builder.with_projection_indices(Some(proj_indices.to_vec()))?;
         }
 
         // Set limit if provided
@@ -436,7 +492,7 @@ impl StandardTableProvider {
         execution_plans: &mut Vec<Arc<dyn ExecutionPlan>>,
         hot_tier_manager: &HotTierManager,
         manifest_files: &mut Vec<File>,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
         state: &dyn Session,
@@ -502,7 +558,7 @@ impl StandardTableProvider {
     async fn get_staging_execution_plan(
         &self,
         execution_plans: &mut Vec<Arc<dyn ExecutionPlan>>,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
         state: &dyn Session,
@@ -512,14 +568,26 @@ impl StandardTableProvider {
             return Ok(());
         };
 
-        // Staging arrow exection plan
-        let records = staging
-            .recordbatches_cloned(&self.schema)
-            .map_err(|e| DataFusionError::Internal(format!("Error during staging exec- {e}")))?;
-        let arrow_exec = reversed_mem_table(records, self.schema.clone())?
-            .scan(state, projection, filters, limit)
-            .await?;
-        execution_plans.push(arrow_exec);
+        // Staging arrow files (finished and in-progress).
+        let arrow_files = staging.all_arrow_files();
+        if !arrow_files.is_empty() {
+            let predicate = match conjunction(staging_filters(filters)) {
+                Some(expr) => Some(create_physical_expr(
+                    &expr,
+                    &self.schema.as_ref().clone().to_dfschema()?,
+                    state.execution_props(),
+                    &PhysicalPlanningContext::default(),
+                )?),
+                None => None,
+            };
+            execution_plans.push(staging_arrow_exec(
+                arrow_files,
+                self.schema.clone(),
+                predicate,
+                projection,
+                limit,
+            )?);
+        }
 
         // Get a list of parquet files still in staging, order by filename
         let mut parquet_files = staging.parquet_files();
@@ -545,13 +613,14 @@ impl StandardTableProvider {
         //     "file:///"
         // };
         let object_store_url = "file:///";
+        // Same rounded end as the mem scan, so both staging sources agree.
         self.create_parquet_physical_plan(
             execution_plans,
             ObjectStoreUrl::parse(object_store_url).unwrap(),
             vec![partitioned_files],
             Statistics::new_unknown(&self.schema),
             projection,
-            filters,
+            &staging_filters(filters),
             limit,
             state,
             time_partition.cloned(),
@@ -567,7 +636,7 @@ impl StandardTableProvider {
         glob_storage: Arc<dyn ObjectStorage>,
         time_filters: &[PartialTimeFilter],
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<(), DataFusionError> {
@@ -591,7 +660,7 @@ impl StandardTableProvider {
     fn final_plan(
         &self,
         mut execution_plans: Vec<Arc<dyn ExecutionPlan>>,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
     ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
         let exec: Arc<dyn ExecutionPlan> = if execution_plans.is_empty() {
             let schema = match projection {
@@ -847,7 +916,7 @@ impl TableProvider for StandardTableProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
@@ -865,7 +934,8 @@ impl TableProvider for StandardTableProvider {
 
         let time_partition = object_store_format.time_partition;
         let mut time_filters = extract_primary_filter(filters, &time_partition);
-        if is_within_staging_window(&time_filters) {
+        // Only standalone reads local staging; distributed nodes don't.
+        if PARSEABLE.options.mode == Mode::All && is_within_staging_window(&time_filters) {
             self.get_staging_execution_plan(
                 &mut execution_plans,
                 projection,
@@ -1010,16 +1080,107 @@ impl TableProvider for StandardTableProvider {
     }
 }
 
-#[inline(always)]
-pub fn reversed_mem_table(
-    mut records: Vec<RecordBatch>,
-    schema: Arc<Schema>,
-) -> Result<MemTable, DataFusionError> {
-    records[..].reverse();
-    records
-        .iter_mut()
-        .for_each(|batch| *batch = crate::utils::arrow::reverse(batch));
-    MemTable::try_new(schema, vec![records])
+/// Streams one staging arrow file, adapted to the table schema. Stops at a torn
+/// tail (file still being written), skips batches that don't fit the schema, and
+/// yields nothing if the file was renamed or converted since listing.
+#[derive(Debug)]
+struct StagingArrowPartition {
+    path: PathBuf,
+    schema: SchemaRef,
+}
+
+impl PartitionStream for StagingArrowPartition {
+    fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let schema = self.schema.clone();
+        let path = self.path.clone();
+
+        let reader = std::fs::File::open(&path)
+            .map_err(Into::into)
+            .and_then(|file| StreamReader::try_new(BufReader::new(file), None));
+        let batches: Box<dyn Iterator<Item = _> + Send> = match reader {
+            Ok(reader) => {
+                let tail_path = path.clone();
+                Box::new(
+                    reader
+                        .map_while(move |batch| {
+                            batch
+                                .inspect_err(|e| {
+                                    tracing::debug!(path = ?tail_path, "stopping staging read: {e}")
+                                })
+                                .ok()
+                        })
+                        .filter_map(move |batch| {
+                            adapt_batch_fallible(schema.clone(), &batch)
+                                .inspect_err(|e| {
+                                    tracing::warn!(?path, "skipping staging batch: {e}")
+                                })
+                                .ok()
+                        })
+                        .map(Ok),
+                )
+            }
+            Err(e) => {
+                tracing::debug!(?path, "skipping staging file: {e}");
+                Box::new(std::iter::empty())
+            }
+        };
+
+        Box::pin(RecordBatchStreamAdapter::new(
+            self.schema.clone(),
+            futures_util::stream::iter(batches),
+        ))
+    }
+}
+
+/// Scan of staging arrow files (`.arrows` and in-progress `.arrows.part`), one
+/// partition per file. `predicate` is applied before `projection`, so it may
+/// reference columns outside the projection. `limit` is only pushed when there is
+/// no predicate.
+pub fn staging_arrow_exec(
+    files: Vec<PathBuf>,
+    schema: SchemaRef,
+    predicate: Option<Arc<dyn PhysicalExpr>>,
+    projection: Option<&[usize]>,
+    limit: Option<usize>,
+) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
+    let partitions = files
+        .into_iter()
+        .map(|path| {
+            Arc::new(StagingArrowPartition {
+                path,
+                schema: schema.clone(),
+            }) as Arc<dyn PartitionStream>
+        })
+        .collect();
+
+    let Some(predicate) = predicate else {
+        return Ok(Arc::new(StreamingTableExec::try_new(
+            schema,
+            partitions,
+            projection,
+            [],
+            false,
+            limit,
+        )?));
+    };
+
+    let scan = Arc::new(StreamingTableExec::try_new(
+        schema,
+        partitions,
+        None,
+        [],
+        false,
+        None,
+    )?);
+    Ok(Arc::new(
+        FilterExecBuilder::new(predicate, scan)
+            .apply_projection(projection.map(<[usize]>::to_vec))?
+            .build()?,
+    ))
 }
 
 #[derive(Debug, Clone)]
@@ -1231,7 +1392,7 @@ pub fn extract_timestamp_bound(
     match value {
         ScalarValue::TimestampMillisecond(Some(value), _) => Some((
             binexpr.op,
-            DateTime::from_timestamp_millis(*value).unwrap().naive_utc(),
+            DateTime::from_timestamp_millis(*value)?.naive_utc(),
         )),
         ScalarValue::TimestampNanosecond(Some(value), _) => Some((
             binexpr.op,
@@ -1496,7 +1657,7 @@ mod tests {
         async fn scan(
             &self,
             state: &dyn datafusion::catalog::Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[Expr],
             limit: Option<usize>,
         ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
@@ -1507,7 +1668,7 @@ mod tests {
                     .with_file(PartitionedFile::new("test.parquet", 10))
                     .with_limit(limit);
             if let Some(projection) = projection {
-                builder = builder.with_projection_indices(Some(projection.clone()))?;
+                builder = builder.with_projection_indices(Some(projection.to_vec()))?;
             }
             Ok(DataSourceExec::from_data_source(builder.build()))
         }
@@ -1807,7 +1968,7 @@ mod tests {
             async fn scan(
                 &self,
                 state: &dyn datafusion::catalog::Session,
-                projection: Option<&Vec<usize>>,
+                projection: Option<&[usize]>,
                 filters: &[Expr],
                 limit: Option<usize>,
             ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
@@ -1951,7 +2112,10 @@ mod tests {
             let stats = StatisticsContext::new();
             let raw_stats = stats.compute(raw.as_ref(), &StatisticsArgs::new()).unwrap();
             let stripped = super::without_output_ordering(raw);
-            assert!(!stripped.supports_limit_pushdown());
+            assert_eq!(
+                stripped.limit_behavior(),
+                datafusion::physical_plan::execution_plan::LimitBehavior::Stops
+            );
             assert!(stripped.output_ordering().is_none());
             stats.reset_cache();
             assert_eq!(
@@ -2239,5 +2403,140 @@ mod tests {
         let result = extract_timestamp_bound(&binexpr, &time_partition);
 
         assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn staging_filters_round_only_near_now() {
+        use super::staging_filters_at;
+        use chrono::{TimeDelta, TimeZone};
+        use datafusion::{logical_expr::col, prelude::lit};
+
+        let now = Utc.with_ymd_and_hms(2026, 8, 26, 12, 0, 30).unwrap();
+        let bound = |t: DateTime<Utc>| {
+            col("p_timestamp").lt(lit(ScalarValue::TimestampMillisecond(
+                Some(t.timestamp_millis()),
+                None,
+            )))
+        };
+        let minute = |m| Utc.with_ymd_and_hms(2026, 8, 26, 11, m, 0).unwrap();
+        let noon = Utc.with_ymd_and_hms(2026, 8, 26, 12, 0, 0).unwrap();
+
+        // Current and previous minute round up by one minute.
+        assert_eq!(
+            staging_filters_at(&[bound(noon)], now),
+            vec![bound(noon + TimeDelta::minutes(1))]
+        );
+        assert_eq!(
+            staging_filters_at(&[bound(minute(59))], now),
+            vec![bound(noon)]
+        );
+        // Older cutoffs stay exact.
+        assert_eq!(
+            staging_filters_at(&[bound(minute(58))], now),
+            vec![bound(minute(58))]
+        );
+    }
+}
+
+#[cfg(test)]
+mod staging_arrow_tests {
+    use std::{
+        fs::{self, File, OpenOptions},
+        path::Path,
+        sync::Arc,
+    };
+
+    use arrow_array::{Int64Array, RecordBatch, StringArray};
+    use arrow_ipc::writer::StreamWriter;
+    use arrow_schema::{DataType, Field, Schema, SchemaRef};
+    use datafusion::{
+        logical_expr::Operator,
+        physical_expr::expressions::{BinaryExpr, Column, Literal},
+        physical_plan::collect,
+        prelude::SessionContext,
+        scalar::ScalarValue,
+    };
+
+    use super::staging_arrow_exec;
+
+    fn write_stream(path: &Path, batches: &[RecordBatch]) -> usize {
+        let file = File::create(path).unwrap();
+        let mut writer = StreamWriter::try_new(file, &batches[0].schema()).unwrap();
+        for batch in batches {
+            writer.write(batch).unwrap();
+        }
+        writer.finish().unwrap();
+        fs::metadata(path).unwrap().len() as usize
+    }
+
+    fn table_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Utf8, true),
+        ]))
+    }
+
+    fn batch_a(values: Vec<i64>) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
+        RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(values))]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn reads_torn_tail_missing_file_and_skips_bad_batch() {
+        let dir = std::env::temp_dir().join(format!("staging_arrow_{}", ulid::Ulid::new()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Finished file with only column `a`: adapted, `b` filled with nulls.
+        let done = dir.join("x.data.arrows");
+        write_stream(&done, &[batch_a(vec![1, 2])]);
+
+        // In-progress file: two batches, then cut mid-way through the second.
+        let part = dir.join("y.data.arrows.part");
+        let full = write_stream(&part, &[batch_a(vec![3]), batch_a(vec![4, 5, 6])]);
+        let first_only = dir.join("first");
+        let first_len = write_stream(&first_only, &[batch_a(vec![3])]) - 8; // drop EOS marker
+        OpenOptions::new()
+            .write(true)
+            .open(&part)
+            .unwrap()
+            .set_len(((first_len + full) / 2) as u64)
+            .unwrap();
+        fs::remove_file(&first_only).unwrap();
+
+        // File whose `a` is Utf8: batch can't be adapted, skipped.
+        let bad = dir.join("z.data.arrows");
+        let bad_schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Utf8, true)]));
+        let bad_batch =
+            RecordBatch::try_new(bad_schema, vec![Arc::new(StringArray::from(vec!["nope"]))])
+                .unwrap();
+        write_stream(&bad, &[bad_batch]);
+
+        let missing = dir.join("gone.data.arrows");
+
+        let ctx = SessionContext::new().task_ctx();
+        let files = vec![done, part, bad, missing];
+
+        let plan = staging_arrow_exec(files.clone(), table_schema(), None, None, None).unwrap();
+        let rows: usize = collect(plan, ctx.clone())
+            .await
+            .unwrap()
+            .iter()
+            .map(|b| b.num_rows())
+            .sum();
+        assert_eq!(rows, 3); // 1, 2 from done; 3 from the intact part of part
+
+        // a > 1, projected to `b` only: predicate column is outside the projection.
+        let predicate = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("a", 0)),
+            Operator::Gt,
+            Arc::new(Literal::new(ScalarValue::Int64(Some(1)))),
+        ));
+        let plan = staging_arrow_exec(files, table_schema(), Some(predicate), Some(&vec![1]), None)
+            .unwrap();
+        let batches = collect(plan, ctx).await.unwrap();
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
+        assert!(batches.iter().all(|b| b.num_columns() == 1));
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

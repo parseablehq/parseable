@@ -61,13 +61,13 @@ use crate::handlers::http::fetch_schema;
 use crate::metastore::MetastoreError;
 use crate::parseable::{DEFAULT_TENANT, PARSEABLE, StreamNotFound};
 use crate::query::{QUERY_SESSION, resolve_stream_names};
+use crate::rbac::Users;
 use crate::rbac::map::{SessionKey, sessions};
-use crate::rbac::{Response, Users, role::Action};
 use crate::sse::{SSE_HANDLER, SSEAlertInfo, SSEEvent};
 use crate::storage;
 use crate::storage::ObjectStorageError;
 use crate::sync::alert_runtime;
-use crate::utils::{get_tenant_id_from_key, user_auth_for_query};
+use crate::utils::{get_tenant_id_from_key, user_auth_for_datasets, user_auth_for_query};
 
 // these types describe the scheduled task for an alert
 pub type ScheduledTaskHandlers = (JoinHandle<()>, Receiver<()>, Sender<()>);
@@ -188,14 +188,9 @@ pub async fn user_auth_for_alert_config(
                 ));
             };
 
-            if Users.authorize(session.clone(), Action::Query, Some(dataset), None)
-                != Response::Authorized
-            {
-                return Err(actix_web::error::ErrorUnauthorized(format!(
-                    "User does not have access to stream- {dataset}"
-                )));
-            }
-            Ok(())
+            let tenant_id = get_tenant_id_from_key(session);
+            let permissions = Users.get_permissions(session);
+            user_auth_for_datasets(&permissions, std::slice::from_ref(dataset), &tenant_id).await
         }
     }
 }
@@ -1202,6 +1197,8 @@ pub enum AlertError {
     DatafusionError(#[from] datafusion::error::DataFusionError),
     #[error("Error: {0}")]
     CustomError(String),
+    #[error("{0}")]
+    Conflict(String),
     #[error("Invalid State Change: {0}")]
     InvalidStateChange(String),
     #[error("{0}")]
@@ -1253,7 +1250,7 @@ impl actix_web::ResponseError for AlertError {
             Self::FromStrError(_) => StatusCode::BAD_REQUEST,
             Self::InvalidTargetID(_) => StatusCode::BAD_REQUEST,
             Self::InvalidTargetModification(_) => StatusCode::BAD_REQUEST,
-            Self::TargetInUse => StatusCode::CONFLICT,
+            Self::TargetInUse | Self::Conflict(_) => StatusCode::CONFLICT,
             Self::ParserError(_) => StatusCode::BAD_REQUEST,
             Self::InvalidAlertQuery(_) => StatusCode::BAD_REQUEST,
             Self::InvalidQueryParameter(_) => StatusCode::BAD_REQUEST,
@@ -1522,7 +1519,10 @@ impl AlertManagerTrait for Alerts {
         // Handle task operations without holding any locks
         if should_delete_task {
             self.sender
-                .send(AlertTask::Delete(alert_id))
+                .send(AlertTask::Delete(
+                    alert_id,
+                    tenant_id.as_deref().unwrap_or(DEFAULT_TENANT).to_owned(),
+                ))
                 .await
                 .map_err(|e| AlertError::CustomError(e.to_string()))?;
         } else if should_create_task {
@@ -1634,9 +1634,16 @@ impl AlertManagerTrait for Alerts {
     }
 
     /// Remove a scheduled alert task
-    async fn delete_task(&self, alert_id: Ulid) -> Result<(), AlertError> {
+    async fn delete_task(
+        &self,
+        alert_id: Ulid,
+        tenant_id: &Option<String>,
+    ) -> Result<(), AlertError> {
         self.sender
-            .send(AlertTask::Delete(alert_id))
+            .send(AlertTask::Delete(
+                alert_id,
+                tenant_id.as_deref().unwrap_or(DEFAULT_TENANT).to_owned(),
+            ))
             .await
             .map_err(|e| AlertError::CustomError(e.to_string()))?;
 
@@ -1693,7 +1700,11 @@ impl AlertManagerTrait for Alerts {
         };
 
         for alert_id in &alert_ids {
-            if let Err(e) = self.sender.send(AlertTask::Delete(*alert_id)).await {
+            if let Err(e) = self
+                .sender
+                .send(AlertTask::Delete(*alert_id, tenant.to_owned()))
+                .await
+            {
                 warn!("Failed to cancel alert task {alert_id} for tenant {tenant}: {e}");
             }
         }

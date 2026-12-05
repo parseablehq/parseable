@@ -40,6 +40,9 @@ use tracing::error;
 
 pub const DEFAULT_TENANT: &str = "DEFAULT_TENANT";
 
+/// Shared with blocking staging cleanup so cancellation cannot permit recreation.
+pub type StreamCreationGuard = Arc<tokio::sync::MutexGuard<'static, ()>>;
+
 #[cfg(feature = "kafka")]
 use crate::connectors::kafka::config::KafkaConfig;
 use crate::{
@@ -597,6 +600,22 @@ impl Parseable {
             return Ok(true);
         }
 
+        // create_stream_and_schema_from_storage (or its Mode::All skip above)
+        // can't tell this caller "false because a deletion is in progress"
+        // apart from "false because the name is genuinely free" -- both
+        // return/short-circuit to Ok(false)/skipped. Check the durable
+        // tombstone directly so an implicit create-on-ingest can't
+        // resurrect a stream whose background deletion is still running.
+        if is_tombstoned(
+            self.storage.get_object_store().as_ref(),
+            stream_name,
+            tenant_id,
+        )
+        .await?
+        {
+            return Err(PostError::StreamBeingDeleted(stream_name.to_string()));
+        }
+
         self.create_stream(
             stream_name.to_string(),
             "",
@@ -671,12 +690,101 @@ impl Parseable {
         Ok(())
     }
 
+    /// Rejects creation/update while a deletion tombstone exists. Once it is
+    /// gone, cleans staging and evicts a stale deleting entry before proceeding.
+    /// Returns the corrected value for the caller's "already exists" check.
+    /// Callers must hold their mode's creation lock through cleanup and creation.
+    async fn reject_if_stream_deleting(
+        &self,
+        stream_name: &str,
+        tenant_id: &Option<String>,
+        stream_in_memory_dont_update: bool,
+        creation_guard: &StreamCreationGuard,
+    ) -> Result<bool, StreamError> {
+        // A resident entry may outlive deletion elsewhere, especially on an
+        // ingestor. Distinguish an active deletion from an entry awaiting eviction.
+        if stream_in_memory_dont_update
+            && let Ok(stream) = self.get_stream(stream_name, tenant_id)
+            && stream.is_deleting()
+        {
+            // Recheck the durable marker instead of waiting for the next sync
+            // tick to evict an old entry. A present tombstone still blocks reuse.
+            if is_tombstoned(
+                self.storage.get_object_store().as_ref(),
+                stream_name,
+                tenant_id,
+            )
+            .await?
+            {
+                return Err(StreamError::Custom {
+                    msg: format!("Logstream {stream_name} is being deleted, please retry shortly"),
+                    status: StatusCode::CONFLICT,
+                });
+            }
+            // Keep the old object marked deleting while draining local work and
+            // removing staging. On failure, retain the entry and reject recreation
+            // so a replacement cannot inherit old schema/data files.
+            stream
+                .remove_staging(tenant_id, creation_guard)
+                .await
+                .map_err(|err| StreamError::Custom {
+                    msg: format!(
+                        "Failed to clean staging for deleting logstream {stream_name}: {err}"
+                    ),
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                })?;
+            // Evict rather than clear the flag: outstanding Arc<Stream> handles
+            // must remain unable to ingest. Returning false lets creation build
+            // a fresh entry instead of reusing the old schema and metadata.
+            self.streams.delete(stream_name, tenant_id);
+            return Ok(false);
+        }
+
+        // Check the tombstone even without an "already exists" result. Missing
+        // local metadata does not authorize reuse while object deletion is active.
+        if !stream_in_memory_dont_update {
+            if is_tombstoned(
+                self.storage.get_object_store().as_ref(),
+                stream_name,
+                tenant_id,
+            )
+            .await?
+            {
+                return Err(StreamError::Custom {
+                    msg: format!("Logstream {stream_name} is being deleted, please retry shortly"),
+                    status: StatusCode::CONFLICT,
+                });
+            }
+
+            // The update path can also encounter a resident deleting entry.
+            // Apply the same cleanup-before-eviction rule; never reactivate the
+            // old object or allow leftover staging to reach its replacement.
+            if let Ok(stream) = self.get_stream(stream_name, tenant_id)
+                && stream.is_deleting()
+            {
+                stream
+                    .remove_staging(tenant_id, creation_guard)
+                    .await
+                    .map_err(|err| StreamError::Custom {
+                        msg: format!(
+                            "Failed to clean staging for deleting logstream {stream_name}: {err}"
+                        ),
+                        status: StatusCode::INTERNAL_SERVER_ERROR,
+                    })?;
+                self.streams.delete(stream_name, tenant_id);
+            }
+        }
+
+        Ok(stream_in_memory_dont_update)
+    }
+
     pub async fn create_update_stream(
         &self,
         headers: &HeaderMap,
         body: &Bytes,
         stream_name: &str,
         tenant_id: &Option<String>,
+        creation_guard: &StreamCreationGuard,
     ) -> Result<HeaderMap, StreamError> {
         let PutStreamHeaders {
             time_partition_limit,
@@ -723,6 +831,14 @@ impl Parseable {
 
         let stream_in_memory_dont_update =
             self.streams.contains(stream_name, tenant_id) && !update_stream_flag;
+        let stream_in_memory_dont_update = self
+            .reject_if_stream_deleting(
+                stream_name,
+                tenant_id,
+                stream_in_memory_dont_update,
+                creation_guard,
+            )
+            .await?;
 
         // check if stream in storage only if not in memory
         // for Parseable OSS, create_update_stream is called only from query node

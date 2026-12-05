@@ -567,10 +567,16 @@ impl Query {
         let LogicalPlan::Projection(Projection { input, expr, .. }) = &self.raw_logical_plan else {
             return None;
         };
-        // Check if the input of the Projection is an Aggregate: COUNT(*)
-        let LogicalPlan::Aggregate(Aggregate { input, .. }) = &**input else {
+        // Check if the input of the Projection is an ungrouped Aggregate: COUNT(*)
+        let LogicalPlan::Aggregate(Aggregate {
+            input, group_expr, ..
+        }) = &**input
+        else {
             return None;
         };
+        if !group_expr.is_empty() {
+            return None;
+        }
 
         // Ensure the input of the Aggregate is a TableScan and there is exactly one expression: SELECT COUNT(*)
         if !matches!(&**input, LogicalPlan::TableScan { .. }) || expr.len() != 1 {

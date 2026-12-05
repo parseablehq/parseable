@@ -1,21 +1,21 @@
 /*
-* Parseable Server (C) 2022 - 2025 Parseable, Inc.
-*
-* This program is free software: you can redistribute it and/or modify
-* it under the terms of the GNU Affero General Public License as
-* published by the Free Software Foundation, either version 3 of the
-* License, or (at your option) any later version.
-*
-* This program is distributed in the hope that it will be useful,
-* but WITHOUT ANY WARRANTY; without even the implied warranty of
-* MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-* GNU Affero General Public License for more details.
-*
-* You should have received a copy of the GNU Affero General Public License
-* along with this program.  If not, see <http://www.gnu.org/licenses/>.
-*
-*
-*/
+ * Parseable Server (C) 2022 - 2025 Parseable, Inc.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of the
+ * License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ *
+ *
+ */
 
 pub mod metadata_migration;
 mod schema_migration;
@@ -35,7 +35,12 @@ use crate::{
     metrics::fetch_stats_from_storage,
     option::Mode,
     parseable::{DEFAULT_TENANT, PARSEABLE, Parseable},
-    storage::{ObjectStorage, ObjectStoreFormat, PARSEABLE_METADATA_FILE_NAME, StorageMetadata},
+    storage::{
+        ObjectStorage, ObjectStoreFormat, PARSEABLE_METADATA_FILE_NAME, StorageMetadata,
+        object_storage::{
+            is_stream_deletion_owner, is_tombstoned, list_tombstoned_streams, spawn_stream_deletion,
+        },
+    },
 };
 
 fn get_version(metadata: &serde_json::Value) -> Option<&str> {
@@ -213,8 +218,12 @@ pub async fn run_migration(config: &Parseable) -> anyhow::Result<()> {
     let mut futures = Vec::new();
 
     for tenant_id in tenants {
-        // Get all stream names
-        let stream_names = PARSEABLE.metastore.list_streams(&tenant_id).await?;
+        // Get all stream names, plus any stream whose `.stream.json` is
+        // already gone because it's mid-deletion -- `list_streams` alone
+        // would miss it, and `migration_stream` needs the chance to resume
+        // that deletion below if the process crashed before finishing it.
+        let mut stream_names = PARSEABLE.metastore.list_streams(&tenant_id).await?;
+        stream_names.extend(list_tombstoned_streams(storage.as_ref(), &tenant_id).await?);
 
         // Create futures for each stream migration
         let f = stream_names.into_iter().map(|stream_name| {
@@ -267,6 +276,16 @@ async fn migration_stream(
     storage: &dyn ObjectStorage,
     tenant_id: &Option<String>,
 ) -> anyhow::Result<Option<LogStreamMetadata>> {
+    if is_tombstoned(storage, stream, tenant_id).await? {
+        // Left mid-deletion by a node that crashed or restarted before the
+        // background job finished. Resume it here rather than treating the
+        // stream as a normal (possibly schema-less) migration candidate.
+        if is_stream_deletion_owner() {
+            spawn_stream_deletion(stream.to_string(), tenant_id.clone());
+        }
+        return Ok(None);
+    }
+
     let mut arrow_schema: Schema = Schema::empty();
 
     let schema = storage
