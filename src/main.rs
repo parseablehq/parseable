@@ -54,6 +54,10 @@ async fn main() -> anyhow::Result<()> {
     // Install the rustls crypto provider before any TLS operations.
     // This is required for rustls 0.23+ which needs an explicit crypto provider.
     // If the installation fails, log a warning but continue execution.
+    // Ring remains our selected rustls provider. Rustls deprecated its provider
+    // constructor because Ring does not offer post-quantum key exchange, but there
+    // is no replacement Ring constructor.
+    #[allow(deprecated)]
     if let Err(e) = rustls::crypto::ring::default_provider().install_default() {
         warn!("Failed to install rustls crypto provider: {:?}", e);
     }

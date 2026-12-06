@@ -479,16 +479,25 @@ async fn wait_for_memory_headroom() {
     }
 }
 
+async fn run_with_query_timeout(
+    future: impl std::future::Future<Output = QueryResult>,
+    sql_timeout: u64,
+) -> QueryResult {
+    tokio::time::timeout(std::time::Duration::from_secs(sql_timeout), future)
+        .await
+        .map_err(|error| ExecuteError::Timeout(error, sql_timeout))?
+}
+
 /// This function executes a query on the dedicated runtime, ensuring that the query is not isolated to a single thread/CPU
 /// at a time and has access to the entire thread pool, enabling better concurrent processing, and thus quicker results.
 pub async fn execute(query: Query, is_streaming: bool, tenant_id: &Option<String>) -> QueryResult {
     let id = tenant_id.clone();
+    let sql_timeout = PARSEABLE.options.sql_timeout;
 
-    let query_admission = acquire_query_admission(QueryAdmissionMode::Shared).await?;
     let mut task = AbortQueryOnDrop(QUERY_RUNTIME.spawn(async move {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(PARSEABLE.options.sql_timeout),
+        run_with_query_timeout(
             async {
+                let query_admission = acquire_query_admission(QueryAdmissionMode::Shared).await?;
                 let result = execute_attempt(&query, is_streaming, &id, query_admission).await;
                 let Err(error) = result else {
                     return result;
@@ -505,9 +514,9 @@ pub async fn execute(query: Query, is_streaming: bool, tenant_id: &Option<String
                     acquire_query_admission(QueryAdmissionMode::Exclusive).await?;
                 execute_attempt(&query, is_streaming, &id, exclusive_admission).await
             },
+            sql_timeout,
         )
         .await
-        .map_err(|e| ExecuteError::Timeout(e, PARSEABLE.options.sql_timeout))?
     }));
     (&mut task.0)
         .await
@@ -523,30 +532,47 @@ async fn forward_partition_batches(
     cancelled_for_memory_pressure: Arc<AtomicBool>,
     cancellation_error_sent: Arc<AtomicBool>,
 ) {
+    let mut cancelled = false;
     loop {
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => {
-                if cancelled_for_memory_pressure.load(Ordering::Acquire)
-                    && !cancellation_error_sent.swap(true, Ordering::AcqRel)
-                {
-                    let _ = tx.send(Err(DataFusionError::ResourcesExhausted(
-                        "Query cancelled because memory utilization threshold was exceeded"
-                            .to_owned(),
-                    ))).await;
-                }
+                cancelled = true;
                 break;
             },
             _ = tx.closed() => break,
             next = stream.next() => match next {
                 Some(batch) => {
-                    if tx.send(batch).await.is_err() {
-                        break;
+                    tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => {
+                            cancelled = true;
+                            break;
+                        },
+                        _ = tx.closed() => break,
+                        result = tx.send(batch) => {
+                            if result.is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
                 None => break,
             },
         }
+    }
+
+    // Release the DataFusion stream and its reservations before waiting for channel capacity.
+    drop(stream);
+    if cancelled
+        && cancelled_for_memory_pressure.load(Ordering::Acquire)
+        && !cancellation_error_sent.swap(true, Ordering::AcqRel)
+    {
+        let _ = tx
+            .send(Err(DataFusionError::ResourcesExhausted(
+                "Query cancelled because memory utilization threshold was exceeded".to_owned(),
+            )))
+            .await;
     }
 }
 
@@ -1581,7 +1607,7 @@ mod tests {
         AbortQueryOnDrop, DataFusionError, QueryAdmissionGuard, QueryAdmissionMode, RecordBatch,
         RecordBatchStreamAdapter, default_query_memory_pool_size, forward_partition_batches,
         is_count_projection, memory_pressure_limit, memory_pressure_resume_threshold,
-        should_check_memory_pressure, should_retry_exclusively,
+        run_with_query_timeout, should_check_memory_pressure, should_retry_exclusively,
     };
     use crate::query::error::ExecuteError;
     use crate::query::{
@@ -1645,6 +1671,23 @@ mod tests {
         assert!(semaphore.clone().try_acquire_owned().is_err());
         drop(exclusive);
         assert!(semaphore.try_acquire_owned().is_ok());
+    }
+
+    #[tokio::test]
+    async fn query_timeout_includes_admission_wait() {
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let _active_query = semaphore.clone().acquire_owned().await.unwrap();
+
+        let result = run_with_query_timeout(
+            async move {
+                let _queued_query = semaphore.acquire_owned().await.unwrap();
+                unreachable!("the queued query should time out before admission")
+            },
+            0,
+        )
+        .await;
+
+        assert!(matches!(result, Err(ExecuteError::Timeout(_, 0))));
     }
 
     #[test]
@@ -1734,6 +1777,72 @@ mod tests {
             .expect("stream must send a cancellation error");
         assert!(matches!(
             result,
+            Err(DataFusionError::ResourcesExhausted(_))
+        ));
+        worker.await.expect("partition worker must stop");
+    }
+
+    #[tokio::test]
+    async fn memory_pressure_interrupts_blocked_partition_send() {
+        struct SignalOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for SignalOnDrop {
+            fn drop(&mut self) {
+                if let Some(sender) = self.0.take() {
+                    let _ = sender.send(());
+                }
+            }
+        }
+
+        let schema = std::sync::Arc::new(datafusion::arrow::datatypes::Schema::empty());
+        let batch_schema = schema.clone();
+        let (stream_dropped_tx, stream_dropped_rx) = tokio::sync::oneshot::channel();
+        let stream_drop_signal = SignalOnDrop(Some(stream_dropped_tx));
+        let (second_batch_tx, second_batch_rx) = tokio::sync::oneshot::channel();
+        let mut second_batch_tx = Some(second_batch_tx);
+        let mut batch_index = 0;
+        let batches = futures::stream::poll_fn(move |_| {
+            let _keep_drop_signal_alive = &stream_drop_signal;
+            if batch_index >= 2 {
+                return std::task::Poll::Pending;
+            }
+            batch_index += 1;
+            if batch_index == 2
+                && let Some(sender) = second_batch_tx.take()
+            {
+                let _ = sender.send(());
+            }
+            std::task::Poll::Ready(Some(Ok(RecordBatch::new_empty(batch_schema.clone()))))
+        });
+        let stream = RecordBatchStreamAdapter::new(schema, batches);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let worker = tokio::spawn(forward_partition_batches(
+            Box::pin(stream),
+            tx,
+            cancellation.clone(),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ));
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), second_batch_rx)
+            .await
+            .expect("second batch must be polled")
+            .expect("second batch poll notification must arrive");
+        cancellation.cancel();
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), stream_dropped_rx)
+            .await
+            .expect("stream must be dropped while the output channel is full")
+            .expect("stream drop notification must arrive");
+
+        assert!(
+            rx.recv()
+                .await
+                .expect("first batch must be buffered")
+                .is_ok()
+        );
+        assert!(matches!(
+            rx.recv().await.expect("cancellation error must arrive"),
             Err(DataFusionError::ResourcesExhausted(_))
         ));
         worker.await.expect("partition worker must stop");

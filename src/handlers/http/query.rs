@@ -86,7 +86,14 @@ pub async fn get_records_and_fields(
     query_request: &Query,
     creds: &SessionKey,
     tenant_id: &Option<String>,
-) -> Result<(Option<Vec<RecordBatch>>, Option<Vec<String>>), QueryError> {
+) -> Result<
+    (
+        Option<Vec<RecordBatch>>,
+        Option<Vec<String>>,
+        Arc<QueryAdmissionGuard>,
+    ),
+    QueryError,
+> {
     let mut session_state = QUERY_SESSION.get_ctx().state();
     let time_range =
         TimeRange::parse_human_time(&query_request.start_time, &query_request.end_time)?;
@@ -106,7 +113,7 @@ pub async fn get_records_and_fields(
 
     user_auth_for_datasets(&permissions, &tables, tenant_id).await?;
 
-    let (records, fields, _query_admission) = execute(query, false, tenant_id).await?;
+    let (records, fields, query_admission) = execute(query, false, tenant_id).await?;
 
     let records = match records {
         Either::Left(vec_rb) => vec_rb,
@@ -115,7 +122,7 @@ pub async fn get_records_and_fields(
         }
     };
 
-    Ok((Some(records), Some(fields)))
+    Ok((Some(records), Some(fields), query_admission))
 }
 
 /// Executes a query after the caller has already loaded and authorized the streams.
@@ -126,7 +133,14 @@ pub async fn get_records_and_fields_for_authorized_query(
     query_request: &Query,
     authorized_tables: &[String],
     tenant_id: &Option<String>,
-) -> Result<(Option<Vec<RecordBatch>>, Option<Vec<String>>), QueryError> {
+) -> Result<
+    (
+        Option<Vec<RecordBatch>>,
+        Option<Vec<String>>,
+        Arc<QueryAdmissionGuard>,
+    ),
+    QueryError,
+> {
     let mut session_state = QUERY_SESSION.get_ctx().state();
     let time_range =
         TimeRange::parse_human_time(&query_request.start_time, &query_request.end_time)?;
@@ -145,7 +159,7 @@ pub async fn get_records_and_fields_for_authorized_query(
         .default_schema = tenant_id.as_deref().unwrap_or("public").to_owned();
 
     let query: LogicalQuery = into_query(query_request, &session_state, time_range).await?;
-    let (records, fields, _query_admission) = execute(query, false, tenant_id).await?;
+    let (records, fields, query_admission) = execute(query, false, tenant_id).await?;
 
     let records = match records {
         Either::Left(vec_rb) => vec_rb,
@@ -154,7 +168,7 @@ pub async fn get_records_and_fields_for_authorized_query(
         }
     };
 
-    Ok((Some(records), Some(fields)))
+    Ok((Some(records), Some(fields), query_admission))
 }
 
 pub async fn query(req: HttpRequest, query_request: Query) -> Result<HttpResponse, QueryError> {
@@ -567,7 +581,8 @@ pub async fn get_counts(
 
         let creds = extract_session_key_from_req(&req)?;
 
-        let (records, _) = get_records_and_fields(&query_request, &creds, &tenant_id).await?;
+        let (records, _, _query_admission) =
+            get_records_and_fields(&query_request, &creds, &tenant_id).await?;
 
         if let Some(records) = records {
             let json_records = record_batches_to_json(&records)?;
