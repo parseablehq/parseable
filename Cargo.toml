@@ -204,6 +204,7 @@ tikv-jemallocator = { version = "0.7.0", features = [
     "background_threads",
 ] }
 tikv-jemalloc-ctl = { version = "0.7.0", features = ["stats"] }
+tikv-jemalloc-sys = "0.7.1"
 
 [build-dependencies]
 cargo_toml = "0.22.3"

@@ -38,6 +38,7 @@ pub const DEFAULT_PASSWORD: &str = "admin";
 
 pub const DATASET_FIELD_COUNT_LIMIT: usize = 1000;
 const DEFAULT_PARQUET_METADATA_CACHE_SIZE: usize = 50 * 1024 * 1024; // 50 MB
+pub(crate) const DEFAULT_MAX_CONCURRENT_QUERIES: u32 = 5;
 const MEMORY_PER_TARGET_PARTITION: u64 = 256 * 1024 * 1024;
 
 fn target_partitions_for_resources(cpus: usize, total_memory: u64) -> u64 {
@@ -46,13 +47,31 @@ fn target_partitions_for_resources(cpus: usize, total_memory: u64) -> u64 {
     cpu_limit.min(memory_limit) as u64
 }
 
-fn default_target_partitions() -> u64 {
+pub(crate) fn detected_memory_limit() -> u64 {
     let mut system = System::new();
     system.refresh_memory();
-    let total_memory = system
-        .cgroup_limits()
-        .map_or_else(|| system.total_memory(), |cgroup| cgroup.total_memory);
-    target_partitions_for_resources(num_cpus::get(), total_memory)
+
+    let cgroup_file_limit = [
+        "/sys/fs/cgroup/memory.max",
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+    ]
+    .into_iter()
+    .find_map(|path| fs::read_to_string(path).ok()?.trim().parse::<u64>().ok());
+
+    [
+        Some(system.total_memory()),
+        system.cgroup_limits().map(|cgroup| cgroup.total_memory),
+        cgroup_file_limit,
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|limit| *limit > 0)
+    .min()
+    .unwrap_or_else(|| system.total_memory())
+}
+
+fn default_target_partitions() -> u64 {
+    target_partitions_for_resources(num_cpus::get(), detected_memory_limit())
 }
 #[derive(Parser)]
 #[command(
@@ -479,6 +498,15 @@ pub struct Options {
         help = "Set a fixed memory limit for query in Bytes"
     )]
     pub query_memory_pool_size: Option<usize>,
+
+    #[arg(
+        long,
+        env = "P_MAX_CONCURRENT_QUERIES",
+        default_value = "5",
+        value_parser = value_parser!(u32).range(1..),
+        help = "Maximum number of queries that can execute concurrently"
+    )]
+    pub max_concurrent_queries: Option<u32>,
 
     #[arg(
         long,

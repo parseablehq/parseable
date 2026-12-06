@@ -41,6 +41,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Instant;
 use tokio::task::JoinSet;
 use tracing::{error, info, warn};
@@ -50,7 +51,9 @@ use crate::metrics::{QUERY_EXECUTE_TIME, increment_query_calls_by_date};
 use crate::parseable::{DEFAULT_TENANT, PARSEABLE, StreamNotFound};
 use crate::query::error::ExecuteError;
 use crate::query::resolve_stream_names;
-use crate::query::{CountsRecord, CountsRequest, QUERY_SESSION, Query as LogicalQuery, execute};
+use crate::query::{
+    CountsRecord, CountsRequest, QUERY_SESSION, Query as LogicalQuery, QueryAdmissionGuard, execute,
+};
 use crate::rbac::Users;
 use crate::response::QueryResponse;
 use crate::storage::ObjectStorageError;
@@ -103,7 +106,7 @@ pub async fn get_records_and_fields(
 
     user_auth_for_datasets(&permissions, &tables, tenant_id).await?;
 
-    let (records, fields) = execute(query, false, tenant_id).await?;
+    let (records, fields, _query_admission) = execute(query, false, tenant_id).await?;
 
     let records = match records {
         Either::Left(vec_rb) => vec_rb,
@@ -142,7 +145,7 @@ pub async fn get_records_and_fields_for_authorized_query(
         .default_schema = tenant_id.as_deref().unwrap_or("public").to_owned();
 
     let query: LogicalQuery = into_query(query_request, &session_state, time_range).await?;
-    let (records, fields) = execute(query, false, tenant_id).await?;
+    let (records, fields, _query_admission) = execute(query, false, tenant_id).await?;
 
     let records = match records {
         Either::Left(vec_rb) => vec_rb,
@@ -285,7 +288,8 @@ async fn handle_non_streaming_query(
     tenant_id: &Option<String>,
 ) -> Result<HttpResponse, QueryError> {
     let first_table_name = table_name[0].clone();
-    let (records, fields) = execute(query, query_request.streaming, tenant_id).await?;
+    let (records, fields, _query_admission) =
+        execute(query, query_request.streaming, tenant_id).await?;
     let records = match records {
         Either::Left(rbs) => rbs,
         Either::Right(_) => {
@@ -338,7 +342,8 @@ async fn handle_streaming_query(
     tenant_id: &Option<String>,
 ) -> Result<HttpResponse, QueryError> {
     let first_table_name = table_name[0].clone();
-    let (records_stream, fields) = execute(query, query_request.streaming, tenant_id).await?;
+    let (records_stream, fields, query_admission) =
+        execute(query, query_request.streaming, tenant_id).await?;
     let records_stream = match records_stream {
         Either::Left(_) => {
             return Err(QueryError::MalformedQuery(
@@ -385,10 +390,28 @@ async fn handle_streaming_query(
         Box::pin(stream) as Pin<Box<dyn Stream<Item = Result<Bytes, actix_web::Error>>>>
     };
 
+    let stream = AdmissionGuardedHttpStream {
+        inner: stream,
+        _query_admission: query_admission,
+    };
+
     Ok(HttpResponse::Ok()
         .content_type("application/x-ndjson")
         .insert_header((TIME_ELAPSED_HEADER, total_time.as_str()))
         .streaming(stream))
+}
+
+struct AdmissionGuardedHttpStream<S> {
+    inner: S,
+    _query_admission: Arc<QueryAdmissionGuard>,
+}
+
+impl<S: Stream + Unpin> Stream for AdmissionGuardedHttpStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.inner).poll_next(cx)
+    }
 }
 
 fn create_batch_processor()

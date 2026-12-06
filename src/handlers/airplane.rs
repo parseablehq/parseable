@@ -193,7 +193,7 @@ impl FlightService for AirServiceImpl {
             })?;
         let time = Instant::now();
 
-        let (records, _) = execute(query, false, &None)
+        let (records, _, _query_admission) = execute(query, false, &None)
             .await
             .map_err(|err| Status::internal(err.to_string()))?;
 

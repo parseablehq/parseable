@@ -29,6 +29,7 @@ use datafusion::catalog::SchemaProvider;
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::error::DataFusionError;
 use datafusion::execution::disk_manager::DiskManager;
+use datafusion::execution::memory_pool::{FairSpillPool, TrackConsumersPool};
 use datafusion::execution::{
     RecordBatchStream, SendableRecordBatchStream, SessionState, SessionStateBuilder,
 };
@@ -45,21 +46,22 @@ use datafusion::prelude::*;
 use datafusion::sql::parser::DFParser;
 use datafusion::sql::resolve::resolve_table_references;
 use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
-use futures::Stream;
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use itertools::Itertools;
 use once_cell::sync::{Lazy, OnceCell};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use std::num::NonZeroUsize;
 use std::ops::Bound;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 use tokio::runtime::Runtime;
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use self::error::ExecuteError;
@@ -75,6 +77,7 @@ use crate::catalog::Snapshot as CatalogSnapshot;
 use crate::catalog::column::{Int64Type, TypedStatistics};
 use crate::catalog::manifest::Manifest;
 use crate::catalog::snapshot::Snapshot;
+use crate::cli::{DEFAULT_MAX_CONCURRENT_QUERIES, detected_memory_limit};
 use crate::event::DEFAULT_TIMESTAMP_KEY;
 use crate::handlers::http::query::QueryError;
 use crate::hottier::{GLOBAL_HOTTIER, HotTierQueryGuard};
@@ -87,32 +90,50 @@ use crate::utils::time::{DATE_BIN_EPOCH_ANCHOR, TimeRange, count_api_bin_interva
 /// Boxed record-batch stream used as the streaming half of query results.
 type BoxedBatchStream = SendableRecordBatchStream;
 
-/// Result type returned by query execution: either collected batches or a streaming adapter, plus field names.
-type QueryResult = Result<(Either<Vec<RecordBatch>, BoxedBatchStream>, Vec<String>), ExecuteError>;
+/// Result type returned by query execution: batches or a stream, field names, and admission guard.
+type QueryResult = Result<
+    (
+        Either<Vec<RecordBatch>, BoxedBatchStream>,
+        Vec<String>,
+        Arc<QueryAdmissionGuard>,
+    ),
+    ExecuteError,
+>;
 const DEFAULT_COUNTS_TOP_K: usize = 10;
-const DEFAULT_QUERY_MEMORY_DIVISOR: u64 = 8;
-const MEMORY_PER_CONCURRENT_QUERY: u64 = 1024 * 1024 * 1024;
-const MAX_CONCURRENT_QUERIES: usize = 4;
-const QUERY_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+const DEFAULT_QUERY_MEMORY_PERCENT: u64 = 85;
+const MEMORY_PRESSURE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+const MEMORY_PRESSURE_RESUME_THRESHOLD_RATIO: f64 = 0.9;
 
-fn detected_memory_limit() -> u64 {
-    let mut system = System::new();
-    system.refresh_memory();
-    system
-        .cgroup_limits()
-        .map_or_else(|| system.total_memory(), |cgroup| cgroup.total_memory)
+#[derive(Clone, Copy)]
+enum QueryAdmissionMode {
+    Shared,
+    Exclusive,
+}
+
+impl QueryAdmissionMode {
+    fn permits(self, max_concurrent_queries: u32) -> u32 {
+        match self {
+            Self::Shared => 1,
+            Self::Exclusive => max_concurrent_queries,
+        }
+    }
+}
+
+fn max_concurrent_queries() -> u32 {
+    PARSEABLE
+        .options
+        .max_concurrent_queries
+        .unwrap_or(DEFAULT_MAX_CONCURRENT_QUERIES)
 }
 
 fn default_query_memory_pool_size(total_memory: u64) -> usize {
-    usize::try_from(total_memory / DEFAULT_QUERY_MEMORY_DIVISOR)
+    usize::try_from(total_memory.saturating_mul(DEFAULT_QUERY_MEMORY_PERCENT) / 100)
         .unwrap_or(usize::MAX)
         .max(1)
 }
 
-fn max_concurrent_queries(total_memory: u64) -> usize {
-    usize::try_from(total_memory / MEMORY_PER_CONCURRENT_QUERY)
-        .unwrap_or(usize::MAX)
-        .clamp(1, MAX_CONCURRENT_QUERIES)
+fn should_check_memory_pressure(enabled: bool, threshold: f32) -> bool {
+    enabled && threshold < 100.0
 }
 
 fn is_count_projection(expr: &Expr) -> bool {
@@ -139,10 +160,184 @@ pub static QUERY_RUNTIME: Lazy<Runtime> =
     Lazy::new(|| Runtime::new().expect("Runtime should be constructible"));
 
 static QUERY_ADMISSION: Lazy<Arc<tokio::sync::Semaphore>> = Lazy::new(|| {
-    Arc::new(tokio::sync::Semaphore::new(max_concurrent_queries(
-        detected_memory_limit(),
-    )))
+    Arc::new(tokio::sync::Semaphore::new(
+        max_concurrent_queries() as usize
+    ))
 });
+
+static MEMORY_PRESSURE_VICTIM: AtomicBool = AtomicBool::new(false);
+
+struct MemoryPressureVictim;
+
+impl Drop for MemoryPressureVictim {
+    fn drop(&mut self) {
+        MEMORY_PRESSURE_VICTIM.store(false, Ordering::Release);
+    }
+}
+
+fn memory_pressure_limit(total_memory: u64, threshold: f32) -> u64 {
+    (total_memory as f64 * threshold as f64 / 100.0) as u64
+}
+
+fn memory_pressure_resume_threshold(total_memory: u64, threshold: f32) -> u64 {
+    (memory_pressure_limit(total_memory, threshold) as f64 * MEMORY_PRESSURE_RESUME_THRESHOLD_RATIO)
+        as u64
+}
+
+async fn monitor_memory_pressure(
+    monitor_stop: CancellationToken,
+    pressure_cancellation: CancellationToken,
+    cancelled_for_memory_pressure: Arc<AtomicBool>,
+) {
+    let limit = memory_pressure_limit(
+        detected_memory_limit(),
+        PARSEABLE.options.memory_utilization_threshold,
+    );
+
+    loop {
+        tokio::select! {
+            _ = monitor_stop.cancelled() => return,
+            _ = tokio::time::sleep(MEMORY_PRESSURE_POLL_INTERVAL) => {}
+        }
+
+        if current_memory_usage() < limit
+            || MEMORY_PRESSURE_VICTIM
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            continue;
+        }
+
+        let _victim = MemoryPressureVictim;
+        if current_memory_usage() < limit {
+            continue;
+        }
+
+        tracing::warn!(
+            memory_usage = current_memory_usage(),
+            memory_limit = limit,
+            "Cancelling query because memory utilization threshold was exceeded"
+        );
+        cancelled_for_memory_pressure.store(true, Ordering::Release);
+        pressure_cancellation.cancel();
+
+        // Keep the victim claim until the cancelled query has dropped its guard. This lets
+        // its allocations unwind before another query is selected if pressure remains high.
+        monitor_stop.cancelled().await;
+        return;
+    }
+}
+
+#[cfg(not(target_env = "msvc"))]
+fn reclaim_allocator_memory() {
+    let Ok(narenas) = tikv_jemalloc_ctl::arenas::narenas::read() else {
+        return;
+    };
+
+    for arena in 0..narenas {
+        let name = format!("arena.{arena}.purge\0");
+        unsafe {
+            let _ = tikv_jemalloc_sys::mallctl(
+                name.as_ptr().cast(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+    }
+}
+
+#[cfg(target_env = "msvc")]
+fn reclaim_allocator_memory() {}
+
+/// Holds a query execution slot until result serialization has released its memory.
+pub struct QueryAdmissionGuard {
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    monitor_stop: CancellationToken,
+    pressure_cancellation: CancellationToken,
+    cancelled_for_memory_pressure: Arc<AtomicBool>,
+}
+
+impl Drop for QueryAdmissionGuard {
+    fn drop(&mut self) {
+        self.monitor_stop.cancel();
+        let Some(permit) = self.permit.take() else {
+            return;
+        };
+        let reclaim_memory = self.cancelled_for_memory_pressure.load(Ordering::Acquire);
+        drop(permit);
+
+        if reclaim_memory {
+            QUERY_RUNTIME.spawn(async {
+                let _ = tokio::task::spawn_blocking(reclaim_allocator_memory).await;
+            });
+        }
+    }
+}
+
+async fn acquire_query_admission(
+    mode: QueryAdmissionMode,
+) -> Result<QueryAdmissionGuard, ExecuteError> {
+    // Queue behind active queries. The request or SQL timeout remains responsible for
+    // cancellation; a short admission timeout creates retry storms under concurrent load.
+    let permit = QUERY_ADMISSION
+        .clone()
+        .acquire_many_owned(mode.permits(max_concurrent_queries()))
+        .await
+        .map_err(|_| ExecuteError::AdmissionTimeout)?;
+
+    let check_memory_pressure = should_check_memory_pressure(
+        PARSEABLE.options.resource_check_enabled,
+        PARSEABLE.options.memory_utilization_threshold,
+    );
+
+    if check_memory_pressure {
+        wait_for_memory_headroom().await;
+    }
+
+    let monitor_stop = CancellationToken::new();
+    let pressure_cancellation = CancellationToken::new();
+    let cancelled_for_memory_pressure = Arc::new(AtomicBool::new(false));
+    if check_memory_pressure {
+        QUERY_RUNTIME.spawn(monitor_memory_pressure(
+            monitor_stop.clone(),
+            pressure_cancellation.clone(),
+            cancelled_for_memory_pressure.clone(),
+        ));
+    }
+
+    Ok(QueryAdmissionGuard {
+        permit: Some(permit),
+        monitor_stop,
+        pressure_cancellation,
+        cancelled_for_memory_pressure,
+    })
+}
+
+fn should_retry_exclusively(is_streaming: bool, error: &ExecuteError) -> bool {
+    !is_streaming
+        && (matches!(error, ExecuteError::ServerBusy)
+            || matches!(
+                error,
+                ExecuteError::Datafusion(error)
+                    if matches!(error.find_root(), DataFusionError::ResourcesExhausted(_))
+            ))
+}
+
+async fn execute_attempt(
+    query: &Query,
+    is_streaming: bool,
+    tenant_id: &Option<String>,
+    query_admission: QueryAdmissionGuard,
+) -> QueryResult {
+    let pressure_cancellation = query_admission.pressure_cancellation.clone();
+    tokio::select! {
+        biased;
+        _ = pressure_cancellation.cancelled() => Err(ExecuteError::ServerBusy),
+        result = query.execute(is_streaming, tenant_id, query_admission) => result,
+    }
+}
 
 /// A dropped caller must not leave query planning running on QUERY_RUNTIME.
 struct AbortQueryOnDrop<T>(tokio::task::JoinHandle<T>);
@@ -248,33 +443,39 @@ impl InMemorySessionContext {
     }
 }
 
-async fn enough_available_memory() -> Result<(), ExecuteError> {
-    let mut s = System::new_with_specifics(
+fn current_memory_usage() -> u64 {
+    if let Some(usage) = [
+        "/sys/fs/cgroup/memory.current",
+        "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+    ]
+    .into_iter()
+    .find_map(|path| {
+        std::fs::read_to_string(path)
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()
+    }) {
+        return usage;
+    }
+
+    let system = System::new_with_specifics(
         RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()),
     );
-    let threshold = (PARSEABLE.options.memory_utilization_threshold / 100.0) as f64;
-    let f = async {
-        loop {
-            if let Some(cgroup) = s.cgroup_limits() {
-                if (cgroup.rss as f64) < threshold * (cgroup.total_memory as f64) {
-                    return;
-                }
-            } else {
-                s.refresh_memory();
-                if (s.used_memory() as f64) < threshold * (s.total_memory() as f64) {
-                    return;
-                }
-            }
-            tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-        }
-    };
-    if tokio::time::timeout(tokio::time::Duration::from_secs(10), f)
-        .await
-        .is_err()
-    {
-        Err(ExecuteError::ServerBusy)
-    } else {
-        Ok(())
+    system
+        .cgroup_limits()
+        .map_or_else(|| system.used_memory(), |cgroup| cgroup.rss)
+}
+
+async fn wait_for_memory_headroom() {
+    let memory_limit = detected_memory_limit();
+    let resume_threshold = memory_pressure_resume_threshold(
+        memory_limit,
+        PARSEABLE.options.memory_utilization_threshold,
+    );
+
+    while current_memory_usage() >= resume_threshold {
+        tokio::time::sleep(MEMORY_PRESSURE_POLL_INTERVAL).await;
     }
 }
 
@@ -283,15 +484,27 @@ async fn enough_available_memory() -> Result<(), ExecuteError> {
 pub async fn execute(query: Query, is_streaming: bool, tenant_id: &Option<String>) -> QueryResult {
     let id = tenant_id.clone();
 
-    // before executing query, check whether enough memory is available or not
-    // use resource check env var as gate
-    if PARSEABLE.options.resource_check_enabled {
-        enough_available_memory().await?;
-    }
+    let query_admission = acquire_query_admission(QueryAdmissionMode::Shared).await?;
     let mut task = AbortQueryOnDrop(QUERY_RUNTIME.spawn(async move {
         tokio::time::timeout(
             std::time::Duration::from_secs(PARSEABLE.options.sql_timeout),
-            query.execute(is_streaming, &id),
+            async {
+                let result = execute_attempt(&query, is_streaming, &id, query_admission).await;
+                let Err(error) = result else {
+                    return result;
+                };
+                if !should_retry_exclusively(is_streaming, &error) {
+                    return Err(error);
+                }
+
+                tracing::warn!(
+                    %error,
+                    "Retrying memory-constrained query with exclusive admission"
+                );
+                let exclusive_admission =
+                    acquire_query_admission(QueryAdmissionMode::Exclusive).await?;
+                execute_attempt(&query, is_streaming, &id, exclusive_admission).await
+            },
         )
         .await
         .map_err(|e| ExecuteError::Timeout(e, PARSEABLE.options.sql_timeout))?
@@ -301,19 +514,33 @@ pub async fn execute(query: Query, is_streaming: bool, tenant_id: &Option<String
         .expect("The Join should have been successful")
 }
 
-/// Stop polling DataFusion as soon as the result receiver is dropped. A
-/// detached partition task must not keep scanning after its client cancels.
+/// Stops forwarding as soon as the HTTP response is dropped. The bounded
+/// channel lets response backpressure reach every DataFusion partition.
 async fn forward_partition_batches(
     mut stream: SendableRecordBatchStream,
-    tx: tokio::sync::mpsc::UnboundedSender<Result<RecordBatch, DataFusionError>>,
+    tx: tokio::sync::mpsc::Sender<Result<RecordBatch, DataFusionError>>,
+    cancellation: CancellationToken,
+    cancelled_for_memory_pressure: Arc<AtomicBool>,
+    cancellation_error_sent: Arc<AtomicBool>,
 ) {
     loop {
         tokio::select! {
             biased;
+            _ = cancellation.cancelled() => {
+                if cancelled_for_memory_pressure.load(Ordering::Acquire)
+                    && !cancellation_error_sent.swap(true, Ordering::AcqRel)
+                {
+                    let _ = tx.send(Err(DataFusionError::ResourcesExhausted(
+                        "Query cancelled because memory utilization threshold was exceeded"
+                            .to_owned(),
+                    ))).await;
+                }
+                break;
+            },
             _ = tx.closed() => break,
             next = stream.next() => match next {
                 Some(batch) => {
-                    if tx.send(batch).is_err() {
+                    if tx.send(batch).await.is_err() {
                         break;
                     }
                 }
@@ -373,7 +600,9 @@ impl Query {
             .query_memory_pool_size
             .unwrap_or_else(|| default_query_memory_pool_size(detected_memory_limit()));
 
-        let runtime_config = runtime_config.with_memory_limit(pool_size, 1.0);
+        let memory_pool =
+            TrackConsumersPool::new(FairSpillPool::new(pool_size), NonZeroUsize::new(5).unwrap());
+        let runtime_config = runtime_config.with_memory_pool(Arc::new(memory_pool));
         let runtime = Arc::new(runtime_config.build().unwrap());
 
         // All the config options are explained here -
@@ -459,22 +688,18 @@ impl Query {
     /// if streaming is false, it returns a vector of record batches
     #[tracing::instrument(
         name = "datafusion.execute",
-        skip(self, is_streaming, tenant_id),
+        skip(self, is_streaming, tenant_id, query_admission),
         fields(
             db.system.name = "datafusion",
             db.operation.name = "SELECT",
         )
     )]
-    pub async fn execute(&self, is_streaming: bool, tenant_id: &Option<String>) -> QueryResult {
-        let mut query_admission = Some(
-            tokio::time::timeout(
-                QUERY_ADMISSION_WAIT,
-                QUERY_ADMISSION.clone().acquire_owned(),
-            )
-            .await
-            .map_err(|_| ExecuteError::ServerBusy)?
-            .map_err(|_| ExecuteError::ServerBusy)?,
-        );
+    async fn execute(
+        &self,
+        is_streaming: bool,
+        tenant_id: &Option<String>,
+        query_admission: QueryAdmissionGuard,
+    ) -> QueryResult {
         let ctx = QUERY_SESSION.get_ctx();
         let mut logical_plan = self.final_logical_plan(tenant_id);
         let (hot_tier_guards, guarded_hot_tier_streams) =
@@ -491,9 +716,9 @@ impl Query {
             .map(|f| f.name())
             .cloned()
             .collect_vec();
-
         if fields.is_empty() && !is_streaming {
-            return Ok((Either::Left(vec![]), fields));
+            let query_admission = Arc::new(query_admission);
+            return Ok((Either::Left(vec![]), fields, query_admission));
         }
 
         let plan = ctx.state().create_physical_plan(df.logical_plan()).await?;
@@ -524,30 +749,38 @@ impl Query {
                 plan: plan.clone(),
                 active_streams: AtomicUsize::new(output_partitions),
                 _hot_tier_guards: hot_tier_guards,
-                _query_admission: query_admission.take(),
             });
 
-            let partition_streams = execute_stream_partitioned(plan.clone(), task_ctx.clone())?;
+            let partition_streams = execute_stream_partitioned(plan.clone(), task_ctx)?;
+            let (tx, rx) = tokio::sync::mpsc::channel(output_partitions.max(1));
+            let cancellation = query_admission.pressure_cancellation.clone();
+            let cancelled_for_memory_pressure =
+                query_admission.cancelled_for_memory_pressure.clone();
+            let cancellation_error_sent = Arc::new(AtomicBool::new(false));
 
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<
-                Result<RecordBatch, datafusion::error::DataFusionError>,
-            >();
-
-            for s in partition_streams.into_iter() {
-                let wrapped =
-                    PartitionedMetricMonitor::new(s, monitor_state.clone(), tenant_id.clone());
-                let tx = tx.clone();
+            for stream in partition_streams {
+                let monitored =
+                    PartitionedMetricMonitor::new(stream, monitor_state.clone(), tenant_id.clone());
                 let span = tracing::Span::current();
-                tokio::spawn(forward_partition_batches(Box::pin(wrapped), tx).instrument(span));
+                tokio::spawn(
+                    forward_partition_batches(
+                        Box::pin(monitored),
+                        tx.clone(),
+                        cancellation.clone(),
+                        cancelled_for_memory_pressure.clone(),
+                        cancellation_error_sent.clone(),
+                    )
+                    .instrument(span),
+                );
             }
             drop(tx);
 
-            let merged = UnboundedReceiverStream::new(rx);
-            let final_stream = RecordBatchStreamAdapter::new(plan.schema(), merged);
+            let final_stream =
+                RecordBatchStreamAdapter::new(plan.schema(), ReceiverStream::new(rx));
             Either::Right(Box::pin(final_stream) as SendableRecordBatchStream)
         };
 
-        Ok((results, fields))
+        Ok((results, fields, Arc::new(query_admission)))
     }
 
     pub async fn get_dataframe(
@@ -1228,6 +1461,8 @@ pub mod error {
         Timeout(Elapsed, u64),
         #[error("Not enough memory available to serve the request")]
         ServerBusy,
+        #[error("All query execution slots are busy")]
+        AdmissionTimeout,
     }
 
     impl actix_web::ResponseError for ExecuteError {
@@ -1238,6 +1473,7 @@ pub mod error {
                 ExecuteError::StreamNotFound(_) => StatusCode::NOT_FOUND,
                 ExecuteError::Timeout(_, _) => StatusCode::REQUEST_TIMEOUT,
                 ExecuteError::ServerBusy => StatusCode::SERVICE_UNAVAILABLE,
+                ExecuteError::AdmissionTimeout => StatusCode::SERVICE_UNAVAILABLE,
             }
         }
 
@@ -1254,7 +1490,6 @@ struct MonitorState {
     plan: Arc<dyn ExecutionPlan>,
     active_streams: AtomicUsize,
     _hot_tier_guards: Vec<HotTierQueryGuard>,
-    _query_admission: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 /// A wrapper that monitors the ExecutionPlan and logs metrics when the stream finishes.
@@ -1343,26 +1578,73 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        AbortQueryOnDrop, DataFusionError, RecordBatch, RecordBatchStreamAdapter,
-        default_query_memory_pool_size, forward_partition_batches, is_count_projection,
-        max_concurrent_queries,
+        AbortQueryOnDrop, DataFusionError, QueryAdmissionGuard, QueryAdmissionMode, RecordBatch,
+        RecordBatchStreamAdapter, default_query_memory_pool_size, forward_partition_batches,
+        is_count_projection, memory_pressure_limit, memory_pressure_resume_threshold,
+        should_check_memory_pressure, should_retry_exclusively,
     };
+    use crate::query::error::ExecuteError;
     use crate::query::{
         CountConditions, CountsRequest, flatten_objects_for_count, resolve_stream_names,
     };
 
     #[test]
-    fn default_query_pool_keeps_server_headroom() {
+    fn default_query_pool_matches_main() {
         assert_eq!(
             default_query_memory_pool_size(1024 * 1024 * 1024),
-            128 * 1024 * 1024
+            1024 * 1024 * 1024 * 85 / 100
         );
     }
 
     #[test]
-    fn query_concurrency_is_bounded_by_memory() {
-        assert_eq!(max_concurrent_queries(1024 * 1024 * 1024), 1);
-        assert_eq!(max_concurrent_queries(16 * 1024 * 1024 * 1024), 4);
+    fn memory_pressure_check_is_disabled_at_full_threshold() {
+        assert!(!should_check_memory_pressure(true, 100.0));
+        assert!(!should_check_memory_pressure(false, 80.0));
+        assert!(should_check_memory_pressure(true, 80.0));
+    }
+
+    #[test]
+    fn memory_pressure_uses_hysteresis_for_new_queries() {
+        let gib = 1024 * 1024 * 1024;
+        let pressure_limit = memory_pressure_limit(32 * gib, 70.0);
+        assert_eq!(
+            memory_pressure_resume_threshold(32 * gib, 70.0),
+            (pressure_limit as f64 * 0.9) as u64
+        );
+    }
+
+    #[test]
+    fn only_batch_memory_failures_use_exclusive_retry() {
+        let exhausted = ExecuteError::Datafusion(DataFusionError::ResourcesExhausted(
+            "test pool exhausted".to_owned(),
+        ));
+        let wrapped_exhausted = ExecuteError::Datafusion(DataFusionError::Context(
+            "collect partition".to_owned(),
+            Box::new(DataFusionError::ResourcesExhausted(
+                "test pool exhausted".to_owned(),
+            )),
+        ));
+        assert!(should_retry_exclusively(false, &exhausted));
+        assert!(should_retry_exclusively(false, &wrapped_exhausted));
+        assert!(should_retry_exclusively(false, &ExecuteError::ServerBusy));
+        assert!(!should_retry_exclusively(true, &exhausted));
+        assert!(!should_retry_exclusively(true, &ExecuteError::ServerBusy));
+    }
+
+    #[tokio::test]
+    async fn exclusive_admission_owns_every_query_slot() {
+        let max_concurrent_queries = 5;
+        let semaphore =
+            std::sync::Arc::new(tokio::sync::Semaphore::new(max_concurrent_queries as usize));
+        let exclusive = semaphore
+            .clone()
+            .acquire_many_owned(QueryAdmissionMode::Exclusive.permits(max_concurrent_queries))
+            .await
+            .unwrap();
+
+        assert!(semaphore.clone().try_acquire_owned().is_err());
+        drop(exclusive);
+        assert!(semaphore.try_acquire_owned().is_ok());
     }
 
     #[test]
@@ -1374,7 +1656,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_partition_scan_stops_when_receiver_drops() {
+    async fn query_admission_releases_with_last_owner() {
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let monitor_stop = tokio_util::sync::CancellationToken::new();
+        let pressure_cancellation = tokio_util::sync::CancellationToken::new();
+        let permit = std::sync::Arc::new(QueryAdmissionGuard {
+            permit: Some(semaphore.clone().acquire_owned().await.unwrap()),
+            monitor_stop: monitor_stop.clone(),
+            pressure_cancellation: pressure_cancellation.clone(),
+            cancelled_for_memory_pressure: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                false,
+            )),
+        });
+        let response = permit.clone();
+
+        drop(permit);
+        assert!(semaphore.clone().try_acquire_owned().is_err());
+
+        drop(response);
+        assert!(semaphore.try_acquire_owned().is_ok());
+        assert!(monitor_stop.is_cancelled());
+        assert!(!pressure_cancellation.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn partition_scan_stops_when_receiver_drops() {
         let schema = std::sync::Arc::new(datafusion::arrow::datatypes::Schema::empty());
         let (polled_tx, polled_rx) = tokio::sync::oneshot::channel();
         let mut polled_tx = Some(polled_tx);
@@ -1385,8 +1691,14 @@ mod tests {
             std::task::Poll::<Option<Result<RecordBatch, DataFusionError>>>::Pending
         });
         let stream = RecordBatchStreamAdapter::new(schema, pending);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let worker = tokio::spawn(forward_partition_batches(Box::pin(stream), tx));
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let worker = tokio::spawn(forward_partition_batches(
+            Box::pin(stream),
+            tx,
+            tokio_util::sync::CancellationToken::new(),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ));
         tokio::time::timeout(std::time::Duration::from_secs(1), polled_rx)
             .await
             .expect("partition must be polled")
@@ -1396,6 +1708,35 @@ mod tests {
             .await
             .expect("partition must stop when its receiver drops")
             .expect("partition worker panicked");
+    }
+
+    #[tokio::test]
+    async fn memory_pressure_cancels_stream_with_resource_error() {
+        let schema = std::sync::Arc::new(datafusion::arrow::datatypes::Schema::empty());
+        let pending = futures::stream::pending::<Result<RecordBatch, DataFusionError>>();
+        let stream = RecordBatchStreamAdapter::new(schema, pending);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let cancelled_for_memory_pressure =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let worker = tokio::spawn(forward_partition_batches(
+            Box::pin(stream),
+            tx,
+            cancellation.clone(),
+            cancelled_for_memory_pressure,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ));
+
+        cancellation.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("cancellation error must arrive")
+            .expect("stream must send a cancellation error");
+        assert!(matches!(
+            result,
+            Err(DataFusionError::ResourcesExhausted(_))
+        ));
+        worker.await.expect("partition worker must stop");
     }
 
     #[tokio::test]
