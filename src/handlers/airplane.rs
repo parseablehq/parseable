@@ -234,6 +234,7 @@ impl FlightService for AirServiceImpl {
         let schema = Schema::try_merge(schemas).map_err(|err| Status::internal(err.to_string()))?;
          */
         // Taxi out airplane
+        query_admission.stop_memory_pressure_monitor();
         let out = into_flight_data(records).map(|response| {
             response.map(|stream| {
                 Box::pin(AdmissionGuardedFlightStream {

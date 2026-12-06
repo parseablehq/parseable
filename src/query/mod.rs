@@ -259,6 +259,13 @@ pub struct QueryAdmissionGuard {
     cancelled_for_memory_pressure: Arc<AtomicBool>,
 }
 
+impl QueryAdmissionGuard {
+    /// Stops memory-pressure cancellation while retaining the query admission permit.
+    pub fn stop_memory_pressure_monitor(&self) {
+        self.monitor_stop.cancel();
+    }
+}
+
 impl Drop for QueryAdmissionGuard {
     fn drop(&mut self) {
         self.monitor_stop.cancel();
@@ -1720,6 +1727,27 @@ mod tests {
         assert!(semaphore.try_acquire_owned().is_ok());
         assert!(monitor_stop.is_cancelled());
         assert!(!pressure_cancellation.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn stopping_pressure_monitor_retains_query_admission() {
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let monitor_stop = tokio_util::sync::CancellationToken::new();
+        let permit = QueryAdmissionGuard {
+            permit: Some(semaphore.clone().acquire_owned().await.unwrap()),
+            monitor_stop: monitor_stop.clone(),
+            pressure_cancellation: tokio_util::sync::CancellationToken::new(),
+            cancelled_for_memory_pressure: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                false,
+            )),
+        };
+
+        permit.stop_memory_pressure_monitor();
+
+        assert!(monitor_stop.is_cancelled());
+        assert!(semaphore.clone().try_acquire_owned().is_err());
+        drop(permit);
+        assert!(semaphore.try_acquire_owned().is_ok());
     }
 
     #[tokio::test]
