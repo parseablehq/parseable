@@ -1046,6 +1046,9 @@ pub struct CountsRequest {
     pub conditions: Option<CountConditions>,
 }
 
+/// Rows newer than this may still sit in staging, outside manifests.
+const COUNTS_STAGING_WINDOW_MINUTES: i64 = 5;
+
 fn quote_identifier(value: &str) -> String {
     format!("\"{}\"", value.replace('"', "\"\""))
 }
@@ -1179,6 +1182,120 @@ impl CountsRequest {
         }
 
         Ok(bounds)
+    }
+
+    /// True when the range ends at "now", whose minute in progress is cut off
+    /// by the minute-truncated end.
+    fn ends_now(&self) -> bool {
+        self.end_time.trim().eq_ignore_ascii_case("now")
+    }
+
+    /// Adds the bin still filling (from the last bin's end, one bin wide) when the
+    /// range ends at "now". Returns whether a bin was added; fill it with
+    /// `recount_staging_tail`, and drop it if that fails.
+    pub fn push_current_bin(&self, counts: &mut Vec<CountsRecord>) -> bool {
+        if !self.ends_now() {
+            return false;
+        }
+        let parse = |t: &str| {
+            DateTime::parse_from_rfc3339(t)
+                .ok()
+                .map(|t| t.with_timezone(&Utc))
+        };
+        let (Some(first), Some(last)) = (counts.first(), counts.last()) else {
+            return false;
+        };
+        let (Some(start), Some(end), Some(last_end)) = (
+            parse(&first.start_time),
+            parse(&first.end_time),
+            parse(&last.end_time),
+        ) else {
+            return false;
+        };
+        counts.push(CountsRecord {
+            start_time: last_end.to_rfc3339(),
+            end_time: (last_end + (end - start)).to_rfc3339(),
+            count: 0,
+        });
+        true
+    }
+
+    /// Manifests miss rows still in staging. Recount the bins that overlap the
+    /// staging window with SQL, which reads object store and staging, so these
+    /// bins replace the manifest counts. `run` executes the SQL and returns rows.
+    pub async fn recount_staging_tail<F, Fut>(
+        &self,
+        tenant_id: &Option<String>,
+        counts: &mut [CountsRecord],
+        run: F,
+    ) -> Result<(), QueryError>
+    where
+        F: FnOnce(crate::handlers::http::query::Query) -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<Value>, QueryError>>,
+    {
+        let parse = |t: &str| {
+            DateTime::parse_from_rfc3339(t)
+                .map(|t| t.with_timezone(&Utc))
+                .map_err(|e| QueryError::CustomError(e.to_string()))
+        };
+        let bins = counts
+            .iter()
+            .map(|c| Ok((parse(&c.start_time)?, parse(&c.end_time)?)))
+            .collect::<Result<Vec<_>, QueryError>>()?;
+
+        let now = Utc::now().timestamp();
+        let cutoff = DateTime::from_timestamp(now - now % 60, 0).unwrap_or_default()
+            - Duration::minutes(COUNTS_STAGING_WINDOW_MINUTES);
+        let Some(first) = bins.iter().position(|(_, end)| *end > cutoff) else {
+            return Ok(());
+        };
+        let Some(&(_, tail_end)) = bins.last() else {
+            return Ok(());
+        };
+
+        let time_partition = PARSEABLE
+            .get_stream(&self.stream, tenant_id)
+            .map_err(|err| anyhow::Error::msg(err.to_string()))?
+            .get_time_partition()
+            .unwrap_or_else(|| DEFAULT_TIMESTAMP_KEY.to_owned());
+        let sql = format!(
+            "SELECT to_unixtime(date_trunc('minute', {})) AS minute, COUNT(*) AS count FROM {} GROUP BY minute",
+            quote_identifier(&time_partition),
+            quote_identifier(&self.stream),
+        );
+        let rows = run(crate::handlers::http::query::Query {
+            query: sql,
+            start_time: bins[first].0.to_rfc3339(),
+            end_time: tail_end.to_rfc3339(),
+            send_null: false,
+            fields: true,
+            streaming: false,
+            filter_tags: None,
+        })
+        .await?;
+
+        let mut tail = vec![0u64; bins.len() - first];
+        for row in &rows {
+            let (Some(minute), Some(count)) = (
+                row.get("minute").and_then(Value::as_i64),
+                row.get("count").and_then(Value::as_u64),
+            ) else {
+                continue;
+            };
+            let Some(minute) = DateTime::from_timestamp(minute, 0) else {
+                continue;
+            };
+            if let Some(i) = bins[first..]
+                .iter()
+                .position(|(start, end)| *start <= minute && minute < *end)
+            {
+                tail[i] += count;
+            }
+        }
+        for (record, count) in counts[first..].iter_mut().zip(tail) {
+            record.count = count;
+        }
+        Ok(())
     }
 
     /// This function will get executed only if self.conditions is some
@@ -1916,6 +2033,45 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(conditions.top_k, Some(3));
+    }
+
+    #[test]
+    fn current_bin_only_when_ending_now() {
+        use super::CountsRecord;
+
+        let request = |end_time: &str| CountsRequest {
+            stream: "logs".to_string(),
+            start_time: "10m".to_string(),
+            end_time: end_time.to_string(),
+            num_bins: None,
+            conditions: None,
+        };
+        let bins = || {
+            vec![
+                CountsRecord {
+                    start_time: "2024-01-01T00:00:00+00:00".to_string(),
+                    end_time: "2024-01-01T00:05:00+00:00".to_string(),
+                    count: 1,
+                },
+                CountsRecord {
+                    start_time: "2024-01-01T00:05:00+00:00".to_string(),
+                    end_time: "2024-01-01T00:07:00+00:00".to_string(),
+                    count: 2,
+                },
+            ]
+        };
+
+        // One regular bin wide, starting where the last (remainder) bin ends.
+        let mut counts = bins();
+        assert!(request("now").push_current_bin(&mut counts));
+        assert_eq!(counts[2].start_time, "2024-01-01T00:07:00+00:00");
+        assert_eq!(counts[2].end_time, "2024-01-01T00:12:00+00:00");
+        assert_eq!(counts[2].count, 0);
+
+        let mut counts = bins();
+        assert!(!request("2024-01-01T00:07:00Z").push_current_bin(&mut counts));
+        assert_eq!(counts.len(), 2);
+        assert!(!request("now").push_current_bin(&mut Vec::new()));
     }
 
     #[tokio::test]
