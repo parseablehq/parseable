@@ -946,7 +946,7 @@ async fn execute_log_context_anchor_count(
         filter_tags: None,
     };
 
-    let (records, _) =
+    let (records, _, _query_admission) =
         get_records_and_fields_for_authorized_query(&query_request, authorized_datasets, tenant_id)
             .await?;
     let records = records.unwrap_or_default();
@@ -992,7 +992,7 @@ async fn execute_log_context_rows(
         filter_tags: None,
     };
 
-    let (records, _) =
+    let (records, _, _query_admission) =
         get_records_and_fields_for_authorized_query(&query_request, authorized_datasets, tenant_id)
             .await?;
     let records = records.unwrap_or_default();
