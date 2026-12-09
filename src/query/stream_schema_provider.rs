@@ -3451,6 +3451,16 @@ mod tests {
     fn timestamp_file_bounds_count_only_proven_matches() {
         let mut file = time_sorted_file("bounded.parquet", 10, 10, 20);
         file.num_rows = 4;
+        let filter = |op, value| {
+            Expr::BinaryExpr(BinaryExpr::new(
+                Box::new(Expr::Column("p_timestamp".into())),
+                op,
+                Box::new(Expr::Literal(
+                    ScalarValue::TimestampMillisecond(Some(value), None),
+                    None,
+                )),
+            ))
+        };
         for (op, value, expected) in [
             (Operator::Gt, 9, 4),
             (Operator::Gt, 10, 1),
@@ -3462,25 +3472,24 @@ mod tests {
             (Operator::Lt, 10, 0),
             (Operator::LtEq, 20, 4),
             (Operator::LtEq, 19, 1),
+            (Operator::Eq, 15, 0),
+            (Operator::NotEq, 15, 0),
         ] {
-            let filter = Expr::BinaryExpr(BinaryExpr::new(
-                Box::new(Expr::Column("p_timestamp".into())),
-                op,
-                Box::new(Expr::Literal(
-                    ScalarValue::TimestampMillisecond(Some(value), None),
-                    None,
-                )),
-            ));
             assert_eq!(
-                super::matching_rows_lower_bound(&file, &[filter], None),
+                super::matching_rows_lower_bound(&file, &[filter(op, value)], None),
                 expected,
                 "{op:?} {value}"
             );
         }
-        let filter = Expr::Column("p_timestamp".into()).gt_eq(Expr::Literal(
-            ScalarValue::TimestampMillisecond(Some(10), None),
-            None,
-        ));
+        // The same endpoint must establish every conjunct, including unsupported ones.
+        let conjunction_bounds = [
+            [filter(Operator::Gt, 10), filter(Operator::Lt, 20)],
+            [filter(Operator::GtEq, 10), filter(Operator::NotEq, 15)],
+            [filter(Operator::NotEq, 15), filter(Operator::GtEq, 10)],
+        ]
+        .map(|filters| super::matching_rows_lower_bound(&file, &filters, None));
+        assert_eq!(conjunction_bounds, [0; 3]);
+        let filter = filter(Operator::GtEq, 10);
         file.columns[0].null_count = None;
         assert_eq!(
             super::matching_rows_lower_bound(&file, &[filter.clone()], None),
