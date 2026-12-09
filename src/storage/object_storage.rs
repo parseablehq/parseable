@@ -266,14 +266,22 @@ fn update_storage_metrics(
         .metadata()
         .map(|m| m.len())
         .map_err(|e| ObjectStorageError::Custom(format!("metadata failed for {filename}: {e}")))?;
+    let storage_format =
+        crate::stats::storage_format_label(stream_name, &Some(tenant_id.to_string()));
     STORAGE_SIZE
-        .with_label_values(&["data", stream_name, "parquet", tenant_id])
+        .with_label_values(&["data", stream_name, storage_format, tenant_id])
         .add(compressed_size as i64);
     EVENTS_STORAGE_SIZE_DATE
-        .with_label_values(&["data", stream_name, "parquet", file_date_part, tenant_id])
+        .with_label_values(&[
+            "data",
+            stream_name,
+            storage_format,
+            file_date_part,
+            tenant_id,
+        ])
         .inc_by(compressed_size);
     LIFETIME_EVENTS_STORAGE_SIZE
-        .with_label_values(&["data", stream_name, "parquet", tenant_id])
+        .with_label_values(&["data", stream_name, storage_format, tenant_id])
         .add(compressed_size as i64);
 
     // billing metrics for parquet storage

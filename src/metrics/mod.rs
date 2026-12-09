@@ -1125,7 +1125,14 @@ fn prom_process_metrics(metrics: &PrometheusMetrics) {
 #[cfg(not(target_os = "linux"))]
 fn prom_process_metrics(_metrics: &PrometheusMetrics) {}
 
-pub async fn fetch_stats_from_storage(stream_name: &str, stats: FullStats, tenant_id: &str) {
+/// `storage_format` is the dataset's data format id, used as the storage
+/// metrics' format label.
+pub async fn fetch_stats_from_storage(
+    stream_name: &str,
+    stats: FullStats,
+    tenant_id: &str,
+    storage_format: &str,
+) {
     EVENTS_INGESTED
         .with_label_values(&[stream_name, "json", tenant_id])
         .set(stats.current_stats.events as i64);
@@ -1133,7 +1140,7 @@ pub async fn fetch_stats_from_storage(stream_name: &str, stats: FullStats, tenan
         .with_label_values(&[stream_name, "json", tenant_id])
         .set(stats.current_stats.ingestion as i64);
     STORAGE_SIZE
-        .with_label_values(&["data", stream_name, "parquet", tenant_id])
+        .with_label_values(&["data", stream_name, storage_format, tenant_id])
         .set(stats.current_stats.storage as i64);
     EVENTS_DELETED
         .with_label_values(&[stream_name, "json", tenant_id])
@@ -1142,7 +1149,7 @@ pub async fn fetch_stats_from_storage(stream_name: &str, stats: FullStats, tenan
         .with_label_values(&[stream_name, "json", tenant_id])
         .set(stats.deleted_stats.ingestion as i64);
     DELETED_EVENTS_STORAGE_SIZE
-        .with_label_values(&["data", stream_name, "parquet", tenant_id])
+        .with_label_values(&["data", stream_name, storage_format, tenant_id])
         .set(stats.deleted_stats.storage as i64);
 
     LIFETIME_EVENTS_INGESTED
@@ -1152,7 +1159,7 @@ pub async fn fetch_stats_from_storage(stream_name: &str, stats: FullStats, tenan
         .with_label_values(&[stream_name, "json", tenant_id])
         .set(stats.lifetime_stats.ingestion as i64);
     LIFETIME_EVENTS_STORAGE_SIZE
-        .with_label_values(&["data", stream_name, "parquet", tenant_id])
+        .with_label_values(&["data", stream_name, storage_format, tenant_id])
         .set(stats.lifetime_stats.storage as i64);
 }
 

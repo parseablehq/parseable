@@ -134,7 +134,7 @@ async fn get_stats(
             stats.current_stats.storage,
             stats.lifetime_stats.storage,
             stats.deleted_stats.storage,
-            "parquet",
+            crate::stats::storage_format_label(stream_name, tenant_id),
         );
 
         QueriedStats::new(stream_name, time, ingestion_stats, storage_stats)

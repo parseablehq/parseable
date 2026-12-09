@@ -488,7 +488,7 @@ pub async fn setup_logstream_metadata(
         ..
     } = serde_json::from_value(stream_metadata_value).unwrap_or_default();
     // Fail loudly rather than write a dataset in a format it was not created with.
-    crate::parseable::data_format::resolve(&data_format)?;
+    let storage_format = crate::parseable::data_format::resolve(&data_format)?.extension();
 
     update_data_type_time_partition(arrow_schema, time_partition.as_ref()).await?;
     PARSEABLE
@@ -499,12 +499,14 @@ pub async fn setup_logstream_metadata(
         stream,
         stats,
         tenant_id.as_deref().unwrap_or(DEFAULT_TENANT),
+        storage_format,
     )
     .await;
     load_daily_metrics(
         &snapshot.manifest_list,
         stream,
         tenant_id.as_deref().unwrap_or(DEFAULT_TENANT),
+        storage_format,
     );
 
     let schema = PARSEABLE

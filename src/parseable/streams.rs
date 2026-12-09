@@ -2204,7 +2204,12 @@ impl Stream {
             .with_label_values(&["staging", &self.stream_name, "arrows", tenant_str])
             .set(0);
         metrics::STORAGE_SIZE
-            .with_label_values(&["staging", &self.stream_name, "parquet", tenant_str])
+            .with_label_values(&[
+                "staging",
+                &self.stream_name,
+                self.data_extension(),
+                tenant_str,
+            ])
             .set(0);
     }
 

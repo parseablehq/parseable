@@ -874,7 +874,7 @@ pub async fn fetch_stats_from_ingestors(
             storage_size,
             lifetime_storage_size,
             deleted_storage_size,
-            "parquet",
+            crate::stats::storage_format_label(stream_name, tenant_id),
         ),
     );
 
