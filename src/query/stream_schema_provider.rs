@@ -3372,9 +3372,39 @@ mod tests {
         // Every filter must be proven, including filters on other columns.
         let unknown_filter =
             Expr::Column("id".into()).eq(Expr::Literal(ScalarValue::Int32(Some(1)), None));
-        let selected =
-            super::limit_manifest_files(files.clone(), &[filter, unknown_filter], Some(1), None);
+        let selected = super::limit_manifest_files(
+            files.clone(),
+            &[filter.clone(), unknown_filter],
+            Some(1),
+            None,
+        );
         assert_eq!(selected.len(), files.len());
+
+        // Matching endpoints on distinct columns need not belong to the same row.
+        let mut multi_column_files = files.clone();
+        for file in &mut multi_column_files {
+            let mut column = file.columns[0].clone();
+            column.name = "event_time".to_owned();
+            file.columns.push(column);
+        }
+        let event_filter = Expr::Column("event_time".into()).gt(Expr::Literal(
+            ScalarValue::TimestampMillisecond(Some(0), None),
+            None,
+        ));
+        let selected_lengths = [
+            [filter.clone(), event_filter.clone()],
+            [event_filter, filter],
+        ]
+        .map(|filters| {
+            super::limit_manifest_files(
+                multi_column_files.clone(),
+                &filters,
+                Some(2),
+                Some("event_time"),
+            )
+            .len()
+        });
+        assert_eq!(selected_lengths, [files.len(); 2]);
 
         // Unfiltered scans can still stop once the file row counts cover the limit.
         let selected = super::limit_manifest_files(files, &[], Some(2), None);
