@@ -1381,7 +1381,12 @@ pub async fn collect_from_snapshot(
         .collect();
 
     let manifest_files = prune_manifest_files(manifest_files, filters, schema, state);
-    Ok(limit_manifest_files(manifest_files, filters, limit, time_partition))
+    Ok(limit_manifest_files(
+        manifest_files,
+        filters,
+        limit,
+        time_partition,
+    ))
 }
 
 fn limit_manifest_files(
