@@ -26,7 +26,7 @@ use chrono::NaiveDateTime;
 use chrono::{DateTime, Duration, Utc};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::SchemaProvider;
-use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::error::DataFusionError;
 use datafusion::execution::disk_manager::DiskManager;
 use datafusion::execution::memory_pool::{FairSpillPool, TrackConsumersPool};
@@ -35,8 +35,8 @@ use datafusion::execution::{
 };
 use datafusion::logical_expr::expr::Alias;
 use datafusion::logical_expr::{
-    Aggregate, Explain, Filter, LogicalPlan, PlanType, Projection, ScalarUDF, TableSource,
-    ToStringifiedPlan,
+    Aggregate, Analyze, Explain, Filter, Limit, LogicalPlan, LogicalPlanBuilder, PlanType,
+    Projection, ScalarUDF, TableSource, ToStringifiedPlan,
 };
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
@@ -836,6 +836,22 @@ impl Query {
         // we by knowing this plan is not in the optimization procees chose to overwrite the stringified plan
 
         match self.raw_logical_plan.clone() {
+            LogicalPlan::Analyze(plan) => {
+                let transformed = transform(
+                    plan.input.as_ref().clone(),
+                    self.time_range.start.naive_utc(),
+                    self.time_range.end.naive_utc(),
+                    tenant_id,
+                );
+                LogicalPlan::Analyze(Analyze {
+                    verbose: plan.verbose,
+                    format: plan.format,
+                    input: Arc::new(default_latest_order(transformed.data)),
+                    schema: plan.schema,
+                    analyze_level: plan.analyze_level,
+                    analyze_categories: plan.analyze_categories,
+                })
+            }
             LogicalPlan::Explain(plan) => {
                 let transformed = transform(
                     plan.plan.as_ref().clone(),
@@ -843,28 +859,27 @@ impl Query {
                     self.time_range.end.naive_utc(),
                     tenant_id,
                 );
+                let transformed = default_latest_order(transformed.data);
                 LogicalPlan::Explain(Explain {
                     explain_format: plan.explain_format,
                     verbose: plan.verbose,
                     show_statistics: plan.show_statistics,
                     stringified_plans: vec![
-                        transformed
-                            .data
-                            .to_stringified(PlanType::InitialLogicalPlan),
+                        transformed.to_stringified(PlanType::InitialLogicalPlan),
                     ],
-                    plan: Arc::new(transformed.data),
+                    plan: Arc::new(transformed),
                     schema: plan.schema,
                     logical_optimization_succeeded: plan.logical_optimization_succeeded,
                 })
             }
             x => {
-                transform(
+                let transformed = transform(
                     x,
                     self.time_range.start.naive_utc(),
                     self.time_range.end.naive_utc(),
                     tenant_id,
-                )
-                .data
+                );
+                default_latest_order(transformed.data)
             }
         }
     }
@@ -905,6 +920,74 @@ impl Query {
             _ => None,
         }
     }
+}
+
+/// Apply the UI/API default for event-list queries: newest rows first.
+///
+/// This is deliberately limited to a top-level, bounded row-preserving query.
+/// Aggregate, time-series, distinct, window, set-operation, and explicitly
+/// sorted plans do not match this shape and retain their SQL ordering semantics.
+/// `LogicalPlanBuilder::sort` carries `p_timestamp` through an existing
+/// projection as a hidden column and projects it away again after sorting.
+fn default_latest_order(plan: LogicalPlan) -> LogicalPlan {
+    let LogicalPlan::Limit(limit) = &plan else {
+        return plan;
+    };
+    if limit.fetch.is_none() || !is_event_row_plan(limit.input.as_ref()) {
+        return plan;
+    }
+
+    let sorted = LogicalPlanBuilder::from(limit.input.as_ref().clone())
+        .sort([col(DEFAULT_TIMESTAMP_KEY).sort(false, false)])
+        .and_then(LogicalPlanBuilder::build);
+    let Ok(sorted) = sorted else {
+        return plan;
+    };
+
+    LogicalPlan::Limit(Limit {
+        skip: limit.skip.clone(),
+        fetch: limit.fetch.clone(),
+        input: Arc::new(sorted),
+    })
+}
+
+/// True only for a single-table plan made exclusively of row-preserving nodes.
+/// In particular, encountering an existing Sort returns false so explicit SQL
+/// ordering always wins.
+fn is_event_row_plan(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Projection(projection) => {
+            !projection.expr.iter().any(contains_subquery)
+                && is_event_row_plan(projection.input.as_ref())
+        }
+        LogicalPlan::Filter(filter) => {
+            !contains_subquery(&filter.predicate) && is_event_row_plan(filter.input.as_ref())
+        }
+        LogicalPlan::SubqueryAlias(alias) => is_event_row_plan(alias.input.as_ref()),
+        LogicalPlan::TableScan(scan) => {
+            !scan.filters.iter().any(contains_subquery)
+                && scan
+                    .source
+                    .schema()
+                    .fields()
+                    .iter()
+                    .any(|field| field.name() == DEFAULT_TIMESTAMP_KEY)
+        }
+        _ => false,
+    }
+}
+
+fn contains_subquery(expr: &Expr) -> bool {
+    expr.exists(|expr| {
+        Ok(matches!(
+            expr,
+            Expr::Exists(_)
+                | Expr::InSubquery(_)
+                | Expr::SetComparison(_)
+                | Expr::ScalarSubquery(_)
+        ))
+    })
+    .unwrap_or(true)
 }
 
 /// Pins the queried time range for every hot-tier stream referenced by the query, including
@@ -1729,9 +1812,10 @@ mod tests {
 
     use super::{
         AbortQueryOnDrop, DataFusionError, QueryAdmissionGuard, QueryAdmissionMode, RecordBatch,
-        RecordBatchStreamAdapter, default_query_memory_pool_size, forward_partition_batches,
-        is_count_projection, memory_pressure_limit, memory_pressure_resume_threshold,
-        run_with_query_timeout, should_check_memory_pressure, should_retry_exclusively,
+        RecordBatchStreamAdapter, default_latest_order, default_query_memory_pool_size,
+        forward_partition_batches, is_count_projection, memory_pressure_limit,
+        memory_pressure_resume_threshold, run_with_query_timeout, should_check_memory_pressure,
+        should_retry_exclusively,
     };
     use crate::query::error::ExecuteError;
     use crate::query::{
@@ -1820,6 +1904,136 @@ mod tests {
             .alias("count(*)")
             .alias("rows");
         assert!(is_count_projection(&expr));
+    }
+
+    #[tokio::test]
+    async fn bounded_event_rows_default_to_latest_without_returning_timestamp() {
+        use std::sync::Arc;
+
+        use datafusion::arrow::{
+            array::{Int64Array, StringArray},
+            datatypes::{DataType, Field, Schema},
+        };
+        use datafusion::datasource::MemTable;
+        use datafusion::prelude::SessionContext;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("p_timestamp", DataType::Int64, false),
+            Field::new("message", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 3, 2])),
+                Arc::new(StringArray::from(vec!["old", "newest", "middle"])),
+            ],
+        )
+        .unwrap();
+        let table = MemTable::try_new(schema, vec![vec![batch]]).unwrap();
+        let context = SessionContext::new();
+        context.register_table("logs", Arc::new(table)).unwrap();
+
+        let raw = context
+            .state()
+            .create_logical_plan("SELECT message FROM logs LIMIT 2")
+            .await
+            .unwrap();
+        let plan = default_latest_order(raw);
+        let display = plan.display_indent().to_string();
+        assert!(
+            display.contains("Sort: logs.p_timestamp DESC NULLS LAST"),
+            "{display}"
+        );
+        assert_eq!(
+            plan.schema()
+                .fields()
+                .iter()
+                .map(|field| field.name().as_str())
+                .collect::<Vec<_>>(),
+            ["message"]
+        );
+
+        let batches = context
+            .execute_logical_plan(plan)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let messages = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap()
+                    .iter()
+                    .map(|value| value.unwrap().to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(messages, ["newest", "middle"]);
+    }
+
+    #[tokio::test]
+    async fn default_latest_does_not_change_aggregate_or_explicit_order() {
+        use std::sync::Arc;
+
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::datasource::MemTable;
+        use datafusion::prelude::SessionContext;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("p_timestamp", DataType::Int64, false),
+            Field::new("message", DataType::Utf8, false),
+        ]));
+        let table = MemTable::try_new(schema.clone(), vec![vec![]]).unwrap();
+        let other = MemTable::try_new(schema, vec![vec![]]).unwrap();
+        let context = SessionContext::new();
+        context.register_table("logs", Arc::new(table)).unwrap();
+        context.register_table("other", Arc::new(other)).unwrap();
+
+        let aggregate = context
+            .state()
+            .create_logical_plan("SELECT COUNT(*) FROM logs LIMIT 1")
+            .await
+            .unwrap();
+        let aggregate = default_latest_order(aggregate);
+        assert!(!aggregate.display_indent().to_string().contains("Sort:"));
+
+        let explicit = context
+            .state()
+            .create_logical_plan("SELECT message FROM logs ORDER BY message ASC LIMIT 2")
+            .await
+            .unwrap();
+        let explicit = default_latest_order(explicit);
+        let display = explicit.display_indent().to_string();
+        assert!(
+            display.contains("Sort: logs.message ASC NULLS LAST"),
+            "{display}"
+        );
+        assert!(!display.contains("p_timestamp DESC"), "{display}");
+
+        let join = context
+            .state()
+            .create_logical_plan(
+                "SELECT logs.message FROM logs JOIN other ON logs.message = other.message LIMIT 2",
+            )
+            .await
+            .unwrap();
+        let join = default_latest_order(join);
+        assert!(!join.display_indent().to_string().contains("Sort:"));
+
+        let subquery = context
+            .state()
+            .create_logical_plan(
+                "SELECT message FROM logs WHERE p_timestamp > (SELECT MAX(p_timestamp) FROM other) LIMIT 2",
+            )
+            .await
+            .unwrap();
+        let subquery = default_latest_order(subquery);
+        assert!(!subquery.display_indent().to_string().contains("Sort:"));
     }
 
     #[tokio::test]

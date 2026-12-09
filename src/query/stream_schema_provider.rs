@@ -17,17 +17,24 @@
  */
 
 use std::{
-    any::Any, cmp::Reverse, collections::HashMap, io::BufReader, ops::Bound, path::PathBuf,
+    any::Any,
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+    io::BufReader,
+    ops::Bound,
+    path::PathBuf,
     sync::Arc,
 };
 
+use arrow_array::{ArrayRef, BooleanArray, UInt64Array};
 use arrow_ipc::reader::StreamReader;
 use arrow_schema::{SchemaRef, SortOptions};
 use chrono::{DateTime, NaiveDateTime, TimeDelta, Timelike, Utc};
 use datafusion::{
     catalog::{SchemaProvider, Session},
     common::{
-        Constraints, ToDFSchema,
+        Column as DFColumn, Constraints, ToDFSchema,
+        pruning::PruningStatistics,
         stats::Precision,
         tree_node::{TreeNode, TreeNodeRecursion},
     },
@@ -47,16 +54,21 @@ use datafusion::{
     },
     physical_expr::{
         Distribution, EquivalenceProperties, LexOrdering, OrderingRequirements, PhysicalExpr,
-        PhysicalSortExpr, create_physical_expr, expressions::col,
+        PhysicalSortExpr, create_physical_expr,
+        expressions::{Column as PhysicalColumn, col},
     },
+    physical_optimizer::pruning::PruningPredicateBuilder,
     physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
-        PlanProperties, SendableRecordBatchStream, Statistics,
+        PlanProperties, SendableRecordBatchStream, SortOrderPushdownResult, Statistics,
         coalesce_partitions::CoalescePartitionsExec,
         empty::EmptyExec,
         execution_plan::{Boundedness, EmissionType},
         filter::FilterExecBuilder,
-        filter_pushdown::{FilterDescription, FilterPushdownPhase},
+        filter_pushdown::{
+            ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation,
+        },
+        metrics::MetricsSet,
         projection::ProjectionExec,
         sorts::{sort::SortExec, sort_preserving_merge::SortPreservingMergeExec},
         statistics::{ChildStats, StatisticsArgs},
@@ -312,7 +324,16 @@ pub fn balanced_file_groups(manifest_files: Vec<File>, target_partitions: usize)
 
 /// Discard unverified footer ordering so sorts and TopK cannot trust the scan.
 pub fn without_output_ordering(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
-    if plan.output_ordering().is_none() {
+    without_output_ordering_with_sort_input(plan, None)
+}
+
+/// Hide unverified scan ordering while retaining a serial, statistics-ordered
+/// scan that can be selected only when DataFusion pushes down a matching sort.
+fn without_output_ordering_with_sort_input(
+    plan: Arc<dyn ExecutionPlan>,
+    sort_input: Option<(String, Arc<dyn ExecutionPlan>)>,
+) -> Arc<dyn ExecutionPlan> {
+    if plan.output_ordering().is_none() && sort_input.is_none() {
         return plan;
     }
     let properties = PlanProperties::new(
@@ -323,6 +344,7 @@ pub fn without_output_ordering(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn Executio
     );
     Arc::new(UnorderedExec {
         input: plan,
+        sort_input,
         properties: Arc::new(properties),
     })
 }
@@ -330,7 +352,134 @@ pub fn without_output_ordering(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn Executio
 #[derive(Debug)]
 struct UnorderedExec {
     input: Arc<dyn ExecutionPlan>,
+    /// Alternative one-partition scan selected only for descending TopK on
+    /// the stream time column. The outer Sort remains for correctness.
+    sort_input: Option<(String, Arc<dyn ExecutionPlan>)>,
     properties: Arc<PlanProperties>,
+}
+
+/// UnionExec intentionally does not push sort requirements into its children:
+/// concatenating individually sorted inputs is not globally sorted. For TopK,
+/// inexact branch pushdown is still useful and safe because the outer SortExec
+/// remains. This wrapper enables that optimization without advertising order.
+#[derive(Debug)]
+struct SortPushdownUnionExec {
+    input: Arc<dyn ExecutionPlan>,
+}
+
+impl SortPushdownUnionExec {
+    fn try_new(inputs: Vec<Arc<dyn ExecutionPlan>>) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(Self {
+            input: UnionExec::try_new(inputs)?,
+        }))
+    }
+}
+
+impl DisplayAs for SortPushdownUnionExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "SortPushdownUnionExec")
+    }
+}
+
+impl ExecutionPlan for SortPushdownUnionExec {
+    fn name(&self) -> &str {
+        "SortPushdownUnionExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        self.input.properties()
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        self.input.children()
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        Self::try_new(children)
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> DataFusionResult<SendableRecordBatchStream> {
+        self.input.execute(partition, context)
+    }
+
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DataFusionResult<TreeNodeRecursion>,
+    ) -> DataFusionResult<TreeNodeRecursion> {
+        self.input.apply_expressions(f)
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        self.input.metrics()
+    }
+
+    fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
+        self.input.child_stats_requests(partition)
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        input_stats: &[Arc<Statistics>],
+        args: &StatisticsArgs,
+    ) -> DataFusionResult<Arc<Statistics>> {
+        self.input.statistics_from_inputs(input_stats, args)
+    }
+
+    fn gather_filters_for_pushdown(
+        &self,
+        phase: FilterPushdownPhase,
+        parent_filters: Vec<Arc<dyn PhysicalExpr>>,
+        config: &ConfigOptions,
+    ) -> DataFusionResult<FilterDescription> {
+        self.input
+            .gather_filters_for_pushdown(phase, parent_filters, config)
+    }
+
+    fn handle_child_pushdown_result(
+        &self,
+        phase: FilterPushdownPhase,
+        child_pushdown_result: ChildPushdownResult,
+        config: &ConfigOptions,
+    ) -> DataFusionResult<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
+        let mut propagation =
+            self.input
+                .handle_child_pushdown_result(phase, child_pushdown_result, config)?;
+        if let Some(updated) = propagation.updated_node.take() {
+            propagation.updated_node = Some(Arc::new(Self { input: updated }));
+        }
+        Ok(propagation)
+    }
+
+    fn try_pushdown_sort(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> DataFusionResult<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
+        let mut changed = false;
+        let mut inputs = Vec::with_capacity(self.children().len());
+        for input in self.children() {
+            match input.try_pushdown_sort(order)? {
+                SortOrderPushdownResult::Exact { inner }
+                | SortOrderPushdownResult::Inexact { inner } => {
+                    changed = true;
+                    inputs.push(inner);
+                }
+                SortOrderPushdownResult::Unsupported => inputs.push(Arc::clone(input)),
+            }
+        }
+        if !changed {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        }
+        Ok(SortOrderPushdownResult::Inexact {
+            inner: UnionExec::try_new(inputs)?,
+        })
+    }
 }
 
 impl DisplayAs for UnorderedExec {
@@ -370,7 +519,10 @@ impl ExecutionPlan for UnorderedExec {
                 "UnorderedExec requires one child".to_owned(),
             ));
         }
-        Ok(without_output_ordering(children.remove(0)))
+        Ok(without_output_ordering_with_sort_input(
+            children.remove(0),
+            self.sort_input.clone(),
+        ))
     }
 
     fn execute(
@@ -404,7 +556,27 @@ impl ExecutionPlan for UnorderedExec {
         Ok(self
             .input
             .repartitioned(target_partitions, config)?
-            .map(without_output_ordering))
+            .map(|input| without_output_ordering_with_sort_input(input, self.sort_input.clone())))
+    }
+
+    fn try_swapping_with_projection(
+        &self,
+        projection: &ProjectionExec,
+    ) -> DataFusionResult<Option<Arc<dyn ExecutionPlan>>> {
+        let Some(input) = self.input.try_swapping_with_projection(projection)? else {
+            return Ok(None);
+        };
+
+        let sort_input = match &self.sort_input {
+            Some((column, alternative)) => alternative
+                .try_swapping_with_projection(projection)?
+                .map(|alternative| (column.clone(), alternative)),
+            None => None,
+        };
+
+        Ok(Some(without_output_ordering_with_sort_input(
+            input, sort_input,
+        )))
     }
 
     fn gather_filters_for_pushdown(
@@ -415,6 +587,75 @@ impl ExecutionPlan for UnorderedExec {
     ) -> DataFusionResult<FilterDescription> {
         FilterDescription::from_children(parent_filters, &self.children())
     }
+
+    fn try_pushdown_sort(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> DataFusionResult<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
+        let Some((_, input)) = self
+            .sort_input
+            .as_ref()
+            .filter(|(column, _)| sort_starts_with_desc_column(order, column))
+        else {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        };
+        Ok(SortOrderPushdownResult::Inexact {
+            inner: Arc::clone(input),
+        })
+    }
+}
+
+fn sort_starts_with_desc_column(order: &[PhysicalSortExpr], column: &str) -> bool {
+    order.first().is_some_and(|sort| {
+        sort.options.descending
+            && sort
+                .expr
+                .downcast_ref::<PhysicalColumn>()
+                .is_some_and(|expr| expr.name() == column)
+    })
+}
+
+fn timestamp_sort_key(value: &ScalarValue) -> Option<i128> {
+    match value {
+        ScalarValue::TimestampSecond(Some(value), _) => Some(i128::from(*value) * 1_000_000_000),
+        ScalarValue::TimestampMillisecond(Some(value), _) => Some(i128::from(*value) * 1_000_000),
+        ScalarValue::TimestampMicrosecond(Some(value), _) => Some(i128::from(*value) * 1_000),
+        ScalarValue::TimestampNanosecond(Some(value), _) => Some(i128::from(*value)),
+        _ => None,
+    }
+}
+
+/// Flatten balanced scan groups into one lazy stream ordered by the exact
+/// maximum stream timestamp of each file. The outer TopK remains responsible
+/// for correctness when file time ranges overlap.
+fn topk_time_file_group(
+    partitions: &[Vec<PartitionedFile>],
+    time_column_index: usize,
+) -> Option<Vec<FileGroup>> {
+    let mut files = partitions.iter().flatten().cloned().collect_vec();
+    if files.len() < 2 {
+        return None;
+    }
+
+    let keys = files
+        .iter()
+        .map(|file| {
+            let statistics = file.statistics.as_ref()?;
+            let column = statistics.column_statistics.get(time_column_index)?;
+            let Precision::Exact(maximum) = &column.max_value else {
+                return None;
+            };
+            timestamp_sort_key(maximum)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    files = files
+        .into_iter()
+        .zip(keys)
+        .sorted_by_key(|(_, maximum)| Reverse(*maximum))
+        .map(|(file, _)| file)
+        .collect();
+
+    Some(vec![FileGroup::new(files)])
 }
 
 impl StandardTableProvider {
@@ -435,6 +676,14 @@ impl StandardTableProvider {
         let (file_format, file_source) =
             build_parquet_scan_components(self.schema.clone(), filters, state)?;
 
+        let time_column = time_partition.as_deref().unwrap_or(DEFAULT_TIMESTAMP_KEY);
+        let topk_file_groups = self
+            .schema
+            .index_of(time_column)
+            .ok()
+            .filter(|index| projection.is_none_or(|projection| projection.contains(index)))
+            .and_then(|index| topk_time_file_group(&partitions, index));
+
         // create file groups from vec file partitions
         let file_groups = partitions.into_iter().map(FileGroup::new).collect_vec();
 
@@ -444,14 +693,14 @@ impl StandardTableProvider {
         #[cfg(not(test))]
         let batch_size = PARSEABLE.options.execution_batch_size;
 
-        let mut conf_builder = FileScanConfigBuilder::new(object_store_url, file_source.into())
-            .with_statistics(statistics)
-            .with_batch_size(Some(batch_size))
-            .with_constraints(Constraints::default())
-            .with_file_groups(file_groups);
+        let mut conf_builder =
+            FileScanConfigBuilder::new(object_store_url.clone(), file_source.clone().into())
+                .with_statistics(statistics.clone())
+                .with_batch_size(Some(batch_size))
+                .with_constraints(Constraints::default())
+                .with_file_groups(file_groups);
 
         if output_ordered_by_time {
-            let time_column = time_partition.as_deref().unwrap_or(DEFAULT_TIMESTAMP_KEY);
             let sort_expr = PhysicalSortExpr {
                 expr: col(time_column, &self.schema)?,
                 options: SortOptions {
@@ -485,7 +734,48 @@ impl StandardTableProvider {
             )
             .await?;
 
-        execution_plans.push(without_output_ordering(plan));
+        let sort_input = if let Some(file_groups) = topk_file_groups {
+            let mut builder = FileScanConfigBuilder::new(object_store_url, file_source.into())
+                .with_statistics(statistics)
+                .with_batch_size(Some(batch_size))
+                .with_constraints(Constraints::default())
+                .with_file_groups(file_groups)
+                // Keep one sequential file stream. Its order is only a
+                // TopK search preference; no output ordering is claimed.
+                .with_preserve_order(true)
+                .with_output_partitioning(Some(Partitioning::UnknownPartitioning(1)));
+            if let Some(proj_indices) = projection {
+                builder = builder.with_projection_indices(Some(proj_indices.to_vec()))?;
+            }
+            if let Some(lim) = limit {
+                builder = builder.with_limit(Some(lim));
+            }
+            let alternative = file_format
+                .create_physical_plan(state, builder.build())
+                .await?;
+            // The primary branch may absorb an inexact logical filter during
+            // physical filter pushdown. The alternative branch is not an
+            // execution-plan child and therefore does not participate in that
+            // rewrite. Retain an exact filter on the alternative itself so
+            // selecting it during sort pushdown can never drop predicates.
+            let alternative: Arc<dyn ExecutionPlan> =
+                if let Some(expr) = conjunction(filters.to_vec()) {
+                    let predicate = create_physical_expr(
+                        &expr,
+                        &alternative.schema().as_ref().clone().to_dfschema()?,
+                        state.execution_props(),
+                        &PhysicalPlanningContext::default(),
+                    )?;
+                    Arc::new(FilterExecBuilder::new(predicate, alternative).build()?)
+                } else {
+                    alternative
+                };
+            Some((time_column.to_owned(), alternative))
+        } else {
+            None
+        };
+
+        execution_plans.push(without_output_ordering_with_sort_input(plan, sort_input));
 
         Ok(())
     }
@@ -585,14 +875,17 @@ impl StandardTableProvider {
                 None => None,
             };
 
-            let time_column = time_partition.map_or(DEFAULT_TIMESTAMP_KEY, String::as_str);
-            execution_plans.push(sorted_staging_arrow_exec(
+            // Result ordering is a logical-query requirement. Event-list
+            // queries receive an explicit default p_timestamp sort before
+            // physical planning; aggregate/time-series queries stay
+            // unordered. Do not impose a staging-only order here because it
+            // cannot provide global ordering across the other scan sources.
+            execution_plans.push(staging_arrow_exec(
                 arrow_files,
                 self.schema.clone(),
                 predicate,
                 projection,
                 limit,
-                time_column,
             )?);
         }
 
@@ -609,6 +902,14 @@ impl StandardTableProvider {
             };
             let file = PartitionedFile::new(file_path.display().to_string(), file_meta.len());
             partitioned_files.push(file)
+        }
+
+        // Do not put an empty staging scan in a UnionExec. Besides adding a
+        // useless source to every object-store query, UnionExec blocks
+        // DataFusion's sort-pushdown traversal, so TopK cannot reorder and
+        // lazily open object-store files.
+        if partitioned_files.is_empty() {
+            return Ok(());
         }
 
         // // NOTE: There is the possibility of a parquet file being pushed to object store
@@ -705,6 +1006,179 @@ impl StandardTableProvider {
     }
 }
 
+#[derive(Default)]
+struct AggregatedColumnStatistics {
+    range: Option<TypedStatistics>,
+    null_count: Option<u64>,
+    present_rows: u64,
+    uncompressed_size: u64,
+}
+
+fn manifest_file_statistics(
+    schema: &SchemaRef,
+    schema_indices: &HashMap<&str, usize>,
+    file: &File,
+) -> Statistics {
+    let mut column_statistics = vec![
+        datafusion::common::ColumnStatistics {
+            null_count: Precision::Exact(file.num_rows as usize),
+            ..Default::default()
+        };
+        schema.fields().len()
+    ];
+    for column in &file.columns {
+        let Some(index) = schema_indices.get(column.name.as_str()).copied() else {
+            continue;
+        };
+        let min_max = column
+            .stats
+            .clone()
+            .and_then(|stats| stats.min_max_as_scalar(schema.field(index).data_type()));
+        column_statistics[index] = datafusion::common::ColumnStatistics {
+            null_count: column
+                .null_count
+                .map(|count| Precision::Exact(count as usize))
+                .unwrap_or(Precision::Absent),
+            min_value: min_max
+                .as_ref()
+                .map(|(min, _)| Precision::Exact(min.clone()))
+                .unwrap_or(Precision::Absent),
+            max_value: min_max
+                .map(|(_, max)| Precision::Exact(max))
+                .unwrap_or(Precision::Absent),
+            distinct_count: Precision::Absent,
+            sum_value: Precision::Absent,
+            byte_size: Precision::Exact(column.uncompressed_size as usize),
+        };
+    }
+    Statistics {
+        num_rows: Precision::Exact(file.num_rows as usize),
+        total_byte_size: Precision::Exact(
+            file.columns
+                .iter()
+                .map(|column| column.uncompressed_size as usize)
+                .sum(),
+        ),
+        column_statistics,
+    }
+}
+
+struct ManifestPruningStatistics<'a> {
+    files: &'a [File],
+    schema: &'a SchemaRef,
+}
+
+impl ManifestPruningStatistics<'_> {
+    fn bounds(&self, column: &DFColumn, use_max: bool) -> Option<ArrayRef> {
+        let field = self.schema.field_with_name(&column.name).ok()?;
+        let null = ScalarValue::try_from(field.data_type()).ok()?;
+        let mut any_known = false;
+        let values = self.files.iter().map(|file| {
+            let value = file
+                .columns
+                .iter()
+                .find(|candidate| candidate.name == column.name)
+                .and_then(|candidate| candidate.stats.clone())
+                .and_then(|stats| stats.min_max_as_scalar(field.data_type()))
+                .map(|(min, max)| if use_max { max } else { min });
+            any_known |= value.is_some();
+            value.unwrap_or_else(|| null.clone())
+        });
+        let array = ScalarValue::iter_to_array(values).ok()?;
+        any_known.then_some(array)
+    }
+}
+
+impl PruningStatistics for ManifestPruningStatistics<'_> {
+    fn min_values(&self, column: &DFColumn) -> Option<ArrayRef> {
+        self.bounds(column, false)
+    }
+
+    fn max_values(&self, column: &DFColumn) -> Option<ArrayRef> {
+        self.bounds(column, true)
+    }
+
+    fn num_containers(&self) -> usize {
+        self.files.len()
+    }
+
+    fn null_counts(&self, column: &DFColumn) -> Option<ArrayRef> {
+        let mut any_known = false;
+        let values = self.files.iter().map(|file| {
+            let value = file
+                .columns
+                .iter()
+                .find(|candidate| candidate.name == column.name)
+                .map_or(Some(file.num_rows), |candidate| candidate.null_count);
+            any_known |= value.is_some();
+            value
+        });
+        let array: ArrayRef = Arc::new(UInt64Array::from_iter(values));
+        any_known.then_some(array)
+    }
+
+    fn row_counts(&self) -> Option<ArrayRef> {
+        Some(Arc::new(UInt64Array::from_iter_values(
+            self.files.iter().map(|file| file.num_rows),
+        )))
+    }
+
+    fn contained(
+        &self,
+        _column: &DFColumn,
+        _values: &HashSet<ScalarValue>,
+    ) -> Option<BooleanArray> {
+        None
+    }
+}
+
+fn prune_manifest_files(
+    manifest_files: Vec<File>,
+    filters: &[Expr],
+    schema: &SchemaRef,
+    state: &dyn Session,
+) -> Vec<File> {
+    let Some(expr) = conjunction(filters.to_vec()) else {
+        return manifest_files;
+    };
+    let predicate = schema
+        .as_ref()
+        .clone()
+        .to_dfschema()
+        .and_then(|schema| {
+            create_physical_expr(
+                &expr,
+                &schema,
+                state.execution_props(),
+                &PhysicalPlanningContext::default(),
+            )
+        })
+        .and_then(|predicate| {
+            PruningPredicateBuilder::new()
+                .with_file_schema(schema.clone())
+                .with_max_in_list_size(state.config_options().execution.parquet.max_in_list_size)
+                .try_build(predicate)
+        });
+    let Ok(predicate) = predicate else {
+        tracing::debug!("Could not build manifest pruning predicate");
+        return manifest_files;
+    };
+    let statistics = ManifestPruningStatistics {
+        files: &manifest_files,
+        schema,
+    };
+    let Ok(keep) = predicate.prune(&statistics) else {
+        tracing::debug!("Could not evaluate manifest pruning predicate");
+        return manifest_files;
+    };
+
+    manifest_files
+        .into_par_iter()
+        .zip(keep)
+        .filter_map(|(file, keep)| keep.then_some(file))
+        .collect()
+}
+
 #[inline(always)]
 pub fn partitioned_files(
     schema: &SchemaRef,
@@ -719,18 +1193,25 @@ pub fn partitioned_files(
     bool,
 ) {
     let file_groups = balanced_file_groups(manifest_files, target_partitions);
+    let schema_indices: HashMap<_, _> = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(index, field)| (field.name().as_str(), index))
+        .collect();
     // Writer metadata does not prove intra-file order, even for a single file.
     let output_ordered_by_time = false;
     let mut partitioned_files = Vec::with_capacity(file_groups.len());
-    let mut column_statistics = HashMap::<String, Option<TypedStatistics>>::new();
+    let mut column_statistics = HashMap::<String, AggregatedColumnStatistics>::new();
     let mut count = 0;
+    let mut total_byte_size = 0usize;
     let mut file_count = 0u64;
     for group in file_groups {
         let mut partition = Vec::with_capacity(group.len());
         for file in group {
-            #[allow(unused_mut)]
+            let file_statistics = manifest_file_statistics(schema, &schema_indices, &file);
             let File {
-                mut file_path,
+                file_path,
                 num_rows,
                 columns,
                 file_size,
@@ -747,30 +1228,44 @@ pub fn partitioned_files(
             // For some reason, the `from_absolute_path()` doesn't work for macos, hence the ugly solution
             // TODO: figure out an elegant solution to this
             #[cfg(windows)]
-            {
+            let file_path = {
                 if !_is_hot_tier && PARSEABLE.storage.name() == "drive" {
-                    file_path = object_store::path::Path::from_absolute_path(file_path)
+                    object_store::path::Path::from_absolute_path(file_path)
                         .unwrap()
-                        .to_string();
+                        .to_string()
+                } else {
+                    file_path
                 }
-            }
-            let pf = PartitionedFile::new(file_path, file_size);
+            };
+            let pf = PartitionedFile::new(file_path, file_size)
+                .with_statistics(Arc::new(file_statistics));
             partition.push(pf);
 
             columns.into_iter().for_each(|col| {
+                total_byte_size = total_byte_size.saturating_add(col.uncompressed_size as usize);
                 column_statistics
                     .entry(col.name)
-                    .and_modify(|x| {
-                        if let Some((stats, col_stats)) = x.as_ref().cloned().zip(col.stats.clone())
-                        {
-                            // update() returns None on type mismatch (e.g. column
-                            // historically written as both Utf8 and Timestamp(ms)).
-                            // Dropping to None here makes the planner skip min/max
-                            // pushdown for this column instead of crashing the worker.
-                            *x = stats.update(col_stats);
-                        }
+                    .and_modify(|aggregate| {
+                        aggregate.range = aggregate
+                            .range
+                            .take()
+                            .zip(col.stats.clone())
+                            .and_then(|(stats, col_stats)| stats.update(col_stats));
+                        aggregate.null_count = aggregate
+                            .null_count
+                            .zip(col.null_count)
+                            .map(|(left, right)| left.saturating_add(right));
+                        aggregate.present_rows = aggregate.present_rows.saturating_add(num_rows);
+                        aggregate.uncompressed_size = aggregate
+                            .uncompressed_size
+                            .saturating_add(col.uncompressed_size);
                     })
-                    .or_insert_with(|| col.stats.as_ref().cloned());
+                    .or_insert_with(|| AggregatedColumnStatistics {
+                        range: col.stats,
+                        null_count: col.null_count,
+                        present_rows: num_rows,
+                        uncompressed_size: col.uncompressed_size,
+                    });
             });
             count += num_rows;
         }
@@ -780,25 +1275,40 @@ pub fn partitioned_files(
         .fields()
         .iter()
         .map(|field| {
-            column_statistics
-                .get(field.name())
-                .and_then(|stats| stats.as_ref())
-                .and_then(|stats| stats.clone().min_max_as_scalar(field.data_type()))
-                .map(|(min, max)| datafusion::common::ColumnStatistics {
-                    null_count: Precision::Absent,
-                    max_value: Precision::Exact(max),
-                    min_value: Precision::Exact(min),
-                    distinct_count: Precision::Absent,
-                    sum_value: Precision::Absent,
-                    byte_size: Precision::Absent,
-                })
-                .unwrap_or_default()
+            let Some(stats) = column_statistics.get(field.name()) else {
+                return datafusion::common::ColumnStatistics {
+                    null_count: Precision::Exact(count as usize),
+                    ..Default::default()
+                };
+            };
+            let min_max = stats
+                .range
+                .clone()
+                .and_then(|range| range.min_max_as_scalar(field.data_type()));
+            let null_count = stats.null_count.map(|null_count| {
+                null_count.saturating_add(count.saturating_sub(stats.present_rows))
+            });
+            datafusion::common::ColumnStatistics {
+                null_count: null_count
+                    .map(|count| Precision::Exact(count as usize))
+                    .unwrap_or(Precision::Absent),
+                max_value: min_max
+                    .as_ref()
+                    .map(|(_, max)| Precision::Exact(max.clone()))
+                    .unwrap_or(Precision::Absent),
+                min_value: min_max
+                    .map(|(min, _)| Precision::Exact(min))
+                    .unwrap_or(Precision::Absent),
+                distinct_count: Precision::Absent,
+                sum_value: Precision::Absent,
+                byte_size: Precision::Exact(stats.uncompressed_size as usize),
+            }
         })
         .collect();
 
     let statistics = datafusion::common::Statistics {
         num_rows: Precision::Exact(count as usize),
-        total_byte_size: Precision::Absent,
+        total_byte_size: Precision::Exact(total_byte_size),
         column_statistics: statistics,
     };
 
@@ -813,6 +1323,7 @@ pub fn partitioned_files(
     (partitioned_files, statistics, output_ordered_by_time)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn collect_from_snapshot(
     snapshot: &Snapshot,
     time_filters: &[PartialTimeFilter],
@@ -820,6 +1331,8 @@ pub async fn collect_from_snapshot(
     limit: Option<usize>,
     stream_name: &str,
     tenant_id: &Option<String>,
+    schema: &SchemaRef,
+    state: &dyn Session,
 ) -> Result<Vec<File>, DataFusionError> {
     // Manifest fetches are one object store GET each and are pure round trip
     // latency, so run them concurrently instead of serially. `buffered` keeps
@@ -862,32 +1375,11 @@ pub async fn collect_from_snapshot(
     let manifest_files: Vec<_> = manifest_files
         .into_iter()
         .flatten()
-        .flat_map(|file| file.files)
+        .flat_map(|manifest| manifest.files)
         .rev()
         .collect();
 
-    // One parallel pass rather than a `retain` per filter. Every
-    // `can_be_pruned` call linearly scans the file's column list (hundreds of
-    // entries on wide streams), so a sequential pass per filter over tens of
-    // thousands of files is hundreds of milliseconds of single threaded work.
-    // `position` matches the sequential chain: a file is dropped by the first
-    // filter that rejects it.
-    let prune_reason: Vec<Option<usize>> = manifest_files
-        .par_iter()
-        .map(|file| filters.iter().position(|filter| file.can_be_pruned(filter)))
-        .collect();
-
-    // Parallel because of the drops, not the filtering. Pruning discards the
-    // overwhelming majority of files, and every discarded `File` owns a `Vec`
-    // of hundreds of `Column`s, each with its own heap allocated name and
-    // stats. Tens of millions of frees on one thread is hundreds of
-    // milliseconds; `into_par_iter` spreads them. Order is preserved — the
-    // `rev()` above establishes the ordering the limit below depends on.
-    let mut manifest_files: Vec<_> = manifest_files
-        .into_par_iter()
-        .zip(prune_reason)
-        .filter_map(|(file, reason)| reason.is_none().then_some(file))
-        .collect();
+    let mut manifest_files = prune_manifest_files(manifest_files, filters, schema, state);
 
     if let Some(limit) = limit {
         let limit = limit as u64;
@@ -1003,6 +1495,8 @@ impl TableProvider for StandardTableProvider {
             limit,
             &self.stream,
             &self.tenant_id,
+            &self.schema,
+            state,
         )
         .await?;
 
@@ -1191,9 +1685,9 @@ fn staging_arrow_exec(
     ))
 }
 
-/// Staging arrow scan sorted newest first on `time_column`, since arrow files hold
-/// rows in append order. `limit` becomes the sort's fetch, so it keeps the newest
-/// rows. Unsorted when nothing is projected (e.g. `count(*)`) or the column is missing.
+/// Staging arrow scan sorted newest first on `time_column` for a pushed-down bare
+/// limit. Unlimited scans, empty projections (e.g. `count(*)`), and schemas without
+/// the time column stay unsorted because their consumers do not benefit from order.
 pub fn sorted_staging_arrow_exec(
     files: Vec<PathBuf>,
     schema: SchemaRef,
@@ -1202,6 +1696,9 @@ pub fn sorted_staging_arrow_exec(
     limit: Option<usize>,
     time_column: &str,
 ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
+    if limit.is_none() {
+        return staging_arrow_exec(files, schema, predicate, projection, None);
+    }
     let time_idx = match (schema.index_of(time_column), projection) {
         (Ok(idx), None) => idx,
         (Ok(idx), Some(projection)) if !projection.is_empty() => idx,
@@ -1248,8 +1745,8 @@ pub fn sorted_staging_arrow_exec(
     Ok(Arc::new(ProjectionExec::try_new(exprs, sorted)?))
 }
 
-/// Passthrough that requires its input sorted newest first. Without it the
-/// optimizer drops the staging sort whenever the query has no ORDER BY.
+/// Passthrough that retains newest-first staging order for a pushed-down bare
+/// limit even when the SQL query has no explicit `ORDER BY`.
 #[derive(Debug)]
 struct StagingOrderExec {
     input: Arc<dyn ExecutionPlan>,
@@ -1335,7 +1832,7 @@ pub fn staging_first_or_union(
         if plans.len() == 1 {
             return Ok(plans.remove(0));
         }
-        UnionExec::try_new(plans)
+        SortPushdownUnionExec::try_new(plans)
     }
 
     if limit.is_none() {
@@ -1808,9 +2305,10 @@ fn satisfy_constraints(value: CastRes, op: Operator, stats: &TypedStatistics) ->
 mod tests {
     use std::{ops::Add, sync::Arc};
 
-    use arrow_schema::{DataType, Field, Schema};
+    use arrow_schema::{DataType, Field, Schema, TimeUnit};
     use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, Utc};
     use datafusion::{
+        common::stats::Precision,
         datasource::{
             TableProvider,
             empty::EmptyTable,
@@ -1831,10 +2329,11 @@ mod tests {
     };
 
     use crate::catalog::{
-        column::{Column, Int64Type, TypedStatistics},
+        column::{Column, Int64Type, TypedStatistics, Utf8Type},
         manifest::{File, SortOrder},
         snapshot::ManifestItem,
     };
+    use crate::event::DEFAULT_TIMESTAMP_KEY;
 
     use super::{
         HotTierStreamKey, PartialTimeFilter, StandardTableProvider, balanced_file_groups,
@@ -2183,6 +2682,41 @@ mod tests {
     }
 
     #[test]
+    fn topk_file_group_is_single_and_newest_first() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            DEFAULT_TIMESTAMP_KEY,
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            false,
+        )]));
+        let (groups, _, _) = super::partitioned_files(
+            &schema,
+            &None,
+            vec![
+                time_sorted_file("middle.parquet", 10, 100, 199),
+                time_sorted_file("old.parquet", 10, 0, 99),
+                time_sorted_file("new.parquet", 10, 200, 299),
+            ],
+            2,
+            false,
+            DEFAULT_TIMESTAMP_KEY,
+        );
+
+        let topk = super::topk_time_file_group(&groups, 0).unwrap();
+        assert_eq!(topk.len(), 1);
+        assert_eq!(
+            topk[0]
+                .iter()
+                .map(|file| file.object_meta.location.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["new.parquet", "middle.parquet", "old.parquet"]
+        );
+
+        let mut without_stats = groups;
+        without_stats[0][0].statistics = None;
+        assert!(super::topk_time_file_group(&without_stats, 0).is_none());
+    }
+
+    #[test]
     fn manifest_sort_metadata_does_not_advertise_time_order() {
         for time_column in ["p_timestamp", "event_time"] {
             let schema = Arc::new(Schema::new(vec![Field::new(
@@ -2201,6 +2735,109 @@ mod tests {
                 .collect();
             assert!(!super::partitioned_files(&schema, &None, files, 1, false, time_column).2);
         }
+    }
+
+    #[test]
+    fn partitioned_files_attach_exact_file_statistics() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            true,
+        )]));
+        let files = vec![File {
+            file_path: "test.parquet".to_owned(),
+            file_size: 50,
+            num_rows: 10,
+            columns: vec![Column {
+                name: "value".to_owned(),
+                stats: Some(TypedStatistics::Int(Int64Type { min: 3, max: 9 })),
+                null_count: Some(2),
+                uncompressed_size: 80,
+                compressed_size: 40,
+            }],
+            ..Default::default()
+        }];
+
+        let (groups, statistics, _) =
+            super::partitioned_files(&schema, &None, files, 1, false, DEFAULT_TIMESTAMP_KEY);
+        let file_statistics = groups[0][0].statistics.as_ref().unwrap();
+        assert_eq!(file_statistics.num_rows, Precision::Exact(10));
+        assert_eq!(file_statistics.total_byte_size, Precision::Exact(80));
+        assert_eq!(
+            file_statistics.column_statistics[0].min_value,
+            Precision::Exact(ScalarValue::Int64(Some(3)))
+        );
+        assert_eq!(
+            file_statistics.column_statistics[0].null_count,
+            Precision::Exact(2)
+        );
+        assert_eq!(statistics.total_byte_size, Precision::Exact(80));
+    }
+
+    #[test]
+    fn datafusion_manifest_pruning_handles_compound_predicates() {
+        fn manifest_file(path: &str, min: i64, max: i64, level: &str) -> File {
+            File {
+                file_path: path.to_owned(),
+                num_rows: 10,
+                columns: vec![
+                    Column {
+                        name: DEFAULT_TIMESTAMP_KEY.to_owned(),
+                        stats: Some(TypedStatistics::Int(Int64Type { min, max })),
+                        null_count: Some(0),
+                        uncompressed_size: 80,
+                        compressed_size: 40,
+                    },
+                    Column {
+                        name: "level".to_owned(),
+                        stats: Some(TypedStatistics::String(Utf8Type {
+                            min: level.to_owned(),
+                            max: level.to_owned(),
+                        })),
+                        null_count: Some(0),
+                        uncompressed_size: 50,
+                        compressed_size: 25,
+                    },
+                ],
+                ..Default::default()
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                DEFAULT_TIMESTAMP_KEY,
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("level", DataType::Utf8, false),
+        ]));
+        let time_filter = datafusion::prelude::col(DEFAULT_TIMESTAMP_KEY).gt_eq(Expr::Literal(
+            ScalarValue::TimestampMillisecond(Some(120), None),
+            None,
+        ));
+        let level_filter = datafusion::prelude::col("level")
+            .eq(datafusion::prelude::lit("error"))
+            .or(datafusion::prelude::col("level").eq(datafusion::prelude::lit("warn")));
+        let context = SessionContext::new();
+        let state = context.state();
+
+        let kept = super::prune_manifest_files(
+            vec![
+                manifest_file("old-error.parquet", 0, 99, "error"),
+                manifest_file("new-error.parquet", 100, 199, "error"),
+                manifest_file("new-info.parquet", 100, 199, "info"),
+            ],
+            &[time_filter.and(level_filter)],
+            &schema,
+            &state,
+        );
+
+        assert_eq!(
+            kept.into_iter()
+                .map(|file| file.file_path)
+                .collect::<Vec<_>>(),
+            vec!["new-error.parquet"]
+        );
     }
 
     #[tokio::test]
@@ -2280,7 +2917,7 @@ mod tests {
             let staging = Stream::new(
                 Arc::new(Options {
                     local_staging_path: temp_dir.path().to_path_buf(),
-                    row_group_size: 1048576,
+                    row_group_size: 3,
                     ..Default::default()
                 }),
                 "sort_test",
@@ -2376,6 +3013,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(raw.output_ordering().is_some());
+            let requested_order = raw.output_ordering().unwrap().to_vec();
             let stats = StatisticsContext::new();
             let raw_stats = stats.compute(raw.as_ref(), &StatisticsArgs::new()).unwrap();
             let stripped = super::without_output_ordering(raw);
@@ -2384,6 +3022,19 @@ mod tests {
                 datafusion::physical_plan::execution_plan::LimitBehavior::Stops
             );
             assert!(stripped.output_ordering().is_none());
+            assert!(matches!(
+                stripped.try_pushdown_sort(&requested_order).unwrap(),
+                datafusion::physical_plan::SortOrderPushdownResult::Unsupported
+            ));
+            let union = super::SortPushdownUnionExec::try_new(vec![
+                Arc::clone(&stripped),
+                Arc::clone(&stripped),
+            ])
+            .unwrap();
+            assert!(matches!(
+                union.try_pushdown_sort(&requested_order).unwrap(),
+                datafusion::physical_plan::SortOrderPushdownResult::Unsupported
+            ));
             stats.reset_cache();
             assert_eq!(
                 stats
@@ -2406,6 +3057,20 @@ mod tests {
                     }),
                 )
                 .unwrap();
+
+            let non_time_plan = context
+                .sql("SELECT id FROM logs")
+                .await
+                .unwrap()
+                .create_physical_plan()
+                .await
+                .unwrap();
+            let non_time_display = displayable(non_time_plan.as_ref()).indent(true).to_string();
+            assert!(
+                !non_time_display.contains("UnorderedExec"),
+                "a scan that does not project p_timestamp must not build the TopK alternative: {non_time_display}"
+            );
+
             for table in ["logs", "legacy"] {
                 for limit in ["", " LIMIT 2"] {
                     let plan = context.sql(&format!("SELECT p_timestamp FROM {table} ORDER BY p_timestamp DESC NULLS LAST{limit}")).await.unwrap().create_physical_plan().await.unwrap();
@@ -2438,7 +3103,7 @@ mod tests {
                     if !limit.is_empty() {
                         expected.truncate(2);
                     }
-                    assert_eq!(actual, expected);
+                    assert_eq!(actual, expected, "table={table} limit={limit}\n{display}");
                 }
             }
         }
@@ -2780,10 +3445,14 @@ mod staging_arrow_tests {
         let batches = collect(plan, ctx.clone()).await.unwrap();
         assert_eq!(values(batches, 0), vec![Some(5), Some(4), Some(3)]);
 
-        // Time column outside the projection: sorted, then dropped.
+        // Unlimited projections do not pay for staging sort.
         let plan =
             sorted_staging_arrow_exec(files.clone(), table_schema(), None, Some(&[1]), None, "a")
                 .unwrap();
+        let display = datafusion::physical_plan::displayable(plan.as_ref())
+            .indent(true)
+            .to_string();
+        assert!(!display.contains("SortExec"), "{display}");
         let batches = collect(plan, ctx.clone()).await.unwrap();
         assert!(batches.iter().all(|b| b.num_columns() == 1));
         assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 5);
@@ -2844,7 +3513,7 @@ mod staging_arrow_tests {
     }
 
     #[tokio::test]
-    async fn optimizer_keeps_staging_order_without_order_by() {
+    async fn optimizer_sorts_staging_only_for_pushed_limit() {
         let dir = std::env::temp_dir().join(format!("staging_arrow_{}", ulid::Ulid::new()));
         fs::create_dir_all(&dir).unwrap();
         let old = dir.join("x.data.arrows");
@@ -2889,17 +3558,10 @@ mod staging_arrow_tests {
             }
         };
 
-        // No limit: parallel union, staging still newest first.
-        let batches = ctx
-            .sql("SELECT a FROM t")
-            .await
-            .unwrap()
-            .collect()
-            .await
-            .unwrap();
-        let staging: Vec<i64> = rows(&batches).into_iter().filter(|v| *v != 0).collect();
-        assert_eq!(staging, vec![5, 4, 3, 2, 1]);
-        assert!(plan_of("SELECT a FROM t").await.contains("UnionExec"));
+        // No limit: parallel union with no unnecessary staging sort.
+        let plan = plan_of("SELECT a FROM t").await;
+        assert!(plan.contains("UnionExec"), "{plan}");
+        assert!(!plan.contains("StagingOrderExec"), "{plan}");
 
         // Limit: staging fills it before the other source is read.
         for _ in 0..20 {
@@ -2929,7 +3591,9 @@ mod staging_arrow_tests {
         // Aggregates never get the limit, so they keep the union.
         let plan = plan_of("SELECT b, count(*) FROM t GROUP BY b LIMIT 1").await;
         assert!(
-            plan.contains("UnionExec") && !plan.contains("StagingFirstExec"),
+            plan.contains("UnionExec")
+                && !plan.contains("StagingFirstExec")
+                && !plan.contains("StagingOrderExec"),
             "{plan}"
         );
 
