@@ -141,13 +141,42 @@ impl TypedStatistics {
                 ScalarValue::Boolean(Some(stats.max)),
             ),
             (TypedStatistics::Int(stats), DataType::Int32) => (
-                ScalarValue::Int32(Some(stats.min as i32)),
-                ScalarValue::Int32(Some(stats.max as i32)),
+                ScalarValue::Int32(Some(stats.min.try_into().ok()?)),
+                ScalarValue::Int32(Some(stats.max.try_into().ok()?)),
             ),
             (TypedStatistics::Int(stats), DataType::Int64) => (
                 ScalarValue::Int64(Some(stats.min)),
                 ScalarValue::Int64(Some(stats.max)),
             ),
+            (TypedStatistics::Int(stats), DataType::Date32) => (
+                ScalarValue::Date32(Some(stats.min.try_into().ok()?)),
+                ScalarValue::Date32(Some(stats.max.try_into().ok()?)),
+            ),
+            (TypedStatistics::Int(stats), DataType::Date64) => (
+                ScalarValue::Date64(Some(stats.min)),
+                ScalarValue::Date64(Some(stats.max)),
+            ),
+            (TypedStatistics::Int(stats), DataType::Timestamp(unit, timezone)) => {
+                let timezone = timezone.clone();
+                match unit {
+                    arrow_schema::TimeUnit::Second => (
+                        ScalarValue::TimestampSecond(Some(stats.min), timezone.clone()),
+                        ScalarValue::TimestampSecond(Some(stats.max), timezone),
+                    ),
+                    arrow_schema::TimeUnit::Millisecond => (
+                        ScalarValue::TimestampMillisecond(Some(stats.min), timezone.clone()),
+                        ScalarValue::TimestampMillisecond(Some(stats.max), timezone),
+                    ),
+                    arrow_schema::TimeUnit::Microsecond => (
+                        ScalarValue::TimestampMicrosecond(Some(stats.min), timezone.clone()),
+                        ScalarValue::TimestampMicrosecond(Some(stats.max), timezone),
+                    ),
+                    arrow_schema::TimeUnit::Nanosecond => (
+                        ScalarValue::TimestampNanosecond(Some(stats.min), timezone.clone()),
+                        ScalarValue::TimestampNanosecond(Some(stats.max), timezone),
+                    ),
+                }
+            }
             (TypedStatistics::Float(stats), DataType::Float32) => {
                 let min_f32 = stats.min as f32;
                 let max_f32 = stats.max as f32;
@@ -460,5 +489,20 @@ mod tests {
         let stats = TypedStatistics::Float(Float64Type { min: 0.5, max: 1.5 });
         let result = stats.min_max_as_scalar(&DataType::Float64);
         assert!(result.is_some());
+    }
+
+    #[test]
+    fn min_max_as_scalar_preserves_timestamp_type() {
+        let stats = TypedStatistics::Int(Int64Type { min: 10, max: 20 });
+        assert_eq!(
+            stats.min_max_as_scalar(&DataType::Timestamp(
+                arrow_schema::TimeUnit::Millisecond,
+                None,
+            )),
+            Some((
+                ScalarValue::TimestampMillisecond(Some(10), None),
+                ScalarValue::TimestampMillisecond(Some(20), None),
+            ))
+        );
     }
 }
