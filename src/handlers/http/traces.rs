@@ -738,12 +738,13 @@ async fn execute_trace_query(
 
     match target {
         TraceQueryTarget::Local(credentials) => {
-            let (records, _) = get_records_and_fields(&request, &credentials, tenant_id)
-                .await
-                .map_err(|error| {
-                    error!("traces/{query_name} query failed: {error:?}");
-                    TraceError::Query(error)
-                })?;
+            let (records, _, _query_admission) =
+                get_records_and_fields(&request, &credentials, tenant_id)
+                    .await
+                    .map_err(|error| {
+                        error!("traces/{query_name} query failed: {error:?}");
+                        TraceError::Query(error)
+                    })?;
             let records = records.unwrap_or_default();
             let records = record_batches_to_json(&records)
                 .map_err(|error| TraceError::BadRequest(error.to_string()))?;

@@ -37,19 +37,37 @@ Some of the key highlights include:
 
 ## Quickstart
 
-Download and run the Parseable binary on your laptop:
+Choose one of the following options to run Parseable locally.
+
+### Docker
 
 ```bash
-curl -fsSL https://logg.ing/install | bash
+docker run --rm --name parseable \
+  -v "$PWD/data/parseable:/data" \
+  -e P_FS_DIR="/data/store" \
+  -e P_STAGING_DIR="/data/staging" \
+  -e P_USERNAME="admin" \
+  -e P_PASSWORD="admin" \
+  -p 8000:8000 \
+  quay.io/parseablehq/parseable:latest \
+  parseable local-store
 ```
 
-<details> 
-<summary>For Windows</summary>
+### Binary
+
+#### Linux/macOS
+
+```bash
+curl -fsSL https://logg.ing/install-oss | bash
+~/.parseable/bin/parseable local-store
+```
+
+#### Windows
 
 ```pwsh
-powershell -c "irm https://logg.ing/install-windows | iex"
+powershell -NoProfile -Command "irm https://logg.ing/install-windows | Out-String | iex"
+& "$HOME\.parseable\bin\parseable-enterprise.exe" local-store
 ```
-</details>
 
 Once you have Parseable running, ingest data with the command below. This will send logs to the `demo` stream. You can see the logs in the dashboard.
 
@@ -72,7 +90,7 @@ Access the UI at http://localhost:8000. Log in with the default credentials `adm
 For production deployments, refer to the [installation guide ↗︎](https://www.parseable.com/docs/self-hosted/installation) for best practices and hardening tips.
 
 > [!TIP]
-> Try out the [Parseable cloud](https://app.parseable.com) — 14 days free trial, no credit card required.
+> Try out [Parseable Enterprise](https://www.parseable.com/download) — free, with full enterprise features, up to 50 GB free ingestion per month, and valid for one year.
 
 ## Contributing
 

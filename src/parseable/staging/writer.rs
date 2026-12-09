@@ -18,11 +18,10 @@
  */
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::BufWriter,
     path::PathBuf,
-    sync::Arc,
 };
 
 use arrow_array::RecordBatch;
@@ -31,9 +30,7 @@ use arrow_ipc::{
     writer::{IpcWriteOptions, StreamWriter},
 };
 use arrow_schema::Schema;
-use arrow_select::concat::concat_batches;
 use chrono::Utc;
-use itertools::Itertools;
 use once_cell::sync::Lazy;
 use rand::distributions::{Alphanumeric, DistString};
 use tracing::error;
@@ -41,21 +38,10 @@ use ulid::Ulid;
 
 use crate::{
     parseable::{ARROW_FILE_EXTENSION, PART_FILE_EXTENSION},
-    utils::{arrow::adapt_batch, time::TimeRange},
+    utils::time::TimeRange,
 };
 
 use super::StagingError;
-
-const ENABLE_MEMORY_STAGING_VAR: &str = "ENABLE_MEMORY_STAGING";
-pub static ENABLE_MEMORY_STAGING: Lazy<bool> = Lazy::new(|| {
-    if let Ok(var) = std::env::var(ENABLE_MEMORY_STAGING_VAR)
-        && let Ok(var) = var.parse::<bool>()
-    {
-        var
-    } else {
-        true
-    }
-});
 
 const ONE_PARQUET_PER_ARROW_VAR: &str = "ONE_PARQUET_PER_ARROW";
 static ONE_PARQUET_PER_ARROW: Lazy<bool> = Lazy::new(|| {
@@ -68,24 +54,9 @@ static ONE_PARQUET_PER_ARROW: Lazy<bool> = Lazy::new(|| {
     }
 });
 
-// #[derive(Default)]
+#[derive(Default)]
 pub struct Writer {
-    pub mem: Option<MemWriter<4096>>,
     pub disk: HashMap<String, DiskWriter>,
-}
-
-impl Default for Writer {
-    fn default() -> Self {
-        let mem = if *ENABLE_MEMORY_STAGING {
-            Some(MemWriter::default())
-        } else {
-            None
-        };
-        Self {
-            mem,
-            disk: HashMap::default(),
-        }
-    }
 }
 
 impl Writer {
@@ -208,112 +179,6 @@ impl Drop for DiskWriter {
             error!("Couldn't rename file {:?}, error = {err}", self.path);
         }
         tracing::info!("flushing {:?} due to drop", self.path);
-    }
-}
-
-/// Structure to keep recordbatches in memory.
-///
-/// Any new schema is updated in the schema map.
-/// Recordbatches are pushed to mutable buffer first and then concated together and pushed to read buffer
-#[derive(Debug)]
-pub struct MemWriter<const N: usize> {
-    schema: Schema,
-    // for checking uniqueness of schema
-    schema_map: HashSet<String>,
-    pub read_buffer: Vec<RecordBatch>,
-    pub mutable_buffer: MutableBuffer<N>,
-}
-
-impl<const N: usize> Default for MemWriter<N> {
-    fn default() -> Self {
-        Self {
-            schema: Schema::empty(),
-            schema_map: HashSet::default(),
-            read_buffer: Vec::default(),
-            mutable_buffer: MutableBuffer::default(),
-        }
-    }
-}
-
-impl<const N: usize> MemWriter<N> {
-    pub fn push(&mut self, schema_key: &str, rb: &RecordBatch) -> Result<(), StagingError> {
-        if !self.schema_map.contains(schema_key) {
-            self.schema_map.insert(schema_key.to_owned());
-            self.schema = Schema::try_merge([self.schema.clone(), (*rb.schema()).clone()])?;
-        }
-
-        if let Some(record) = self.mutable_buffer.push(rb) {
-            let record = concat_records(&Arc::new(self.schema.clone()), &record)?;
-            self.read_buffer.push(record);
-        }
-        Ok(())
-    }
-
-    pub fn clear(&mut self) {
-        self.schema = Schema::empty();
-        self.schema_map.clear();
-        self.read_buffer.clear();
-        self.mutable_buffer.inner.clear();
-    }
-
-    pub fn recordbatch_cloned(
-        &self,
-        schema: &Arc<Schema>,
-    ) -> Result<Vec<RecordBatch>, StagingError> {
-        let mut read_buffer = self.read_buffer.clone();
-        if !self.mutable_buffer.inner.is_empty() {
-            let rb = concat_records(schema, &self.mutable_buffer.inner)?;
-            read_buffer.push(rb)
-        }
-
-        Ok(read_buffer
-            .into_iter()
-            .map(|rb| adapt_batch(schema.clone(), &rb))
-            .collect())
-    }
-}
-
-fn concat_records(
-    schema: &Arc<Schema>,
-    record: &[RecordBatch],
-) -> Result<RecordBatch, StagingError> {
-    let records = record
-        .iter()
-        .map(|x| adapt_batch(schema.clone(), x))
-        .collect_vec();
-    Ok(concat_batches(schema, records.iter())?)
-}
-
-#[derive(Debug, Default)]
-pub struct MutableBuffer<const N: usize> {
-    pub inner: Vec<RecordBatch>,
-}
-
-impl<const N: usize> MutableBuffer<N> {
-    fn push(&mut self, rb: &RecordBatch) -> Option<Vec<RecordBatch>> {
-        if self.inner.len() + rb.num_rows() >= N {
-            let left = N - self.inner.len();
-            let right = rb.num_rows() - left;
-            let left_slice = rb.slice(0, left);
-            let right_slice = if left < rb.num_rows() {
-                Some(rb.slice(left, right))
-            } else {
-                None
-            };
-            self.inner.push(left_slice);
-            // take all records
-            let src = Vec::with_capacity(self.inner.len());
-            let inner = std::mem::replace(&mut self.inner, src);
-
-            if let Some(right_slice) = right_slice {
-                self.inner.push(right_slice);
-            }
-
-            Some(inner)
-        } else {
-            self.inner.push(rb.clone());
-            None
-        }
     }
 }
 
