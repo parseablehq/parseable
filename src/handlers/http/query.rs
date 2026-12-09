@@ -656,7 +656,25 @@ pub async fn get_counts(
         }
     }
 
-    let records = body.get_bin_density(&tenant_id).await?;
+    let mut records = body.get_bin_density(&tenant_id).await?;
+    // Only standalone reads staging, so only it can fill the recent bins.
+    if PARSEABLE.options.mode == Mode::All {
+        let added_current = body.push_current_bin(&mut records);
+        let (creds, tenant) = (&creds, &tenant_id);
+        let recount = body.recount_staging_tail(&tenant_id, &mut records, |query| async move {
+            let (batches, _, _admission) = get_records_and_fields(&query, creds, tenant).await?;
+            Ok(record_batches_to_json(&batches.unwrap_or_default())?
+                .into_iter()
+                .map(Value::Object)
+                .collect())
+        });
+        if let Err(err) = recount.await {
+            warn!("counts staging tail failed, using manifest counts: {err}");
+            if added_current {
+                records.pop();
+            }
+        }
+    }
     let res = json!({
         "fields": vec!["start_time", "end_time", "count"],
         "records": records,

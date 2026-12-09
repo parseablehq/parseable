@@ -46,15 +46,19 @@ use datafusion::{
         physical_planning_context::PhysicalPlanningContext, utils::conjunction,
     },
     physical_expr::{
-        EquivalenceProperties, LexOrdering, PhysicalExpr, PhysicalSortExpr, create_physical_expr,
-        expressions::col,
+        Distribution, EquivalenceProperties, LexOrdering, OrderingRequirements, PhysicalExpr,
+        PhysicalSortExpr, create_physical_expr, expressions::col,
     },
     physical_plan::{
-        DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
-        SendableRecordBatchStream, Statistics,
+        DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
+        PlanProperties, SendableRecordBatchStream, Statistics,
+        coalesce_partitions::CoalescePartitionsExec,
         empty::EmptyExec,
+        execution_plan::{Boundedness, EmissionType},
         filter::FilterExecBuilder,
         filter_pushdown::{FilterDescription, FilterPushdownPhase},
+        projection::ProjectionExec,
+        sorts::{sort::SortExec, sort_preserving_merge::SortPreservingMergeExec},
         statistics::{ChildStats, StatisticsArgs},
         stream::RecordBatchStreamAdapter,
         streaming::{PartitionStream, StreamingTableExec},
@@ -580,12 +584,15 @@ impl StandardTableProvider {
                 )?),
                 None => None,
             };
-            execution_plans.push(staging_arrow_exec(
+
+            let time_column = time_partition.map_or(DEFAULT_TIMESTAMP_KEY, String::as_str);
+            execution_plans.push(sorted_staging_arrow_exec(
                 arrow_files,
                 self.schema.clone(),
                 predicate,
                 projection,
                 limit,
+                time_column,
             )?);
         }
 
@@ -657,23 +664,23 @@ impl StandardTableProvider {
         Ok(())
     }
 
+    /// `staging` holds staging plans, newest first; with a limit each is read in
+    /// turn ahead of `execution_plans`.
     fn final_plan(
         &self,
-        mut execution_plans: Vec<Arc<dyn ExecutionPlan>>,
+        staging: Vec<Arc<dyn ExecutionPlan>>,
+        execution_plans: Vec<Arc<dyn ExecutionPlan>>,
         projection: Option<&[usize]>,
+        limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
-        let exec: Arc<dyn ExecutionPlan> = if execution_plans.is_empty() {
-            let schema = match projection {
-                Some(projection) => Arc::new(self.schema.project(projection)?),
-                None => self.schema.to_owned(),
-            };
-            Arc::new(EmptyExec::new(schema))
-        } else if execution_plans.len() == 1 {
-            execution_plans.pop().unwrap()
-        } else {
-            UnionExec::try_new(execution_plans)?
+        if let Some(plan) = staging_first_or_union(staging, execution_plans, limit)? {
+            return Ok(plan);
+        }
+        let schema = match projection {
+            Some(projection) => Arc::new(self.schema.project(projection)?),
+            None => self.schema.to_owned(),
         };
-        Ok(exec)
+        Ok(Arc::new(EmptyExec::new(schema)))
     }
 
     fn partitioned_files(
@@ -921,6 +928,7 @@ impl TableProvider for StandardTableProvider {
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
         let mut execution_plans = vec![];
+        let mut staging_plans = vec![];
         let glob_storage = PARSEABLE.storage.get_object_store();
 
         let object_store_format: ObjectStoreFormat = serde_json::from_slice(
@@ -937,7 +945,7 @@ impl TableProvider for StandardTableProvider {
         // Only standalone reads local staging; distributed nodes don't.
         if PARSEABLE.options.mode == Mode::All && is_within_staging_window(&time_filters) {
             self.get_staging_execution_plan(
-                &mut execution_plans,
+                &mut staging_plans,
                 projection,
                 filters,
                 limit,
@@ -999,7 +1007,7 @@ impl TableProvider for StandardTableProvider {
         .await?;
 
         if manifest_files.is_empty() {
-            return self.final_plan(execution_plans, projection);
+            return self.final_plan(staging_plans, execution_plans, projection, limit);
         }
 
         // Hot tier data fetch
@@ -1026,7 +1034,7 @@ impl TableProvider for StandardTableProvider {
                     self.tenant_id.as_deref().unwrap_or(DEFAULT_TENANT),
                 ])
                 .inc();
-            return self.final_plan(execution_plans, projection);
+            return self.final_plan(staging_plans, execution_plans, projection, limit);
         }
 
         let (partitioned_files, statistics, output_ordered_by_time) = self.partitioned_files(
@@ -1052,7 +1060,7 @@ impl TableProvider for StandardTableProvider {
         )
         .await?;
 
-        Ok(self.final_plan(execution_plans, projection)?)
+        Ok(self.final_plan(staging_plans, execution_plans, projection, limit)?)
     }
 
     /*
@@ -1140,7 +1148,7 @@ impl PartitionStream for StagingArrowPartition {
 /// partition per file. `predicate` is applied before `projection`, so it may
 /// reference columns outside the projection. `limit` is only pushed when there is
 /// no predicate.
-pub fn staging_arrow_exec(
+fn staging_arrow_exec(
     files: Vec<PathBuf>,
     schema: SchemaRef,
     predicate: Option<Arc<dyn PhysicalExpr>>,
@@ -1181,6 +1189,265 @@ pub fn staging_arrow_exec(
             .apply_projection(projection.map(<[usize]>::to_vec))?
             .build()?,
     ))
+}
+
+/// Staging arrow scan sorted newest first on `time_column`, since arrow files hold
+/// rows in append order. `limit` becomes the sort's fetch, so it keeps the newest
+/// rows. Unsorted when nothing is projected (e.g. `count(*)`) or the column is missing.
+pub fn sorted_staging_arrow_exec(
+    files: Vec<PathBuf>,
+    schema: SchemaRef,
+    predicate: Option<Arc<dyn PhysicalExpr>>,
+    projection: Option<&[usize]>,
+    limit: Option<usize>,
+    time_column: &str,
+) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
+    let time_idx = match (schema.index_of(time_column), projection) {
+        (Ok(idx), None) => idx,
+        (Ok(idx), Some(projection)) if !projection.is_empty() => idx,
+        _ => return staging_arrow_exec(files, schema, predicate, projection, limit),
+    };
+
+    // Scan the time column too when the projection drops it.
+    let mut scan_projection = projection.map(<[usize]>::to_vec);
+    let mut drop_time = false;
+    if let Some(cols) = scan_projection.as_mut()
+        && !cols.contains(&time_idx)
+    {
+        cols.push(time_idx);
+        drop_time = true;
+    }
+
+    let scan = staging_arrow_exec(files, schema, predicate, scan_projection.as_deref(), None)?;
+    let scan_schema = scan.schema();
+    let ordering = LexOrdering::new(vec![PhysicalSortExpr {
+        expr: col(time_column, &scan_schema)?,
+        options: SortOptions {
+            descending: true,
+            nulls_first: false,
+        },
+    }])
+    .expect("one sort expression");
+    // One partition per file: sort each, then merge into one newest-first stream.
+    let sorted_files = SortExec::new(ordering.clone(), scan)
+        .with_preserve_partitioning(true)
+        .with_fetch(limit);
+    let merged =
+        SortPreservingMergeExec::new(ordering.clone(), Arc::new(sorted_files)).with_fetch(limit);
+    let sorted: Arc<dyn ExecutionPlan> = StagingOrderExec::new(Arc::new(merged), ordering);
+    if !drop_time {
+        return Ok(sorted);
+    }
+
+    let exprs = scan_schema
+        .fields()
+        .iter()
+        .take(scan_schema.fields().len() - 1)
+        .map(|field| Ok((col(field.name(), &scan_schema)?, field.name().clone())))
+        .collect::<Result<Vec<_>, DataFusionError>>()?;
+    Ok(Arc::new(ProjectionExec::try_new(exprs, sorted)?))
+}
+
+/// Passthrough that requires its input sorted newest first. Without it the
+/// optimizer drops the staging sort whenever the query has no ORDER BY.
+#[derive(Debug)]
+struct StagingOrderExec {
+    input: Arc<dyn ExecutionPlan>,
+    ordering: LexOrdering,
+    properties: Arc<PlanProperties>,
+}
+
+impl StagingOrderExec {
+    fn new(input: Arc<dyn ExecutionPlan>, ordering: LexOrdering) -> Arc<Self> {
+        let properties = Arc::clone(input.properties());
+        Arc::new(Self {
+            input,
+            ordering,
+            properties,
+        })
+    }
+}
+
+impl DisplayAs for StagingOrderExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "StagingOrderExec: [{}]", self.ordering)
+    }
+}
+
+impl ExecutionPlan for StagingOrderExec {
+    fn name(&self) -> &str {
+        "StagingOrderExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DataFusionResult<TreeNodeRecursion>,
+    ) -> DataFusionResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        if children.len() != 1 {
+            return Err(DataFusionError::Internal(
+                "StagingOrderExec requires one child".to_owned(),
+            ));
+        }
+        Ok(Self::new(children.remove(0), self.ordering.clone()))
+    }
+
+    fn required_input_distribution(&self) -> Vec<Distribution> {
+        vec![Distribution::SinglePartition]
+    }
+
+    fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
+        vec![Some(OrderingRequirements::from(self.ordering.clone()))]
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> DataFusionResult<SendableRecordBatchStream> {
+        self.input.execute(partition, context)
+    }
+}
+
+/// Joins scan plans. Without a limit: one union, all read in parallel. With a
+/// limit: each staging plan in order, then the rest, so the newest rows fill the
+/// limit and older sources are only read when staging falls short.
+pub fn staging_first_or_union(
+    staging: Vec<Arc<dyn ExecutionPlan>>,
+    rest: Vec<Arc<dyn ExecutionPlan>>,
+    limit: Option<usize>,
+) -> Result<Option<Arc<dyn ExecutionPlan>>, DataFusionError> {
+    fn union(mut plans: Vec<Arc<dyn ExecutionPlan>>) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        if plans.len() == 1 {
+            return Ok(plans.remove(0));
+        }
+        UnionExec::try_new(plans)
+    }
+
+    if limit.is_none() {
+        let plans: Vec<_> = staging.into_iter().chain(rest).collect();
+        return match plans.len() {
+            0 => Ok(None),
+            _ => union(plans).map(Some),
+        };
+    }
+    let mut steps = staging;
+    if !rest.is_empty() {
+        steps.push(union(rest)?);
+    }
+    match steps.len() {
+        0 => Ok(None),
+        1 => Ok(steps.pop()),
+        _ => Ok(Some(StagingFirstExec::new(steps))),
+    }
+}
+
+/// Reads its children one after another into a single partition; a child is
+/// only started once the previous one is done. Each child's own partitions are
+/// still read in parallel.
+#[derive(Debug)]
+struct StagingFirstExec {
+    children: Vec<Arc<dyn ExecutionPlan>>,
+    properties: Arc<PlanProperties>,
+}
+
+impl StagingFirstExec {
+    fn new(children: Vec<Arc<dyn ExecutionPlan>>) -> Arc<Self> {
+        // Some callers execute without the optimizer, so merge partitions here.
+        let children: Vec<Arc<dyn ExecutionPlan>> = children
+            .into_iter()
+            .map(|child| {
+                if child.output_partitioning().partition_count() > 1 {
+                    Arc::new(CoalescePartitionsExec::new(child)) as Arc<dyn ExecutionPlan>
+                } else {
+                    child
+                }
+            })
+            .collect();
+        let properties = PlanProperties::new(
+            EquivalenceProperties::new(children[0].schema()),
+            Partitioning::UnknownPartitioning(1),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        );
+        Arc::new(Self {
+            children,
+            properties: Arc::new(properties),
+        })
+    }
+}
+
+impl DisplayAs for StagingFirstExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "StagingFirstExec")
+    }
+}
+
+impl ExecutionPlan for StagingFirstExec {
+    fn name(&self) -> &str {
+        "StagingFirstExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DataFusionResult<TreeNodeRecursion>,
+    ) -> DataFusionResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        self.children.iter().collect()
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        Ok(Self::new(children))
+    }
+
+    fn required_input_distribution(&self) -> Vec<Distribution> {
+        vec![Distribution::SinglePartition; self.children.len()]
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> DataFusionResult<SendableRecordBatchStream> {
+        if partition != 0 {
+            return Err(DataFusionError::Internal(format!(
+                "StagingFirstExec has one partition, got {partition}"
+            )));
+        }
+        let children = self.children.clone();
+        // `map` runs lazily: the next child is executed only when the previous ends.
+        let stream = futures_util::stream::iter(children)
+            .map(move |child| child.execute(0, Arc::clone(&context)))
+            .try_flatten();
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.schema(),
+            stream,
+        )))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2457,7 +2724,7 @@ mod staging_arrow_tests {
         scalar::ScalarValue,
     };
 
-    use super::staging_arrow_exec;
+    use super::{sorted_staging_arrow_exec, staging_arrow_exec};
 
     fn write_stream(path: &Path, batches: &[RecordBatch]) -> usize {
         let file = File::create(path).unwrap();
@@ -2479,6 +2746,194 @@ mod staging_arrow_tests {
     fn batch_a(values: Vec<i64>) -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
         RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(values))]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn sorted_staging_is_newest_first_with_fetch() {
+        let dir = std::env::temp_dir().join(format!("staging_arrow_{}", ulid::Ulid::new()));
+        fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("x.data.arrows");
+        write_stream(&old, &[batch_a(vec![1, 2])]);
+        let new = dir.join("y.data.arrows");
+        write_stream(&new, &[batch_a(vec![5, 3, 4])]);
+        let files = vec![old, new];
+        let ctx = SessionContext::new().task_ctx();
+
+        let values = |batches: Vec<RecordBatch>, col: usize| -> Vec<Option<i64>> {
+            batches
+                .iter()
+                .flat_map(|b| {
+                    b.column(col)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .iter()
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+
+        // Full projection, limit keeps the newest rows.
+        let plan =
+            sorted_staging_arrow_exec(files.clone(), table_schema(), None, None, Some(3), "a")
+                .unwrap();
+        let batches = collect(plan, ctx.clone()).await.unwrap();
+        assert_eq!(values(batches, 0), vec![Some(5), Some(4), Some(3)]);
+
+        // Time column outside the projection: sorted, then dropped.
+        let plan =
+            sorted_staging_arrow_exec(files.clone(), table_schema(), None, Some(&[1]), None, "a")
+                .unwrap();
+        let batches = collect(plan, ctx.clone()).await.unwrap();
+        assert!(batches.iter().all(|b| b.num_columns() == 1));
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 5);
+
+        // Empty projection (count(*)): unsorted, rows kept.
+        let plan =
+            sorted_staging_arrow_exec(files, table_schema(), None, Some(&[]), None, "a").unwrap();
+        let batches = collect(plan, ctx).await.unwrap();
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 5);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Staging (sorted) unioned with an unordered source, as `scan()` builds it.
+    #[derive(Debug)]
+    struct StagingUnion {
+        files: Vec<std::path::PathBuf>,
+    }
+
+    #[async_trait::async_trait]
+    impl datafusion::catalog::TableProvider for StagingUnion {
+        fn schema(&self) -> SchemaRef {
+            table_schema()
+        }
+        fn table_type(&self) -> datafusion::datasource::TableType {
+            datafusion::datasource::TableType::Base
+        }
+        async fn scan(
+            &self,
+            _state: &dyn datafusion::catalog::Session,
+            projection: Option<&[usize]>,
+            _filters: &[datafusion::prelude::Expr],
+            limit: Option<usize>,
+        ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+            let staging = sorted_staging_arrow_exec(
+                self.files.clone(),
+                table_schema(),
+                None,
+                projection,
+                limit,
+                "a",
+            )?;
+            let batch = RecordBatch::try_new(
+                table_schema(),
+                vec![
+                    Arc::new(Int64Array::from(vec![0])),
+                    Arc::new(StringArray::from(vec!["x"])),
+                ],
+            )
+            .unwrap();
+            let other = datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
+                &[vec![batch]],
+                table_schema(),
+                projection.map(<[usize]>::to_vec),
+            )?;
+            Ok(super::staging_first_or_union(vec![staging], vec![other], limit)?.unwrap())
+        }
+    }
+
+    #[tokio::test]
+    async fn optimizer_keeps_staging_order_without_order_by() {
+        let dir = std::env::temp_dir().join(format!("staging_arrow_{}", ulid::Ulid::new()));
+        fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("x.data.arrows");
+        write_stream(&old, &[batch_a(vec![1, 2])]);
+        let new = dir.join("y.data.arrows");
+        write_stream(&new, &[batch_a(vec![5, 3, 4])]);
+        let ctx = SessionContext::new();
+        ctx.register_table(
+            "t",
+            Arc::new(StagingUnion {
+                files: vec![old, new],
+            }),
+        )
+        .unwrap();
+
+        let rows = |batches: &[RecordBatch]| -> Vec<i64> {
+            batches
+                .iter()
+                .flat_map(|b| {
+                    b.column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .values()
+                        .to_vec()
+                })
+                .collect()
+        };
+        let plan_of = |sql: &'static str| {
+            let ctx = ctx.clone();
+            async move {
+                let plan = ctx
+                    .sql(sql)
+                    .await
+                    .unwrap()
+                    .create_physical_plan()
+                    .await
+                    .unwrap();
+                datafusion::physical_plan::displayable(plan.as_ref())
+                    .indent(true)
+                    .to_string()
+            }
+        };
+
+        // No limit: parallel union, staging still newest first.
+        let batches = ctx
+            .sql("SELECT a FROM t")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let staging: Vec<i64> = rows(&batches).into_iter().filter(|v| *v != 0).collect();
+        assert_eq!(staging, vec![5, 4, 3, 2, 1]);
+        assert!(plan_of("SELECT a FROM t").await.contains("UnionExec"));
+
+        // Limit: staging fills it before the other source is read.
+        for _ in 0..20 {
+            let batches = ctx
+                .sql("SELECT a FROM t LIMIT 3")
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            assert_eq!(rows(&batches), vec![5, 4, 3]);
+        }
+        let batches = ctx
+            .sql("SELECT a FROM t LIMIT 6")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(rows(&batches), vec![5, 4, 3, 2, 1, 0]);
+        assert!(
+            plan_of("SELECT a FROM t LIMIT 3")
+                .await
+                .contains("StagingFirstExec")
+        );
+
+        // Aggregates never get the limit, so they keep the union.
+        let plan = plan_of("SELECT b, count(*) FROM t GROUP BY b LIMIT 1").await;
+        assert!(
+            plan.contains("UnionExec") && !plan.contains("StagingFirstExec"),
+            "{plan}"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
