@@ -329,7 +329,7 @@ pub fn without_output_ordering(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn Executio
 
 /// Hide unverified scan ordering while retaining a serial, statistics-ordered
 /// scan that can be selected only when DataFusion pushes down a matching sort.
-fn without_output_ordering_with_sort_input(
+pub fn without_output_ordering_with_sort_input(
     plan: Arc<dyn ExecutionPlan>,
     sort_input: Option<(String, Arc<dyn ExecutionPlan>)>,
 ) -> Arc<dyn ExecutionPlan> {
@@ -363,12 +363,14 @@ struct UnorderedExec {
 /// inexact branch pushdown is still useful and safe because the outer SortExec
 /// remains. This wrapper enables that optimization without advertising order.
 #[derive(Debug)]
-struct SortPushdownUnionExec {
+pub struct SortPushdownUnionExec {
     input: Arc<dyn ExecutionPlan>,
 }
 
 impl SortPushdownUnionExec {
-    fn try_new(inputs: Vec<Arc<dyn ExecutionPlan>>) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+    pub fn try_new(
+        inputs: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         Ok(Arc::new(Self {
             input: UnionExec::try_new(inputs)?,
         }))
@@ -628,7 +630,7 @@ fn timestamp_sort_key(value: &ScalarValue) -> Option<i128> {
 /// Flatten balanced scan groups into one lazy stream ordered by the exact
 /// maximum stream timestamp of each file. The outer TopK remains responsible
 /// for correctness when file time ranges overlap.
-fn topk_time_file_group(
+pub fn topk_time_file_group(
     partitions: &[Vec<PartitionedFile>],
     time_column_index: usize,
 ) -> Option<Vec<FileGroup>> {
@@ -744,7 +746,12 @@ impl StandardTableProvider {
                 // TopK search preference; no output ordering is claimed.
                 .with_preserve_order(true)
                 .with_output_partitioning(Some(Partitioning::UnknownPartitioning(1)));
-            if let Some(proj_indices) = projection {
+            // An exact filter below may reference columns omitted from the
+            // query output. In that case FilterExecBuilder applies projection
+            // after filtering and retains every predicate column in the scan.
+            if filters.is_empty()
+                && let Some(proj_indices) = projection
+            {
                 builder = builder.with_projection_indices(Some(proj_indices.to_vec()))?;
             }
             if let Some(lim) = limit {
@@ -766,7 +773,11 @@ impl StandardTableProvider {
                         state.execution_props(),
                         &PhysicalPlanningContext::default(),
                     )?;
-                    Arc::new(FilterExecBuilder::new(predicate, alternative).build()?)
+                    Arc::new(
+                        FilterExecBuilder::new(predicate, alternative)
+                            .apply_projection(projection.map(<[usize]>::to_vec))?
+                            .build()?,
+                    )
                 } else {
                     alternative
                 };
@@ -1019,13 +1030,11 @@ fn manifest_file_statistics(
     schema_indices: &HashMap<&str, usize>,
     file: &File,
 ) -> Statistics {
-    let mut column_statistics = vec![
-        datafusion::common::ColumnStatistics {
-            null_count: Precision::Exact(file.num_rows as usize),
-            ..Default::default()
-        };
-        schema.fields().len()
-    ];
+    // A missing top-level entry may represent a nested Parquet leaf such as
+    // `tags.list.element`, not an all-null `tags` column. Keep unknown stats
+    // until the manifest can distinguish nested fields from absent fields.
+    let mut column_statistics =
+        vec![datafusion::common::ColumnStatistics::default(); schema.fields().len()];
     for column in &file.columns {
         let Some(index) = schema_indices.get(column.name.as_str()).copied() else {
             continue;
@@ -1037,15 +1046,11 @@ fn manifest_file_statistics(
         column_statistics[index] = datafusion::common::ColumnStatistics {
             null_count: column
                 .null_count
-                .map(|count| Precision::Exact(count as usize))
-                .unwrap_or(Precision::Absent),
+                .map_or(Precision::Absent, |count| Precision::Exact(count as usize)),
             min_value: min_max
                 .as_ref()
-                .map(|(min, _)| Precision::Exact(min.clone()))
-                .unwrap_or(Precision::Absent),
-            max_value: min_max
-                .map(|(_, max)| Precision::Exact(max))
-                .unwrap_or(Precision::Absent),
+                .map_or(Precision::Absent, |(min, _)| Precision::Exact(min.clone())),
+            max_value: min_max.map_or(Precision::Absent, |(_, max)| Precision::Exact(max)),
             distinct_count: Precision::Absent,
             sum_value: Precision::Absent,
             byte_size: Precision::Exact(column.uncompressed_size as usize),
@@ -1109,7 +1114,7 @@ impl PruningStatistics for ManifestPruningStatistics<'_> {
                 .columns
                 .iter()
                 .find(|candidate| candidate.name == column.name)
-                .map_or(Some(file.num_rows), |candidate| candidate.null_count);
+                .and_then(|candidate| candidate.null_count);
             any_known |= value.is_some();
             value
         });
@@ -1276,29 +1281,24 @@ pub fn partitioned_files(
         .iter()
         .map(|field| {
             let Some(stats) = column_statistics.get(field.name()) else {
-                return datafusion::common::ColumnStatistics {
-                    null_count: Precision::Exact(count as usize),
-                    ..Default::default()
-                };
+                return datafusion::common::ColumnStatistics::default();
             };
             let min_max = stats
                 .range
                 .clone()
                 .and_then(|range| range.min_max_as_scalar(field.data_type()));
-            let null_count = stats.null_count.map(|null_count| {
-                null_count.saturating_add(count.saturating_sub(stats.present_rows))
-            });
+            // Missing entries are ambiguous for nested fields, so aggregate
+            // null counts are exact only when every row had this exact name.
+            let null_count = (stats.present_rows == count)
+                .then_some(stats.null_count)
+                .flatten();
             datafusion::common::ColumnStatistics {
                 null_count: null_count
-                    .map(|count| Precision::Exact(count as usize))
-                    .unwrap_or(Precision::Absent),
+                    .map_or(Precision::Absent, |count| Precision::Exact(count as usize)),
                 max_value: min_max
                     .as_ref()
-                    .map(|(_, max)| Precision::Exact(max.clone()))
-                    .unwrap_or(Precision::Absent),
-                min_value: min_max
-                    .map(|(min, _)| Precision::Exact(min))
-                    .unwrap_or(Precision::Absent),
+                    .map_or(Precision::Absent, |(_, max)| Precision::Exact(max.clone())),
+                min_value: min_max.map_or(Precision::Absent, |(min, _)| Precision::Exact(min)),
                 distinct_count: Precision::Absent,
                 sum_value: Precision::Absent,
                 byte_size: Precision::Exact(stats.uncompressed_size as usize),
@@ -1642,7 +1642,7 @@ impl PartitionStream for StagingArrowPartition {
 /// partition per file. `predicate` is applied before `projection`, so it may
 /// reference columns outside the projection. `limit` is only pushed when there is
 /// no predicate.
-fn staging_arrow_exec(
+pub fn staging_arrow_exec(
     files: Vec<PathBuf>,
     schema: SchemaRef,
     predicate: Option<Arc<dyn PhysicalExpr>>,
@@ -2688,7 +2688,7 @@ mod tests {
             DataType::Timestamp(TimeUnit::Millisecond, None),
             false,
         )]));
-        let (groups, _, _) = super::partitioned_files(
+        let (groups, ..) = super::partitioned_files(
             &schema,
             &None,
             vec![
@@ -2714,6 +2714,91 @@ mod tests {
         let mut without_stats = groups;
         without_stats[0][0].statistics = None;
         assert!(super::topk_time_file_group(&without_stats, 0).is_none());
+    }
+
+    #[tokio::test]
+    async fn topk_filter_can_use_column_outside_projection() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                DEFAULT_TIMESTAMP_KEY,
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new(
+                "event_time",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+        ]));
+        let manifest_file = |path: &str, offset: i64| File {
+            file_path: path.to_owned(),
+            file_size: 10,
+            num_rows: 10,
+            columns: vec![
+                Column {
+                    name: DEFAULT_TIMESTAMP_KEY.to_owned(),
+                    stats: Some(TypedStatistics::Int(Int64Type {
+                        min: offset,
+                        max: offset + 99,
+                    })),
+                    null_count: Some(0),
+                    uncompressed_size: 80,
+                    compressed_size: 40,
+                },
+                Column {
+                    name: "event_time".to_owned(),
+                    stats: Some(TypedStatistics::Int(Int64Type {
+                        min: offset,
+                        max: offset + 99,
+                    })),
+                    null_count: Some(0),
+                    uncompressed_size: 80,
+                    compressed_size: 40,
+                },
+            ],
+            ..Default::default()
+        };
+        let provider = StandardTableProvider {
+            schema: schema.clone(),
+            stream: "logs".to_owned(),
+            tenant_id: None,
+            hot_tier_guarded: false,
+        };
+        let (partitions, statistics, ordered) = provider.partitioned_files(
+            vec![
+                manifest_file("old.parquet", 0),
+                manifest_file("new.parquet", 100),
+            ],
+            2,
+            false,
+            DEFAULT_TIMESTAMP_KEY,
+        );
+        let filter = datafusion::prelude::col("event_time").gt_eq(Expr::Literal(
+            ScalarValue::TimestampMillisecond(Some(0), None),
+            None,
+        ));
+        let context = SessionContext::new();
+        let mut plans = Vec::new();
+
+        provider
+            .create_parquet_physical_plan(
+                &mut plans,
+                ObjectStoreUrl::local_filesystem(),
+                partitions,
+                statistics,
+                Some(&[0]),
+                &[filter],
+                Some(10),
+                &context.state(),
+                None,
+                ordered,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].schema().fields()[0].name(), DEFAULT_TIMESTAMP_KEY);
+        assert_eq!(plans[0].schema().fields().len(), 1);
     }
 
     #[test]
@@ -2772,6 +2857,57 @@ mod tests {
             Precision::Exact(2)
         );
         assert_eq!(statistics.total_byte_size, Precision::Exact(80));
+    }
+
+    #[test]
+    fn nested_manifest_leaf_does_not_mark_parent_all_null() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "tags",
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+            true,
+        )]));
+        let file = File {
+            file_path: "nested.parquet".to_owned(),
+            file_size: 50,
+            num_rows: 10,
+            columns: vec![Column {
+                name: "tags.list.element".to_owned(),
+                stats: Some(TypedStatistics::String(Utf8Type {
+                    min: "a".to_owned(),
+                    max: "z".to_owned(),
+                })),
+                null_count: Some(0),
+                uncompressed_size: 80,
+                compressed_size: 40,
+            }],
+            ..Default::default()
+        };
+
+        let (groups, statistics, _) = super::partitioned_files(
+            &schema,
+            &None,
+            vec![file.clone()],
+            1,
+            false,
+            DEFAULT_TIMESTAMP_KEY,
+        );
+        assert_eq!(
+            groups[0][0].statistics.as_ref().unwrap().column_statistics[0].null_count,
+            Precision::Absent
+        );
+        assert_eq!(
+            statistics.column_statistics[0].null_count,
+            Precision::Absent
+        );
+
+        let context = SessionContext::new();
+        let kept = super::prune_manifest_files(
+            vec![file],
+            &[datafusion::prelude::col("tags").is_not_null()],
+            &schema,
+            &context.state(),
+        );
+        assert_eq!(kept.len(), 1);
     }
 
     #[test]

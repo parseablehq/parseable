@@ -26,7 +26,10 @@ use chrono::NaiveDateTime;
 use chrono::{DateTime, Duration, Utc};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::SchemaProvider;
-use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{
+    Column,
+    tree_node::{Transformed, TreeNode, TreeNodeRecursion},
+};
 use datafusion::error::DataFusionError;
 use datafusion::execution::disk_manager::DiskManager;
 use datafusion::execution::memory_pool::{FairSpillPool, TrackConsumersPool};
@@ -933,13 +936,14 @@ fn default_latest_order(plan: LogicalPlan) -> LogicalPlan {
     let LogicalPlan::Limit(limit) = &plan else {
         return plan;
     };
-    if limit.fetch.is_none() || !is_event_row_plan(limit.input.as_ref()) {
+    if limit.fetch.is_none() {
         return plan;
     }
+    let Some(timestamp_column) = event_timestamp_column(limit.input.as_ref()) else {
+        return plan;
+    };
 
-    let sorted = LogicalPlanBuilder::from(limit.input.as_ref().clone())
-        .sort([col(DEFAULT_TIMESTAMP_KEY).sort(false, false)])
-        .and_then(LogicalPlanBuilder::build);
+    let sorted = sort_event_rows(limit.input.as_ref(), &timestamp_column);
     let Ok(sorted) = sorted else {
         return plan;
     };
@@ -951,29 +955,51 @@ fn default_latest_order(plan: LogicalPlan) -> LogicalPlan {
     })
 }
 
-/// True only for a single-table plan made exclusively of row-preserving nodes.
-/// In particular, encountering an existing Sort returns false so explicit SQL
-/// ordering always wins.
-fn is_event_row_plan(plan: &LogicalPlan) -> bool {
+/// Insert the sort below projections so a projected alias named
+/// `p_timestamp` cannot shadow the source event timestamp.
+fn sort_event_rows(
+    plan: &LogicalPlan,
+    timestamp_column: &Column,
+) -> datafusion::common::Result<LogicalPlan> {
+    if let LogicalPlan::Projection(projection) = plan {
+        let sorted_input = sort_event_rows(projection.input.as_ref(), timestamp_column)?;
+        return LogicalPlanBuilder::from(sorted_input)
+            .project(projection.expr.clone())?
+            .build();
+    }
+
+    LogicalPlanBuilder::from(plan.clone())
+        .sort([Expr::Column(timestamp_column.clone()).sort(false, false)])?
+        .build()
+}
+
+/// Return the qualified timestamp for a single-table plan made exclusively of
+/// row-preserving nodes. Qualification distinguishes the source timestamp from
+/// a projected user alias also named `p_timestamp`.
+fn event_timestamp_column(plan: &LogicalPlan) -> Option<Column> {
     match plan {
-        LogicalPlan::Projection(projection) => {
-            !projection.expr.iter().any(contains_subquery)
-                && is_event_row_plan(projection.input.as_ref())
+        LogicalPlan::Projection(projection) if !projection.expr.iter().any(contains_subquery) => {
+            event_timestamp_column(projection.input.as_ref())
         }
-        LogicalPlan::Filter(filter) => {
-            !contains_subquery(&filter.predicate) && is_event_row_plan(filter.input.as_ref())
+        LogicalPlan::Filter(filter) if !contains_subquery(&filter.predicate) => {
+            event_timestamp_column(filter.input.as_ref())
         }
-        LogicalPlan::SubqueryAlias(alias) => is_event_row_plan(alias.input.as_ref()),
-        LogicalPlan::TableScan(scan) => {
-            !scan.filters.iter().any(contains_subquery)
-                && scan
-                    .source
-                    .schema()
-                    .fields()
-                    .iter()
-                    .any(|field| field.name() == DEFAULT_TIMESTAMP_KEY)
+        LogicalPlan::SubqueryAlias(alias) => {
+            event_timestamp_column(alias.input.as_ref())?;
+            Some(Column::new(
+                Some(alias.alias.clone()),
+                DEFAULT_TIMESTAMP_KEY,
+            ))
         }
-        _ => false,
+        LogicalPlan::TableScan(scan) => (!scan.filters.iter().any(contains_subquery)
+            && scan
+                .source
+                .schema()
+                .fields()
+                .iter()
+                .any(|field| field.name() == DEFAULT_TIMESTAMP_KEY))
+        .then(|| Column::new(Some(scan.table_name.clone()), DEFAULT_TIMESTAMP_KEY)),
+        _ => None,
     }
 }
 
@@ -1955,6 +1981,39 @@ mod tests {
 
         let batches = context
             .execute_logical_plan(plan)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let messages = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap()
+                    .iter()
+                    .map(|value| value.unwrap().to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(messages, ["newest", "middle"]);
+
+        let alias_plan = context
+            .state()
+            .create_logical_plan("SELECT message AS p_timestamp FROM logs LIMIT 2")
+            .await
+            .unwrap();
+        let alias_plan = default_latest_order(alias_plan);
+        let display = alias_plan.display_indent().to_string();
+        assert!(
+            display.contains("Sort: logs.p_timestamp DESC NULLS LAST"),
+            "{display}"
+        );
+        let batches = context
+            .execute_logical_plan(alias_plan)
             .await
             .unwrap()
             .collect()
