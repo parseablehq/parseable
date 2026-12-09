@@ -33,6 +33,7 @@ use crate::metadata::SchemaVersion;
 use crate::option::Mode;
 use crate::parseable::DEFAULT_TENANT;
 use crate::parseable::PARSEABLE;
+use crate::parseable::data_format::DataFormat;
 use crate::storage::ObjectStorageError;
 use crate::storage::StreamType;
 use crate::tenants::TENANT_METADATA;
@@ -55,6 +56,7 @@ use arrow_array::BooleanArray;
 use arrow_array::Date32Array;
 use arrow_array::Float64Array;
 use arrow_array::Int64Array;
+use arrow_array::RecordBatch;
 use arrow_array::StringArray;
 use arrow_array::StringViewArray;
 use arrow_array::TimestampMillisecondArray;
@@ -64,8 +66,18 @@ use arrow_schema::TimeUnit;
 use chrono::DateTime;
 use chrono::NaiveDateTime;
 use chrono::Utc;
+use datafusion::datasource::listing::PartitionedFile;
+use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+use datafusion::error::DataFusionError;
+use datafusion::execution::SendableRecordBatchStream;
+use datafusion::execution::object_store::ObjectStoreUrl;
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::prelude::SessionContext;
+use futures_util::StreamExt;
 use indexmap::IndexMap;
 use once_cell::sync::Lazy;
+#[cfg(test)]
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
@@ -76,8 +88,10 @@ use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
+#[cfg(test)]
 use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 use tracing::{debug, error, warn};
 
@@ -134,6 +148,7 @@ pub async fn calculate_field_stats(
     schema: &Schema,
     max_field_statistics: usize,
     tenant_id: &Option<String>,
+    data_format: Arc<dyn DataFormat>,
 ) -> Result<bool, PostError> {
     let started_at = Instant::now();
     let result = calculate_field_stats_inner(
@@ -142,6 +157,7 @@ pub async fn calculate_field_stats(
         schema,
         max_field_statistics,
         tenant_id,
+        data_format,
     )
     .await;
     log_stats_calculation_time(stream_name, parquet_path, started_at, &result);
@@ -155,6 +171,7 @@ async fn calculate_field_stats_inner(
     schema: &Schema,
     max_field_statistics: usize,
     tenant_id: &Option<String>,
+    data_format: Arc<dyn DataFormat>,
 ) -> Result<bool, PostError> {
     // create datetime from timestamp present in parquet path
     let parquet_ts = extract_datetime_from_parquet_path_regex(parquet_path).map_err(|e| {
@@ -163,11 +180,12 @@ async fn calculate_field_stats_inner(
             e
         ))
     })?;
-    let field_stats = collect_all_field_stats_from_parquet(
+    let field_stats = collect_all_field_stats(
         stream_name,
         parquet_path,
         schema,
         max_field_statistics,
+        data_format,
     )
     .await?;
     let mut stats_calculated = false;
@@ -260,28 +278,63 @@ async fn ensure_dataset_stats_stream(tenant_id: &Option<String>) -> Result<(), P
     Ok(())
 }
 
-async fn collect_all_field_stats_from_parquet(
+/// Reads the file through its data format's scan and counts every field.
+async fn collect_all_field_stats(
     stream_name: &str,
-    parquet_path: &Path,
+    file_path: &Path,
     schema: &Schema,
     max_field_statistics: usize,
+    data_format: Arc<dyn DataFormat>,
 ) -> Result<Vec<FieldStat>, PostError> {
-    let stream_name = stream_name.to_string();
-    let parquet_path = parquet_path.to_path_buf();
-    let schema = schema.clone();
+    let mut batches = scan_local_file(data_format.as_ref(), file_path, schema)
+        .await
+        .map_err(|e| PostError::Invalid(anyhow::anyhow!(e)))?;
 
-    tokio::task::spawn_blocking(move || {
-        collect_all_field_stats_from_parquet_blocking(
+    // Decode on this task, count on a blocking thread; the bound keeps few batches in memory.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<RecordBatch, String>>(2);
+    let stream_name = stream_name.to_string();
+    let display_path = file_path.to_path_buf();
+    let schema = schema.clone();
+    let counter = tokio::task::spawn_blocking(move || {
+        collect_field_stats_from_batches(
             &stream_name,
-            &parquet_path,
+            &display_path,
+            std::iter::from_fn(|| rx.blocking_recv()),
             &schema,
             max_field_statistics,
         )
-    })
-    .await
-    .map_err(|e| PostError::Invalid(anyhow::anyhow!("Field stats task failed: {}", e)))?
+    });
+    while let Some(batch) = batches.next().await {
+        if tx.send(batch.map_err(|e| e.to_string())).await.is_err() {
+            break;
+        }
+    }
+    drop(tx);
+    counter
+        .await
+        .map_err(|e| PostError::Invalid(anyhow::anyhow!("Field stats task failed: {}", e)))?
 }
 
+/// Streams every row of a local data file through `data_format`'s scan.
+async fn scan_local_file(
+    data_format: &dyn DataFormat,
+    file_path: &Path,
+    schema: &Schema,
+) -> Result<SendableRecordBatchStream, DataFusionError> {
+    let size = std::fs::metadata(file_path)?.len();
+    let state = SessionContext::new().state();
+    let schema = Arc::new(schema.clone());
+    let (file_format, file_source) = data_format.scan_components(&state, schema, None)?;
+    let file = PartitionedFile::new(file_path.display().to_string(), size);
+    let conf = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), file_source)
+        .with_file_groups(vec![FileGroup::new(vec![file])])
+        .build();
+    let plan = file_format.create_physical_plan(&state, conf).await?;
+    let plan = Arc::new(CoalescePartitionsExec::new(plan));
+    plan.execute(0, state.task_ctx())
+}
+
+#[cfg(test)]
 fn collect_all_field_stats_from_parquet_blocking(
     stream_name: &str,
     parquet_path: &Path,
@@ -294,10 +347,26 @@ fn collect_all_field_stats_from_parquet_blocking(
             e
         ))
     })?;
-    let mut reader = ParquetRecordBatchReaderBuilder::try_new(file)
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file)
         .map_err(|e| PostError::Invalid(anyhow::anyhow!(e)))?
         .build()
         .map_err(|e| PostError::Invalid(anyhow::anyhow!(e)))?;
+    collect_field_stats_from_batches(
+        stream_name,
+        parquet_path,
+        reader.map(|batch| batch.map_err(|e| e.to_string())),
+        schema,
+        max_field_statistics,
+    )
+}
+
+fn collect_field_stats_from_batches(
+    stream_name: &str,
+    file_path: &Path,
+    batches: impl Iterator<Item = Result<RecordBatch, String>>,
+    schema: &Schema,
+    max_field_statistics: usize,
+) -> Result<Vec<FieldStat>, PostError> {
     let field_names: Vec<String> = schema
         .fields()
         .iter()
@@ -317,13 +386,13 @@ fn collect_all_field_stats_from_parquet_blocking(
         })
         .collect();
 
-    for batch in &mut reader {
+    for batch in batches {
         let batch = match batch {
             Ok(batch) => batch,
             Err(e) => {
                 warn!(
-                    "Skipping undecodable parquet batch while calculating field stats for {}: {}",
-                    parquet_path.display(),
+                    "Skipping undecodable batch while calculating field stats for {}: {}",
+                    file_path.display(),
                     e
                 );
                 continue;

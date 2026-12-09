@@ -29,7 +29,7 @@ use crate::metrics::increment_parquets_stored_size_by_date;
 use crate::metrics::{EVENTS_STORAGE_SIZE_DATE, LIFETIME_EVENTS_STORAGE_SIZE, STORAGE_SIZE};
 use crate::option::Mode;
 use crate::parseable::DEFAULT_TENANT;
-use crate::parseable::data_format::{DEFAULT_DATA_FORMAT, DataFormat};
+use crate::parseable::data_format::DataFormat;
 use crate::parseable::{LogStream, PARSEABLE, Stream, StreamNotFound};
 use crate::stats;
 use crate::stats::FullStats;
@@ -297,11 +297,19 @@ async fn calculate_stats_if_enabled(
     path: &std::path::Path,
     schema: &Arc<Schema>,
     tenant_id: Option<String>,
+    data_format: Arc<dyn DataFormat>,
 ) {
     if stream_name != DATASET_STATS_STREAM_NAME {
         let max_field_statistics = PARSEABLE.options.max_field_statistics;
-        if let Err(err) =
-            calculate_field_stats(stream_name, path, schema, max_field_statistics, &tenant_id).await
+        if let Err(err) = calculate_field_stats(
+            stream_name,
+            path,
+            schema,
+            max_field_statistics,
+            &tenant_id,
+            data_format,
+        )
+        .await
         {
             tracing::trace!(
                 "Error calculating field stats for stream {}: {}",
@@ -1353,10 +1361,13 @@ async fn calculate_stats_for_uploaded_files(
         return;
     }
 
-    // Field stats read files as Parquet; other formats get them with the read side.
-    if upload_context.stream.data_extension() != DEFAULT_DATA_FORMAT {
-        return;
-    }
+    let data_format = match upload_context.stream.data_format() {
+        Ok(data_format) => data_format,
+        Err(err) => {
+            warn!("Skipping field stats for stream {stream_name}: {err}");
+            return;
+        }
+    };
 
     let mut join_set = JoinSet::new();
     let handle = FLUSH_AND_CONVERT_RUNTIME.handle();
@@ -1366,10 +1377,12 @@ async fn calculate_stats_for_uploaded_files(
         let path = uploaded_file.file_path.clone();
         let schema = upload_context.schema.clone();
         let tenant_id = tenant_id.clone();
+        let data_format = data_format.clone();
 
         join_set.spawn_on(
             async move {
-                calculate_stats_if_enabled(&stream_name, &path, &schema, tenant_id).await;
+                calculate_stats_if_enabled(&stream_name, &path, &schema, tenant_id, data_format)
+                    .await;
             },
             handle,
         );

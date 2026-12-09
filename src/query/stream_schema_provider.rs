@@ -41,7 +41,7 @@ use datafusion::{
     config::ConfigOptions,
     datasource::{
         DefaultTableSource, TableProvider,
-        file_format::{FileFormat, parquet::ParquetFormat},
+        file_format::parquet::ParquetFormat,
         listing::PartitionedFile,
         physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource},
         provider_as_source,
@@ -109,6 +109,7 @@ use crate::{
 };
 
 use super::listing_table_builder::ListingTableBuilder;
+use crate::parseable::data_format::{DataFormat, ScanComponents};
 
 // schema provider for stream based on global data
 #[derive(Debug)]
@@ -125,14 +126,18 @@ impl SchemaProvider for GlobalSchemaProvider {
 
     async fn table(&self, name: &str) -> DataFusionResult<Option<Arc<dyn TableProvider>>> {
         if self.table_exist(name) {
+            let stream = PARSEABLE
+                .get_stream(name, &self.tenant_id)
+                .expect(STREAM_EXISTS);
+            let data_format = stream
+                .data_format()
+                .map_err(|e| DataFusionError::Plan(e.to_string()))?;
             Ok(Some(Arc::new(StandardTableProvider {
-                schema: PARSEABLE
-                    .get_stream(name, &self.tenant_id)
-                    .expect(STREAM_EXISTS)
-                    .get_schema(),
+                schema: stream.get_schema(),
                 stream: name.to_owned(),
                 tenant_id: self.tenant_id.clone(),
                 hot_tier_guarded: false,
+                data_format,
             })))
         } else {
             Ok(None)
@@ -151,6 +156,7 @@ struct StandardTableProvider {
     stream: String,
     tenant_id: Option<String>,
     hot_tier_guarded: bool,
+    data_format: Arc<dyn DataFormat>,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -182,6 +188,7 @@ pub(super) fn guarded_hot_tier_table_source(
         stream: provider.stream.clone(),
         tenant_id: provider.tenant_id.clone(),
         hot_tier_guarded: true,
+        data_format: provider.data_format.clone(),
     })))
 }
 
@@ -269,23 +276,64 @@ fn build_parquet_scan_components_with_filters(
     source_filters: Vec<Expr>,
     state: &dyn Session,
 ) -> Result<(ParquetFormat, ParquetSource), DataFusionError> {
+    let predicate = scan_predicate(&schema, source_filters, state)?;
+    Ok(parquet_scan_components(schema, predicate, state))
+}
+
+/// Parquet format and source for a scan, with an optional predicate on the source.
+pub fn parquet_scan_components(
+    schema: SchemaRef,
+    predicate: Option<Arc<dyn PhysicalExpr>>,
+    state: &dyn Session,
+) -> (ParquetFormat, ParquetSource) {
     let parquet_options = state.default_table_options().parquet;
     let file_format = ParquetFormat::default().with_options(parquet_options.clone());
-    let mut file_source =
-        ParquetSource::new(schema.clone()).with_table_parquet_options(parquet_options);
-
-    if let Some(expr) = conjunction(source_filters) {
-        let table_df_schema = schema.as_ref().clone().to_dfschema()?;
-        let predicate = create_physical_expr(
-            &expr,
-            &table_df_schema,
-            state.execution_props(),
-            &PhysicalPlanningContext::default(),
-        )?;
+    let mut file_source = ParquetSource::new(schema).with_table_parquet_options(parquet_options);
+    if let Some(predicate) = predicate {
         file_source = file_source.with_predicate(predicate);
     }
+    (file_format, file_source)
+}
 
-    Ok((file_format, file_source))
+/// Physical predicate for the conjunction of `filters`, if any.
+pub fn scan_predicate(
+    schema: &SchemaRef,
+    filters: Vec<Expr>,
+    state: &dyn Session,
+) -> Result<Option<Arc<dyn PhysicalExpr>>, DataFusionError> {
+    let Some(expr) = conjunction(filters) else {
+        return Ok(None);
+    };
+    let table_df_schema = schema.as_ref().clone().to_dfschema()?;
+    Ok(Some(create_physical_expr(
+        &expr,
+        &table_df_schema,
+        state.execution_props(),
+        &PhysicalPlanningContext::default(),
+    )?))
+}
+
+/// Scan components of `data_format`, with only the exact filters pushed to the source.
+pub fn build_scan_components(
+    data_format: &dyn DataFormat,
+    schema: SchemaRef,
+    filters: &[Expr],
+    state: &dyn Session,
+) -> Result<ScanComponents, DataFusionError> {
+    let predicate = scan_predicate(&schema, exact_source_filters(filters), state)?;
+    data_format.scan_components(state, schema, predicate)
+}
+
+/// Like [`build_scan_components`], with every filter pushed to the source.
+/// The caller must keep DataFusion's filter above the scan.
+pub fn build_scan_components_with_full_filters(
+    data_format: &dyn DataFormat,
+    schema: SchemaRef,
+    filters: &[Expr],
+    state: &dyn Session,
+) -> Result<ScanComponents, DataFusionError> {
+    let predicate = scan_predicate(&schema, filters.to_vec(), state)?;
+    data_format.scan_components(state, schema, predicate)
 }
 
 pub fn balanced_file_groups(manifest_files: Vec<File>, target_partitions: usize) -> Vec<Vec<File>> {
@@ -675,8 +723,12 @@ impl StandardTableProvider {
         time_partition: Option<String>,
         output_ordered_by_time: bool,
     ) -> Result<(), DataFusionError> {
-        let (file_format, file_source) =
-            build_parquet_scan_components(self.schema.clone(), filters, state)?;
+        let (file_format, file_source) = build_scan_components(
+            self.data_format.as_ref(),
+            self.schema.clone(),
+            filters,
+            state,
+        )?;
 
         let time_column = time_partition.as_deref().unwrap_or(DEFAULT_TIMESTAMP_KEY);
         let topk_file_groups = self
@@ -695,12 +747,11 @@ impl StandardTableProvider {
         #[cfg(not(test))]
         let batch_size = PARSEABLE.options.execution_batch_size;
 
-        let mut conf_builder =
-            FileScanConfigBuilder::new(object_store_url.clone(), file_source.clone().into())
-                .with_statistics(statistics.clone())
-                .with_batch_size(Some(batch_size))
-                .with_constraints(Constraints::default())
-                .with_file_groups(file_groups);
+        let mut conf_builder = FileScanConfigBuilder::new(object_store_url, file_source)
+            .with_statistics(statistics)
+            .with_batch_size(Some(batch_size))
+            .with_constraints(Constraints::default())
+            .with_file_groups(file_groups);
 
         if output_ordered_by_time {
             let sort_expr = PhysicalSortExpr {
@@ -2431,6 +2482,9 @@ mod tests {
             stream: "logs".to_owned(),
             tenant_id: Some("other-tenant".to_owned()),
             hot_tier_guarded: false,
+            data_format: Arc::new(
+                crate::parseable::data_format::parquet_data_format::ParquetDataFormat,
+            ),
         }));
 
         assert_eq!(
@@ -3207,6 +3261,7 @@ mod tests {
                             stream: "sort_test".to_owned(),
                             tenant_id: None,
                             hot_tier_guarded: false,
+                        data_format: Arc::new(crate::parseable::data_format::parquet_data_format::ParquetDataFormat),
                         },
                         file: file.clone(),
                         listing: None,
@@ -3269,6 +3324,7 @@ mod tests {
                             stream: "sort_test".to_owned(),
                             tenant_id: None,
                             hot_tier_guarded: false,
+                        data_format: Arc::new(crate::parseable::data_format::parquet_data_format::ParquetDataFormat),
                         },
                         file,
                         listing: Some(listing),
