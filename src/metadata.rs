@@ -16,6 +16,7 @@
  *
  */
 
+use crate::parseable::data_format::default_data_format_id;
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use chrono::{NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
@@ -99,6 +100,8 @@ pub struct LogStreamMetadata {
     pub dataset_tags: Vec<DatasetTag>,
     pub dataset_labels: Vec<String>,
     pub infer_timestamp: bool,
+    /// Id of the data format the dataset is stored in; fixed at creation.
+    pub data_format: String,
     /// Transient, in-memory only — never persisted to `ObjectStoreFormat`.
     /// Set once a deletion has been initiated for this stream so that
     /// readers/writers reached via an already-resident `Arc<Stream>` reject
@@ -126,6 +129,7 @@ impl Default for LogStreamMetadata {
             dataset_tags: Vec::new(),
             dataset_labels: Vec::new(),
             infer_timestamp: true,
+            data_format: default_data_format_id(),
             deleting: false,
         }
     }

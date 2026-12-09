@@ -84,7 +84,7 @@ use crate::{
     option::Mode,
     parseable::{
         DEFAULT_TENANT, PARSEABLE,
-        data_format::{DataFormat, WriteContext, parquet_data_format::ParquetDataFormat},
+        data_format::{self, DataFormat, WriteContext},
     },
     schema_registry::{
         client::resolve_blocking,
@@ -366,11 +366,12 @@ struct MetricParquetPhaseTimings {
     row_groups: usize,
 }
 
-/// Returns the filename for parquet if provided arrows file path is valid as per our expectation
-fn arrow_path_to_parquet(
+/// Returns the output data file path for an arrows file, if its name is as expected
+fn arrow_path_to_data_file(
     stream_staging_path: &Path,
     path: &Path,
     random_string: &str,
+    extension: &str,
 ) -> Option<PathBuf> {
     let filename = path.file_stem()?.to_str()?;
     let (_, front) = filename.split_once('.')?;
@@ -388,7 +389,7 @@ fn arrow_path_to_parquet(
         return None;
     };
     let front = &front[..idx + ".data".len()];
-    let filename_with_random_number = format!("{front}.{random_string}.parquet");
+    let filename_with_random_number = format!("{front}.{random_string}.{extension}");
     let mut parquet_path = stream_staging_path.to_owned();
     parquet_path.push(filename_with_random_number);
     Some(parquet_path)
@@ -426,8 +427,6 @@ pub struct Stream {
     staging_activity: RwLock<()>,
     /// Cluster-wide schema resolution state (distributed ingestors only).
     pub resolution: ResolutionState,
-    /// Storage format that staged Arrow files are converted into.
-    data_format: Arc<dyn DataFormat>,
 }
 
 #[derive(Default)]
@@ -821,32 +820,12 @@ impl StartupSyncPlan {
 }
 
 impl Stream {
-    /// Creates a stream that stores its data as Parquet.
     pub fn new(
         options: Arc<Options>,
         stream_name: impl Into<String>,
         metadata: LogStreamMetadata,
         ingestor_id: Option<String>,
         tenant_id: &Option<String>,
-    ) -> StreamRef {
-        Self::new_with_data_format(
-            options,
-            stream_name,
-            metadata,
-            ingestor_id,
-            tenant_id,
-            Arc::new(ParquetDataFormat),
-        )
-    }
-
-    /// Creates a stream that stores its data in the given [`DataFormat`].
-    pub fn new_with_data_format(
-        options: Arc<Options>,
-        stream_name: impl Into<String>,
-        metadata: LogStreamMetadata,
-        ingestor_id: Option<String>,
-        tenant_id: &Option<String>,
-        data_format: Arc<dyn DataFormat>,
     ) -> StreamRef {
         let stream_name = stream_name.into();
         let data_path = options.local_stream_data_path(&stream_name, tenant_id);
@@ -880,7 +859,6 @@ impl Stream {
             ingestor_id,
             staging_activity: RwLock::new(()),
             resolution,
-            data_format,
         })
     }
 
@@ -1407,6 +1385,7 @@ impl Stream {
         inprocess_dir: &Path,
         random_string: &str,
     ) -> Vec<(PathBuf, Vec<PathBuf>)> {
+        let extension = self.data_extension();
         let mut grouped: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
         let Ok(dir) = fs::read_dir(inprocess_dir) else {
             return Vec::new();
@@ -1418,7 +1397,7 @@ impl Stream {
                 .is_some_and(|ext| ext.eq(ARROW_FILE_EXTENSION))
             {
                 if let Some(parquet_path) =
-                    arrow_path_to_parquet(&self.data_path, &path, random_string)
+                    arrow_path_to_data_file(&self.data_path, &path, random_string, extension)
                 {
                     grouped.entry(parquet_path).or_default().push(path);
                 } else {
@@ -1433,10 +1412,11 @@ impl Stream {
     /// Files sharing the same event-minute/output prefix are consolidated even
     /// when a crash left them in different processing directories.
     fn group_inprocess_arrow_files(&self, random_string: &str) -> Vec<(PathBuf, Vec<PathBuf>)> {
+        let extension = self.data_extension();
         let mut grouped: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
         for inprocess_file in self.inprocess_arrow_files() {
             if let Some(parquet_path) =
-                arrow_path_to_parquet(&self.data_path, &inprocess_file, random_string)
+                arrow_path_to_data_file(&self.data_path, &inprocess_file, random_string, extension)
             {
                 grouped
                     .entry(parquet_path)
@@ -1533,7 +1513,11 @@ impl Stream {
     }
 
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
-    pub fn parquet_files(&self) -> Vec<PathBuf> {
+    /// Converted data files in staging, in the dataset's data format.
+    pub fn data_files(&self) -> Vec<PathBuf> {
+        let Ok(format) = self.data_format() else {
+            return vec![];
+        };
         let Ok(dir) = self.data_path.read_dir() else {
             return vec![];
         };
@@ -1541,8 +1525,9 @@ impl Stream {
         dir.flatten()
             .map(|file| file.path())
             .filter(|file| {
-                file.extension().is_some_and(|ext| ext.eq("parquet"))
-                    && Self::is_valid_parquet_file(file, &self.stream_name)
+                file.extension()
+                    .is_some_and(|ext| ext.eq(format.extension()))
+                    && format.is_valid_file(file, &self.stream_name)
             })
             .collect()
     }
@@ -1791,6 +1776,20 @@ impl Stream {
     /// True if this stream's log_source carries the OTel-metrics
     /// format. Determines whether per-batch sort and metric_name-first
     /// SortingColumn metadata get applied at write time.
+    /// The dataset's data format, as recorded in its metadata.
+    pub fn data_format(&self) -> Result<Arc<dyn DataFormat>, StagingError> {
+        let id = self.metadata.read().expect(LOCK_EXPECT).data_format.clone();
+        data_format::resolve(&id).map_err(|err| StagingError::DataFormat(err.to_string()))
+    }
+
+    /// Extension of the dataset's data files. Falls back to the default
+    /// format's when the id is unknown; conversion then refuses to write.
+    pub fn data_extension(&self) -> &'static str {
+        self.data_format()
+            .map(|format| format.extension())
+            .unwrap_or(data_format::DEFAULT_DATA_FORMAT)
+    }
+
     pub fn is_otel_metrics(&self) -> bool {
         self.get_log_source()
             .iter()
@@ -2434,7 +2433,7 @@ impl Stream {
         let mut part_path = parquet_path.clone();
         part_path.add_extension(PART_FILE_EXTENSION);
 
-        let write_result = self.data_format.write_group(
+        let write_result = self.data_format()?.write_group(
             &part_path,
             record_reader,
             &WriteContext {
@@ -2728,7 +2727,7 @@ impl Stream {
 
     /// function to validate parquet files
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
-    fn is_valid_parquet_file(path: &Path, stream_name: &str) -> bool {
+    pub(crate) fn is_valid_parquet_file(path: &Path, stream_name: &str) -> bool {
         // First check file size as a quick validation
         match path.metadata() {
             Ok(meta) if meta.len() < FOOTER_SIZE as u64 => {
@@ -4811,7 +4810,7 @@ mod tests {
         assert_eq!(result_schema.fields().len(), 3);
 
         // Verify parquet files were created and the arrow files deleted
-        assert_eq!(staging.parquet_files().len(), 3);
+        assert_eq!(staging.data_files().len(), 3);
         assert_eq!(staging.arrow_files().len(), 0);
     }
 
@@ -4868,7 +4867,7 @@ mod tests {
         assert_eq!(result_schema.fields().len(), 3);
 
         // Verify parquet files were created and the arrow files deleted
-        assert_eq!(staging.parquet_files().len(), 1);
+        assert_eq!(staging.data_files().len(), 1);
         assert_eq!(staging.arrow_files().len(), 0);
     }
 
@@ -4917,7 +4916,7 @@ mod tests {
             .unwrap();
 
         assert!(result.is_some());
-        assert_eq!(staging.parquet_files().len(), 1);
+        assert_eq!(staging.data_files().len(), 1);
         assert!(staging.inprocess_arrow_files().is_empty());
         assert!(fs::read_dir(&staging.data_path).unwrap().all(|entry| {
             entry
@@ -5044,7 +5043,7 @@ mod tests {
             .convert_disk_files(None, None, false, true, &None)
             .unwrap();
         assert!(schema.is_some());
-        assert_eq!(staging.parquet_files().len(), 1);
+        assert_eq!(staging.data_files().len(), 1);
         assert!(staging.arrow_files().is_empty());
     }
 
@@ -5119,7 +5118,7 @@ mod tests {
             .unwrap();
         assert!(result.is_none());
         assert!(staging.inprocess_arrow_files().is_empty());
-        assert!(staging.parquet_files().is_empty());
+        assert!(staging.data_files().is_empty());
     }
 
     #[test]
@@ -5194,7 +5193,7 @@ mod tests {
         assert_eq!(result_schema.fields().len(), 3);
 
         // Verify parquet files were created and the arrow file left
-        assert_eq!(staging.parquet_files().len(), 2);
+        assert_eq!(staging.data_files().len(), 2);
         assert_eq!(staging.arrow_files().len(), 1);
     }
 
@@ -5214,7 +5213,7 @@ mod tests {
         let file_path = create_test_file(&temp_dir, filename);
         let random_string = "random123";
 
-        let result = arrow_path_to_parquet(&file_path, &file_path, random_string);
+        let result = arrow_path_to_data_file(&file_path, &file_path, random_string, "parquet");
 
         assert!(result.is_some());
         let parquet_path = result.unwrap();
@@ -5239,7 +5238,7 @@ mod tests {
 
         let random_string = "random456";
 
-        let result = arrow_path_to_parquet(&file_path, &file_path, random_string);
+        let result = arrow_path_to_data_file(&file_path, &file_path, random_string, "parquet");
 
         assert!(result.is_some());
         let parquet_path = result.unwrap();

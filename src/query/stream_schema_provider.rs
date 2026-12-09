@@ -901,7 +901,7 @@ impl StandardTableProvider {
         }
 
         // Get a list of parquet files still in staging, order by filename
-        let mut parquet_files = staging.parquet_files();
+        let mut parquet_files = staging.data_files();
         parquet_files.sort_by(|a, b| a.cmp(b).reverse());
 
         // NOTE: We don't partition among CPUs to ensure consistent results.
@@ -3184,7 +3184,7 @@ mod tests {
             staging
                 .convert_disk_files(None, None, false, true, &None)
                 .unwrap();
-            let paths = staging.parquet_files();
+            let paths = staging.data_files();
             assert_eq!(paths.len(), 1);
             let file = crate::catalog::manifest::create_from_parquet_file(
                 paths[0].display().to_string(),

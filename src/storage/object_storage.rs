@@ -29,6 +29,7 @@ use crate::metrics::increment_parquets_stored_size_by_date;
 use crate::metrics::{EVENTS_STORAGE_SIZE_DATE, LIFETIME_EVENTS_STORAGE_SIZE, STORAGE_SIZE};
 use crate::option::Mode;
 use crate::parseable::DEFAULT_TENANT;
+use crate::parseable::data_format::{DEFAULT_DATA_FORMAT, DataFormat};
 use crate::parseable::{LogStream, PARSEABLE, Stream, StreamNotFound};
 use crate::stats;
 use crate::stats::FullStats;
@@ -166,6 +167,7 @@ struct UploadedParquetFile {
 )]
 async fn upload_single_parquet_file(
     store: Arc<dyn ObjectStorage>,
+    data_format: Arc<dyn DataFormat>,
     path: std::path::PathBuf,
     stream_relative_path: String,
     stream_name: String,
@@ -241,7 +243,8 @@ async fn upload_single_parquet_file(
         .absolute_url(RelativePath::from_path(&stream_relative_path).expect("valid relative path"))
         .to_string();
 
-    let manifest = catalog::create_from_parquet_file(absolute_path, &path)
+    let manifest = data_format
+        .manifest_file(absolute_path, &path)
         .map_err(|e| (path.clone(), ObjectStorageError::from(e)))?;
 
     Ok(UploadResult {
@@ -1179,7 +1182,7 @@ async fn process_parquet_files(
     // collect all parquet files to upload
     let parquet_paths: Vec<PathBuf> = upload_context
         .stream
-        .parquet_files()
+        .data_files()
         .into_par_iter()
         .filter_map(claim_staged_file_for_upload)
         .collect();
@@ -1233,6 +1236,17 @@ async fn spawn_parquet_upload_task(
     path: std::path::PathBuf,
     tenant_id: Option<String>,
 ) {
+    // Unknown formats keep their files staged until the format is registered.
+    let data_format = match upload_context.stream.data_format() {
+        Ok(data_format) => data_format,
+        Err(err) => {
+            error!(
+                "Skipping upload of {} for {stream_name}: {err}",
+                path.display()
+            );
+            return;
+        }
+    };
     let filename = path
         .file_name()
         .expect("only parquet files are returned by iterator")
@@ -1252,8 +1266,15 @@ async fn spawn_parquet_upload_task(
         async move {
             let _permit = semaphore.acquire().await.expect("semaphore is not closed");
 
-            upload_single_parquet_file(store, path, stream_relative_path, stream_name, tenant_id)
-                .await
+            upload_single_parquet_file(
+                store,
+                data_format,
+                path,
+                stream_relative_path,
+                stream_name,
+                tenant_id,
+            )
+            .await
         },
         handle,
     );
@@ -1321,6 +1342,11 @@ async fn calculate_stats_for_uploaded_files(
     tenant_id: &Option<String>,
 ) {
     if !PARSEABLE.options.collect_dataset_stats {
+        return;
+    }
+
+    // Field stats read files as Parquet; other formats get them with the read side.
+    if upload_context.stream.data_extension() != DEFAULT_DATA_FORMAT {
         return;
     }
 
@@ -1826,7 +1852,7 @@ pub fn sync_all_streams(joinset: &mut JoinSet<Result<(), ObjectStorageError>>) {
                     );
                     continue;
                 }
-                if stream.parquet_files().is_empty() && stream.schema_files().is_empty() {
+                if stream.data_files().is_empty() && stream.schema_files().is_empty() {
                     continue;
                 }
             }

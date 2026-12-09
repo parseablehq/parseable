@@ -20,6 +20,8 @@ use futures::{StreamExt, TryStreamExt};
 use object_store::{ObjectStoreExt, path::Path};
 use relative_path::RelativePath;
 use serde::{Deserialize, Serialize};
+
+use crate::parseable::data_format::default_data_format_id;
 use tokio::task::JoinError;
 
 use crate::{
@@ -417,6 +419,9 @@ pub struct ObjectStoreFormat {
     pub dataset_labels: Vec<String>,
     #[serde(default = "default_infer_timestamp")]
     pub infer_timestamp: bool,
+    /// Id of the data format the dataset is stored in; fixed at creation.
+    #[serde(default = "default_data_format_id")]
+    pub data_format: String,
 }
 
 fn default_infer_timestamp() -> bool {
@@ -467,6 +472,8 @@ pub struct StreamInfo {
     pub dataset_labels: Vec<String>,
     #[serde(default = "default_infer_timestamp")]
     pub infer_timestamp: bool,
+    #[serde(default = "default_data_format_id")]
+    pub data_format: String,
 }
 
 impl StreamInfo {
@@ -492,6 +499,7 @@ impl StreamInfo {
             dataset_tags: metadata.dataset_tags.clone(),
             dataset_labels: metadata.dataset_labels.clone(),
             infer_timestamp: metadata.infer_timestamp,
+            data_format: metadata.data_format.clone(),
         }
     }
 }
@@ -576,6 +584,7 @@ impl Default for ObjectStoreFormat {
             dataset_tags: Vec::new(),
             dataset_labels: Vec::new(),
             infer_timestamp: true,
+            data_format: default_data_format_id(),
         }
     }
 }

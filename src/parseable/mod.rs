@@ -525,6 +525,12 @@ impl Parseable {
         let dataset_tags = stream_metadata.dataset_tags;
         let dataset_labels = stream_metadata.dataset_labels;
         let infer_timestamp = stream_metadata.infer_timestamp;
+        let data_format = stream_metadata.data_format;
+        // Fail loudly rather than write a dataset in a format it was not created with.
+        data_format::resolve(&data_format).map_err(|err| StreamError::Custom {
+            msg: format!("Cannot load dataset {stream_name}: {err}"),
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+        })?;
         let mut metadata = LogStreamMetadata::new(
             created_at,
             time_partition,
@@ -541,6 +547,7 @@ impl Parseable {
             infer_timestamp,
         );
 
+        metadata.data_format = data_format;
         // Set hot tier fields from the stored metadata
         metadata.hot_tier_enabled = hot_tier_enabled;
         metadata.hot_tier.clone_from(&hot_tier);
@@ -631,6 +638,7 @@ impl Parseable {
             dataset_tags,
             dataset_labels,
             true,
+            None,
         )
         .await?;
 
@@ -800,6 +808,7 @@ impl Parseable {
             dataset_labels,
             infer_timestamp,
             infer_timestamp_set,
+            data_format,
         } = headers.into();
 
         // x-p-infer-timestamp can only be set during stream creation, not on update.
@@ -904,6 +913,7 @@ impl Parseable {
             dataset_tags,
             dataset_labels,
             infer_timestamp,
+            data_format,
         )
         .await?;
 
@@ -960,11 +970,13 @@ impl Parseable {
         dataset_tags: Vec<DatasetTag>,
         dataset_labels: Vec<String>,
         infer_timestamp: bool,
+        data_format: Option<String>,
     ) -> Result<(), CreateStreamError> {
         // fail to proceed if invalid stream name
         if stream_type != StreamType::Internal {
             validator::stream_name(&stream_name, stream_type)?;
         }
+        let data_format = self.creation_data_format(stream_type, data_format)?;
         // Proceed to create log stream if it doesn't exist
         let storage = self.storage.get_object_store();
 
@@ -987,6 +999,7 @@ impl Parseable {
             dataset_tags: dataset_tags.clone(),
             dataset_labels: dataset_labels.clone(),
             infer_timestamp,
+            data_format: data_format.clone(),
             ..Default::default()
         };
 
@@ -1005,7 +1018,7 @@ impl Parseable {
                     static_schema.insert(field_name, field);
                 }
 
-                let metadata = LogStreamMetadata::new(
+                let mut metadata = LogStreamMetadata::new(
                     created_at,
                     time_partition.to_owned(),
                     time_partition_limit,
@@ -1020,6 +1033,7 @@ impl Parseable {
                     dataset_labels,
                     infer_timestamp,
                 );
+                metadata.data_format = data_format;
                 let ingestor_id = INGESTOR_META
                     .get()
                     .map(|ingestor_metadata| ingestor_metadata.get_node_id());
@@ -1038,6 +1052,29 @@ impl Parseable {
             }
         }
         Ok(())
+    }
+
+    /// Picks a new dataset's data format: internal datasets are always
+    /// Parquet; others take the requested id, else `P_DATA_FORMAT`.
+    fn creation_data_format(
+        &self,
+        stream_type: StreamType,
+        requested: Option<String>,
+    ) -> Result<String, CreateStreamError> {
+        if stream_type == StreamType::Internal {
+            return Ok(data_format::DEFAULT_DATA_FORMAT.to_string());
+        }
+        let id = requested
+            .or_else(|| {
+                let default = self.options.data_format.trim();
+                (!default.is_empty()).then(|| default.to_ascii_lowercase())
+            })
+            .unwrap_or_else(data_format::default_data_format_id);
+        data_format::resolve(&id).map_err(|err| CreateStreamError::Custom {
+            msg: err.to_string(),
+            status: StatusCode::BAD_REQUEST,
+        })?;
+        Ok(id)
     }
 
     async fn validate_and_update_custom_partition(

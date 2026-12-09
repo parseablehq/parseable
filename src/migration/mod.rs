@@ -484,8 +484,11 @@ pub async fn setup_logstream_metadata(
         dataset_tags,
         dataset_labels,
         infer_timestamp,
+        data_format,
         ..
     } = serde_json::from_value(stream_metadata_value).unwrap_or_default();
+    // Fail loudly rather than write a dataset in a format it was not created with.
+    crate::parseable::data_format::resolve(&data_format)?;
 
     update_data_type_time_partition(arrow_schema, time_partition.as_ref()).await?;
     PARSEABLE
@@ -532,6 +535,7 @@ pub async fn setup_logstream_metadata(
         dataset_tags,
         dataset_labels,
         infer_timestamp,
+        data_format,
         deleting: false,
     };
 
