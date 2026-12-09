@@ -82,8 +82,9 @@ use crate::{
     validator,
 };
 
+pub mod data_format;
 mod staging;
-mod streams;
+pub mod streams;
 
 /// File extension for arrow files in staging
 const ARROW_FILE_EXTENSION: &str = "arrows";

@@ -3182,7 +3182,7 @@ mod tests {
             staging.flush(true).unwrap();
             assert_eq!(staging.arrow_files().len(), 1);
             staging
-                .convert_disk_files_to_parquet(None, None, false, true, &None)
+                .convert_disk_files(None, None, false, true, &None)
                 .unwrap();
             let paths = staging.parquet_files();
             assert_eq!(paths.len(), 1);
