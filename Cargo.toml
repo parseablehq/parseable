@@ -1,6 +1,6 @@
 [package]
 name = "parseable"
-version = "3.2.8"
+version = "3.2.9"
 authors = ["Parseable Team <hi@parseable.com>"]
 edition = "2024"
 rust-version = "1.95.0"
@@ -230,8 +230,8 @@ arrow = "~60.1.0"
 temp-dir = "0.1.16"
 
 [package.metadata.parseable_ui]
-assets-url = "https://parseableprismbuild.blob.core.windows.net/parseable-prism-build/v3.2.8/build.zip"
-assets-sha1 = "b3b7d021bf6b66ca04d6be24429c0694cdd3dbce"
+assets-url = "https://parseableprismbuild.blob.core.windows.net/parseable-prism-build/v3.2.9/build.zip"
+assets-sha1 = "c20a00aaf675b01faabbce795564f8452eae3ea6"
 
 [features]
 debug = []
