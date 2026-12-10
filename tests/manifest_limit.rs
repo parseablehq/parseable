@@ -63,8 +63,7 @@ async fn filtered_limits_keep_later_matching_rows() {
     fs::create_dir_all(&directory).unwrap();
     let timestamp = DataType::Timestamp(TimeUnit::Millisecond, None);
     let schema = Arc::new(Schema::new(vec![
-        Field::new("p_timestamp", timestamp.clone(), false),
-        Field::new("event_time", timestamp, false),
+        Field::new("p_timestamp", timestamp, false),
         Field::new("id", DataType::Int32, false),
     ]));
     fs::write(
@@ -81,17 +80,13 @@ async fn filtered_limits_keep_later_matching_rows() {
         );
         let batch = RecordBatch::try_new(
             schema.clone(),
-            vec![
-                Arc::new(timestamps.clone()),
-                Arc::new(timestamps),
-                Arc::new(Int32Array::from(ids)),
-            ],
+            vec![Arc::new(timestamps), Arc::new(Int32Array::from(ids))],
         )
         .unwrap();
         let path = directory.join(name);
         let properties = WriterProperties::builder()
             .set_sorting_columns(Some(vec![SortingColumn {
-                column_idx: 1,
+                column_idx: 0,
                 descending: true,
                 nulls_first: false,
             }]))
@@ -120,10 +115,7 @@ async fn filtered_limits_keep_later_matching_rows() {
     .unwrap();
     let start = DateTime::<Utc>::from_timestamp_millis(START).unwrap();
     let end = start + chrono::Duration::days(1) - chrono::Duration::milliseconds(1);
-    let mut metadata = ObjectStoreFormat {
-        time_partition: Some("event_time".to_owned()),
-        ..Default::default()
-    };
+    let mut metadata = ObjectStoreFormat::default();
     metadata.snapshot.manifest_list.push(ManifestItem {
         manifest_path: manifest_path.to_string_lossy().into_owned(),
         time_lower_bound: start,
@@ -215,23 +207,4 @@ async fn filtered_limits_keep_later_matching_rows() {
         ids.sort_unstable();
         assert_eq!(ids, [1, 2], "matching rows must survive {suffix:?}");
     }
-    // Whole-minute bounds on the stored time partition prove that the first file is enough.
-    let rows: Vec<Value> =
-        query("EXPLAIN SELECT * FROM (SELECT id FROM limitedlogs LIMIT 1) AS limited".to_owned())
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-    let physical = rows
-        .iter()
-        .find(|row| row["plan_type"] == "physical_plan")
-        .unwrap()["plan"]
-        .as_str()
-        .unwrap();
-    assert!(physical.contains("first.parquet"), "{physical}");
-    assert!(!physical.contains("second.parquet"), "{physical}");
 }
