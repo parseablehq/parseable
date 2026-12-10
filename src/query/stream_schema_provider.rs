@@ -1615,7 +1615,13 @@ impl TableProvider for StandardTableProvider {
 
         let (partitioned_files, statistics, output_ordered_by_time) = self.partitioned_files(
             manifest_files,
-            state.config_options().execution.target_partitions,
+            // Partly matching files cannot satisfy the limit from their row counts.
+            // Read them in sequence so LIMIT can stop before opening later files.
+            if limit.is_some() && !filters.is_empty() {
+                1
+            } else {
+                state.config_options().execution.target_partitions
+            },
             false,
             time_partition.as_deref().unwrap_or(DEFAULT_TIMESTAMP_KEY),
         );
