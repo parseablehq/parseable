@@ -41,6 +41,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Instant;
 use tokio::task::JoinSet;
 use tracing::{error, info, warn};
@@ -50,7 +51,9 @@ use crate::metrics::{QUERY_EXECUTE_TIME, increment_query_calls_by_date};
 use crate::parseable::{DEFAULT_TENANT, PARSEABLE, StreamNotFound};
 use crate::query::error::ExecuteError;
 use crate::query::resolve_stream_names;
-use crate::query::{CountsRecord, CountsRequest, QUERY_SESSION, Query as LogicalQuery, execute};
+use crate::query::{
+    CountsRecord, CountsRequest, QUERY_SESSION, Query as LogicalQuery, QueryAdmissionGuard, execute,
+};
 use crate::rbac::Users;
 use crate::response::QueryResponse;
 use crate::storage::ObjectStorageError;
@@ -83,7 +86,14 @@ pub async fn get_records_and_fields(
     query_request: &Query,
     creds: &SessionKey,
     tenant_id: &Option<String>,
-) -> Result<(Option<Vec<RecordBatch>>, Option<Vec<String>>), QueryError> {
+) -> Result<
+    (
+        Option<Vec<RecordBatch>>,
+        Option<Vec<String>>,
+        Arc<QueryAdmissionGuard>,
+    ),
+    QueryError,
+> {
     let mut session_state = QUERY_SESSION.get_ctx().state();
     let time_range =
         TimeRange::parse_human_time(&query_request.start_time, &query_request.end_time)?;
@@ -103,7 +113,7 @@ pub async fn get_records_and_fields(
 
     user_auth_for_datasets(&permissions, &tables, tenant_id).await?;
 
-    let (records, fields) = execute(query, false, tenant_id).await?;
+    let (records, fields, query_admission) = execute(query, false, tenant_id).await?;
 
     let records = match records {
         Either::Left(vec_rb) => vec_rb,
@@ -112,7 +122,7 @@ pub async fn get_records_and_fields(
         }
     };
 
-    Ok((Some(records), Some(fields)))
+    Ok((Some(records), Some(fields), query_admission))
 }
 
 /// Executes a query after the caller has already loaded and authorized the streams.
@@ -123,7 +133,14 @@ pub async fn get_records_and_fields_for_authorized_query(
     query_request: &Query,
     authorized_tables: &[String],
     tenant_id: &Option<String>,
-) -> Result<(Option<Vec<RecordBatch>>, Option<Vec<String>>), QueryError> {
+) -> Result<
+    (
+        Option<Vec<RecordBatch>>,
+        Option<Vec<String>>,
+        Arc<QueryAdmissionGuard>,
+    ),
+    QueryError,
+> {
     let mut session_state = QUERY_SESSION.get_ctx().state();
     let time_range =
         TimeRange::parse_human_time(&query_request.start_time, &query_request.end_time)?;
@@ -142,7 +159,7 @@ pub async fn get_records_and_fields_for_authorized_query(
         .default_schema = tenant_id.as_deref().unwrap_or("public").to_owned();
 
     let query: LogicalQuery = into_query(query_request, &session_state, time_range).await?;
-    let (records, fields) = execute(query, false, tenant_id).await?;
+    let (records, fields, query_admission) = execute(query, false, tenant_id).await?;
 
     let records = match records {
         Either::Left(vec_rb) => vec_rb,
@@ -151,7 +168,7 @@ pub async fn get_records_and_fields_for_authorized_query(
         }
     };
 
-    Ok((Some(records), Some(fields)))
+    Ok((Some(records), Some(fields), query_admission))
 }
 
 pub async fn query(req: HttpRequest, query_request: Query) -> Result<HttpResponse, QueryError> {
@@ -285,7 +302,8 @@ async fn handle_non_streaming_query(
     tenant_id: &Option<String>,
 ) -> Result<HttpResponse, QueryError> {
     let first_table_name = table_name[0].clone();
-    let (records, fields) = execute(query, query_request.streaming, tenant_id).await?;
+    let (records, fields, _query_admission) =
+        execute(query, query_request.streaming, tenant_id).await?;
     let records = match records {
         Either::Left(rbs) => rbs,
         Either::Right(_) => {
@@ -338,7 +356,8 @@ async fn handle_streaming_query(
     tenant_id: &Option<String>,
 ) -> Result<HttpResponse, QueryError> {
     let first_table_name = table_name[0].clone();
-    let (records_stream, fields) = execute(query, query_request.streaming, tenant_id).await?;
+    let (records_stream, fields, query_admission) =
+        execute(query, query_request.streaming, tenant_id).await?;
     let records_stream = match records_stream {
         Either::Left(_) => {
             return Err(QueryError::MalformedQuery(
@@ -385,10 +404,28 @@ async fn handle_streaming_query(
         Box::pin(stream) as Pin<Box<dyn Stream<Item = Result<Bytes, actix_web::Error>>>>
     };
 
+    let stream = AdmissionGuardedHttpStream {
+        inner: stream,
+        _query_admission: query_admission,
+    };
+
     Ok(HttpResponse::Ok()
         .content_type("application/x-ndjson")
         .insert_header((TIME_ELAPSED_HEADER, total_time.as_str()))
         .streaming(stream))
+}
+
+struct AdmissionGuardedHttpStream<S> {
+    inner: S,
+    _query_admission: Arc<QueryAdmissionGuard>,
+}
+
+impl<S: Stream + Unpin> Stream for AdmissionGuardedHttpStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.inner).poll_next(cx)
+    }
 }
 
 fn create_batch_processor()
@@ -544,7 +581,8 @@ pub async fn get_counts(
 
         let creds = extract_session_key_from_req(&req)?;
 
-        let (records, _) = get_records_and_fields(&query_request, &creds, &tenant_id).await?;
+        let (records, _, _query_admission) =
+            get_records_and_fields(&query_request, &creds, &tenant_id).await?;
 
         if let Some(records) = records {
             let json_records = record_batches_to_json(&records)?;
@@ -618,7 +656,25 @@ pub async fn get_counts(
         }
     }
 
-    let records = body.get_bin_density(&tenant_id).await?;
+    let mut records = body.get_bin_density(&tenant_id).await?;
+    // Only standalone reads staging, so only it can fill the recent bins.
+    if PARSEABLE.options.mode == Mode::All {
+        let added_current = body.push_current_bin(&mut records);
+        let (creds, tenant) = (&creds, &tenant_id);
+        let recount = body.recount_staging_tail(&tenant_id, &mut records, |query| async move {
+            let (batches, _, _admission) = get_records_and_fields(&query, creds, tenant).await?;
+            Ok(record_batches_to_json(&batches.unwrap_or_default())?
+                .into_iter()
+                .map(Value::Object)
+                .collect())
+        });
+        if let Err(err) = recount.await {
+            warn!("counts staging tail failed, using manifest counts: {err}");
+            if added_current {
+                records.pop();
+            }
+        }
+    }
     let res = json!({
         "fields": vec!["start_time", "end_time", "count"],
         "records": records,
@@ -650,13 +706,10 @@ pub async fn create_streams_for_distributed(
     streams: Vec<String>,
     tenant_id: &Option<String>,
 ) -> Result<(), QueryError> {
-    // A stream that's already resident in memory but flagged `deleting`
-    // must reject the query outright. Checked unconditionally, since this
-    // function backs every query-side call site (ad-hoc queries, alerts,
-    // saved query context, traces), not just the querier's own reload path.
+    // Reject the whole request before starting any reload if one of its
+    // resident streams is being deleted.
     for stream_name in &streams {
-        if PARSEABLE.streams.contains(stream_name, tenant_id)
-            && let Ok(stream) = PARSEABLE.get_stream(stream_name, tenant_id)
+        if let Ok(stream) = PARSEABLE.get_stream(stream_name, tenant_id)
             && stream.is_deleting()
         {
             return Err(QueryError::StreamNotFound(StreamNotFound(

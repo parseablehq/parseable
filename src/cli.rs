@@ -17,7 +17,8 @@
  */
 
 use clap::{Parser, value_parser};
-use std::{env, fs, ops::Mul, path::PathBuf};
+use std::{env, fs, path::PathBuf};
+use sysinfo::System;
 
 use url::Url;
 
@@ -37,6 +38,41 @@ pub const DEFAULT_PASSWORD: &str = "admin";
 
 pub const DATASET_FIELD_COUNT_LIMIT: usize = 1000;
 const DEFAULT_PARQUET_METADATA_CACHE_SIZE: usize = 50 * 1024 * 1024; // 50 MB
+pub(crate) const DEFAULT_MAX_CONCURRENT_QUERIES: u32 = 5;
+const MEMORY_PER_TARGET_PARTITION: u64 = 256 * 1024 * 1024;
+
+fn target_partitions_for_resources(cpus: usize, total_memory: u64) -> u64 {
+    let cpu_limit = cpus.saturating_mul(4).max(1);
+    let memory_limit = (total_memory / MEMORY_PER_TARGET_PARTITION).max(1) as usize;
+    cpu_limit.min(memory_limit) as u64
+}
+
+pub(crate) fn detected_memory_limit() -> u64 {
+    let mut system = System::new();
+    system.refresh_memory();
+
+    let cgroup_file_limit = [
+        "/sys/fs/cgroup/memory.max",
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+    ]
+    .into_iter()
+    .find_map(|path| fs::read_to_string(path).ok()?.trim().parse::<u64>().ok());
+
+    [
+        Some(system.total_memory()),
+        system.cgroup_limits().map(|cgroup| cgroup.total_memory),
+        cgroup_file_limit,
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|limit| *limit > 0)
+    .min()
+    .unwrap_or_else(|| system.total_memory())
+}
+
+fn default_target_partitions() -> u64 {
+    target_partitions_for_resources(num_cpus::get(), detected_memory_limit())
+}
 #[derive(Parser)]
 #[command(
     name = "parseable",
@@ -222,7 +258,7 @@ pub struct Options {
     #[arg(
         long,
         env = "P_DATAFUSION_TARGET_PARTITIONS",
-        default_value_t = num_cpus::get().mul(4).max(1) as u64,
+        default_value_t = default_target_partitions(),
         value_parser = value_parser!(u64).range(1..),
         help = "Number of partitions for DF to split execution into"
     )]
@@ -465,6 +501,15 @@ pub struct Options {
 
     #[arg(
         long,
+        env = "P_MAX_CONCURRENT_QUERIES",
+        default_value = "5",
+        value_parser = value_parser!(u32).range(1..),
+        help = "Maximum number of queries that can execute concurrently"
+    )]
+    pub max_concurrent_queries: Option<u32>,
+
+    #[arg(
+        long,
         env = "P_PARQUET_METADATA_CACHE_SIZE",
         default_value_t = DEFAULT_PARQUET_METADATA_CACHE_SIZE,
         help = "Maximum size in bytes of the DataFusion Parquet metadata cache"
@@ -484,7 +529,7 @@ pub struct Options {
     #[arg(
         long,
         env = "P_EXECUTION_BATCH_SIZE",
-        default_value = "20000",
+        default_value = "8192",
         help = "batch size for query execution"
     )]
     pub execution_batch_size: usize,
@@ -554,15 +599,40 @@ pub struct Options {
         long,
         env = "P_QUERIER_ENDPOINT",
         default_value = "",
-        help = "URL to connect to this specific querier. Default is the address of the server"
+        help = "Address (`<ip address / DNS>:<port>`) other nodes use to reach this querier. Required in query mode"
     )]
     pub querier_endpoint: String,
 
     #[arg(
         long,
+        env = "P_SCHEMA_RESOLUTION",
+        default_value = "true",
+        help = "Distributed ingestors: reconcile new field types with the schema authority (querier or Prism) before writing parquet. Upgrade the authority before the ingestors."
+    )]
+    pub schema_resolution: bool,
+
+    #[arg(
+        long,
+        env = "P_SCHEMA_RESOLVE_MAX_DEFERRED_CYCLES",
+        default_value = "3",
+        help = "Failed resolution cycles after which a stream rejects ingestion with 503 (0 = never)"
+    )]
+    pub schema_resolve_max_deferred_cycles: u32,
+
+    #[arg(
+        long,
+        env = "P_SCHEMA_RESOLVE_CONCURRENCY",
+        default_value = "8",
+        value_parser = value_parser!(u16).range(1..),
+        help = "Maximum concurrent schema resolution requests from one ingestor"
+    )]
+    pub schema_resolve_concurrency: u16,
+
+    #[arg(
+        long,
         env = "P_PRISM_ENDPOINT",
         default_value = "",
-        help = "URL to connect to the prism node. Default is the address of the server"
+        help = "Address (`<ip address / DNS>:<port>`) other nodes use to reach this prism node. Required in prism mode"
     )]
     pub prism_endpoint: String,
 
@@ -881,5 +951,24 @@ impl Options {
                     "{err}, failed to parse `{address}` as Url. Please set the environment variable `P_ADDR` to `<ip address>:<port>` without the scheme (e.g., 192.168.1.1:8000). Please refer to the documentation: https://logg.ing/env for more details."
                 );
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::target_partitions_for_resources;
+
+    #[test]
+    fn target_partitions_are_bounded_by_memory() {
+        assert_eq!(target_partitions_for_resources(16, 1024 * 1024 * 1024), 4);
+        assert_eq!(
+            target_partitions_for_resources(16, 16 * 1024 * 1024 * 1024),
+            64
+        );
+    }
+
+    #[test]
+    fn target_partitions_never_reach_zero() {
+        assert_eq!(target_partitions_for_resources(0, 0), 1);
     }
 }

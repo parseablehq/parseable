@@ -16,6 +16,7 @@
  *
  */
 
+use arrow_schema::ArrowError;
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::array::new_null_array;
 use datafusion::arrow::datatypes::Schema;
@@ -31,6 +32,13 @@ use std::sync::Arc;
 // This is necessary because all the record batches in a log
 // stream need to have all the fields.
 pub fn adapt_batch(table_schema: Arc<Schema>, batch: &RecordBatch) -> RecordBatch {
+    adapt_batch_fallible(table_schema, batch).unwrap()
+}
+
+pub fn adapt_batch_fallible(
+    table_schema: Arc<Schema>,
+    batch: &RecordBatch,
+) -> Result<RecordBatch, ArrowError> {
     let batch_schema = &*batch.schema();
     let batch_cols = batch.columns().to_vec();
 
@@ -43,5 +51,5 @@ pub fn adapt_batch(table_schema: Arc<Schema>, batch: &RecordBatch) -> RecordBatc
         }
     }
 
-    RecordBatch::try_new(table_schema, cols).unwrap()
+    RecordBatch::try_new(table_schema, cols)
 }

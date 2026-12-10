@@ -172,12 +172,9 @@ impl IngestServer {
                     .route(web::get().to(role::get).authorize(Action::GetRole)),
             )
             .service(
-                web::resource("/{name}/sync").route(
-                    web::put()
-                        .to(ingestor_role::put)
-                        .authorize(Action::PutRole)
-                        .wrap(IntraClusterRequest),
-                ), // .route(web::delete().to(ingestor_role::delete).authorize(Action::DeleteRole)),
+                web::resource("/{name}/sync")
+                    .route(web::put().to(ingestor_role::put).authorize(Action::PutRole).wrap(IntraClusterRequest))
+                    .route(web::delete().to(ingestor_role::delete).authorize(Action::DeleteRole).wrap(IntraClusterRequest)),
             )
     }
     // get the user webscope
