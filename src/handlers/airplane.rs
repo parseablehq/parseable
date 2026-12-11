@@ -20,6 +20,9 @@ use arrow_flight::PollInfo;
 use arrow_flight::flight_service_server::FlightServiceServer;
 use arrow_schema::ArrowError;
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Instant;
 use tonic::codec::CompressionEncoding;
 use tracing::{error, info};
@@ -33,8 +36,8 @@ use crate::handlers::http::query::into_query;
 use crate::handlers::livetail::cross_origin_config;
 use crate::metrics::QUERY_EXECUTE_TIME;
 use crate::parseable::{DEFAULT_TENANT, PARSEABLE};
-use crate::query::{QUERY_SESSION, execute, resolve_stream_names};
-use crate::utils::arrow::flight::{get_query_from_ticket, into_flight_data};
+use crate::query::{QUERY_SESSION, QueryAdmissionGuard, execute, resolve_stream_names};
+use crate::utils::arrow::flight::{DoGetStream, get_query_from_ticket, into_flight_data};
 use crate::utils::time::TimeRange;
 use crate::utils::{get_tenant_id_from_key, user_auth_for_datasets};
 use arrow_flight::{
@@ -43,7 +46,7 @@ use arrow_flight::{
     flight_service_server::FlightService,
 };
 use arrow_ipc::writer::IpcWriteOptions;
-use futures::stream;
+use futures::{Stream, stream};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::handlers::livetail::extract_session_key;
@@ -52,6 +55,19 @@ use crate::rbac::Users;
 
 #[derive(Clone, Debug)]
 pub struct AirServiceImpl {}
+
+struct AdmissionGuardedFlightStream<S> {
+    inner: S,
+    _query_admission: Arc<QueryAdmissionGuard>,
+}
+
+impl<S: Stream + Unpin> Stream for AdmissionGuardedFlightStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.inner).poll_next(cx)
+    }
+}
 
 #[tonic::async_trait]
 impl FlightService for AirServiceImpl {
@@ -193,7 +209,7 @@ impl FlightService for AirServiceImpl {
             })?;
         let time = Instant::now();
 
-        let (records, _) = execute(query, false, &None)
+        let (records, _, query_admission) = execute(query, false, &None)
             .await
             .map_err(|err| Status::internal(err.to_string()))?;
 
@@ -218,7 +234,15 @@ impl FlightService for AirServiceImpl {
         let schema = Schema::try_merge(schemas).map_err(|err| Status::internal(err.to_string()))?;
          */
         // Taxi out airplane
-        let out = into_flight_data(records);
+        query_admission.stop_memory_pressure_monitor();
+        let out = into_flight_data(records).map(|response| {
+            response.map(|stream| {
+                Box::pin(AdmissionGuardedFlightStream {
+                    inner: stream,
+                    _query_admission: query_admission,
+                }) as DoGetStream
+            })
+        });
 
         let time = time.elapsed().as_secs_f64();
         let tenant_id = get_tenant_id_from_key(&key);

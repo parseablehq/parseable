@@ -1,6 +1,6 @@
 [package]
 name = "parseable"
-version = "3.2.8"
+version = "3.2.9"
 authors = ["Parseable Team <hi@parseable.com>"]
 edition = "2024"
 rust-version = "1.95.0"
@@ -55,7 +55,7 @@ rdkafka = { version = "0.39.0", optional = true, features = [
     "tracing",
     "libz-static",
 ] }
-sasl2-sys = { version = "0.1.22+2.1.28", optional = true, features = ["vendored"] }
+sasl2-sys = { version = "0.1.22", optional = true, features = ["vendored"] }
 # AWS MSK IAM authentication for Kafka (SASL/OAUTHBEARER token signing)
 aws-msk-iam-sasl-signer = { version = "1.0.2", optional = true }
 aws-types = { version = "1.7.0", optional = true }
@@ -204,6 +204,7 @@ tikv-jemallocator = { version = "0.7.0", features = [
     "background_threads",
 ] }
 tikv-jemalloc-ctl = { version = "0.7.0", features = ["stats"] }
+tikv-jemalloc-sys = "0.7.1"
 
 [build-dependencies]
 cargo_toml = "0.22.3"
@@ -229,8 +230,8 @@ arrow = "~60.1.0"
 temp-dir = "0.1.16"
 
 [package.metadata.parseable_ui]
-assets-url = "https://parseableprismbuild.blob.core.windows.net/parseable-prism-build/v3.2.8/build.zip"
-assets-sha1 = "b3b7d021bf6b66ca04d6be24429c0694cdd3dbce"
+assets-url = "https://parseableprismbuild.blob.core.windows.net/parseable-prism-build/v3.2.9/build.zip"
+assets-sha1 = "c20a00aaf675b01faabbce795564f8452eae3ea6"
 
 [features]
 debug = []
