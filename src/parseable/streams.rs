@@ -82,7 +82,10 @@ use crate::{
     metadata::{LogStreamMetadata, SchemaVersion},
     metrics,
     option::Mode,
-    parseable::{DEFAULT_TENANT, PARSEABLE},
+    parseable::{
+        DEFAULT_TENANT, PARSEABLE,
+        data_format::{self, DataFormat, WriteContext},
+    },
     schema_registry::{
         client::resolve_blocking,
         ingestor::{ResolutionOutcome, ResolutionState, ResolveContext, schema_overrides},
@@ -363,11 +366,12 @@ struct MetricParquetPhaseTimings {
     row_groups: usize,
 }
 
-/// Returns the filename for parquet if provided arrows file path is valid as per our expectation
-fn arrow_path_to_parquet(
+/// Returns the output data file path for an arrows file, if its name is as expected
+fn arrow_path_to_data_file(
     stream_staging_path: &Path,
     path: &Path,
     random_string: &str,
+    extension: &str,
 ) -> Option<PathBuf> {
     let filename = path.file_stem()?.to_str()?;
     let (_, front) = filename.split_once('.')?;
@@ -385,7 +389,7 @@ fn arrow_path_to_parquet(
         return None;
     };
     let front = &front[..idx + ".data".len()];
-    let filename_with_random_number = format!("{front}.{random_string}.parquet");
+    let filename_with_random_number = format!("{front}.{random_string}.{extension}");
     let mut parquet_path = stream_staging_path.to_owned();
     parquet_path.push(filename_with_random_number);
     Some(parquet_path)
@@ -465,7 +469,9 @@ enum ArrowGroupExecution {
     Parallel,
 }
 
-enum ConversionRecordReader {
+/// Merged reader over one conversion group's Arrow files, handed to a
+/// [`DataFormat`] to write.
+pub enum ConversionRecordReader {
     Forward(MergedForwardRecordReader),
     Reverse(MergedReverseRecordReader),
 }
@@ -712,7 +718,54 @@ impl ConversionRecordReader {
         }
     }
 
-    fn merged_iter(
+    /// Yields metric batches of at most `sort_rows` rows, each sorted by
+    /// `(metric_name ASC, time_partition DESC)` so per-block min/max stats can
+    /// prune by metric. Reading, sorting and the caller's encoding overlap.
+    pub fn sorted_metric_batches(
+        self,
+        schema: Arc<Schema>,
+        time_partition: Option<&String>,
+        sort_rows: usize,
+    ) -> Result<impl Iterator<Item = Result<RecordBatch, StagingError>>, StagingError> {
+        if sort_rows == 0 {
+            return Err(StagingError::DataFormat(
+                "Metric sort block must be greater than zero rows".to_string(),
+            ));
+        }
+        let time_partition_field = time_partition
+            .map_or(DEFAULT_TIMESTAMP_KEY, |value| value.as_str())
+            .to_string();
+        let receiver = Stream::spawn_metric_row_group_pipeline(
+            self,
+            schema,
+            time_partition.cloned(),
+            time_partition_field,
+            sort_rows,
+        );
+        let mut done = false;
+        Ok(std::iter::from_fn(move || {
+            if done {
+                return None;
+            }
+            let item = match receiver.recv() {
+                Ok(MetricRowGroupPipelineMessage::Prepared(prepared)) => Ok(prepared.batch),
+                Ok(MetricRowGroupPipelineMessage::Failed(err)) => Err(err),
+                Ok(MetricRowGroupPipelineMessage::Complete) => {
+                    done = true;
+                    return None;
+                }
+                Err(err) => Err(StagingError::DataFormat(format!(
+                    "Metric row-group pipeline worker failed: {err}"
+                ))),
+            };
+            done = item.is_err();
+            Some(item)
+        }))
+    }
+
+    /// Yields the group's batches merged under `schema`: newest-first for
+    /// reverse readers, source order for forward (metric) readers.
+    pub fn merged_iter(
         self,
         schema: Arc<Schema>,
         time_partition: Option<String>,
@@ -755,7 +808,7 @@ impl StartupSyncPlan {
         let staging_files = self
             .stream
             .resolve_inprocess_groups(self.staging_files, &self.tenant_id);
-        let outcome = self.stream.convert_arrow_file_groups_to_parquet(
+        let outcome = self.stream.convert_staging_groups(
             staging_files,
             time_partition.as_ref(),
             custom_partition.as_ref(),
@@ -1332,6 +1385,7 @@ impl Stream {
         inprocess_dir: &Path,
         random_string: &str,
     ) -> Vec<(PathBuf, Vec<PathBuf>)> {
+        let extension = self.data_extension();
         let mut grouped: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
         let Ok(dir) = fs::read_dir(inprocess_dir) else {
             return Vec::new();
@@ -1343,7 +1397,7 @@ impl Stream {
                 .is_some_and(|ext| ext.eq(ARROW_FILE_EXTENSION))
             {
                 if let Some(parquet_path) =
-                    arrow_path_to_parquet(&self.data_path, &path, random_string)
+                    arrow_path_to_data_file(&self.data_path, &path, random_string, extension)
                 {
                     grouped.entry(parquet_path).or_default().push(path);
                 } else {
@@ -1358,10 +1412,11 @@ impl Stream {
     /// Files sharing the same event-minute/output prefix are consolidated even
     /// when a crash left them in different processing directories.
     fn group_inprocess_arrow_files(&self, random_string: &str) -> Vec<(PathBuf, Vec<PathBuf>)> {
+        let extension = self.data_extension();
         let mut grouped: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
         for inprocess_file in self.inprocess_arrow_files() {
             if let Some(parquet_path) =
-                arrow_path_to_parquet(&self.data_path, &inprocess_file, random_string)
+                arrow_path_to_data_file(&self.data_path, &inprocess_file, random_string, extension)
             {
                 grouped
                     .entry(parquet_path)
@@ -1458,7 +1513,11 @@ impl Stream {
     }
 
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
-    pub fn parquet_files(&self) -> Vec<PathBuf> {
+    /// Converted data files in staging, in the dataset's data format.
+    pub fn data_files(&self) -> Vec<PathBuf> {
+        let Ok(format) = self.data_format() else {
+            return vec![];
+        };
         let Ok(dir) = self.data_path.read_dir() else {
             return vec![];
         };
@@ -1466,8 +1525,9 @@ impl Stream {
         dir.flatten()
             .map(|file| file.path())
             .filter(|file| {
-                file.extension().is_some_and(|ext| ext.eq("parquet"))
-                    && Self::is_valid_parquet_file(file, &self.stream_name)
+                file.extension()
+                    .is_some_and(|ext| ext.eq(format.extension()))
+                    && format.is_valid_file(file, &self.stream_name)
             })
             .collect()
     }
@@ -1508,15 +1568,15 @@ impl Stream {
         Ok(schemas)
     }
 
-    /// Converts arrow files in staging into parquet files, does so only for past minutes when run with `!shutdown_signal`
+    /// Converts arrow files in staging into Sink format, does so only for past minutes when run with `!shutdown_signal`
     #[instrument(
-        name = "prepare_parquet",
+        name = "prepare_conversion",
         level = "info",
         skip(self, tenant_id),
         fields(stream_name = %self.stream_name)
     )]
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
-    pub fn prepare_parquet(
+    pub fn prepare_conversion(
         &self,
         init_signal: bool,
         shutdown_signal: bool,
@@ -1532,7 +1592,7 @@ impl Stream {
 
         // read arrow files on disk
         // convert them to parquet
-        let outcome = self.convert_disk_files_to_parquet_outcome(
+        let outcome = self.convert_disk_files_to_sink_format(
             time_partition.as_ref(),
             custom_partition.as_ref(),
             init_signal,
@@ -1716,7 +1776,22 @@ impl Stream {
     /// True if this stream's log_source carries the OTel-metrics
     /// format. Determines whether per-batch sort and metric_name-first
     /// SortingColumn metadata get applied at write time.
-    fn is_otel_metrics(&self) -> bool {
+    /// The dataset's data format, as recorded in its metadata.
+    pub fn data_format(&self) -> Result<Arc<dyn DataFormat>, StagingError> {
+        let id = self.metadata.read().expect(LOCK_EXPECT).data_format.clone();
+        data_format::resolve(&id).map_err(|err| StagingError::DataFormat(err.to_string()))
+    }
+
+    /// Extension of the dataset's data files. Falls back to the default
+    /// format's when the id is unknown; conversion then refuses to write.
+    pub fn data_extension(&self) -> &'static str {
+        self.data_format()
+            .map_or(data_format::DEFAULT_DATA_FORMAT, |format| {
+                format.extension()
+            })
+    }
+
+    pub fn is_otel_metrics(&self) -> bool {
         self.get_log_source()
             .iter()
             .any(|s| matches!(s.log_source_format, LogSource::OtelMetrics))
@@ -2130,10 +2205,16 @@ impl Stream {
             .with_label_values(&["staging", &self.stream_name, "arrows", tenant_str])
             .set(0);
         metrics::STORAGE_SIZE
-            .with_label_values(&["staging", &self.stream_name, "parquet", tenant_str])
+            .with_label_values(&[
+                "staging",
+                &self.stream_name,
+                self.data_extension(),
+                tenant_str,
+            ])
             .set(0);
     }
 
+    /// Updates the metrics `staging_files` and `storage_size`
     fn update_staging_metrics(
         &self,
         staging_files: &[(PathBuf, Vec<PathBuf>)],
@@ -2162,11 +2243,10 @@ impl Stream {
             .set(total_arrow_files_size as i64);
     }
 
-    /// This function reads arrow files, groups their schemas
-    ///
-    /// converts them into parquet files and returns a merged schema
+    /// Reads arrow files, groups their schemas, converts them into the stream's
+    /// [`DataFormat`] and returns a merged schema
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
-    pub fn convert_disk_files_to_parquet(
+    pub fn convert_disk_files(
         &self,
         time_partition: Option<&String>,
         custom_partition: Option<&String>,
@@ -2174,7 +2254,7 @@ impl Stream {
         shutdown_signal: bool,
         tenant_id: &Option<String>,
     ) -> Result<Option<Schema>, StagingError> {
-        self.convert_disk_files_to_parquet_outcome(
+        self.convert_disk_files_to_sink_format(
             time_partition,
             custom_partition,
             init_signal,
@@ -2184,7 +2264,7 @@ impl Stream {
         .into_result()
     }
 
-    fn convert_disk_files_to_parquet_outcome(
+    fn convert_disk_files_to_sink_format(
         &self,
         time_partition: Option<&String>,
         custom_partition: Option<&String>,
@@ -2193,7 +2273,7 @@ impl Stream {
         tenant_id: &Option<String>,
     ) -> Result<ArrowFileConversionOutcome, StagingError> {
         let span = info_span!(
-            "convert_disk_files_to_parquet",
+            "convert_disk_files_to_sink_format",
             stream_name = %self.stream_name,
             file_group_count = tracing::field::Empty,
         );
@@ -2209,7 +2289,7 @@ impl Stream {
             tenant_id,
         );
         span.record("file_group_count", staging_files.len());
-        self.convert_arrow_file_groups_to_parquet(
+        self.convert_staging_groups(
             staging_files,
             time_partition,
             custom_partition,
@@ -2218,7 +2298,9 @@ impl Stream {
         )
     }
 
-    fn convert_arrow_file_groups_to_parquet(
+    /// Updates staging metrics and converts each group of Arrow files into the
+    /// stream's [`DataFormat`].
+    fn convert_staging_groups(
         &self,
         staging_files: Vec<(PathBuf, Vec<PathBuf>)>,
         time_partition: Option<&String>,
@@ -2230,8 +2312,8 @@ impl Stream {
             self.reset_staging_metrics(tenant_id);
             return Ok(ArrowFileConversionOutcome::default());
         }
-
         self.update_staging_metrics(&staging_files, tenant_id);
+
         let mut schemas = Vec::new();
         let mut first_error = None;
 
@@ -2353,17 +2435,19 @@ impl Stream {
             );
             StagingError::Arrow(err)
         })?;
-        let props = self.parquet_writer_props(&merged_schema, time_partition, custom_partition);
         let schema = Arc::new(merged_schema.clone());
         let mut part_path = parquet_path.clone();
         part_path.add_extension(PART_FILE_EXTENSION);
 
-        let write_result = self.write_parquet_part_file(
+        let write_result = self.data_format()?.write_group(
             &part_path,
             record_reader,
-            &schema,
-            &props,
-            time_partition,
+            &WriteContext {
+                stream: self,
+                schema: &schema,
+                time_partition,
+                custom_partition,
+            },
         );
         match write_result {
             Ok(true) => {}
@@ -2400,6 +2484,23 @@ impl Stream {
 
         self.cleanup_arrow_files_and_dir(&readable_arrow_files, tenant_id);
         Ok(Some(merged_schema))
+    }
+
+    /// Writes one conversion group as Parquet. Used by [`ParquetDataFormat`].
+    pub(crate) fn write_parquet_group(
+        &self,
+        part_path: &Path,
+        record_reader: ConversionRecordReader,
+        ctx: &WriteContext<'_>,
+    ) -> Result<bool, StagingError> {
+        let props = self.parquet_writer_props(ctx.schema, ctx.time_partition, ctx.custom_partition);
+        self.write_parquet_part_file(
+            part_path,
+            record_reader,
+            ctx.schema,
+            &props,
+            ctx.time_partition,
+        )
     }
 
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
@@ -2632,7 +2733,7 @@ impl Stream {
 
     /// function to validate parquet files
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
-    fn is_valid_parquet_file(path: &Path, stream_name: &str) -> bool {
+    pub(crate) fn is_valid_parquet_file(path: &Path, stream_name: &str) -> bool {
         // First check file size as a quick validation
         match path.metadata() {
             Ok(meta) if meta.len() < FOOTER_SIZE as u64 => {
@@ -3340,7 +3441,7 @@ impl Stream {
 
         let start_convert = Instant::now();
 
-        self.prepare_parquet(init_signal, shutdown_signal, tenant_id)?;
+        self.prepare_conversion(init_signal, shutdown_signal, tenant_id)?;
         if self.get_stream_type().eq(&StreamType::UserDefined) {
             info!(
                 "Converting arrows to parquet on stream ({}) took: {}s",
@@ -4592,7 +4693,7 @@ mod tests {
             None,
             &None,
         )
-        .convert_disk_files_to_parquet(None, None, false, false, &None)?;
+        .convert_disk_files(None, None, false, false, &None)?;
         assert!(result.is_none());
         // Verify metrics were set to 0
         let staging_files = metrics::STAGING_FILES
@@ -4603,10 +4704,15 @@ mod tests {
             .with_label_values(&["staging", &stream, "arrows", "tenant_id"])
             .get();
         assert_eq!(storage_size_arrows, 0);
-        let storage_size_parquet = metrics::STORAGE_SIZE
-            .with_label_values(&["staging", &stream, "parquet", "tenant_id"])
+        let storage_size_data = metrics::STORAGE_SIZE
+            .with_label_values(&[
+                "staging",
+                &stream,
+                crate::parseable::data_format::DEFAULT_DATA_FORMAT,
+                "tenant_id",
+            ])
             .get();
-        assert_eq!(storage_size_parquet, 0);
+        assert_eq!(storage_size_data, 0);
         Ok(())
     }
 
@@ -4707,7 +4813,7 @@ mod tests {
             &None,
         );
         let result = staging
-            .convert_disk_files_to_parquet(None, None, false, true, &None)
+            .convert_disk_files(None, None, false, true, &None)
             .unwrap();
 
         assert!(result.is_some());
@@ -4715,7 +4821,7 @@ mod tests {
         assert_eq!(result_schema.fields().len(), 3);
 
         // Verify parquet files were created and the arrow files deleted
-        assert_eq!(staging.parquet_files().len(), 3);
+        assert_eq!(staging.data_files().len(), 3);
         assert_eq!(staging.arrow_files().len(), 0);
     }
 
@@ -4764,7 +4870,7 @@ mod tests {
             &None,
         );
         let result = staging
-            .convert_disk_files_to_parquet(None, None, false, true, &None)
+            .convert_disk_files(None, None, false, true, &None)
             .unwrap();
 
         assert!(result.is_some());
@@ -4772,7 +4878,7 @@ mod tests {
         assert_eq!(result_schema.fields().len(), 3);
 
         // Verify parquet files were created and the arrow files deleted
-        assert_eq!(staging.parquet_files().len(), 1);
+        assert_eq!(staging.data_files().len(), 1);
         assert_eq!(staging.arrow_files().len(), 0);
     }
 
@@ -4817,11 +4923,11 @@ mod tests {
         // still finish even though the first group contains a corrupt body.
         write_log(&staging, &schema, 1);
         let result = staging
-            .convert_disk_files_to_parquet(None, None, false, true, &None)
+            .convert_disk_files(None, None, false, true, &None)
             .unwrap();
 
         assert!(result.is_some());
-        assert_eq!(staging.parquet_files().len(), 1);
+        assert_eq!(staging.data_files().len(), 1);
         assert!(staging.inprocess_arrow_files().is_empty());
         assert!(fs::read_dir(&staging.data_path).unwrap().all(|entry| {
             entry
@@ -4879,7 +4985,7 @@ mod tests {
             .data_path
             .join("date=2026-09-09.hour=13.minute=27.host.data.success.parquet");
         let outcome = staging
-            .convert_arrow_file_groups_to_parquet(
+            .convert_staging_groups(
                 vec![
                     (failed_parquet, vec![first_arrow.clone()]),
                     (successful_parquet.clone(), vec![second_arrow.clone()]),
@@ -4945,10 +5051,10 @@ mod tests {
         assert_eq!(staging.arrow_files().len(), 1);
 
         let schema = staging
-            .convert_disk_files_to_parquet(None, None, false, true, &None)
+            .convert_disk_files(None, None, false, true, &None)
             .unwrap();
         assert!(schema.is_some());
-        assert_eq!(staging.parquet_files().len(), 1);
+        assert_eq!(staging.data_files().len(), 1);
         assert!(staging.arrow_files().is_empty());
     }
 
@@ -5019,11 +5125,11 @@ mod tests {
         assert_eq!(staging.arrow_files().len(), 1);
 
         let result = staging
-            .convert_disk_files_to_parquet(None, None, false, true, &None)
+            .convert_disk_files(None, None, false, true, &None)
             .unwrap();
         assert!(result.is_none());
         assert!(staging.inprocess_arrow_files().is_empty());
-        assert!(staging.parquet_files().is_empty());
+        assert!(staging.data_files().is_empty());
     }
 
     #[test]
@@ -5090,7 +5196,7 @@ mod tests {
             &None,
         );
         let result = staging
-            .convert_disk_files_to_parquet(None, None, false, false, &None)
+            .convert_disk_files(None, None, false, false, &None)
             .unwrap();
 
         assert!(result.is_some());
@@ -5098,7 +5204,7 @@ mod tests {
         assert_eq!(result_schema.fields().len(), 3);
 
         // Verify parquet files were created and the arrow file left
-        assert_eq!(staging.parquet_files().len(), 2);
+        assert_eq!(staging.data_files().len(), 2);
         assert_eq!(staging.arrow_files().len(), 1);
     }
 
@@ -5118,7 +5224,7 @@ mod tests {
         let file_path = create_test_file(&temp_dir, filename);
         let random_string = "random123";
 
-        let result = arrow_path_to_parquet(&file_path, &file_path, random_string);
+        let result = arrow_path_to_data_file(&file_path, &file_path, random_string, "parquet");
 
         assert!(result.is_some());
         let parquet_path = result.unwrap();
@@ -5143,7 +5249,7 @@ mod tests {
 
         let random_string = "random456";
 
-        let result = arrow_path_to_parquet(&file_path, &file_path, random_string);
+        let result = arrow_path_to_data_file(&file_path, &file_path, random_string, "parquet");
 
         assert!(result.is_some());
         let parquet_path = result.unwrap();

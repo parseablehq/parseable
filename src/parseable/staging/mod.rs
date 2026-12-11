@@ -46,4 +46,6 @@ pub enum StagingError {
     Json(#[from] serde_json::Error),
     #[error("Queued ingestion write failed: {0}")]
     QueuedWrite(String),
+    #[error("Data format write failed: {0}")]
+    DataFormat(String),
 }

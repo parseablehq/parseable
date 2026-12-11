@@ -543,6 +543,14 @@ pub struct Options {
     )]
     pub parquet_compression: Compression,
 
+    #[arg(
+        long = "data-format",
+        env = "P_DATA_FORMAT",
+        default_value = crate::parseable::data_format::DEFAULT_DATA_FORMAT,
+        help = "Data format new user datasets are stored in, unless set at creation"
+    )]
+    pub data_format: String,
+
     // Resource monitoring
     #[arg(
         long,

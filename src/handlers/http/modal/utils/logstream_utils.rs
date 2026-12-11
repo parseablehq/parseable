@@ -21,10 +21,10 @@ use actix_web::http::header::HeaderMap;
 use crate::{
     event::format::LogSource,
     handlers::{
-        CUSTOM_PARTITION_KEY, DATASET_LABELS_KEY, DATASET_TAG_KEY, DATASET_TAGS_KEY, DatasetTag,
-        INFER_TIMESTAMP_KEY, LOG_SOURCE_KEY, STATIC_SCHEMA_FLAG, STREAM_TYPE_KEY,
-        TELEMETRY_TYPE_KEY, TIME_PARTITION_LIMIT_KEY, TelemetryType, UPDATE_STREAM_KEY,
-        parse_dataset_labels, parse_dataset_tags,
+        CUSTOM_PARTITION_KEY, DATA_FORMAT_KEY, DATASET_LABELS_KEY, DATASET_TAG_KEY,
+        DATASET_TAGS_KEY, DatasetTag, INFER_TIMESTAMP_KEY, LOG_SOURCE_KEY, STATIC_SCHEMA_FLAG,
+        STREAM_TYPE_KEY, TELEMETRY_TYPE_KEY, TIME_PARTITION_LIMIT_KEY, TelemetryType,
+        UPDATE_STREAM_KEY, parse_dataset_labels, parse_dataset_tags,
     },
     storage::StreamType,
 };
@@ -43,6 +43,8 @@ pub struct PutStreamHeaders {
     pub dataset_labels: Vec<String>,
     pub infer_timestamp: bool,
     pub infer_timestamp_set: bool,
+    /// Data format requested at creation; ignored for existing datasets.
+    pub data_format: Option<String>,
 }
 
 impl Default for PutStreamHeaders {
@@ -60,6 +62,7 @@ impl Default for PutStreamHeaders {
             dataset_labels: Vec::new(),
             infer_timestamp: true,
             infer_timestamp_set: false,
+            data_format: None,
         }
     }
 }
@@ -113,6 +116,11 @@ impl From<&HeaderMap> for PutStreamHeaders {
                 .unwrap_or_default(),
             infer_timestamp: infer_timestamp_value.is_none_or(|v| !v.eq_ignore_ascii_case("false")),
             infer_timestamp_set,
+            data_format: headers
+                .get(DATA_FORMAT_KEY)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.trim().to_ascii_lowercase())
+                .filter(|v| !v.is_empty()),
         }
     }
 }
@@ -131,6 +139,24 @@ mod tests {
             HeaderValue::from_str(value).unwrap(),
         );
         map
+    }
+
+    #[test]
+    fn data_format_header_is_normalized() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static(crate::handlers::DATA_FORMAT_KEY),
+            HeaderValue::from_static(" Vortex "),
+        );
+        assert_eq!(
+            PutStreamHeaders::from(&headers).data_format.as_deref(),
+            Some("vortex")
+        );
+        assert!(
+            PutStreamHeaders::from(&HeaderMap::new())
+                .data_format
+                .is_none()
+        );
     }
 
     #[test]
