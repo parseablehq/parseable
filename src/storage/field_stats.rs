@@ -324,7 +324,8 @@ async fn scan_local_file(
     let size = std::fs::metadata(file_path)?.len();
     let state = SessionContext::new().state();
     let schema = Arc::new(schema.clone());
-    let (file_format, file_source) = data_format.scan_components(&state, schema, None)?;
+    let (file_format, file_source) =
+        data_format.scan_components(&state, &ObjectStoreUrl::local_filesystem(), schema, None)?;
     let file = PartitionedFile::new(file_path.display().to_string(), size);
     let conf = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), file_source)
         .with_file_groups(vec![FileGroup::new(vec![file])])

@@ -494,14 +494,16 @@ pub static TOTAL_EVENTS_INGESTED_SIZE_BY_DATE: Lazy<IntCounterVec> = Lazy::new(|
     .expect("metric can be created")
 });
 
+// Billing counts every data file. Names keep "parquets" for existing
+// dashboards and billing readers; `format` is the dataset's data format.
 pub static TOTAL_PARQUETS_STORED_BY_DATE: Lazy<IntCounterVec> = Lazy::new(|| {
     IntCounterVec::new(
         Opts::new(
             "total_parquets_stored_by_date",
-            "Total parquet files stored by date",
+            "Total data files stored by date",
         )
         .namespace(METRICS_NAMESPACE),
-        &["date", "tenant_id"],
+        &["date", "format", "tenant_id"],
     )
     .expect("metric can be created")
 });
@@ -510,10 +512,10 @@ pub static TOTAL_PARQUETS_STORED_SIZE_BY_DATE: Lazy<IntCounterVec> = Lazy::new(|
     IntCounterVec::new(
         Opts::new(
             "total_parquets_stored_size_by_date",
-            "Total parquet files stored size in bytes by date",
+            "Total data files stored size in bytes by date",
         )
         .namespace(METRICS_NAMESPACE),
-        &["date", "tenant_id"],
+        &["date", "format", "tenant_id"],
     )
     .expect("metric can be created")
 });
@@ -1198,15 +1200,20 @@ pub fn increment_events_ingested_size_by_date(
     }
 }
 
-pub fn increment_parquets_stored_by_date(date: &str, tenant_id: &str) {
+pub fn increment_parquets_stored_by_date(date: &str, format: &str, tenant_id: &str) {
     TOTAL_PARQUETS_STORED_BY_DATE
-        .with_label_values(&[date, tenant_id])
+        .with_label_values(&[date, format, tenant_id])
         .inc();
 }
 
-pub fn increment_parquets_stored_size_by_date(size: u64, date: &str, tenant_id: &str) {
+pub fn increment_parquets_stored_size_by_date(
+    size: u64,
+    date: &str,
+    format: &str,
+    tenant_id: &str,
+) {
     TOTAL_PARQUETS_STORED_SIZE_BY_DATE
-        .with_label_values(&[date, tenant_id])
+        .with_label_values(&[date, format, tenant_id])
         .inc_by(size);
 }
 

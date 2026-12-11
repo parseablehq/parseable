@@ -284,9 +284,14 @@ fn update_storage_metrics(
         .with_label_values(&["data", stream_name, storage_format, tenant_id])
         .add(compressed_size as i64);
 
-    // billing metrics for parquet storage
-    increment_parquets_stored_by_date(file_date_part, tenant_id);
-    increment_parquets_stored_size_by_date(compressed_size, file_date_part, tenant_id);
+    // billing metrics for data file storage
+    increment_parquets_stored_by_date(file_date_part, storage_format, tenant_id);
+    increment_parquets_stored_size_by_date(
+        compressed_size,
+        file_date_part,
+        storage_format,
+        tenant_id,
+    );
 
     Ok(())
 }

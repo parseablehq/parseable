@@ -1786,8 +1786,9 @@ impl Stream {
     /// format's when the id is unknown; conversion then refuses to write.
     pub fn data_extension(&self) -> &'static str {
         self.data_format()
-            .map(|format| format.extension())
-            .unwrap_or(data_format::DEFAULT_DATA_FORMAT)
+            .map_or(data_format::DEFAULT_DATA_FORMAT, |format| {
+                format.extension()
+            })
     }
 
     pub fn is_otel_metrics(&self) -> bool {
@@ -4703,10 +4704,15 @@ mod tests {
             .with_label_values(&["staging", &stream, "arrows", "tenant_id"])
             .get();
         assert_eq!(storage_size_arrows, 0);
-        let storage_size_parquet = metrics::STORAGE_SIZE
-            .with_label_values(&["staging", &stream, "parquet", "tenant_id"])
+        let storage_size_data = metrics::STORAGE_SIZE
+            .with_label_values(&[
+                "staging",
+                &stream,
+                crate::parseable::data_format::DEFAULT_DATA_FORMAT,
+                "tenant_id",
+            ])
             .get();
-        assert_eq!(storage_size_parquet, 0);
+        assert_eq!(storage_size_data, 0);
         Ok(())
     }
 

@@ -20,7 +20,10 @@
 use std::{path::Path, sync::Arc};
 
 use arrow_schema::SchemaRef;
-use datafusion::{catalog::Session, error::DataFusionError, physical_plan::PhysicalExpr};
+use datafusion::{
+    catalog::Session, error::DataFusionError, execution::object_store::ObjectStoreUrl,
+    physical_plan::PhysicalExpr,
+};
 
 use crate::{
     catalog::{create_from_parquet_file, manifest},
@@ -37,14 +40,19 @@ use super::{DataFormat, ScanComponents, WriteContext};
 #[derive(Debug, Default)]
 pub struct ParquetDataFormat;
 
+impl ParquetDataFormat {
+    pub const EXTENSION: &'static str = "parquet";
+}
+
 impl DataFormat for ParquetDataFormat {
     fn extension(&self) -> &'static str {
-        "parquet"
+        Self::EXTENSION
     }
 
     fn scan_components(
         &self,
         state: &dyn Session,
+        _object_store_url: &ObjectStoreUrl,
         schema: SchemaRef,
         predicate: Option<Arc<dyn PhysicalExpr>>,
     ) -> Result<ScanComponents, DataFusionError> {

@@ -316,24 +316,26 @@ pub fn scan_predicate(
 /// Scan components of `data_format`, with only the exact filters pushed to the source.
 pub fn build_scan_components(
     data_format: &dyn DataFormat,
+    object_store_url: &ObjectStoreUrl,
     schema: SchemaRef,
     filters: &[Expr],
     state: &dyn Session,
 ) -> Result<ScanComponents, DataFusionError> {
     let predicate = scan_predicate(&schema, exact_source_filters(filters), state)?;
-    data_format.scan_components(state, schema, predicate)
+    data_format.scan_components(state, object_store_url, schema, predicate)
 }
 
 /// Like [`build_scan_components`], with every filter pushed to the source.
 /// The caller must keep DataFusion's filter above the scan.
 pub fn build_scan_components_with_full_filters(
     data_format: &dyn DataFormat,
+    object_store_url: &ObjectStoreUrl,
     schema: SchemaRef,
     filters: &[Expr],
     state: &dyn Session,
 ) -> Result<ScanComponents, DataFusionError> {
     let predicate = scan_predicate(&schema, filters.to_vec(), state)?;
-    data_format.scan_components(state, schema, predicate)
+    data_format.scan_components(state, object_store_url, schema, predicate)
 }
 
 pub fn balanced_file_groups(manifest_files: Vec<File>, target_partitions: usize) -> Vec<Vec<File>> {
@@ -725,6 +727,7 @@ impl StandardTableProvider {
     ) -> Result<(), DataFusionError> {
         let (file_format, file_source) = build_scan_components(
             self.data_format.as_ref(),
+            &object_store_url,
             self.schema.clone(),
             filters,
             state,
@@ -747,11 +750,12 @@ impl StandardTableProvider {
         #[cfg(not(test))]
         let batch_size = PARSEABLE.options.execution_batch_size;
 
-        let mut conf_builder = FileScanConfigBuilder::new(object_store_url, file_source)
-            .with_statistics(statistics)
-            .with_batch_size(Some(batch_size))
-            .with_constraints(Constraints::default())
-            .with_file_groups(file_groups);
+        let mut conf_builder =
+            FileScanConfigBuilder::new(object_store_url.clone(), file_source.clone())
+                .with_statistics(statistics.clone())
+                .with_batch_size(Some(batch_size))
+                .with_constraints(Constraints::default())
+                .with_file_groups(file_groups);
 
         if output_ordered_by_time {
             let sort_expr = PhysicalSortExpr {
@@ -788,7 +792,7 @@ impl StandardTableProvider {
             .await?;
 
         let sort_input = if let Some(file_groups) = topk_file_groups {
-            let mut builder = FileScanConfigBuilder::new(object_store_url, file_source.into())
+            let mut builder = FileScanConfigBuilder::new(object_store_url, file_source)
                 .with_statistics(statistics)
                 .with_batch_size(Some(batch_size))
                 .with_constraints(Constraints::default())
@@ -2461,12 +2465,15 @@ mod tests {
         scalar::ScalarValue,
     };
 
-    use crate::catalog::{
-        column::{Column, Int64Type, TypedStatistics, Utf8Type},
-        manifest::{File, SortOrder},
-        snapshot::ManifestItem,
-    };
     use crate::event::DEFAULT_TIMESTAMP_KEY;
+    use crate::{
+        catalog::{
+            column::{Column, Int64Type, TypedStatistics, Utf8Type},
+            manifest::{File, SortOrder},
+            snapshot::ManifestItem,
+        },
+        parseable::data_format::{self, parquet_data_format::ParquetDataFormat},
+    };
 
     use super::{
         HotTierStreamKey, PartialTimeFilter, StandardTableProvider, balanced_file_groups,
@@ -2899,6 +2906,7 @@ mod tests {
             stream: "logs".to_owned(),
             tenant_id: None,
             hot_tier_guarded: false,
+            data_format: Arc::new(ParquetDataFormat),
         };
         let (partitions, statistics, ordered) = provider.partitioned_files(
             vec![

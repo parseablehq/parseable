@@ -29,6 +29,7 @@ use datafusion::{
     catalog::Session,
     datasource::{file_format::FileFormat, physical_plan::FileSource},
     error::DataFusionError,
+    execution::object_store::ObjectStoreUrl,
     physical_plan::PhysicalExpr,
 };
 
@@ -43,11 +44,11 @@ pub mod parquet_data_format;
 
 use parquet_data_format::ParquetDataFormat;
 
-/// Id of the data format every build can read and write.
 /// DataFusion format and file source for one scan.
 pub type ScanComponents = (Arc<dyn FileFormat>, Arc<dyn FileSource>);
 
-pub const DEFAULT_DATA_FORMAT: &str = "parquet";
+/// Id of the data format every build can read and write.
+pub const DEFAULT_DATA_FORMAT: &str = ParquetDataFormat::EXTENSION;
 
 /// What a [`DataFormat`] needs to know to write one conversion group.
 pub struct WriteContext<'a> {
@@ -76,13 +77,15 @@ pub trait DataFormat: Debug + Send + Sync + 'static {
     }
 
     /// DataFusion format and source for scanning this format's files of a
-    /// dataset with `schema`, pushing `predicate` into the scan. Scans must
+    /// dataset with `schema` from the store at `object_store_url`, pushing
+    /// `predicate` into the scan. Scans must
     /// produce `schema`'s types exactly. Callers build the scan config and
     /// call `create_physical_plan` on the returned format, which is where
     /// format options take effect.
     fn scan_components(
         &self,
         state: &dyn Session,
+        object_store_url: &ObjectStoreUrl,
         schema: SchemaRef,
         predicate: Option<Arc<dyn PhysicalExpr>>,
     ) -> Result<ScanComponents, DataFusionError>;
