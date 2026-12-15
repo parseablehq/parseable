@@ -77,8 +77,6 @@ use datafusion::prelude::SessionContext;
 use futures_util::StreamExt;
 use indexmap::IndexMap;
 use once_cell::sync::Lazy;
-#[cfg(test)]
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use regex::Regex;
@@ -88,8 +86,6 @@ use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
-#[cfg(test)]
-use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -333,32 +329,6 @@ async fn scan_local_file(
     let plan = file_format.create_physical_plan(&state, conf).await?;
     let plan = Arc::new(CoalescePartitionsExec::new(plan));
     plan.execute(0, state.task_ctx())
-}
-
-#[cfg(test)]
-fn collect_all_field_stats_from_parquet_blocking(
-    stream_name: &str,
-    parquet_path: &Path,
-    schema: &Schema,
-    max_field_statistics: usize,
-) -> Result<Vec<FieldStat>, PostError> {
-    let file = File::open(parquet_path).map_err(|e| {
-        PostError::Invalid(anyhow::anyhow!(
-            "Failed to open parquet file for field stats: {}",
-            e
-        ))
-    })?;
-    let reader = ParquetRecordBatchReaderBuilder::try_new(file)
-        .map_err(|e| PostError::Invalid(anyhow::anyhow!(e)))?
-        .build()
-        .map_err(|e| PostError::Invalid(anyhow::anyhow!(e)))?;
-    collect_field_stats_from_batches(
-        stream_name,
-        parquet_path,
-        reader.map(|batch| batch.map_err(|e| e.to_string())),
-        schema,
-        max_field_statistics,
-    )
 }
 
 fn collect_field_stats_from_batches(
@@ -1227,10 +1197,10 @@ mod tests {
     use parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
     use temp_dir::TempDir;
 
+    use crate::parseable::data_format::parquet_data_format::ParquetDataFormat;
     use crate::storage::field_stats::{
         DATASET_STATS_QUERY_FIELDS, FieldCountState, NULL_VALUE, build_stats_sql,
-        collect_all_field_stats_from_parquet_blocking, collect_field_counts,
-        is_dataset_stats_schema_ready,
+        collect_all_field_stats, collect_field_counts, is_dataset_stats_schema_ready,
     };
 
     async fn create_test_parquet_with_data() -> (TempDir, std::path::PathBuf) {
@@ -1430,19 +1400,19 @@ mod tests {
         assert!(!is_dataset_stats_schema_ready(&incomplete_schema));
     }
 
-    #[test]
-    fn test_collect_all_field_stats_from_parquet_single_pass() {
-        let (_temp_dir, parquet_path) = tokio::runtime::Runtime::new()
-            .unwrap()
-            .block_on(create_test_parquet_with_data());
+    #[tokio::test]
+    async fn test_collect_all_field_stats_from_parquet_single_pass() {
+        let (_temp_dir, parquet_path) = create_test_parquet_with_data().await;
         let schema = create_test_schema();
 
-        let field_stats = collect_all_field_stats_from_parquet_blocking(
+        let field_stats = collect_all_field_stats(
             "test_stream",
             &parquet_path,
             &schema,
             50,
+            Arc::new(ParquetDataFormat),
         )
+        .await
         .unwrap();
         let name_stats = field_stats
             .iter()
@@ -1579,9 +1549,9 @@ mod tests {
         }
     }
 
-    #[test]
+    #[tokio::test(flavor = "multi_thread")]
     #[ignore]
-    fn bench_field_stats_high_cardinality() {
+    async fn bench_field_stats_high_cardinality() {
         use std::time::Instant;
 
         const ROWS: usize = 200_000;
@@ -1621,13 +1591,14 @@ mod tests {
         writer.close().unwrap();
 
         // warmup
-        let _ = collect_all_field_stats_from_parquet_blocking("bench", &path, &schema, 50).unwrap();
+        let stats_for =
+            |path| collect_all_field_stats("bench", path, &schema, 50, Arc::new(ParquetDataFormat));
+        let _ = stats_for(&path).await.unwrap();
 
         let started = Instant::now();
         let runs = 3;
         for _ in 0..runs {
-            let stats =
-                collect_all_field_stats_from_parquet_blocking("bench", &path, &schema, 50).unwrap();
+            let stats = stats_for(&path).await.unwrap();
             assert_eq!(stats.len(), HIGH_CARD_FIELDS + LOW_CARD_FIELDS);
         }
         let per_run = started.elapsed() / runs;
