@@ -638,7 +638,6 @@ impl Parseable {
             dataset_tags,
             dataset_labels,
             true,
-            None,
         )
         .await?;
 
@@ -808,7 +807,6 @@ impl Parseable {
             dataset_labels,
             infer_timestamp,
             infer_timestamp_set,
-            data_format,
         } = headers.into();
 
         // x-p-infer-timestamp can only be set during stream creation, not on update.
@@ -913,7 +911,6 @@ impl Parseable {
             dataset_tags,
             dataset_labels,
             infer_timestamp,
-            data_format,
         )
         .await?;
 
@@ -970,13 +967,12 @@ impl Parseable {
         dataset_tags: Vec<DatasetTag>,
         dataset_labels: Vec<String>,
         infer_timestamp: bool,
-        data_format: Option<String>,
     ) -> Result<(), CreateStreamError> {
         // fail to proceed if invalid stream name
         if stream_type != StreamType::Internal {
             validator::stream_name(&stream_name, stream_type)?;
         }
-        let data_format = self.creation_data_format(stream_type, data_format)?;
+        let data_format = creation_data_format(stream_type);
         // Proceed to create log stream if it doesn't exist
         let storage = self.storage.get_object_store();
 
@@ -1052,29 +1048,6 @@ impl Parseable {
             }
         }
         Ok(())
-    }
-
-    /// Picks a new dataset's data format: internal datasets are always
-    /// Parquet; others take the requested id, else `P_DATA_FORMAT`.
-    fn creation_data_format(
-        &self,
-        stream_type: StreamType,
-        requested: Option<String>,
-    ) -> Result<String, CreateStreamError> {
-        if stream_type == StreamType::Internal {
-            return Ok(data_format::DEFAULT_DATA_FORMAT.to_string());
-        }
-        let id = requested
-            .or_else(|| {
-                let default = self.options.data_format.trim();
-                (!default.is_empty()).then(|| default.to_ascii_lowercase())
-            })
-            .unwrap_or_else(data_format::default_data_format_id);
-        data_format::resolve(&id).map_err(|err| CreateStreamError::Custom {
-            msg: err.to_string(),
-            status: StatusCode::BAD_REQUEST,
-        })?;
-        Ok(id)
     }
 
     async fn validate_and_update_custom_partition(
@@ -1505,6 +1478,16 @@ pub fn validate_custom_partition(custom_partition: &str) -> Result<(), CreateStr
     }
 
     Ok(())
+}
+
+/// User datasets take the deployment's data format; internal datasets stay on the
+/// default so every build can read them.
+fn creation_data_format(stream_type: StreamType) -> String {
+    if stream_type == StreamType::Internal {
+        data_format::default_data_format_id()
+    } else {
+        data_format::deployment_data_format()
+    }
 }
 
 #[cfg(test)]

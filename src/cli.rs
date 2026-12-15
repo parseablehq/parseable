@@ -547,7 +547,7 @@ pub struct Options {
         long = "data-format",
         env = "P_DATA_FORMAT",
         default_value = crate::parseable::data_format::DEFAULT_DATA_FORMAT,
-        help = "Data format new user datasets are stored in, unless set at creation"
+        help = "Data format the deployment stores user datasets in; fixed when the deployment is created"
     )]
     pub data_format: String,
 

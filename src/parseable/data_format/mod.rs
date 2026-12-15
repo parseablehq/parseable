@@ -157,11 +157,21 @@ pub fn registered_ids() -> Vec<&'static str> {
 /// Checks `P_DATA_FORMAT` names a registered format. Call at startup,
 /// after every format is registered.
 pub fn validate_default(id: &str) -> Result<(), UnknownDataFormat> {
+    resolve(&normalize(id)).map(|_| ())
+}
+
+/// Data format of this deployment's user datasets, from `P_DATA_FORMAT`.
+pub fn deployment_data_format() -> String {
+    normalize(&crate::parseable::PARSEABLE.options.data_format)
+}
+
+fn normalize(id: &str) -> String {
     let id = id.trim();
     if id.is_empty() {
-        return Ok(());
+        default_data_format_id()
+    } else {
+        id.to_ascii_lowercase()
     }
-    resolve(&id.to_ascii_lowercase()).map(|_| ())
 }
 
 pub fn default_data_format_id() -> String {
