@@ -266,15 +266,12 @@ fn column_statistics(row_groups: &[RowGroupMetaData]) -> HashMap<String, Column>
         for col in row_group.columns() {
             let col_name = col.column_descr().path().string();
             if let Some(entry) = columns.get_mut(&col_name) {
-                entry.compressed_size += col.compressed_size() as u64;
-                entry.uncompressed_size += col.uncompressed_size() as u64;
-                entry.null_count = entry
-                    .null_count
-                    .zip(col.statistics().and_then(Statistics::null_count_opt))
-                    .and_then(|(current, other)| current.checked_add(other));
-                if let Some(other) = col.statistics().and_then(|stats| stats.try_into().ok()) {
-                    entry.stats = entry.stats.clone().and_then(|this| this.update(other));
-                }
+                entry.merge_chunk(
+                    col.statistics().and_then(|stats| stats.try_into().ok()),
+                    col.statistics().and_then(Statistics::null_count_opt),
+                    col.uncompressed_size() as u64,
+                    col.compressed_size() as u64,
+                );
             } else {
                 columns.insert(
                     col_name.clone(),
