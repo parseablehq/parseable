@@ -274,7 +274,7 @@ async fn ensure_dataset_stats_stream(tenant_id: &Option<String>) -> Result<(), P
     Ok(())
 }
 
-/// Reads the file through its data format's scan and counts every field.
+/// Count fields using a direct local reader when the format provides one.
 async fn collect_all_field_stats(
     stream_name: &str,
     file_path: &Path,
@@ -282,6 +282,24 @@ async fn collect_all_field_stats(
     max_field_statistics: usize,
     data_format: Arc<dyn DataFormat>,
 ) -> Result<Vec<FieldStat>, PostError> {
+    if let Some(open) = data_format.field_stats_reader() {
+        let stream_name = stream_name.to_owned();
+        let path = file_path.to_owned();
+        let schema = schema.clone();
+        return tokio::task::spawn_blocking(move || {
+            let reader = open(&path).map_err(PostError::Invalid)?;
+            collect_field_stats_from_batches(
+                &stream_name,
+                &path,
+                reader.map(|batch| batch.map_err(|err| err.to_string())),
+                &schema,
+                max_field_statistics,
+            )
+        })
+        .await
+        .map_err(|e| PostError::Invalid(anyhow::anyhow!("Field stats task failed: {}", e)))?;
+    }
+
     let mut batches = scan_local_file(data_format.as_ref(), file_path, schema)
         .await
         .map_err(|e| PostError::Invalid(anyhow::anyhow!(e)))?;

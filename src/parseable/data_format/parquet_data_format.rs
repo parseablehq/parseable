@@ -24,6 +24,7 @@ use datafusion::{
     catalog::Session, error::DataFusionError, execution::object_store::ObjectStoreUrl,
     physical_plan::PhysicalExpr,
 };
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use crate::{
     catalog::{create_from_parquet_file, manifest},
@@ -34,7 +35,7 @@ use crate::{
     query::stream_schema_provider::parquet_scan_components,
 };
 
-use super::{DataFormat, ScanComponents, WriteContext};
+use super::{DataFormat, FieldStatsReader, ScanComponents, WriteContext};
 
 /// Default data format: Parquet.
 #[derive(Debug, Default)]
@@ -47,6 +48,14 @@ impl ParquetDataFormat {
 impl DataFormat for ParquetDataFormat {
     fn extension(&self) -> &'static str {
         Self::EXTENSION
+    }
+
+    fn field_stats_reader(&self) -> Option<FieldStatsReader> {
+        Some(|path| {
+            let file = std::fs::File::open(path)?;
+            let reader = ParquetRecordBatchReaderBuilder::try_new(file)?.build()?;
+            Ok(Box::new(reader))
+        })
     }
 
     fn scan_components(
