@@ -1176,7 +1176,8 @@ impl CountsRequest {
             .get_time_partition()
             .unwrap_or_else(|| DEFAULT_TIMESTAMP_KEY.to_owned());
         // get time range
-        let time_range = TimeRange::parse_human_time(&self.start_time, &self.end_time)?;
+        let time_range =
+            TimeRange::parse_human_time(&self.start_time, &self.end_time)?.into_minute_aligned();
         let all_manifest_files = get_manifest_list(&self.stream, &time_range, tenant_id).await?;
         // get bounds
         let counts = self.get_bounds(&time_range)?;

@@ -212,15 +212,9 @@ impl TimeRange {
         end_time: &str,
         now: DateTime<Utc>,
     ) -> Result<Self, TimeParseError> {
-        let mut start = parse_start_time_expression(start_time, now)
+        let start = parse_start_time_expression(start_time, now)
             .map_err(TimeParseError::InvalidStartTime)?;
-        let mut end =
-            parse_time_expression(end_time, now).map_err(TimeParseError::InvalidEndTime)?;
-
-        // Truncate seconds, milliseconds, and nanoseconds to zero
-        // to ensure that the time range is aligned to the minute
-        start = truncate_to_minute(start);
-        end = truncate_to_minute(end);
+        let end = parse_time_expression(end_time, now).map_err(TimeParseError::InvalidEndTime)?;
 
         if start > end {
             return Err(TimeParseError::StartTimeAfterEndTime);
@@ -418,6 +412,16 @@ impl TimeRange {
     pub fn contains(&self, time: DateTime<Utc>) -> bool {
         self.start <= time && self.end > time
     }
+
+    pub fn is_sub_minute(&self) -> bool {
+        self.end.signed_duration_since(self.start) < TimeDelta::minutes(1)
+    }
+
+    pub fn into_minute_aligned(mut self) -> Self {
+        self.start = truncate_to_minute(self.start);
+        self.end = truncate_to_minute(self.end);
+        self
+    }
 }
 
 /// Parses an RFC 3339 timestamp or a `now` expression against a fixed reference time.
@@ -586,6 +590,21 @@ mod tests {
         assert_eq!(
             parsed.end.to_rfc3339_opts(SecondsFormat::Secs, true),
             end_time
+        );
+    }
+
+    #[test]
+    fn preserves_sub_minute_bounds() {
+        let parsed =
+            TimeRange::parse_human_time("2026-12-17T09:50:40.123Z", "2026-12-17T09:50:50.456Z")
+                .unwrap();
+
+        assert_eq!(parsed.start.to_rfc3339(), "2026-12-17T09:50:40.123+00:00");
+        assert_eq!(parsed.end.to_rfc3339(), "2026-12-17T09:50:50.456+00:00");
+        assert!(parsed.is_sub_minute());
+        assert_eq!(
+            parsed.generate_prefixes(1),
+            vec!["date=2026-12-17/hour=09/minute=50/"]
         );
     }
 
