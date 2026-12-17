@@ -299,6 +299,7 @@ pub enum NodeType {
     Indexer,
     Querier,
     Prism,
+    Compactor,
     All,
 }
 
@@ -309,6 +310,7 @@ impl NodeType {
             NodeType::Indexer => "indexer",
             NodeType::Querier => "querier",
             NodeType::Prism => "prism",
+            NodeType::Compactor => "compactor",
             NodeType::All => "all",
         }
     }
@@ -319,6 +321,7 @@ impl NodeType {
             NodeType::Indexer => Mode::Index,
             NodeType::Querier => Mode::Query,
             NodeType::Prism => Mode::Prism,
+            NodeType::Compactor => Mode::Compact,
             NodeType::All => Mode::All,
         }
     }

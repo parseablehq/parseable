@@ -79,6 +79,12 @@ async fn main() -> anyhow::Result<()> {
             );
             exit(0)
         }
+        Mode::Compact => {
+            println!(
+                "Compaction is an enterprise feature. Check out https://www.parseable.com/pricing to know more!"
+            );
+            exit(0)
+        }
         Mode::Prism => {
             println!(
                 "Prism is an enterprise feature. Check out https://www.parseable.com/pricing to know more!"
