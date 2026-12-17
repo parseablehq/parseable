@@ -1435,13 +1435,28 @@ pub async fn collect_from_snapshot(
         .rev()
         .collect();
 
-    let manifest_files = prune_manifest_files(manifest_files, filters, schema, state);
-    Ok(limit_manifest_files(
+    Ok(prune_and_limit_manifest_files(
         manifest_files,
         filters,
         limit,
+        schema,
+        state,
         time_partition,
     ))
+}
+
+/// Statistics pruning, then file-level limit pruning, over files already read
+/// from manifests (newest first). For callers that read manifests themselves.
+pub fn prune_and_limit_manifest_files(
+    manifest_files: Vec<File>,
+    filters: &[Expr],
+    limit: Option<usize>,
+    schema: &SchemaRef,
+    state: &dyn Session,
+    time_partition: Option<&str>,
+) -> Vec<File> {
+    let manifest_files = prune_manifest_files(manifest_files, filters, schema, state);
+    limit_manifest_files(manifest_files, filters, limit, time_partition)
 }
 
 fn limit_manifest_files(

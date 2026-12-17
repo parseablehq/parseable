@@ -644,6 +644,14 @@ pub struct Options {
     )]
     pub prism_endpoint: String,
 
+    #[arg(
+        long,
+        env = "P_COMPACTOR_ENDPOINT",
+        default_value = "",
+        help = "Address (`<ip address / DNS>:<port>`) Prism uses to reach this compactor node. Required in compact mode"
+    )]
+    pub compactor_endpoint: String,
+
     #[command(flatten)]
     pub oidc: Option<OidcConfig>,
 
@@ -888,6 +896,7 @@ impl Options {
             Mode::Index => self.get_endpoint(&self.indexer_endpoint, "P_INDEXER_ENDPOINT"),
             Mode::Query => self.get_endpoint(&self.querier_endpoint, "P_QUERIER_ENDPOINT"),
             Mode::Prism => self.get_endpoint(&self.prism_endpoint, "P_PRISM_ENDPOINT"),
+            Mode::Compact => self.get_endpoint(&self.compactor_endpoint, "P_COMPACTOR_ENDPOINT"),
             _ => return self.build_url(&self.address),
         };
 
