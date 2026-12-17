@@ -1629,6 +1629,20 @@ async fn run_stream_deletion(
     }
 }
 
+pub(crate) async fn evict_deleted_query_stream(
+    object_store: &dyn ObjectStorage,
+    streams: &crate::parseable::Streams,
+    creation_lock: &tokio::sync::Mutex<()>,
+    stream_name: &str,
+    tenant_id: &Option<String>,
+) -> Result<(), ObjectStorageError> {
+    let _creation_guard = creation_lock.lock().await;
+    if !is_tombstoned(object_store, stream_name, tenant_id).await? {
+        streams.delete_if_still_deleting(stream_name, tenant_id);
+    }
+    Ok(())
+}
+
 // Extracted out of sync_all_streams to keep its own cyclomatic complexity
 // down -- this owns just the "this node already knows the stream is
 // deleting" branch. It received the DELETE handler's `for_each_live_node`

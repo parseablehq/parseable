@@ -706,15 +706,29 @@ pub async fn create_streams_for_distributed(
     streams: Vec<String>,
     tenant_id: &Option<String>,
 ) -> Result<(), QueryError> {
-    // Reject the whole request before starting any reload if one of its
-    // resident streams is being deleted.
+    // Reconcile completed deletions before reloading distributed streams.
     for stream_name in &streams {
         if let Ok(stream) = PARSEABLE.get_stream(stream_name, tenant_id)
             && stream.is_deleting()
         {
-            return Err(QueryError::StreamNotFound(StreamNotFound(
-                stream_name.clone(),
-            )));
+            if PARSEABLE.options.mode == Mode::Query {
+                crate::storage::object_storage::evict_deleted_query_stream(
+                    PARSEABLE.storage.get_object_store().as_ref(),
+                    &PARSEABLE.streams,
+                    &crate::handlers::http::modal::query::querier_logstream::CREATE_STREAM_LOCK,
+                    stream_name,
+                    tenant_id,
+                )
+                .await?;
+            }
+            if PARSEABLE
+                .get_stream(stream_name, tenant_id)
+                .is_ok_and(|stream| stream.is_deleting())
+            {
+                return Err(QueryError::StreamNotFound(StreamNotFound(
+                    stream_name.clone(),
+                )));
+            }
         }
     }
 
