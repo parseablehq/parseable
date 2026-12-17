@@ -339,8 +339,8 @@ async fn get_trace_detail_with_target(
     let start_time = parse_timestamp(start_time)?;
     let end_time = parse_timestamp(end_time)?;
 
-    // Query ranges are minute-aligned internally. Include the minute containing
-    // the final span so traces contained in one minute are not truncated.
+    // Query end bounds are exclusive. Include the minute after the final span so
+    // single-span traces and spans sharing the final timestamp are not truncated.
     let records = execute_trace_query(
         "traces/detail",
         target,
@@ -853,6 +853,19 @@ mod tests {
         assert!(sql.contains("error_count > 0 AND span_status_code = 2"));
         assert!(sql.contains("ORDER BY total_span_count DESC"));
         assert!(sql.contains("OFFSET 20\nLIMIT 10"));
+    }
+
+    #[test]
+    fn trace_list_preserves_sub_minute_bounds() {
+        let range =
+            TimeRange::parse_human_time("2026-12-17T09:50:40.123Z", "2026-12-17T09:50:50.456Z")
+                .unwrap();
+        let context = TraceSqlContext::new("traces", "p_timestamp", &range, None);
+
+        assert_eq!(
+            context.filter("t"),
+            "t.\"p_timestamp\" >= TIMESTAMP '2026-12-17T09:50:40.123+00:00' AND t.\"p_timestamp\" <= TIMESTAMP '2026-12-17T09:50:50.456+00:00'"
+        );
     }
 
     #[test]
