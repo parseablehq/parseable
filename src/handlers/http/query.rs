@@ -211,7 +211,7 @@ pub async fn query_internal(
     // if the query is `select count(*) from <dataset>`
     // we use the `get_bin_density` method to get the count of records in the dataset
     // instead of executing the query using datafusion
-    if !query.time_range.is_sub_minute()
+    if query.time_range.is_minute_aligned()
         && let Some(column_name) = query.is_logical_plan_count_without_filters()
     {
         let table = tables

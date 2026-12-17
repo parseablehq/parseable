@@ -246,7 +246,8 @@ impl TimeRange {
             start_minute: self.start.minute(),
             end_date: self.end.date_naive(),
             end_hour: self.end.hour(),
-            end_minute: self.end.minute() + u32::from(self.end.second() > 0),
+            end_minute: self.end.minute()
+                + u32::from(self.end.second() > 0 || self.end.nanosecond() > 0),
         }
     }
 
@@ -413,8 +414,11 @@ impl TimeRange {
         self.start <= time && self.end > time
     }
 
-    pub fn is_sub_minute(&self) -> bool {
-        self.end.signed_duration_since(self.start) < TimeDelta::minutes(1)
+    pub fn is_minute_aligned(&self) -> bool {
+        self.start.second() == 0
+            && self.start.nanosecond() == 0
+            && self.end.second() == 0
+            && self.end.nanosecond() == 0
     }
 
     pub fn into_minute_aligned(mut self) -> Self {
@@ -601,11 +605,23 @@ mod tests {
 
         assert_eq!(parsed.start.to_rfc3339(), "2026-12-17T09:50:40.123+00:00");
         assert_eq!(parsed.end.to_rfc3339(), "2026-12-17T09:50:50.456+00:00");
-        assert!(parsed.is_sub_minute());
+        assert!(!parsed.is_minute_aligned());
         assert_eq!(
             parsed.generate_prefixes(1),
             vec!["date=2026-12-17/hour=09/minute=50/"]
         );
+    }
+
+    #[test]
+    fn minute_alignment_requires_both_bounds_to_be_exact() {
+        let aligned =
+            TimeRange::parse_human_time("2026-12-17T09:50:00Z", "2026-12-17T09:52:00Z").unwrap();
+        assert!(aligned.is_minute_aligned());
+
+        let unaligned =
+            TimeRange::parse_human_time("2026-12-17T09:50:40.123Z", "2026-12-17T09:52:50.456Z")
+                .unwrap();
+        assert!(!unaligned.is_minute_aligned());
     }
 
     #[test]
@@ -796,6 +812,13 @@ mod tests {
         &[
             "date=2022-06-11/hour=16/minute=57/",
             "date=2022-06-11/hour=16/minute=58/"
+        ]
+    )]
+    #[case::fractional_end_includes_final_minute(
+        "2022-06-11T16:30:40+00:00", "2022-06-11T16:31:00.500+00:00",
+        &[
+            "date=2022-06-11/hour=16/minute=30/",
+            "date=2022-06-11/hour=16/minute=31/"
         ]
     )]
     #[case::same_hour_with_00_to_59_minute_block(
