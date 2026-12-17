@@ -47,8 +47,8 @@ use parquet_data_format::ParquetDataFormat;
 /// DataFusion format and file source for one scan.
 pub type ScanComponents = (Arc<dyn FileFormat>, Arc<dyn FileSource>);
 
-/// Opens a local file on the blocking thread that consumes its batches.
-pub type FieldStatsReader = fn(&Path) -> anyhow::Result<Box<dyn arrow_array::RecordBatchReader>>;
+/// Local batches consumed by the field statistics collector.
+pub type FieldStatsReader = Box<dyn arrow_array::RecordBatchReader>;
 
 /// Id of the data format every build can read and write.
 pub const DEFAULT_DATA_FORMAT: &str = ParquetDataFormat::EXTENSION;
@@ -72,10 +72,8 @@ pub trait DataFormat: Debug + Send + Sync + 'static {
     /// id in the registry and in dataset metadata.
     fn extension(&self) -> &'static str;
 
-    /// Optional direct reader for field statistics.
-    fn field_stats_reader(&self) -> Option<FieldStatsReader> {
-        None
-    }
+    /// Open a local file on the blocking thread that consumes its batches.
+    fn field_stats_reader(&self, path: &Path) -> anyhow::Result<FieldStatsReader>;
 
     /// Whether a finished file in staging is readable and safe to upload.
     /// Writers rename `.part` files only after a complete write, so the

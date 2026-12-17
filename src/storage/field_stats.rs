@@ -66,15 +66,6 @@ use arrow_schema::TimeUnit;
 use chrono::DateTime;
 use chrono::NaiveDateTime;
 use chrono::Utc;
-use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
-use datafusion::error::DataFusionError;
-use datafusion::execution::SendableRecordBatchStream;
-use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::physical_plan::ExecutionPlan;
-use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
-use datafusion::prelude::SessionContext;
-use futures_util::StreamExt;
 use indexmap::IndexMap;
 use once_cell::sync::Lazy;
 use rayon::prelude::*;
@@ -274,7 +265,7 @@ async fn ensure_dataset_stats_stream(tenant_id: &Option<String>) -> Result<(), P
     Ok(())
 }
 
-/// Count fields using a direct local reader when the format provides one.
+/// Decode and count local batches on the same blocking thread.
 async fn collect_all_field_stats(
     stream_name: &str,
     file_path: &Path,
@@ -282,71 +273,21 @@ async fn collect_all_field_stats(
     max_field_statistics: usize,
     data_format: Arc<dyn DataFormat>,
 ) -> Result<Vec<FieldStat>, PostError> {
-    if let Some(open) = data_format.field_stats_reader() {
-        let stream_name = stream_name.to_owned();
-        let path = file_path.to_owned();
-        let schema = schema.clone();
-        return tokio::task::spawn_blocking(move || {
-            let reader = open(&path).map_err(PostError::Invalid)?;
-            collect_field_stats_from_batches(
-                &stream_name,
-                &path,
-                reader.map(|batch| batch.map_err(|err| err.to_string())),
-                &schema,
-                max_field_statistics,
-            )
-        })
-        .await
-        .map_err(|e| PostError::Invalid(anyhow::anyhow!("Field stats task failed: {}", e)))?;
-    }
-
-    let mut batches = scan_local_file(data_format.as_ref(), file_path, schema)
-        .await
-        .map_err(|e| PostError::Invalid(anyhow::anyhow!(e)))?;
-
-    // Decode on this task, count on a blocking thread; the bound keeps few batches in memory.
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<RecordBatch, String>>(2);
-    let stream_name = stream_name.to_string();
-    let display_path = file_path.to_path_buf();
+    let stream_name = stream_name.to_owned();
+    let path = file_path.to_owned();
     let schema = schema.clone();
-    let counter = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
+        let reader = data_format.field_stats_reader(&path).map_err(PostError::Invalid)?;
         collect_field_stats_from_batches(
             &stream_name,
-            &display_path,
-            std::iter::from_fn(|| rx.blocking_recv()),
+            &path,
+            reader.map(|batch| batch.map_err(|err| err.to_string())),
             &schema,
             max_field_statistics,
         )
-    });
-    while let Some(batch) = batches.next().await {
-        if tx.send(batch.map_err(|e| e.to_string())).await.is_err() {
-            break;
-        }
-    }
-    drop(tx);
-    counter
-        .await
-        .map_err(|e| PostError::Invalid(anyhow::anyhow!("Field stats task failed: {}", e)))?
-}
-
-/// Streams every row of a local data file through `data_format`'s scan.
-async fn scan_local_file(
-    data_format: &dyn DataFormat,
-    file_path: &Path,
-    schema: &Schema,
-) -> Result<SendableRecordBatchStream, DataFusionError> {
-    let size = std::fs::metadata(file_path)?.len();
-    let state = SessionContext::new().state();
-    let schema = Arc::new(schema.clone());
-    let (file_format, file_source) =
-        data_format.scan_components(&state, &ObjectStoreUrl::local_filesystem(), schema, None)?;
-    let file = PartitionedFile::new(file_path.display().to_string(), size);
-    let conf = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), file_source)
-        .with_file_groups(vec![FileGroup::new(vec![file])])
-        .build();
-    let plan = file_format.create_physical_plan(&state, conf).await?;
-    let plan = Arc::new(CoalescePartitionsExec::new(plan));
-    plan.execute(0, state.task_ctx())
+    })
+    .await
+    .map_err(|e| PostError::Invalid(anyhow::anyhow!("Field stats task failed: {}", e)))?
 }
 
 fn collect_field_stats_from_batches(

@@ -50,12 +50,10 @@ impl DataFormat for ParquetDataFormat {
         Self::EXTENSION
     }
 
-    fn field_stats_reader(&self) -> Option<FieldStatsReader> {
-        Some(|path| {
-            let file = std::fs::File::open(path)?;
-            let reader = ParquetRecordBatchReaderBuilder::try_new(file)?.build()?;
-            Ok(Box::new(reader))
-        })
+    fn field_stats_reader(&self, path: &Path) -> anyhow::Result<FieldStatsReader> {
+        let file = std::fs::File::open(path)?;
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file)?.build()?;
+        Ok(Box::new(reader))
     }
 
     fn scan_components(
