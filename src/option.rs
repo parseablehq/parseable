@@ -26,6 +26,7 @@ pub enum Mode {
     Ingest,
     Index,
     Prism,
+    Compact,
     #[default]
     All,
 }
@@ -52,6 +53,7 @@ impl Mode {
             Mode::Index => NodeType::Indexer,
             Mode::Query => NodeType::Querier,
             Mode::Prism => NodeType::Prism,
+            Mode::Compact => NodeType::Compactor,
             Mode::All => NodeType::All,
         }
     }
@@ -142,6 +144,7 @@ pub mod validation {
             "query" => Ok(Mode::Query),
             "ingest" => Ok(Mode::Ingest),
             "prism" => Ok(Mode::Prism),
+            "compact" => Ok(Mode::Compact),
             "all" => Ok(Mode::All),
             "index" => Ok(Mode::Index),
             _ => Err("Invalid MODE provided".to_string()),
