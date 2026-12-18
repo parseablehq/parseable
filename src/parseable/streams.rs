@@ -84,7 +84,7 @@ use crate::{
     option::Mode,
     parseable::{
         DEFAULT_TENANT, PARSEABLE,
-        data_format::{self, DataFormat, WriteContext},
+        data_format::{self, BatchIter, DataFormat, WriteContext},
     },
     schema_registry::{
         client::resolve_blocking,
@@ -145,6 +145,8 @@ static INGEST_WRITER_SCHEDULER: Lazy<Sender<Arc<Stream>>> = Lazy::new(|| {
 
 const INPROCESS_DIR_PREFIX: &str = "processing_";
 const METRIC_NAME_BLOOM_FILTER_NDV: u64 = 32768;
+/// Initial capacity of the slice buffer that fills one metric row group.
+const METRIC_PIPELINE_BUFFER_CAPACITY: usize = 16;
 const MAX_PERIODIC_PARQUET_GROUPS_PER_STREAM: usize = 2;
 const PARQUET_COLUMNS_PER_RAYON_TASK_VAR: &str = "PARQUET_COLUMNS_PER_RAYON_TASK";
 const METRIC_ARROW_READERS_PER_FILE_VAR: &str = "METRIC_ARROW_READERS_PER_FILE";
@@ -716,51 +718,6 @@ impl ConversionRecordReader {
             Self::Forward(reader) => reader.merged_schema(),
             Self::Reverse(reader) => reader.merged_schema(),
         }
-    }
-
-    /// Yields metric batches of at most `sort_rows` rows, each sorted by
-    /// `(metric_name ASC, time_partition DESC)` so per-block min/max stats can
-    /// prune by metric. Reading, sorting and the caller's encoding overlap.
-    pub fn sorted_metric_batches(
-        self,
-        schema: Arc<Schema>,
-        time_partition: Option<&String>,
-        sort_rows: usize,
-    ) -> Result<impl Iterator<Item = Result<RecordBatch, StagingError>>, StagingError> {
-        if sort_rows == 0 {
-            return Err(StagingError::DataFormat(
-                "Metric sort block must be greater than zero rows".to_string(),
-            ));
-        }
-        let time_partition_field = time_partition
-            .map_or(DEFAULT_TIMESTAMP_KEY, |value| value.as_str())
-            .to_string();
-        let receiver = Stream::spawn_metric_row_group_pipeline(
-            self,
-            schema,
-            time_partition.cloned(),
-            time_partition_field,
-            sort_rows,
-        );
-        let mut done = false;
-        Ok(std::iter::from_fn(move || {
-            if done {
-                return None;
-            }
-            let item = match receiver.recv() {
-                Ok(MetricRowGroupPipelineMessage::Prepared(prepared)) => Ok(prepared.batch),
-                Ok(MetricRowGroupPipelineMessage::Failed(err)) => Err(err),
-                Ok(MetricRowGroupPipelineMessage::Complete) => {
-                    done = true;
-                    return None;
-                }
-                Err(err) => Err(StagingError::DataFormat(format!(
-                    "Metric row-group pipeline worker failed: {err}"
-                ))),
-            };
-            done = item.is_err();
-            Some(item)
-        }))
     }
 
     /// Yields the group's batches merged under `schema`: newest-first for
@@ -1919,10 +1876,49 @@ impl Stream {
             .is_ok()
     }
 
-    fn spawn_metric_row_group_pipeline(
-        record_reader: ConversionRecordReader,
+    /// Yields metric batches of at most `sort_rows` rows, each sorted by
+    /// `(metric_name ASC, time_partition DESC)` so per-block min/max stats can
+    /// prune by metric. Reading, sorting and the caller's encoding overlap.
+    pub fn sorted_metric_batches(
+        batches: BatchIter,
         schema: Arc<Schema>,
-        time_partition: Option<String>,
+        time_partition: Option<&String>,
+        sort_rows: usize,
+    ) -> Result<impl Iterator<Item = Result<RecordBatch, StagingError>>, StagingError> {
+        if sort_rows == 0 {
+            return Err(StagingError::DataFormat(
+                "Metric sort block must be greater than zero rows".to_string(),
+            ));
+        }
+        let time_partition_field = time_partition
+            .map_or(DEFAULT_TIMESTAMP_KEY, |value| value.as_str())
+            .to_string();
+        let receiver =
+            Self::spawn_metric_row_group_pipeline(batches, schema, time_partition_field, sort_rows);
+        let mut done = false;
+        Ok(std::iter::from_fn(move || {
+            if done {
+                return None;
+            }
+            let item = match receiver.recv() {
+                Ok(MetricRowGroupPipelineMessage::Prepared(prepared)) => Ok(prepared.batch),
+                Ok(MetricRowGroupPipelineMessage::Failed(err)) => Err(err),
+                Ok(MetricRowGroupPipelineMessage::Complete) => {
+                    done = true;
+                    return None;
+                }
+                Err(err) => Err(StagingError::DataFormat(format!(
+                    "Metric row-group pipeline worker failed: {err}"
+                ))),
+            };
+            done = item.is_err();
+            Some(item)
+        }))
+    }
+
+    fn spawn_metric_row_group_pipeline(
+        mut merged_iter: BatchIter,
+        schema: Arc<Schema>,
         time_partition_field: String,
         target_rows: usize,
     ) -> std::sync::mpsc::Receiver<MetricRowGroupPipelineMessage> {
@@ -1931,14 +1927,13 @@ impl Stream {
         // independently and forwarded in order.
         let (tx, rx) = std::sync::mpsc::sync_channel(0);
         INGESTION_THREADPOOL.spawn(move || {
-            let buffer_capacity = record_reader.reader_count();
+            let buffer_capacity = METRIC_PIPELINE_BUFFER_CAPACITY;
             let mut buffer = Vec::with_capacity(buffer_capacity);
             let mut buffered_rows = 0;
             let mut buffered_read_decode_duration = Duration::ZERO;
             let mut buffered_record_batches = 0;
             let mut pending_preparations =
                 VecDeque::with_capacity(*METRIC_ROW_GROUP_PREP_IN_FLIGHT);
-            let mut merged_iter = record_reader.merged_iter(schema.clone(), time_partition);
 
             loop {
                 let read_started = Instant::now();
@@ -2487,20 +2482,14 @@ impl Stream {
     }
 
     /// Writes one conversion group as Parquet. Used by [`ParquetDataFormat`].
-    pub(crate) fn write_parquet_group(
+    pub(crate) fn write_parquet_batches(
         &self,
-        part_path: &Path,
-        record_reader: ConversionRecordReader,
+        path: &Path,
+        batches: BatchIter,
         ctx: &WriteContext<'_>,
     ) -> Result<bool, StagingError> {
         let props = self.parquet_writer_props(ctx.schema, ctx.time_partition, ctx.custom_partition);
-        self.write_parquet_part_file(
-            part_path,
-            record_reader,
-            ctx.schema,
-            &props,
-            ctx.time_partition,
-        )
+        self.write_parquet_part_file(path, batches, ctx.schema, &props, ctx.time_partition)
     }
 
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
@@ -2508,7 +2497,7 @@ impl Stream {
     fn write_parquet_part_file(
         &self,
         part_path: &Path,
-        record_reader: ConversionRecordReader,
+        batches: BatchIter,
         schema: &Arc<Schema>,
         props: &WriterProperties,
         time_partition: Option<&String>,
@@ -2528,7 +2517,7 @@ impl Stream {
             self.write_metric_parquet_part_file(
                 part_path,
                 &mut part_file,
-                record_reader,
+                batches,
                 schema,
                 props,
                 time_partition,
@@ -2536,7 +2525,7 @@ impl Stream {
         } else {
             let mut writer =
                 ArrowWriter::try_new(&mut part_file, schema.clone(), Some(props.clone()))?;
-            for record in record_reader.merged_iter(schema.clone(), time_partition.cloned()) {
+            for record in batches {
                 writer.write(&record?)?;
             }
             writer.close()?;
@@ -2562,18 +2551,12 @@ impl Stream {
         &self,
         part_path: &Path,
         part_file: &mut File,
-        record_reader: ConversionRecordReader,
+        batches: BatchIter,
         schema: &Arc<Schema>,
         props: &WriterProperties,
         time_partition: Option<&String>,
     ) -> Result<(), StagingError> {
         let conversion_started = Instant::now();
-        let source_arrow_files = record_reader.readable_files().len();
-        let source_arrow_bytes = record_reader
-            .readable_files()
-            .iter()
-            .filter_map(|path| path.metadata().ok().map(|metadata| metadata.len()))
-            .sum::<u64>();
         let mut timings = MetricParquetPhaseTimings::default();
         let arrow_writer =
             ArrowWriter::try_new(&mut *part_file, schema.clone(), Some(props.clone()))?;
@@ -2602,9 +2585,8 @@ impl Stream {
         // Producer reads, decodes, concatenates, and sorts the next exact row
         // group while this thread encodes the current row group.
         let prepared_row_groups = Self::spawn_metric_row_group_pipeline(
-            record_reader,
+            batches,
             schema.clone(),
-            time_partition.cloned(),
             time_partition_field,
             target,
         );
@@ -2680,8 +2662,6 @@ impl Stream {
         info!(
             stream_name = %self.stream_name,
             parquet_path = %part_path.display(),
-            source_arrow_files,
-            source_arrow_bytes,
             output_bytes,
             record_batches = timings.record_batches,
             rows = timings.rows,
@@ -3941,7 +3921,7 @@ mod tests {
             staging
                 .write_parquet_part_file(
                     &parquet_path,
-                    record_reader,
+                    record_reader.merged_iter(merged_schema.clone(), None),
                     &merged_schema,
                     &props,
                     None,

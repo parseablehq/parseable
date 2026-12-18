@@ -309,7 +309,7 @@ fn handle_new_staging_env(
                 .map_err(|err| ObjectStorageError::Custom(err.to_string()))?;
             overwrite_remote = true;
         }
-        Mode::Query | Mode::Prism | Mode::Ingest | Mode::Index => {
+        Mode::Query | Mode::Prism | Mode::Ingest | Mode::Index | Mode::Compact => {
             update_metadata_mode_and_staging(metadata);
             if matches!(PARSEABLE.options.mode, Mode::Query | Mode::Prism) {
                 overwrite_remote = true;
