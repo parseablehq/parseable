@@ -504,6 +504,17 @@ impl Parseable {
             serde_json::from_slice::<Arc<Schema>>(&schema_bytes)?
         };
 
+        self.register_stored_stream(stream_name, tenant_id, stream_metadata, schema)
+    }
+
+    /// Register existing metadata in memory without writing to storage.
+    pub fn register_stored_stream(
+        &self,
+        stream_name: &str,
+        tenant_id: &Option<String>,
+        stream_metadata: ObjectStoreFormat,
+        schema: Arc<Schema>,
+    ) -> Result<bool, StreamError> {
         let static_schema: HashMap<String, Arc<Field>> = schema
             .fields
             .into_iter()
