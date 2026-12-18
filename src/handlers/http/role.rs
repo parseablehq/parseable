@@ -27,7 +27,6 @@ use actix_web::{
 
 use crate::handlers::http::modal::utils::rbac_utils::{get_metadata, put_metadata};
 use crate::rbac::map::roles;
-use crate::rbac::policy::validate_role_policy;
 use crate::rbac::role::model::{Role, RoleType, RoleUI};
 use crate::rbac::{GLOBAL_INGESTOR_ROLE, GLOBAL_QUERIER_ROLE, is_system_role, system_role};
 use crate::{
@@ -58,14 +57,14 @@ pub async fn put(
     }
     let tenant_id = get_tenant_id_from_request(&req);
 
-    validate_role_policy(&role, &tenant_id)
-        .await
-        .map_err(RoleError::PolicyValidation)?;
-
-    // validate the role name
+    // Validate the role name before loading its persisted state.
     validator::user_role_name(&name).map_err(RoleError::ValidationError)?;
 
     let mut metadata = get_metadata(&tenant_id).await?;
+    if row_policy_management_forbidden(&role, metadata.roles.get(&name)) {
+        return Err(RoleError::RowPolicyEnterpriseOnly);
+    }
+
     metadata.roles.insert(name.clone(), role.clone());
 
     put_metadata(&metadata, &tenant_id).await?;
@@ -102,6 +101,10 @@ pub async fn put(
     }
 
     Ok(HttpResponse::Ok().finish())
+}
+
+pub(crate) fn row_policy_management_forbidden(replacement: &Role, existing: Option<&Role>) -> bool {
+    replacement.has_row_policy() || existing.is_some_and(Role::has_row_policy)
 }
 
 // Handler for GET /api/v1/role/{name}
@@ -173,6 +176,9 @@ pub async fn delete(
 
     // check if the role is being used by any user or group
     let mut metadata = get_metadata(&tenant_id).await?;
+    if metadata.roles.get(&name).is_some_and(Role::has_row_policy) {
+        return Err(RoleError::RowPolicyEnterpriseOnly);
+    }
     if metadata.users.iter().any(|user| user.roles.contains(&name)) {
         return Err(RoleError::RoleInUse);
     }
@@ -273,6 +279,8 @@ pub enum RoleError {
     SuperAdminPrivilege,
     #[error("Invalid row policy: {0}")]
     PolicyValidation(String),
+    #[error("Row-level access policies require Parseable Enterprise.")]
+    RowPolicyEnterpriseOnly,
 }
 
 impl actix_web::ResponseError for RoleError {
@@ -282,6 +290,7 @@ impl actix_web::ResponseError for RoleError {
             Self::RoleInUse => StatusCode::BAD_REQUEST,
             Self::SuperAdminPrivilege => StatusCode::BAD_REQUEST,
             Self::PolicyValidation(_) => StatusCode::BAD_REQUEST,
+            Self::RowPolicyEnterpriseOnly => StatusCode::FORBIDDEN,
             Self::ProtectedRole => StatusCode::BAD_REQUEST,
             Self::SystemRoleDeletion(_) | Self::SystemRolePrivilegesLocked(_) => {
                 StatusCode::BAD_REQUEST
@@ -297,5 +306,57 @@ impl actix_web::ResponseError for RoleError {
         actix_web::HttpResponse::build(self.status_code())
             .insert_header(ContentType::plaintext())
             .body(self.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RoleError, row_policy_management_forbidden};
+    use crate::{
+        rbac::role::{
+            ParseableResourceType,
+            model::{DefaultPrivilege, Role, RowPolicy},
+        },
+        utils::Conditions,
+    };
+    use actix_web::{ResponseError, http::StatusCode};
+
+    fn unrestricted_role() -> Role {
+        Role::create_user_role(vec![DefaultPrivilege::Reader {
+            resource: Some(ParseableResourceType::Stream("logs".to_string())),
+            row_policy: None,
+        }])
+    }
+
+    fn policy_role() -> Role {
+        Role::create_user_role(vec![DefaultPrivilege::Reader {
+            resource: Some(ParseableResourceType::Stream("logs".to_string())),
+            row_policy: Some(RowPolicy {
+                allow: vec![Conditions {
+                    operator: None,
+                    condition_config: Vec::new(),
+                    groups: None,
+                }],
+                deny: Vec::new(),
+            }),
+        }])
+    }
+
+    #[test]
+    fn oss_blocks_creating_or_replacing_policy_roles() {
+        let plain = unrestricted_role();
+        let policy = policy_role();
+
+        assert!(row_policy_management_forbidden(&policy, None));
+        assert!(row_policy_management_forbidden(&plain, Some(&policy)));
+        assert!(!row_policy_management_forbidden(&plain, None));
+    }
+
+    #[test]
+    fn enterprise_only_error_is_forbidden() {
+        assert_eq!(
+            RoleError::RowPolicyEnterpriseOnly.status_code(),
+            StatusCode::FORBIDDEN
+        );
     }
 }

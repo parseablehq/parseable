@@ -19,7 +19,7 @@
 use std::collections::HashSet;
 
 use actix_web::{
-    HttpRequest, HttpResponse, Responder,
+    HttpRequest, HttpResponse,
     web::{self, Json},
 };
 
@@ -27,13 +27,12 @@ use crate::{
     handlers::http::{
         cluster::{sync_role_delete, sync_role_update},
         modal::utils::rbac_utils::{get_metadata, put_metadata},
-        role::RoleError,
+        role::{RoleError, row_policy_management_forbidden},
     },
     parseable::DEFAULT_TENANT,
     rbac::{
         is_system_role,
         map::{mut_roles, mut_sessions, read_user_groups, roles, users},
-        policy::validate_role_policy,
         role::model::{Role, RoleType},
         roles_to_permission,
     },
@@ -47,7 +46,7 @@ pub async fn put(
     req: HttpRequest,
     name: web::Path<String>,
     Json(body): Json<Role>,
-) -> Result<impl Responder, RoleError> {
+) -> Result<HttpResponse, RoleError> {
     let name = name.into_inner();
     if is_system_role(&name) {
         return Err(RoleError::SystemRolePrivilegesLocked(name));
@@ -63,10 +62,10 @@ pub async fn put(
     if body.deny_super_admin() {
         return Err(RoleError::SuperAdminPrivilege);
     }
-    validate_role_policy(&body, &tenant_id)
-        .await
-        .map_err(RoleError::PolicyValidation)?;
-
+    let mut metadata = get_metadata(&tenant_id).await?;
+    if row_policy_management_forbidden(&body, metadata.roles.get(&name)) {
+        return Err(RoleError::RowPolicyEnterpriseOnly);
+    }
     // if role exists, then it should not be an internal role
     let role = if let Some(tenant_roles) = mut_roles().get_mut(tenant)
         && let Some(role) = tenant_roles.get_mut(&name)
@@ -82,7 +81,6 @@ pub async fn put(
         body
     };
 
-    let mut metadata = get_metadata(&tenant_id).await?;
     metadata.roles.insert(name.clone(), role.clone());
 
     put_metadata(&metadata, &tenant_id).await?;
@@ -133,10 +131,7 @@ pub async fn put(
 
 // Handler for DELETE /api/v1/role/{name}
 // Delete existing role
-pub async fn delete(
-    req: HttpRequest,
-    name: web::Path<String>,
-) -> Result<impl Responder, RoleError> {
+pub async fn delete(req: HttpRequest, name: web::Path<String>) -> Result<HttpResponse, RoleError> {
     let name = name.into_inner();
     if is_system_role(&name) {
         return Err(RoleError::SystemRoleDeletion(name));
@@ -155,6 +150,9 @@ pub async fn delete(
 
     // check if the role is being used by any user or group
     let mut metadata = get_metadata(&tenant_id).await?;
+    if metadata.roles.get(&name).is_some_and(Role::has_row_policy) {
+        return Err(RoleError::RowPolicyEnterpriseOnly);
+    }
     if metadata.users.iter().any(|user| user.roles.contains(&name)) {
         return Err(RoleError::RoleInUse);
     }
