@@ -74,7 +74,6 @@ use self::stream_schema_provider::{
     guarded_hot_tier_table_source as default_guarded_hot_tier_table_source,
     hot_tier_stream_key as default_hot_tier_stream_key,
 };
-use crate::alerts::alert_structs::Conditions;
 use crate::alerts::alerts_utils::get_filter_string;
 use crate::catalog::Snapshot as CatalogSnapshot;
 use crate::catalog::column::{Int64Type, TypedStatistics};
@@ -87,7 +86,9 @@ use crate::hottier::{GLOBAL_HOTTIER, HotTierQueryGuard};
 use crate::metrics::increment_bytes_scanned_in_query_by_date;
 use crate::option::Mode;
 use crate::parseable::{DEFAULT_TENANT, PARSEABLE};
+use crate::rbac::policy::{MandatoryQueryFilters, validate_query_against_mandatory_filters};
 use crate::storage::{ObjectStorage, ObjectStorageProvider, ObjectStoreFormat};
+use crate::utils::Conditions;
 use crate::utils::time::{DATE_BIN_EPOCH_ANCHOR, TimeRange, count_api_bin_interval};
 
 /// Boxed record-batch stream used as the streaming half of query results.
@@ -592,6 +593,7 @@ pub struct Query {
     pub raw_logical_plan: LogicalPlan,
     pub time_range: TimeRange,
     pub filter_tag: Option<Vec<String>>,
+    pub mandatory_filters: MandatoryQueryFilters,
 }
 
 impl Query {
@@ -737,7 +739,7 @@ impl Query {
         query_admission: QueryAdmissionGuard,
     ) -> QueryResult {
         let ctx = QUERY_SESSION.get_ctx();
-        let mut logical_plan = self.final_logical_plan(tenant_id);
+        let mut logical_plan = self.final_logical_plan(tenant_id)?;
         let (hot_tier_guards, guarded_hot_tier_streams) =
             hot_tier_query_guards(&logical_plan, &self.time_range).await?;
         if !guarded_hot_tier_streams.is_empty() {
@@ -825,23 +827,27 @@ impl Query {
     ) -> Result<DataFrame, ExecuteError> {
         let df = QUERY_SESSION
             .get_ctx()
-            .execute_logical_plan(self.final_logical_plan(tenant_id))
+            .execute_logical_plan(self.final_logical_plan(tenant_id)?)
             .await?;
 
         Ok(df)
     }
 
     /// return logical plan with all time filters applied through
-    fn final_logical_plan(&self, tenant_id: &Option<String>) -> LogicalPlan {
+    fn final_logical_plan(&self, tenant_id: &Option<String>) -> Result<LogicalPlan, ExecuteError> {
+        validate_query_against_mandatory_filters(&self.raw_logical_plan, &self.mandatory_filters)
+            .map_err(ExecuteError::Unauthorized)?;
         // see https://github.com/apache/arrow-datafusion/pull/8400
         // this can be eliminated in later version of datafusion but with slight caveat
         // transform cannot modify stringified plans by itself
         // we by knowing this plan is not in the optimization procees chose to overwrite the stringified plan
 
-        match self.raw_logical_plan.clone() {
+        Ok(match self.raw_logical_plan.clone() {
             LogicalPlan::Analyze(plan) => {
+                let policy_filtered =
+                    inject_mandatory_filters(plan.input.as_ref().clone(), &self.mandatory_filters)?;
                 let transformed = transform(
-                    plan.input.as_ref().clone(),
+                    policy_filtered,
                     self.time_range.start.naive_utc(),
                     self.time_range.end.naive_utc(),
                     tenant_id,
@@ -856,8 +862,10 @@ impl Query {
                 })
             }
             LogicalPlan::Explain(plan) => {
+                let policy_filtered =
+                    inject_mandatory_filters(plan.plan.as_ref().clone(), &self.mandatory_filters)?;
                 let transformed = transform(
-                    plan.plan.as_ref().clone(),
+                    policy_filtered,
                     self.time_range.start.naive_utc(),
                     self.time_range.end.naive_utc(),
                     tenant_id,
@@ -876,19 +884,24 @@ impl Query {
                 })
             }
             x => {
+                let policy_filtered = inject_mandatory_filters(x, &self.mandatory_filters)?;
                 let transformed = transform(
-                    x,
+                    policy_filtered,
                     self.time_range.start.naive_utc(),
                     self.time_range.end.naive_utc(),
                     tenant_id,
                 );
                 default_latest_order(transformed.data)
             }
-        }
+        })
     }
 
     /// Evaluates to Some("count(*)") | Some("column_name") if the logical plan is a Projection: SELECT COUNT(*) | SELECT COUNT(*) as column_name
     pub fn is_logical_plan_count_without_filters(&self) -> Option<&String> {
+        if !self.mandatory_filters.is_empty() {
+            return None;
+        }
+
         // Check if the raw logical plan is a Projection: SELECT
         let LogicalPlan::Projection(Projection { input, expr, .. }) = &self.raw_logical_plan else {
             return None;
@@ -1224,28 +1237,40 @@ impl CountsRequest {
 
     /// Calculate the end time for each bin based on the number of bins
     fn get_bounds(&self, time_range: &TimeRange) -> Result<Vec<TimeBounds>, QueryError> {
-        let total_minutes = time_range
-            .end
-            .signed_duration_since(time_range.start)
-            .num_minutes() as u64;
+        let duration = time_range.end.signed_duration_since(time_range.start);
+        let total_nanos = duration
+            .num_nanoseconds()
+            .ok_or_else(|| QueryError::CustomError("counts time range is too large".to_string()))?;
+        if total_nanos <= 0 {
+            return Err(QueryError::CustomError(
+                "counts end time must be after start time".to_string(),
+            ));
+        }
 
-        let num_bins = if let Some(num_bins) = self.num_bins {
-            num_bins
+        let nanos_per_minute = Duration::minutes(1).num_nanoseconds().unwrap();
+        let total_minutes = (total_nanos as u64).div_ceil(nanos_per_minute as u64);
+
+        let (num_bins, default_bin_nanos) = if let Some(num_bins) = self.num_bins {
+            (num_bins, None)
         } else {
-            // create number of bins based on total minutes
-            if total_minutes <= 60 * 5 {
+            let bin_minutes = if total_minutes <= 60 * 5 {
                 // till 5 hours, 1 bin = 1 min
-                total_minutes
+                1
             } else if total_minutes <= 60 * 24 {
                 // till 1 day, 1 bin = 5 min
-                total_minutes.div_ceil(5)
+                5
             } else if total_minutes <= 60 * 24 * 10 {
                 // till 10 days, 1 bin = 1 hour
-                total_minutes.div_ceil(60)
+                60
             } else {
                 // > 10 days, 1 bin = 1 day
-                total_minutes.div_ceil(1440)
-            }
+                1440
+            };
+            let bin_nanos = Duration::minutes(bin_minutes).num_nanoseconds().unwrap();
+            (
+                (total_nanos as u64).div_ceil(bin_nanos as u64),
+                Some(bin_nanos),
+            )
         };
 
         if num_bins == 0 {
@@ -1253,42 +1278,30 @@ impl CountsRequest {
                 "numBins must be greater than 0".to_string(),
             ));
         }
-
-        // divide minutes by num bins to get minutes per bin
-        let quotient = total_minutes / num_bins;
-        let remainder = total_minutes % num_bins;
-        let have_remainder = remainder > 0;
-
-        // now create multiple bounds [startTime, endTime)
-        // Should we exclude the last one???
-        let mut bounds = vec![];
-
-        let mut start = time_range.start;
-
-        let loop_end = if have_remainder {
-            num_bins
-        } else {
-            num_bins - 1
-        };
-
-        // Create bins for all but the last date
-        for _ in 0..loop_end {
-            let end = start + Duration::minutes(quotient as i64);
-            bounds.push(TimeBounds { start, end });
-            start = end;
+        let num_bins_i64 = i64::try_from(num_bins)
+            .map_err(|_| QueryError::CustomError("numBins is too large".to_string()))?;
+        if num_bins_i64 > total_nanos {
+            return Err(QueryError::CustomError(
+                "numBins is too large for the requested time range".to_string(),
+            ));
         }
 
-        // Add the last bin, accounting for any remainder, should we include it?
-        if have_remainder {
-            bounds.push(TimeBounds {
-                start,
-                end: start + Duration::minutes(remainder as i64),
-            });
-        } else {
-            bounds.push(TimeBounds {
-                start,
-                end: start + Duration::minutes(quotient as i64),
-            });
+        let quotient = total_nanos / num_bins_i64;
+        let remainder = total_nanos % num_bins_i64;
+        let mut bounds = Vec::with_capacity(num_bins as usize);
+        let mut start = time_range.start;
+
+        for index in 0..num_bins_i64 {
+            let end = if index == num_bins_i64 - 1 {
+                time_range.end
+            } else if let Some(bin_nanos) = default_bin_nanos {
+                start + Duration::nanoseconds(bin_nanos)
+            } else {
+                let width = quotient + i64::from(index < remainder);
+                start + Duration::nanoseconds(width)
+            };
+            bounds.push(TimeBounds { start, end });
+            start = end;
         }
 
         Ok(bounds)
@@ -1406,6 +1419,27 @@ impl CountsRequest {
             record.count = count;
         }
         Ok(())
+    }
+
+    /// Build counts SQL with request-aligned bins. Used when row policies require scanning data
+    /// even though the caller did not supply count conditions.
+    pub async fn get_policy_df_sql(&self, time_column: String) -> Result<String, QueryError> {
+        let time_range = TimeRange::parse_human_time(&self.start_time, &self.end_time)?;
+        let table_ref = quote_identifier(&self.stream);
+        let time_column_ref = format!("{}.{}", table_ref, quote_identifier(&time_column));
+        let queries = self
+            .get_bounds(&time_range)?
+            .into_iter()
+            .map(|bound| {
+                let start = bound.start.naive_utc();
+                let end = bound.end.naive_utc();
+                format!(
+                    "SELECT CAST(TIMESTAMP '{start}' AS TEXT) AS _bin_start_time_, TIMESTAMP '{end}' AS _bin_end_time_, COUNT(*) AS count FROM {table_ref} WHERE {time_column_ref} >= TIMESTAMP '{start}' AND {time_column_ref} < TIMESTAMP '{end}'"
+                )
+            })
+            .join(" UNION ALL ");
+
+        Ok(format!("{queries} ORDER BY _bin_end_time_"))
     }
 
     /// This function will get executed only if self.conditions is some
@@ -1634,6 +1668,23 @@ fn transform(
     .expect("transform processes all plan nodes")
 }
 
+pub fn inject_mandatory_filters(
+    plan: LogicalPlan,
+    mandatory_filters: &MandatoryQueryFilters,
+) -> datafusion::error::Result<LogicalPlan> {
+    let transformed = plan.transform_up_with_subqueries(&|plan| match plan {
+        LogicalPlan::TableScan(table) => {
+            let Some(filter) = mandatory_filters.get(table.table_name.table()) else {
+                return Ok(Transformed::no(LogicalPlan::TableScan(table)));
+            };
+            let filter = Filter::try_new(filter.clone(), Arc::new(LogicalPlan::TableScan(table)))?;
+            Ok(Transformed::yes(LogicalPlan::Filter(filter)))
+        }
+        _ => Ok(Transformed::no(plan)),
+    })?;
+    Ok(transformed.data)
+}
+
 fn table_contains_any_time_filters(
     table: &datafusion::logical_expr::TableScan,
     time_partition: Option<&String>,
@@ -1723,6 +1774,8 @@ pub mod error {
         ServerBusy,
         #[error("All query execution slots are busy")]
         AdmissionTimeout,
+        #[error("{0}")]
+        Unauthorized(String),
     }
 
     impl actix_web::ResponseError for ExecuteError {
@@ -1734,6 +1787,7 @@ pub mod error {
                 ExecuteError::Timeout(_, _) => StatusCode::REQUEST_TIMEOUT,
                 ExecuteError::ServerBusy => StatusCode::SERVICE_UNAVAILABLE,
                 ExecuteError::AdmissionTimeout => StatusCode::SERVICE_UNAVAILABLE,
+                ExecuteError::Unauthorized(_) => StatusCode::FORBIDDEN,
             }
         }
 
@@ -1848,6 +1902,7 @@ mod tests {
     use crate::query::{
         CountConditions, CountsRequest, flatten_objects_for_count, resolve_stream_names,
     };
+    use crate::utils::time::TimeRange;
 
     #[test]
     fn default_query_pool_matches_main() {
@@ -2346,6 +2401,43 @@ mod tests {
         assert!(!request("2024-01-01T00:07:00Z").push_current_bin(&mut counts));
         assert_eq!(counts.len(), 2);
         assert!(!request("now").push_current_bin(&mut Vec::new()));
+    }
+
+    #[test]
+    fn count_bounds_include_partial_final_minute() {
+        let request = CountsRequest {
+            stream: "logs".to_string(),
+            start_time: "2024-01-01T12:00:00Z".to_string(),
+            end_time: "2024-01-01T12:01:30Z".to_string(),
+            num_bins: None,
+            conditions: None,
+        };
+        let range = TimeRange::parse_human_time(&request.start_time, &request.end_time).unwrap();
+
+        let bounds = request.get_bounds(&range).unwrap();
+
+        assert_eq!(bounds.len(), 2);
+        assert_eq!(bounds[0].end.to_rfc3339(), "2024-01-01T12:01:00+00:00");
+        assert_eq!(bounds[1].start, bounds[0].end);
+        assert_eq!(bounds[1].end, range.end);
+    }
+
+    #[test]
+    fn one_count_bin_covers_sub_minute_range() {
+        let request = CountsRequest {
+            stream: "logs".to_string(),
+            start_time: "2024-01-01T12:00:00Z".to_string(),
+            end_time: "2024-01-01T12:00:30Z".to_string(),
+            num_bins: Some(1),
+            conditions: None,
+        };
+        let range = TimeRange::parse_human_time(&request.start_time, &request.end_time).unwrap();
+
+        let bounds = request.get_bounds(&range).unwrap();
+
+        assert_eq!(bounds.len(), 1);
+        assert_eq!(bounds[0].start, range.start);
+        assert_eq!(bounds[0].end, range.end);
     }
 
     #[tokio::test]

@@ -921,9 +921,13 @@ async fn get_log_context(arguments: &Value, context: OssToolContext<'_>) -> Resu
     query::create_streams_for_distributed(vec![dataset.to_owned()], context.tenant_id)
         .await
         .map_err(|error| error.to_string())?;
-    let response = query_context::query_context_for_authorized_dataset(request, context.tenant_id)
-        .await
-        .map_err(|error| error.to_string())?;
+    let response = query_context::query_context_for_authorized_dataset(
+        request,
+        context.session_key,
+        context.tenant_id,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
     let response = serde_json::to_value(response).map_err(|error| error.to_string())?;
     Ok(project_log_context_result(response))
 }
