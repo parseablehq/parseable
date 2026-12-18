@@ -62,6 +62,13 @@ async fn main() -> anyhow::Result<()> {
         warn!("Failed to install rustls crypto provider: {:?}", e);
     }
 
+    if let Err(err) =
+        parseable::parseable::data_format::validate_default(&PARSEABLE.options.data_format)
+    {
+        eprintln!("Invalid P_DATA_FORMAT: {err}");
+        std::process::exit(1);
+    }
+
     // these are empty ptrs so mem footprint should be minimal
     let server: Box<dyn ParseableServer> = match &PARSEABLE.options.mode {
         Mode::Query => Box::new(QueryServer),

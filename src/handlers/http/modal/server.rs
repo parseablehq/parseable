@@ -188,7 +188,6 @@ impl ParseableServer for Server {
             analytics::init_analytics_scheduler()?;
         }
 
-        tokio::spawn(handlers::livetail::server());
         tokio::spawn(handlers::airplane::server());
 
         let result = self

@@ -29,6 +29,7 @@ use crate::metrics::increment_parquets_stored_size_by_date;
 use crate::metrics::{EVENTS_STORAGE_SIZE_DATE, LIFETIME_EVENTS_STORAGE_SIZE, STORAGE_SIZE};
 use crate::option::Mode;
 use crate::parseable::DEFAULT_TENANT;
+use crate::parseable::data_format::DataFormat;
 use crate::parseable::{LogStream, PARSEABLE, Stream, StreamNotFound};
 use crate::stats;
 use crate::stats::FullStats;
@@ -166,6 +167,7 @@ struct UploadedParquetFile {
 )]
 async fn upload_single_parquet_file(
     store: Arc<dyn ObjectStorage>,
+    data_format: Arc<dyn DataFormat>,
     path: std::path::PathBuf,
     stream_relative_path: String,
     stream_name: String,
@@ -241,7 +243,8 @@ async fn upload_single_parquet_file(
         .absolute_url(RelativePath::from_path(&stream_relative_path).expect("valid relative path"))
         .to_string();
 
-    let manifest = catalog::create_from_parquet_file(absolute_path, &path)
+    let manifest = data_format
+        .manifest_file(absolute_path, &path)
         .map_err(|e| (path.clone(), ObjectStorageError::from(e)))?;
 
     Ok(UploadResult {
@@ -263,19 +266,32 @@ fn update_storage_metrics(
         .metadata()
         .map(|m| m.len())
         .map_err(|e| ObjectStorageError::Custom(format!("metadata failed for {filename}: {e}")))?;
+    let storage_format =
+        crate::stats::storage_format_label(stream_name, &Some(tenant_id.to_string()));
     STORAGE_SIZE
-        .with_label_values(&["data", stream_name, "parquet", tenant_id])
+        .with_label_values(&["data", stream_name, storage_format, tenant_id])
         .add(compressed_size as i64);
     EVENTS_STORAGE_SIZE_DATE
-        .with_label_values(&["data", stream_name, "parquet", file_date_part, tenant_id])
+        .with_label_values(&[
+            "data",
+            stream_name,
+            storage_format,
+            file_date_part,
+            tenant_id,
+        ])
         .inc_by(compressed_size);
     LIFETIME_EVENTS_STORAGE_SIZE
-        .with_label_values(&["data", stream_name, "parquet", tenant_id])
+        .with_label_values(&["data", stream_name, storage_format, tenant_id])
         .add(compressed_size as i64);
 
-    // billing metrics for parquet storage
-    increment_parquets_stored_by_date(file_date_part, tenant_id);
-    increment_parquets_stored_size_by_date(compressed_size, file_date_part, tenant_id);
+    // billing metrics for data file storage
+    increment_parquets_stored_by_date(file_date_part, storage_format, tenant_id);
+    increment_parquets_stored_size_by_date(
+        compressed_size,
+        file_date_part,
+        storage_format,
+        tenant_id,
+    );
 
     Ok(())
 }
@@ -286,11 +302,19 @@ async fn calculate_stats_if_enabled(
     path: &std::path::Path,
     schema: &Arc<Schema>,
     tenant_id: Option<String>,
+    data_format: Arc<dyn DataFormat>,
 ) {
     if stream_name != DATASET_STATS_STREAM_NAME {
         let max_field_statistics = PARSEABLE.options.max_field_statistics;
-        if let Err(err) =
-            calculate_field_stats(stream_name, path, schema, max_field_statistics, &tenant_id).await
+        if let Err(err) = calculate_field_stats(
+            stream_name,
+            path,
+            schema,
+            max_field_statistics,
+            &tenant_id,
+            data_format,
+        )
+        .await
         {
             tracing::trace!(
                 "Error calculating field stats for stream {}: {}",
@@ -1179,7 +1203,7 @@ async fn process_parquet_files(
     // collect all parquet files to upload
     let parquet_paths: Vec<PathBuf> = upload_context
         .stream
-        .parquet_files()
+        .data_files()
         .into_par_iter()
         .filter_map(claim_staged_file_for_upload)
         .collect();
@@ -1233,6 +1257,17 @@ async fn spawn_parquet_upload_task(
     path: std::path::PathBuf,
     tenant_id: Option<String>,
 ) {
+    // Unknown formats keep their files staged until the format is registered.
+    let data_format = match upload_context.stream.data_format() {
+        Ok(data_format) => data_format,
+        Err(err) => {
+            error!(
+                "Skipping upload of {} for {stream_name}: {err}",
+                path.display()
+            );
+            return;
+        }
+    };
     let filename = path
         .file_name()
         .expect("only parquet files are returned by iterator")
@@ -1252,8 +1287,15 @@ async fn spawn_parquet_upload_task(
         async move {
             let _permit = semaphore.acquire().await.expect("semaphore is not closed");
 
-            upload_single_parquet_file(store, path, stream_relative_path, stream_name, tenant_id)
-                .await
+            upload_single_parquet_file(
+                store,
+                data_format,
+                path,
+                stream_relative_path,
+                stream_name,
+                tenant_id,
+            )
+            .await
         },
         handle,
     );
@@ -1324,6 +1366,14 @@ async fn calculate_stats_for_uploaded_files(
         return;
     }
 
+    let data_format = match upload_context.stream.data_format() {
+        Ok(data_format) => data_format,
+        Err(err) => {
+            warn!("Skipping field stats for stream {stream_name}: {err}");
+            return;
+        }
+    };
+
     let mut join_set = JoinSet::new();
     let handle = FLUSH_AND_CONVERT_RUNTIME.handle();
 
@@ -1332,10 +1382,12 @@ async fn calculate_stats_for_uploaded_files(
         let path = uploaded_file.file_path.clone();
         let schema = upload_context.schema.clone();
         let tenant_id = tenant_id.clone();
+        let data_format = data_format.clone();
 
         join_set.spawn_on(
             async move {
-                calculate_stats_if_enabled(&stream_name, &path, &schema, tenant_id).await;
+                calculate_stats_if_enabled(&stream_name, &path, &schema, tenant_id, data_format)
+                    .await;
             },
             handle,
         );
@@ -1826,7 +1878,7 @@ pub fn sync_all_streams(joinset: &mut JoinSet<Result<(), ObjectStorageError>>) {
                     );
                     continue;
                 }
-                if stream.parquet_files().is_empty() && stream.schema_files().is_empty() {
+                if stream.data_files().is_empty() && stream.schema_files().is_empty() {
                     continue;
                 }
             }

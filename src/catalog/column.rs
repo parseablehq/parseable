@@ -236,6 +236,27 @@ pub struct Column {
     pub compressed_size: u64,
 }
 
+impl Column {
+    /// Merge a subsequent chunk. Missing initial bounds stay unknown.
+    pub fn merge_chunk(
+        &mut self,
+        stats: Option<TypedStatistics>,
+        null_count: Option<u64>,
+        uncompressed_size: u64,
+        compressed_size: u64,
+    ) {
+        self.compressed_size += compressed_size;
+        self.uncompressed_size += uncompressed_size;
+        self.null_count = self
+            .null_count
+            .zip(null_count)
+            .and_then(|(current, other)| current.checked_add(other));
+        if let Some(other) = stats {
+            self.stats = self.stats.take().and_then(|this| this.update(other));
+        }
+    }
+}
+
 impl TryFrom<&Statistics> for TypedStatistics {
     type Error = parquet::errors::ParquetError;
     fn try_from(value: &Statistics) -> Result<Self, Self::Error> {

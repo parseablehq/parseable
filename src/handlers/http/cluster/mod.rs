@@ -874,7 +874,7 @@ pub async fn fetch_stats_from_ingestors(
             storage_size,
             lifetime_storage_size,
             deleted_storage_size,
-            "parquet",
+            crate::stats::storage_format_label(stream_name, tenant_id),
         ),
     );
 
@@ -1472,15 +1472,18 @@ fn process_simple_metric(
                     .total_events_ingested_size_by_date
                     .insert(date.to_string(), value);
             }
+            // One series per data format on a date: sum them.
             "parseable_total_parquets_stored_by_date" => {
-                collector
+                *collector
                     .total_parquets_stored_by_date
-                    .insert(date.to_string(), value);
+                    .entry(date.to_string())
+                    .or_default() += value;
             }
             "parseable_total_parquets_stored_size_by_date" => {
-                collector
+                *collector
                     .total_parquets_stored_size_by_date
-                    .insert(date.to_string(), value);
+                    .entry(date.to_string())
+                    .or_default() += value;
             }
             "parseable_total_query_calls_by_date" => {
                 collector

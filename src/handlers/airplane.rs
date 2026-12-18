@@ -25,6 +25,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Instant;
 use tonic::codec::CompressionEncoding;
+use tonic::metadata::MetadataMap;
+use tower_http::cors::CorsLayer;
 use tracing::{error, info};
 
 use futures_util::{Future, TryFutureExt};
@@ -33,10 +35,10 @@ use tonic::transport::{Identity, Server, ServerTlsConfig};
 use tonic_web::GrpcWebLayer;
 
 use crate::handlers::http::query::into_query;
-use crate::handlers::livetail::cross_origin_config;
 use crate::metrics::QUERY_EXECUTE_TIME;
 use crate::parseable::{DEFAULT_TENANT, PARSEABLE};
 use crate::query::{QUERY_SESSION, QueryAdmissionGuard, execute, resolve_stream_names};
+use crate::rbac::map::SessionKey;
 use crate::utils::arrow::flight::{DoGetStream, get_query_from_ticket, into_flight_data};
 use crate::utils::time::TimeRange;
 use crate::utils::{get_tenant_id_from_key, user_auth_for_datasets};
@@ -49,9 +51,11 @@ use arrow_ipc::writer::IpcWriteOptions;
 use futures::{Stream, stream};
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::handlers::livetail::extract_session_key;
+use crate::handlers::SESSION_COOKIE_NAME;
 use crate::rbac;
 use crate::rbac::Users;
+use cookie::Cookie;
+use http_auth_basic::Credentials;
 
 #[derive(Clone, Debug)]
 pub struct AirServiceImpl {}
@@ -366,4 +370,56 @@ pub fn server() -> impl Future<Output = Result<(), Box<dyn std::error::Error + S
             .serve(addr)
             .map_err(err_map_fn),
     }
+}
+
+#[inline(always)]
+pub fn cross_origin_config() -> CorsLayer {
+    CorsLayer::very_permissive().allow_credentials(true)
+}
+
+pub fn extract_session_key(headers: &MetadataMap) -> Result<SessionKey, Box<Status>> {
+    // Extract username and password from the request using basic auth extractor.
+    let basic = extract_basic_auth(headers).map(|creds| SessionKey::BasicAuth {
+        username: creds.user_id,
+        password: creds.password,
+    });
+
+    if let Some(basic) = basic {
+        return Ok(basic);
+    }
+
+    let session = extract_cookie(headers)
+        .map(|cookie| ulid::Ulid::from_string(cookie.value()))
+        .transpose()
+        .map_err(|_| Status::invalid_argument("Cookie is tampered with or invalid"))?;
+
+    if let Some(session) = session {
+        return Ok(SessionKey::SessionId(session));
+    }
+
+    Err(Box::new(Status::unauthenticated(
+        "No authentication method supplied",
+    )))
+}
+
+fn extract_basic_auth(header: &MetadataMap) -> Option<Credentials> {
+    header
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| Credentials::from_header(value.to_string()).ok())
+}
+
+fn extract_cookie(header: &MetadataMap) -> Option<Cookie<'_>> {
+    // extract the cookie from the request
+    let cookies = header.get_all("cookie");
+    let cookies: Vec<_> = cookies
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(Cookie::split_parse)
+        .map(|value| value.expect("cookie is parseable"))
+        .collect();
+
+    cookies
+        .into_iter()
+        .find(|cookie| cookie.name() == SESSION_COOKIE_NAME)
 }

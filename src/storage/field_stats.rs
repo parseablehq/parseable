@@ -33,6 +33,7 @@ use crate::metadata::SchemaVersion;
 use crate::option::Mode;
 use crate::parseable::DEFAULT_TENANT;
 use crate::parseable::PARSEABLE;
+use crate::parseable::data_format::DataFormat;
 use crate::storage::ObjectStorageError;
 use crate::storage::StreamType;
 use crate::tenants::TENANT_METADATA;
@@ -55,6 +56,7 @@ use arrow_array::BooleanArray;
 use arrow_array::Date32Array;
 use arrow_array::Float64Array;
 use arrow_array::Int64Array;
+use arrow_array::RecordBatch;
 use arrow_array::StringArray;
 use arrow_array::StringViewArray;
 use arrow_array::TimestampMillisecondArray;
@@ -66,7 +68,6 @@ use chrono::NaiveDateTime;
 use chrono::Utc;
 use indexmap::IndexMap;
 use once_cell::sync::Lazy;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use regex::Regex;
@@ -76,8 +77,8 @@ use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
-use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 use tracing::{debug, error, warn};
 
@@ -134,6 +135,7 @@ pub async fn calculate_field_stats(
     schema: &Schema,
     max_field_statistics: usize,
     tenant_id: &Option<String>,
+    data_format: Arc<dyn DataFormat>,
 ) -> Result<bool, PostError> {
     let started_at = Instant::now();
     let result = calculate_field_stats_inner(
@@ -142,6 +144,7 @@ pub async fn calculate_field_stats(
         schema,
         max_field_statistics,
         tenant_id,
+        data_format,
     )
     .await;
     log_stats_calculation_time(stream_name, parquet_path, started_at, &result);
@@ -155,6 +158,7 @@ async fn calculate_field_stats_inner(
     schema: &Schema,
     max_field_statistics: usize,
     tenant_id: &Option<String>,
+    data_format: Arc<dyn DataFormat>,
 ) -> Result<bool, PostError> {
     // create datetime from timestamp present in parquet path
     let parquet_ts = extract_datetime_from_parquet_path_regex(parquet_path).map_err(|e| {
@@ -163,11 +167,12 @@ async fn calculate_field_stats_inner(
             e
         ))
     })?;
-    let field_stats = collect_all_field_stats_from_parquet(
+    let field_stats = collect_all_field_stats(
         stream_name,
         parquet_path,
         schema,
         max_field_statistics,
+        data_format,
     )
     .await?;
     let mut stats_calculated = false;
@@ -260,20 +265,25 @@ async fn ensure_dataset_stats_stream(tenant_id: &Option<String>) -> Result<(), P
     Ok(())
 }
 
-async fn collect_all_field_stats_from_parquet(
+/// Decode and count local batches on the same blocking thread.
+async fn collect_all_field_stats(
     stream_name: &str,
-    parquet_path: &Path,
+    file_path: &Path,
     schema: &Schema,
     max_field_statistics: usize,
+    data_format: Arc<dyn DataFormat>,
 ) -> Result<Vec<FieldStat>, PostError> {
-    let stream_name = stream_name.to_string();
-    let parquet_path = parquet_path.to_path_buf();
+    let stream_name = stream_name.to_owned();
+    let path = file_path.to_owned();
     let schema = schema.clone();
-
     tokio::task::spawn_blocking(move || {
-        collect_all_field_stats_from_parquet_blocking(
+        let reader = data_format
+            .field_stats_reader(&path)
+            .map_err(PostError::Invalid)?;
+        collect_field_stats_from_batches(
             &stream_name,
-            &parquet_path,
+            &path,
+            reader.map(|batch| batch.map_err(|err| err.to_string())),
             &schema,
             max_field_statistics,
         )
@@ -282,22 +292,13 @@ async fn collect_all_field_stats_from_parquet(
     .map_err(|e| PostError::Invalid(anyhow::anyhow!("Field stats task failed: {}", e)))?
 }
 
-fn collect_all_field_stats_from_parquet_blocking(
+fn collect_field_stats_from_batches(
     stream_name: &str,
-    parquet_path: &Path,
+    file_path: &Path,
+    batches: impl Iterator<Item = Result<RecordBatch, String>>,
     schema: &Schema,
     max_field_statistics: usize,
 ) -> Result<Vec<FieldStat>, PostError> {
-    let file = File::open(parquet_path).map_err(|e| {
-        PostError::Invalid(anyhow::anyhow!(
-            "Failed to open parquet file for field stats: {}",
-            e
-        ))
-    })?;
-    let mut reader = ParquetRecordBatchReaderBuilder::try_new(file)
-        .map_err(|e| PostError::Invalid(anyhow::anyhow!(e)))?
-        .build()
-        .map_err(|e| PostError::Invalid(anyhow::anyhow!(e)))?;
     let field_names: Vec<String> = schema
         .fields()
         .iter()
@@ -317,13 +318,13 @@ fn collect_all_field_stats_from_parquet_blocking(
         })
         .collect();
 
-    for batch in &mut reader {
+    for batch in batches {
         let batch = match batch {
             Ok(batch) => batch,
             Err(e) => {
                 warn!(
-                    "Skipping undecodable parquet batch while calculating field stats for {}: {}",
-                    parquet_path.display(),
+                    "Skipping undecodable batch while calculating field stats for {}: {}",
+                    file_path.display(),
                     e
                 );
                 continue;
@@ -1157,10 +1158,10 @@ mod tests {
     use parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
     use temp_dir::TempDir;
 
+    use crate::parseable::data_format::parquet_data_format::ParquetDataFormat;
     use crate::storage::field_stats::{
         DATASET_STATS_QUERY_FIELDS, FieldCountState, NULL_VALUE, build_stats_sql,
-        collect_all_field_stats_from_parquet_blocking, collect_field_counts,
-        is_dataset_stats_schema_ready,
+        collect_all_field_stats, collect_field_counts, is_dataset_stats_schema_ready,
     };
 
     async fn create_test_parquet_with_data() -> (TempDir, std::path::PathBuf) {
@@ -1360,19 +1361,19 @@ mod tests {
         assert!(!is_dataset_stats_schema_ready(&incomplete_schema));
     }
 
-    #[test]
-    fn test_collect_all_field_stats_from_parquet_single_pass() {
-        let (_temp_dir, parquet_path) = tokio::runtime::Runtime::new()
-            .unwrap()
-            .block_on(create_test_parquet_with_data());
+    #[tokio::test]
+    async fn test_collect_all_field_stats_from_parquet_single_pass() {
+        let (_temp_dir, parquet_path) = create_test_parquet_with_data().await;
         let schema = create_test_schema();
 
-        let field_stats = collect_all_field_stats_from_parquet_blocking(
+        let field_stats = collect_all_field_stats(
             "test_stream",
             &parquet_path,
             &schema,
             50,
+            Arc::new(ParquetDataFormat),
         )
+        .await
         .unwrap();
         let name_stats = field_stats
             .iter()
@@ -1509,9 +1510,9 @@ mod tests {
         }
     }
 
-    #[test]
+    #[tokio::test(flavor = "multi_thread")]
     #[ignore]
-    fn bench_field_stats_high_cardinality() {
+    async fn bench_field_stats_high_cardinality() {
         use std::time::Instant;
 
         const ROWS: usize = 200_000;
@@ -1551,13 +1552,14 @@ mod tests {
         writer.close().unwrap();
 
         // warmup
-        let _ = collect_all_field_stats_from_parquet_blocking("bench", &path, &schema, 50).unwrap();
+        let stats_for =
+            |path| collect_all_field_stats("bench", path, &schema, 50, Arc::new(ParquetDataFormat));
+        let _ = stats_for(&path).await.unwrap();
 
         let started = Instant::now();
         let runs = 3;
         for _ in 0..runs {
-            let stats =
-                collect_all_field_stats_from_parquet_blocking("bench", &path, &schema, 50).unwrap();
+            let stats = stats_for(&path).await.unwrap();
             assert_eq!(stats.len(), HIGH_CARD_FIELDS + LOW_CARD_FIELDS);
         }
         let per_run = started.elapsed() / runs;

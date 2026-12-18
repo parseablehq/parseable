@@ -186,7 +186,12 @@ async fn scan_stream_root(
                 legacy_manifests.push(path);
                 continue;
             }
-            if path.extension().and_then(|extension| extension.to_str()) != Some("parquet") {
+            // Any registered data format: a dataset holds files of only one.
+            if !path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| crate::parseable::data_format::resolve(extension).is_ok())
+            {
                 continue;
             }
             let Some(minute) = minute_ancestor(&path) else {
