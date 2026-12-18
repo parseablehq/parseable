@@ -179,7 +179,7 @@ impl Conditions {
             .collect::<Vec<_>>();
 
         match all_parts.as_slice() {
-            [] => String::new(),
+            [] => String::default(),
             [only] => (*only).to_string(),
             _ => format!("[{}]", all_parts.join(&separator)),
         }

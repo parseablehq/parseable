@@ -1237,28 +1237,40 @@ impl CountsRequest {
 
     /// Calculate the end time for each bin based on the number of bins
     fn get_bounds(&self, time_range: &TimeRange) -> Result<Vec<TimeBounds>, QueryError> {
-        let total_minutes = time_range
-            .end
-            .signed_duration_since(time_range.start)
-            .num_minutes() as u64;
+        let duration = time_range.end.signed_duration_since(time_range.start);
+        let total_nanos = duration
+            .num_nanoseconds()
+            .ok_or_else(|| QueryError::CustomError("counts time range is too large".to_string()))?;
+        if total_nanos <= 0 {
+            return Err(QueryError::CustomError(
+                "counts end time must be after start time".to_string(),
+            ));
+        }
 
-        let num_bins = if let Some(num_bins) = self.num_bins {
-            num_bins
+        let nanos_per_minute = Duration::minutes(1).num_nanoseconds().unwrap();
+        let total_minutes = (total_nanos as u64).div_ceil(nanos_per_minute as u64);
+
+        let (num_bins, default_bin_nanos) = if let Some(num_bins) = self.num_bins {
+            (num_bins, None)
         } else {
-            // create number of bins based on total minutes
-            if total_minutes <= 60 * 5 {
+            let bin_minutes = if total_minutes <= 60 * 5 {
                 // till 5 hours, 1 bin = 1 min
-                total_minutes
+                1
             } else if total_minutes <= 60 * 24 {
                 // till 1 day, 1 bin = 5 min
-                total_minutes.div_ceil(5)
+                5
             } else if total_minutes <= 60 * 24 * 10 {
                 // till 10 days, 1 bin = 1 hour
-                total_minutes.div_ceil(60)
+                60
             } else {
                 // > 10 days, 1 bin = 1 day
-                total_minutes.div_ceil(1440)
-            }
+                1440
+            };
+            let bin_nanos = Duration::minutes(bin_minutes).num_nanoseconds().unwrap();
+            (
+                (total_nanos as u64).div_ceil(bin_nanos as u64),
+                Some(bin_nanos),
+            )
         };
 
         if num_bins == 0 {
@@ -1266,42 +1278,30 @@ impl CountsRequest {
                 "numBins must be greater than 0".to_string(),
             ));
         }
-
-        // divide minutes by num bins to get minutes per bin
-        let quotient = total_minutes / num_bins;
-        let remainder = total_minutes % num_bins;
-        let have_remainder = remainder > 0;
-
-        // now create multiple bounds [startTime, endTime)
-        // Should we exclude the last one???
-        let mut bounds = vec![];
-
-        let mut start = time_range.start;
-
-        let loop_end = if have_remainder {
-            num_bins
-        } else {
-            num_bins - 1
-        };
-
-        // Create bins for all but the last date
-        for _ in 0..loop_end {
-            let end = start + Duration::minutes(quotient as i64);
-            bounds.push(TimeBounds { start, end });
-            start = end;
+        let num_bins_i64 = i64::try_from(num_bins)
+            .map_err(|_| QueryError::CustomError("numBins is too large".to_string()))?;
+        if num_bins_i64 > total_nanos {
+            return Err(QueryError::CustomError(
+                "numBins is too large for the requested time range".to_string(),
+            ));
         }
 
-        // Add the last bin, accounting for any remainder, should we include it?
-        if have_remainder {
-            bounds.push(TimeBounds {
-                start,
-                end: start + Duration::minutes(remainder as i64),
-            });
-        } else {
-            bounds.push(TimeBounds {
-                start,
-                end: start + Duration::minutes(quotient as i64),
-            });
+        let quotient = total_nanos / num_bins_i64;
+        let remainder = total_nanos % num_bins_i64;
+        let mut bounds = Vec::with_capacity(num_bins as usize);
+        let mut start = time_range.start;
+
+        for index in 0..num_bins_i64 {
+            let end = if index == num_bins_i64 - 1 {
+                time_range.end
+            } else if let Some(bin_nanos) = default_bin_nanos {
+                start + Duration::nanoseconds(bin_nanos)
+            } else {
+                let width = quotient + i64::from(index < remainder);
+                start + Duration::nanoseconds(width)
+            };
+            bounds.push(TimeBounds { start, end });
+            start = end;
         }
 
         Ok(bounds)
@@ -1902,6 +1902,7 @@ mod tests {
     use crate::query::{
         CountConditions, CountsRequest, flatten_objects_for_count, resolve_stream_names,
     };
+    use crate::utils::time::TimeRange;
 
     #[test]
     fn default_query_pool_matches_main() {
@@ -2400,6 +2401,43 @@ mod tests {
         assert!(!request("2024-01-01T00:07:00Z").push_current_bin(&mut counts));
         assert_eq!(counts.len(), 2);
         assert!(!request("now").push_current_bin(&mut Vec::new()));
+    }
+
+    #[test]
+    fn count_bounds_include_partial_final_minute() {
+        let request = CountsRequest {
+            stream: "logs".to_string(),
+            start_time: "2024-01-01T12:00:00Z".to_string(),
+            end_time: "2024-01-01T12:01:30Z".to_string(),
+            num_bins: None,
+            conditions: None,
+        };
+        let range = TimeRange::parse_human_time(&request.start_time, &request.end_time).unwrap();
+
+        let bounds = request.get_bounds(&range).unwrap();
+
+        assert_eq!(bounds.len(), 2);
+        assert_eq!(bounds[0].end.to_rfc3339(), "2024-01-01T12:01:00+00:00");
+        assert_eq!(bounds[1].start, bounds[0].end);
+        assert_eq!(bounds[1].end, range.end);
+    }
+
+    #[test]
+    fn one_count_bin_covers_sub_minute_range() {
+        let request = CountsRequest {
+            stream: "logs".to_string(),
+            start_time: "2024-01-01T12:00:00Z".to_string(),
+            end_time: "2024-01-01T12:00:30Z".to_string(),
+            num_bins: Some(1),
+            conditions: None,
+        };
+        let range = TimeRange::parse_human_time(&request.start_time, &request.end_time).unwrap();
+
+        let bounds = request.get_bounds(&range).unwrap();
+
+        assert_eq!(bounds.len(), 1);
+        assert_eq!(bounds[0].start, range.start);
+        assert_eq!(bounds[0].end, range.end);
     }
 
     #[tokio::test]
