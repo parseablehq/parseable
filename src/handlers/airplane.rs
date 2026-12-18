@@ -147,7 +147,12 @@ impl FlightService for AirServiceImpl {
             }
             rbac::Response::Suspended(_) => return Err(Status::permission_denied("Suspended")),
         }
-        let tenant_id = get_tenant_id_from_key(&key);
+        let session_tenant_id = get_tenant_id_from_key(&key);
+        let tenant_id = if PARSEABLE.options.is_multi_tenant() {
+            session_tenant_id.clone()
+        } else {
+            None
+        };
 
         let schema = PARSEABLE
             .get_stream(&table_name, &tenant_id)
@@ -178,7 +183,12 @@ impl FlightService for AirServiceImpl {
             }
             rbac::Response::Suspended(_) => return Err(Status::permission_denied("Suspended")),
         }
-        let tenant_id = get_tenant_id_from_key(&key);
+        let session_tenant_id = get_tenant_id_from_key(&key);
+        let tenant_id = if PARSEABLE.options.is_multi_tenant() {
+            session_tenant_id.clone()
+        } else {
+            None
+        };
 
         let ticket =
             get_query_from_ticket(&req).map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -211,7 +221,7 @@ impl FlightService for AirServiceImpl {
             .map_err(|_| {
                 Status::permission_denied("User Does not have permission to access this")
             })?;
-        let mandatory_filters = mandatory_filters_for_session(&key, &tenant_id, &streams)
+        let mandatory_filters = mandatory_filters_for_session(&key, &session_tenant_id, &streams)
             .map_err(Status::permission_denied)?;
 
         // map payload to query
@@ -259,7 +269,7 @@ impl FlightService for AirServiceImpl {
         QUERY_EXECUTE_TIME
             .with_label_values(&[
                 &format!("flight-query-{stream_name}"),
-                tenant_id.as_deref().unwrap_or(DEFAULT_TENANT),
+                session_tenant_id.as_deref().unwrap_or(DEFAULT_TENANT),
             ])
             .observe(time);
 
