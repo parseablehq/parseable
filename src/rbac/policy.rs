@@ -12,7 +12,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use datafusion::{
     arrow::datatypes::{DataType, Schema},
-    common::{Column, ScalarValue},
+    common::{Column, ScalarValue, tree_node::TreeNodeRecursion},
     logical_expr::{Expr, Like, LogicalPlan, Operator},
     prelude::lit,
 };
@@ -29,6 +29,7 @@ use super::{
         ParseableResourceType,
         model::{DefaultPrivilege, Role, RowPolicy},
     },
+    role_for,
 };
 
 pub type MandatoryQueryFilters = HashMap<String, Expr>;
@@ -59,7 +60,7 @@ pub fn validate_query_against_mandatory_filters(
         // scan, but are too ambiguous for static value rejection.
         return Ok(());
     };
-    let Some(filter) = filters.get(stream) else {
+    let Some(filter) = filters.get(&stream) else {
         return Ok(());
     };
     let (allow, deny) = split_policy_filter(filter);
@@ -72,7 +73,7 @@ pub fn validate_query_against_mandatory_filters(
         }
     }
 
-    if let Some(rejection) = find_rejection_in_plan(plan, &finite_allow, &denied) {
+    if let Some(rejection) = find_rejection_in_plan(plan, &stream, &finite_allow, &denied) {
         return Err(rejection.message());
     }
     Ok(())
@@ -96,19 +97,21 @@ impl PolicyRejection {
     }
 }
 
-fn single_table_scan(plan: &LogicalPlan) -> Option<&str> {
-    fn collect<'a>(plan: &'a LogicalPlan, tables: &mut Vec<&'a str>) {
-        if let LogicalPlan::TableScan(scan) = plan {
-            tables.push(scan.table_name.table());
-        }
-        for input in plan.inputs() {
-            collect(input, tables);
-        }
-    }
-
+fn single_table_scan(plan: &LogicalPlan) -> Option<String> {
     let mut tables = Vec::new();
-    collect(plan, &mut tables);
-    (tables.len() == 1).then_some(tables[0])
+    plan.apply_with_subqueries(|plan| {
+        if let LogicalPlan::TableScan(scan) = plan {
+            tables.push(scan.table_name.table().to_owned());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .ok()?;
+
+    if tables.len() == 1 {
+        tables.pop()
+    } else {
+        None
+    }
 }
 
 fn split_policy_filter(filter: &Expr) -> (&Expr, Option<&Expr>) {
@@ -156,22 +159,23 @@ fn collect_equality_union(
 
 fn find_rejection_in_plan(
     plan: &LogicalPlan,
+    policy_stream: &str,
     finite_allow: &Option<(String, HashSet<String>)>,
     denied: &HashMap<String, HashSet<String>>,
 ) -> Option<PolicyRejection> {
-    if let LogicalPlan::Filter(filter) = plan {
-        let rejection = find_rejection_in_expr(&filter.predicate, finite_allow, denied);
-        if rejection.is_some() {
-            return rejection;
+    let mut rejection = None;
+    plan.apply_with_subqueries(|plan| {
+        if rejection.is_none()
+            && let LogicalPlan::Filter(filter) = plan
+            && let LogicalPlan::TableScan(scan) = filter.input.as_ref()
+            && scan.table_name.table() == policy_stream
+        {
+            rejection = find_rejection_in_expr(&filter.predicate, finite_allow, denied);
         }
-    }
-    for input in plan.inputs() {
-        let rejection = find_rejection_in_plan(input, finite_allow, denied);
-        if rejection.is_some() {
-            return rejection;
-        }
-    }
-    None
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .ok()?;
+    rejection
 }
 
 fn find_rejection_in_expr(
@@ -387,13 +391,9 @@ pub fn require_writer_access_for_session(
     }
 
     let role_names = effective_role_names(&user_id, tenant_id, tenant);
-    let role_map = roles();
-    let tenant_roles = role_map
-        .get(tenant)
-        .ok_or_else(|| format!("no roles loaded for tenant '{tenant}'"))?;
     let assigned_roles = role_names
         .iter()
-        .filter_map(|role_name| tenant_roles.get(role_name))
+        .filter_map(|role_name| role_for(tenant, role_name))
         .collect::<Vec<_>>();
 
     for stream in streams.iter().collect::<HashSet<_>>() {
@@ -459,14 +459,10 @@ fn mandatory_filters(
 ) -> Result<MandatoryQueryFilters, String> {
     let tenant = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
     let role_names = effective_role_names(user_id, tenant_id, tenant);
-    let role_map = roles();
-    let tenant_roles = role_map
-        .get(tenant)
-        .ok_or_else(|| format!("no roles loaded for tenant '{tenant}'"))?;
-    let assigned_roles: Vec<&Role> = role_names
+    let assigned_roles = role_names
         .iter()
-        .filter_map(|role_name| tenant_roles.get(role_name))
-        .collect();
+        .filter_map(|role_name| role_for(tenant, role_name))
+        .collect::<Vec<_>>();
 
     if assigned_roles.iter().any(|role| {
         role.privileges()
@@ -1213,6 +1209,36 @@ mod tests {
             &["logs", "other"],
         )
         .await;
+        let filters = HashMap::from([("logs".to_string(), filter)]);
+
+        validate_query_against_mandatory_filters(&plan, &filters).unwrap();
+    }
+
+    #[tokio::test]
+    async fn predicates_on_renamed_columns_are_not_rejected() {
+        let policy = RowPolicy {
+            allow: vec![condition("env", WhereConfigOperator::Equal, Some("prod"))],
+            deny: vec![],
+        };
+        let filter = compile_effective_policy(&[&policy], &schema()).unwrap();
+        let plan = query_plan(
+            "SELECT * FROM (SELECT level AS env FROM logs) nested WHERE env = 'info'",
+            &["logs"],
+        )
+        .await;
+        let filters = HashMap::from([("logs".to_string(), filter)]);
+
+        validate_query_against_mandatory_filters(&plan, &filters).unwrap();
+    }
+
+    #[tokio::test]
+    async fn scalar_subqueries_are_inspected_without_panicking() {
+        let policy = RowPolicy {
+            allow: vec![condition("env", WhereConfigOperator::Equal, Some("prod"))],
+            deny: vec![],
+        };
+        let filter = compile_effective_policy(&[&policy], &schema()).unwrap();
+        let plan = query_plan("SELECT (SELECT COUNT(*) FROM logs) AS n", &["logs"]).await;
         let filters = HashMap::from([("logs".to_string(), filter)]);
 
         validate_query_against_mandatory_filters(&plan, &filters).unwrap();
