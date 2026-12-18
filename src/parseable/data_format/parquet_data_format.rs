@@ -28,14 +28,11 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use crate::{
     catalog::{create_from_parquet_file, manifest},
-    parseable::{
-        StagingError,
-        streams::{ConversionRecordReader, Stream},
-    },
+    parseable::{StagingError, streams::Stream},
     query::stream_schema_provider::parquet_scan_components,
 };
 
-use super::{DataFormat, FieldStatsReader, ScanComponents, WriteContext};
+use super::{BatchIter, DataFormat, FieldStatsReader, ScanComponents, WriteContext};
 
 /// Default data format: Parquet.
 #[derive(Debug, Default)]
@@ -79,12 +76,12 @@ impl DataFormat for ParquetDataFormat {
         create_from_parquet_file(object_store_path, fs_path)
     }
 
-    fn write_group(
+    fn write_batches(
         &self,
-        part_path: &Path,
-        reader: ConversionRecordReader,
+        path: &Path,
+        batches: BatchIter,
         ctx: &WriteContext<'_>,
     ) -> Result<bool, StagingError> {
-        ctx.stream.write_parquet_group(part_path, reader, ctx)
+        ctx.stream.write_parquet_batches(path, batches, ctx)
     }
 }
