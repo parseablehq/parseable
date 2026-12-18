@@ -277,7 +277,9 @@ async fn collect_all_field_stats(
     let path = file_path.to_owned();
     let schema = schema.clone();
     tokio::task::spawn_blocking(move || {
-        let reader = data_format.field_stats_reader(&path).map_err(PostError::Invalid)?;
+        let reader = data_format
+            .field_stats_reader(&path)
+            .map_err(PostError::Invalid)?;
         collect_field_stats_from_batches(
             &stream_name,
             &path,

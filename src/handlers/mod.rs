@@ -26,7 +26,6 @@ use crate::event::format::LogSource;
 
 pub mod airplane;
 pub mod http;
-pub mod livetail;
 
 pub const STREAM_NAME_HEADER_KEY: &str = "x-p-stream";
 pub const LOG_SOURCE_KEY: &str = "x-p-log-source";
