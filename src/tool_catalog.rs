@@ -845,9 +845,9 @@ pub fn tool_annotations(name: &str, effect: ToolEffect) -> Value {
     let overwrites_or_deletes = name.starts_with("delete_") || name.starts_with("update_");
     let destructive = !read_only && overwrites_or_deletes;
     let idempotent = read_only
-        || overwrites_or_deletes
+        || (overwrites_or_deletes && name != "update_alert")
         || matches!(name, "enable_alert" | "disable_alert");
-    let open_world = matches!(effect, ToolEffect::ExternalSideEffect);
+    let open_world = matches!(effect, ToolEffect::ExternalSideEffect) || name == "update_alert";
     json!({
         "readOnlyHint": read_only,
         "destructiveHint": destructive,
@@ -973,8 +973,16 @@ mod tests {
                 tool.name
             );
             if read_only {
-                assert_eq!(annotations["destructiveHint"], false, "{}", tool.name);
-                assert_eq!(annotations["openWorldHint"], false, "{}", tool.name);
+                assert!(
+                    !annotations["destructiveHint"].as_bool().unwrap(),
+                    "{}",
+                    tool.name
+                );
+                assert!(
+                    !annotations["openWorldHint"].as_bool().unwrap(),
+                    "{}",
+                    tool.name
+                );
             }
         }
 
@@ -989,25 +997,63 @@ mod tests {
             "delete_alert",
             "delete_alert_target",
             "delete_dashboard",
-            "update_alert",
             "update_alert_target",
             "update_dashboard",
         ] {
-            assert_eq!(annotations_for(name)["destructiveHint"], true, "{name}");
-            assert_eq!(annotations_for(name)["idempotentHint"], true, "{name}");
+            assert!(
+                annotations_for(name)["destructiveHint"].as_bool().unwrap(),
+                "{name}"
+            );
+            assert!(
+                annotations_for(name)["idempotentHint"].as_bool().unwrap(),
+                "{name}"
+            );
         }
+        assert!(
+            annotations_for("update_alert")["destructiveHint"]
+                .as_bool()
+                .unwrap()
+        );
+        assert!(
+            !annotations_for("update_alert")["idempotentHint"]
+                .as_bool()
+                .unwrap()
+        );
+        assert!(
+            annotations_for("update_alert")["openWorldHint"]
+                .as_bool()
+                .unwrap()
+        );
         for name in [
             "create_alert",
             "create_alert_target",
             "create_dashboard",
             "save_tile",
         ] {
-            assert_eq!(annotations_for(name)["destructiveHint"], false, "{name}");
-            assert_eq!(annotations_for(name)["idempotentHint"], false, "{name}");
+            assert!(
+                !annotations_for(name)["destructiveHint"].as_bool().unwrap(),
+                "{name}"
+            );
+            assert!(
+                !annotations_for(name)["idempotentHint"].as_bool().unwrap(),
+                "{name}"
+            );
         }
-        assert_eq!(annotations_for("disable_alert")["idempotentHint"], true);
-        assert_eq!(annotations_for("evaluate_alert")["openWorldHint"], true);
-        assert_eq!(annotations_for("evaluate_alert")["readOnlyHint"], false);
+        assert!(
+            annotations_for("disable_alert")["idempotentHint"]
+                .as_bool()
+                .unwrap()
+        );
+        assert!(
+            annotations_for("evaluate_alert")["openWorldHint"]
+                .as_bool()
+                .unwrap()
+        );
+        assert!(
+            !annotations_for("evaluate_alert")["readOnlyHint"]
+                .as_bool()
+                .unwrap()
+        );
     }
 
     #[actix_web::test]
@@ -1034,7 +1080,11 @@ mod tests {
             .iter()
             .find(|tool| tool["name"] == "delete_alert")
             .unwrap();
-        assert_eq!(delete_alert["annotations"]["destructiveHint"], true);
+        assert!(
+            delete_alert["annotations"]["destructiveHint"]
+                .as_bool()
+                .unwrap()
+        );
     }
 
     #[actix_web::test]
