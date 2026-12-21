@@ -513,6 +513,61 @@ fn build_trace_list_sql(
     let source_filter = build_trace_source_filter(context, conditions, "t");
     let result_filter = option.result_filter();
     let (sort_column, sort_direction) = sort_by.order_by();
+
+    if let TraceListOption::Traces = option {
+        return format!(
+            r#"WITH filtered_items AS (
+  SELECT
+    t."service.name",
+    t."span_name",
+    t."span_duration_ns",
+    t."span_trace_id",
+    t."span_span_id",
+    t."span_start_time_unix_nano",
+    t."span_start_time_unix_nano_epoch",
+    t."p_timestamp",
+    t."span_parent_span_id",
+    COUNT(DISTINCT t."span_span_id") OVER (
+      PARTITION BY t."span_trace_id"
+    ) AS total_span_count
+  FROM {table} t
+  WHERE {source_filter}
+),
+matched_traces AS (
+  SELECT *
+  FROM filtered_items
+  WHERE COALESCE("span_parent_span_id", '') = ''
+),
+trace_errors AS (
+  SELECT
+    m."span_trace_id",
+    COUNT(DISTINCT CASE WHEN s."span_status_code" = 2 THEN s."span_span_id" END) AS error_count
+  FROM (
+    SELECT DISTINCT "span_trace_id"
+    FROM matched_traces
+  ) m
+  INNER JOIN {table} s ON s."span_trace_id" = m."span_trace_id"
+  GROUP BY m."span_trace_id"
+)
+SELECT DISTINCT
+  m."service.name",
+  m."span_name",
+  m."span_duration_ns",
+  m."span_trace_id",
+  m."span_span_id",
+  m."span_start_time_unix_nano",
+  m."span_start_time_unix_nano_epoch",
+  m."p_timestamp",
+  m.total_span_count,
+  e.error_count
+FROM matched_traces m
+INNER JOIN trace_errors e ON e."span_trace_id" = m."span_trace_id"
+ORDER BY {sort_column} {sort_direction}, "span_start_time_unix_nano_epoch" DESC, "span_span_id" ASC
+OFFSET {offset}
+LIMIT {limit}"#
+        );
+    }
+
     format!(
         r#"WITH trace_stats AS (
   SELECT
@@ -866,6 +921,30 @@ mod tests {
             context.filter("t"),
             "t.\"p_timestamp\" >= TIMESTAMP '2026-12-17T09:50:40.123+00:00' AND t.\"p_timestamp\" <= TIMESTAMP '2026-12-17T09:50:50.456+00:00'"
         );
+    }
+
+    #[test]
+    fn trace_list_calculates_errors_from_all_spans_of_matching_traces() {
+        let condition = "\"span_duration_ns\" >= 500000000".to_string();
+        let sql = build_trace_list_sql(
+            &context(None),
+            &Some(condition.clone()),
+            TraceListOption::Traces,
+            TraceSortBy::MostRecent,
+            0,
+            500,
+        );
+
+        assert!(sql.contains("WITH filtered_items AS"));
+        assert!(sql.contains("COALESCE(\"span_parent_span_id\", '') = ''"));
+        assert!(
+            sql.contains("INNER JOIN \"traces\" s ON s.\"span_trace_id\" = m.\"span_trace_id\"")
+        );
+        assert!(sql.contains("COUNT(DISTINCT t.\"span_span_id\") OVER ("));
+        assert!(sql.contains(
+            "COUNT(DISTINCT CASE WHEN s.\"span_status_code\" = 2 THEN s.\"span_span_id\" END) AS error_count"
+        ));
+        assert_eq!(sql.matches(&condition).count(), 1);
     }
 
     #[test]
