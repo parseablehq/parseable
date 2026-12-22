@@ -24,7 +24,7 @@ use datafusion::{
     catalog::Session, error::DataFusionError, execution::object_store::ObjectStoreUrl,
     physical_plan::PhysicalExpr,
 };
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::{ProjectionMask, arrow_reader::ParquetRecordBatchReaderBuilder};
 
 use crate::{
     catalog::{create_from_parquet_file, manifest},
@@ -51,6 +51,25 @@ impl DataFormat for ParquetDataFormat {
         let file = std::fs::File::open(path)?;
         let reader = ParquetRecordBatchReaderBuilder::try_new(file)?.build()?;
         Ok(Box::new(reader))
+    }
+
+    fn projected_reader(
+        &self,
+        path: &Path,
+        columns: &[String],
+    ) -> anyhow::Result<FieldStatsReader> {
+        let file = std::fs::File::open(path)?;
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+        let roots: Vec<usize> = builder
+            .schema()
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| columns.contains(field.name()))
+            .map(|(i, _)| i)
+            .collect();
+        let mask = ProjectionMask::roots(builder.parquet_schema(), roots);
+        Ok(Box::new(builder.with_projection(mask).build()?))
     }
 
     fn scan_components(
