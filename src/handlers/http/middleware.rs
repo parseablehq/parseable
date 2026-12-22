@@ -606,8 +606,12 @@ pub fn auth_resource_context(
     } else if let Some(stream) = stream {
         creds.map(|key| Users.authorize(key, action, Some(stream), None))
     } else {
-        if let Some(stream_name) = req.headers().get(STREAM_NAME_HEADER_KEY) {
-            stream = Some(stream_name.to_str().unwrap());
+        if let Some(stream_name) = req
+            .headers()
+            .get(STREAM_NAME_HEADER_KEY)
+            .and_then(|value| value.to_str().ok())
+        {
+            stream = Some(stream_name);
         }
         creds.map(|key| Users.authorize(key, action, stream, None))
     }

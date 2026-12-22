@@ -266,7 +266,8 @@ pub fn get_user_and_tenant_from_request(
 pub fn get_tenant_id_from_request(req: &HttpRequest) -> Option<String> {
     req.headers()
         .get(TENANT_ID)
-        .map(|tenant_value| tenant_value.to_str().unwrap().to_owned())
+        .and_then(|tenant_value| tenant_value.to_str().ok())
+        .map(str::to_owned)
 }
 
 pub fn get_tenant_id_from_key(key: &SessionKey) -> Option<String> {
@@ -421,7 +422,8 @@ pub fn create_intracluster_auth_headermap(
     let mut map = reqwest::header::HeaderMap::new();
     let tenant_id = req
         .get(TENANT_ID)
-        .map(|tenant_value| tenant_value.to_str().unwrap().to_owned());
+        .and_then(|tenant_value| tenant_value.to_str().ok())
+        .map(str::to_owned);
     if let Some((_, hash)) = CLUSTER_SECRET.get() {
         // also insert server secret along with other required headers for query forwarding
         map.insert(
