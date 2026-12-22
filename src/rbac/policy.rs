@@ -93,7 +93,6 @@ pub fn validate_conditions_against_mandatory_filters(
     let Some(filter) = filters.get(stream) else {
         return Ok(());
     };
-    let requested_filter = compile_conditions(conditions, schema)?;
     let (allow, deny) = split_policy_filter(filter);
     let finite_allow = equality_union(allow);
     let mut denied = HashMap::<String, HashSet<String>>::new();
@@ -104,10 +103,69 @@ pub fn validate_conditions_against_mandatory_filters(
         }
     }
 
-    if let Some(rejection) = find_rejection_in_expr(&requested_filter, &finite_allow, &denied) {
+    if let Some(rejection) =
+        find_rejection_in_conditions(conditions, schema, &finite_allow, &denied)?
+    {
         return Err(rejection.message());
     }
     Ok(())
+}
+
+fn find_rejection_in_conditions(
+    conditions: &Conditions,
+    schema: &Schema,
+    finite_allow: &Option<(String, HashSet<String>)>,
+    denied: &HashMap<String, HashSet<String>>,
+) -> Result<Option<PolicyRejection>, String> {
+    for condition in &conditions.condition_config {
+        if condition.operator != WhereConfigOperator::Equal
+            || condition
+                .column_type
+                .as_deref()
+                .is_some_and(|column_type| column_type.starts_with("list"))
+        {
+            continue;
+        }
+        let policy_controls_column = finite_allow
+            .as_ref()
+            .is_some_and(|(column, _)| column == &condition.column)
+            || denied.contains_key(&condition.column);
+        if !policy_controls_column {
+            continue;
+        }
+        let Some(raw_value) = condition.value.clone() else {
+            continue;
+        };
+        let field = schema
+            .field_with_name(&condition.column)
+            .map_err(|_| format!("rowPolicy references unknown column '{}'", condition.column))?;
+        let value =
+            ScalarValue::try_from_string(raw_value, field.data_type()).map_err(|error| {
+                format!(
+                    "invalid value for rowPolicy column '{}' of type {}: {error}",
+                    condition.column,
+                    field.data_type()
+                )
+            })?;
+        let value = scalar_value_text(&value);
+        if let Some(rejection) = reject_requested_values(
+            condition.column.clone(),
+            std::slice::from_ref(&value),
+            finite_allow,
+            denied,
+        ) {
+            return Ok(Some(rejection));
+        }
+    }
+
+    for group in conditions.groups.as_deref().unwrap_or_default() {
+        if let Some(rejection) = find_rejection_in_conditions(group, schema, finite_allow, denied)?
+        {
+            return Ok(Some(rejection));
+        }
+    }
+
+    Ok(None)
 }
 
 enum PolicyRejection {
@@ -1175,6 +1233,29 @@ mod tests {
                 .unwrap_err();
 
         assert!(error.contains("requests value 'error' for column 'level'"));
+    }
+
+    #[test]
+    fn unrelated_list_count_condition_remains_supported() {
+        let policy = RowPolicy {
+            allow: vec![condition("env", WhereConfigOperator::Equal, Some("prod"))],
+            deny: vec![],
+        };
+        let filter = compile_effective_policy(&[&policy], &schema()).unwrap();
+        let filters = HashMap::from([("logs".to_string(), filter)]);
+        let requested = Conditions {
+            operator: Some(LogicalOperator::And),
+            condition_config: vec![ConditionConfig {
+                column: "tags".to_string(),
+                operator: WhereConfigOperator::Contains,
+                value: Some("production".to_string()),
+                column_type: Some("list[string]".to_string()),
+            }],
+            groups: None,
+        };
+
+        validate_conditions_against_mandatory_filters("logs", &requested, &schema(), &filters)
+            .unwrap();
     }
 
     #[tokio::test]
