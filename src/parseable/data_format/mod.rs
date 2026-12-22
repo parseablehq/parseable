@@ -81,6 +81,11 @@ pub trait DataFormat: Debug + Send + Sync + 'static {
     /// Open a local file on the blocking thread that consumes its batches.
     fn field_stats_reader(&self, path: &Path) -> anyhow::Result<FieldStatsReader>;
 
+    /// Like [`DataFormat::field_stats_reader`], decoding only those of
+    /// `columns` the file has. Rows come in the same order.
+    fn projected_reader(&self, path: &Path, columns: &[String])
+    -> anyhow::Result<FieldStatsReader>;
+
     /// Whether a finished file in staging is readable and safe to upload.
     /// Writers rename `.part` files only after a complete write, so the
     /// default trusts any file with the format's extension.
