@@ -686,6 +686,53 @@ async fn get_filtered_counts(
     })))
 }
 
+/// Return count bins without bypassing row-level policy enforcement.
+///
+/// Manifest counts are safe only when the caller has unrestricted access. Restricted callers
+/// execute an aggregate query so mandatory scan filters are applied before rows are counted.
+pub async fn get_policy_aware_counts(
+    body: &CountsRequest,
+    creds: &SessionKey,
+    tenant_id: &Option<String>,
+) -> Result<Vec<CountsRecord>, QueryError> {
+    if body.conditions.is_some() {
+        return Err(QueryError::CustomError(
+            "policy-aware count records do not support count conditions".to_string(),
+        ));
+    }
+    let mandatory_filters =
+        mandatory_filters_for_session(creds, tenant_id, std::slice::from_ref(&body.stream))
+            .map_err(QueryError::RowPolicy)?;
+    if mandatory_filters.is_empty() {
+        return body.get_bin_density(tenant_id).await;
+    }
+
+    let time_partition = PARSEABLE
+        .get_stream(&body.stream, tenant_id)?
+        .get_time_partition()
+        .unwrap_or_else(|| DEFAULT_TIMESTAMP_KEY.into());
+    let query_request = Query {
+        query: body.get_policy_df_sql(time_partition).await?,
+        start_time: body.start_time.clone(),
+        end_time: body.end_time.clone(),
+        send_null: true,
+        fields: true,
+        streaming: false,
+        filter_tags: None,
+    };
+    let (records, _, _query_admission) =
+        get_records_and_fields(&query_request, creds, tenant_id).await?;
+    let records =
+        records.ok_or_else(|| QueryError::CustomError("No data returned for counts SQL".into()))?;
+    let mut counts: Vec<CountsRecord> =
+        serde_json::from_value(serde_json::to_value(record_batches_to_json(&records)?)?)?;
+    for count in &mut counts {
+        count.start_time.push_str("+00:00");
+        count.end_time.push_str("+00:00");
+    }
+    Ok(counts)
+}
+
 pub async fn get_counts(
     req: HttpRequest,
     counts_request: Json<CountsRequest>,

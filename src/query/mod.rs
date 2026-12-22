@@ -1170,6 +1170,8 @@ pub struct CountsRequest {
 
 /// Rows newer than this may still sit in staging, outside manifests.
 const COUNTS_STAGING_WINDOW_MINUTES: i64 = 5;
+/// Prevent caller-controlled bin counts from causing excessive allocations or SQL expansion.
+const MAX_COUNT_BINS: u64 = 10_000;
 
 fn quote_identifier(value: &str) -> String {
     format!("\"{}\"", value.replace('"', "\"\""))
@@ -1277,6 +1279,11 @@ impl CountsRequest {
             return Err(QueryError::CustomError(
                 "numBins must be greater than 0".to_string(),
             ));
+        }
+        if num_bins > MAX_COUNT_BINS {
+            return Err(QueryError::CustomError(format!(
+                "numBins cannot exceed {MAX_COUNT_BINS}"
+            )));
         }
         let num_bins_i64 = i64::try_from(num_bins)
             .map_err(|_| QueryError::CustomError("numBins is too large".to_string()))?;
@@ -1672,6 +1679,10 @@ pub fn inject_mandatory_filters(
     plan: LogicalPlan,
     mandatory_filters: &MandatoryQueryFilters,
 ) -> datafusion::error::Result<LogicalPlan> {
+    if mandatory_filters.is_empty() {
+        return Ok(plan);
+    }
+
     let transformed = plan.transform_up_with_subqueries(&|plan| match plan {
         LogicalPlan::TableScan(table) => {
             let Some(filter) = mandatory_filters.get(table.table_name.table()) else {
@@ -1900,7 +1911,8 @@ mod tests {
     };
     use crate::query::error::ExecuteError;
     use crate::query::{
-        CountConditions, CountsRequest, flatten_objects_for_count, resolve_stream_names,
+        CountConditions, CountsRequest, MAX_COUNT_BINS, flatten_objects_for_count,
+        resolve_stream_names,
     };
     use crate::utils::time::TimeRange;
 
@@ -2438,6 +2450,25 @@ mod tests {
         assert_eq!(bounds.len(), 1);
         assert_eq!(bounds[0].start, range.start);
         assert_eq!(bounds[0].end, range.end);
+    }
+
+    #[test]
+    fn count_bounds_reject_excessive_bin_count() {
+        let request = CountsRequest {
+            stream: "logs".to_string(),
+            start_time: "2024-01-01T00:00:00Z".to_string(),
+            end_time: "2024-01-02T00:00:00Z".to_string(),
+            num_bins: Some(MAX_COUNT_BINS + 1),
+            conditions: None,
+        };
+        let range = TimeRange::parse_human_time(&request.start_time, &request.end_time).unwrap();
+
+        let error = request
+            .get_bounds(&range)
+            .err()
+            .expect("excessive bin count must be rejected");
+
+        assert!(error.to_string().contains("numBins cannot exceed 10000"));
     }
 
     #[tokio::test]

@@ -606,7 +606,13 @@ async fn discover_datasets(
                     num_bins: Some(1),
                     conditions: None,
                 };
-                match request.get_bin_density(context.tenant_id).await {
+                match query::get_policy_aware_counts(
+                    &request,
+                    context.session_key,
+                    context.tenant_id,
+                )
+                .await
+                {
                     Ok(counts) => DatasetActivity::Count {
                         name,
                         events: counts.into_iter().map(|record| record.count).sum(),
