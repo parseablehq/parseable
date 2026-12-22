@@ -595,6 +595,23 @@ mod tests {
             StatusCode::INTERNAL_SERVER_ERROR
         );
     }
+
+    #[test]
+    fn row_policy_rejections_have_a_clear_forbidden_response() {
+        let error = QueryError::from(ExecuteError::Unauthorized(
+            "the query requests a disallowed value".into(),
+        ));
+
+        assert!(matches!(&error, QueryError::RowPolicy(_)));
+        assert_eq!(
+            error.to_string(),
+            "Query blocked by row policy: the query requests a disallowed value"
+        );
+        assert_eq!(
+            actix_web::ResponseError::status_code(&error),
+            StatusCode::FORBIDDEN
+        );
+    }
 }
 
 async fn get_filtered_counts(
@@ -972,7 +989,7 @@ pub enum QueryError {
     #[error("Datafusion Error: {0}")]
     Datafusion(#[from] DataFusionError),
     #[error("Execution Error: {0}")]
-    Execute(#[from] ExecuteError),
+    Execute(ExecuteError),
     #[error("ObjectStorage Error: {0}")]
     ObjectStorage(#[from] ObjectStorageError),
     #[error("Event Error: {0}")]
@@ -995,7 +1012,7 @@ Description: {0}"#
     SerdeJsonError(#[from] serde_json::Error),
     #[error("CustomError: {0}")]
     CustomError(String),
-    #[error("Row policy error: {0}")]
+    #[error("Query blocked by row policy: {0}")]
     RowPolicy(String),
     #[error("No available queriers found")]
     NoAvailableQuerier,
@@ -1010,6 +1027,7 @@ impl actix_web::ResponseError for QueryError {
         match self {
             QueryError::JsonParse(_) => StatusCode::INTERNAL_SERVER_ERROR,
             QueryError::Execute(e) => e.status_code(),
+            QueryError::RowPolicy(_) => StatusCode::FORBIDDEN,
             QueryError::MetastoreError(e) => e.status_code(),
             _ => StatusCode::BAD_REQUEST,
         }
@@ -1019,6 +1037,15 @@ impl actix_web::ResponseError for QueryError {
         actix_web::HttpResponse::build(self.status_code())
             .insert_header(ContentType::plaintext())
             .body(self.to_string())
+    }
+}
+
+impl From<ExecuteError> for QueryError {
+    fn from(value: ExecuteError) -> Self {
+        match value {
+            ExecuteError::Unauthorized(message) => Self::RowPolicy(message),
+            error => Self::Execute(error),
+        }
     }
 }
 

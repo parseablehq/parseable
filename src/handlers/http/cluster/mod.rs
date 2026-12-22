@@ -2041,6 +2041,12 @@ pub async fn send_query_request(
         let status = res.status();
         let err_text = res.text().await?;
         if status == reqwest::StatusCode::FORBIDDEN {
+            let err_text = err_text
+                .strip_prefix("Query blocked by row policy: ")
+                .or_else(|| err_text.strip_prefix("Row policy error: "))
+                .or_else(|| err_text.strip_prefix("Execution Error: "))
+                .unwrap_or(&err_text)
+                .to_owned();
             Err(QueryError::RowPolicy(err_text))
         } else {
             Err(QueryError::JsonParse(err_text))
