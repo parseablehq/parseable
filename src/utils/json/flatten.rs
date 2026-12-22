@@ -45,6 +45,8 @@ pub enum JsonFlattenError {
     FieldIsArray(String),
     #[error("Ingestion failed as field {0} contains a period in the value")]
     FieldContainsPeriod(String),
+    #[error("Ingestion failed as field {0} contains an unsafe character in the value")]
+    FieldContainsUnsafeCharacter(String),
     #[error("Ingestion failed as field {0} is not a string")]
     FieldNotString(String),
     #[error("Field {0} is not in the correct datetime format")]
@@ -76,11 +78,13 @@ pub fn flatten(
         Value::Object(nested_dict) => {
             if validation_required {
                 validate_time_partition(nested_dict, time_partition, time_partition_limit)?;
-                validate_custom_partition(nested_dict, custom_partition)?;
             }
             let original = std::mem::take(nested_dict);
             let mut map = Map::with_capacity(original.len());
             flatten_object(&mut map, None, original, separator)?;
+            if validation_required {
+                validate_custom_partition(&map, custom_partition)?;
+            }
             *nested_dict = map;
         }
         Value::Array(arr) => {
@@ -137,6 +141,13 @@ pub fn validate_custom_partition(
             }
             Value::String(s) if s.contains('.') => {
                 return Err(JsonFlattenError::FieldContainsPeriod(
+                    trimmed_field.to_owned(),
+                ));
+            }
+            Value::String(s)
+                if s.contains('/') || s.contains('\\') || s.chars().any(char::is_control) =>
+            {
+                return Err(JsonFlattenError::FieldContainsUnsafeCharacter(
                     trimmed_field.to_owned(),
                 ));
             }
@@ -241,6 +252,7 @@ fn flatten_object(
                 flatten_array_objects(output_map, &new_key, arr, separator)?;
             }
             _ => {
+                // the second key overwrites the first key.
                 output_map.insert(new_key, value);
             }
         }
@@ -289,6 +301,7 @@ pub fn flatten_array_objects(
 
     // Update the main map with new keys and their corresponding arrays
     for (key, values) in columns {
+        // the second key overwrites the first key.
         output_map.insert(key, Value::Array(values));
     }
 
@@ -414,7 +427,7 @@ pub fn convert_to_array(flattened: Vec<Value>) -> Result<Value, JsonFlattenError
 mod tests {
     use crate::utils::json::flatten::{flatten_array_objects, generic_flattening};
 
-    use super::{JsonFlattenError, flatten};
+    use super::{JsonFlattenError, flatten, validate_custom_partition};
     use serde_json::{Map, Value, json};
 
     #[rstest::rstest]
@@ -432,6 +445,11 @@ mod tests {
         json!({"key1": 1, "key2": "value2"}),
         "_",
         json!({"key1": 1, "key2": "value2"})
+    )]
+    #[case::flatten_key_collision_overwrites_first_value(
+        json!({"user_id": "first", "user": {"id": "second"}}),
+        "_",
+        json!({"user_id": "second"})
     )]
     #[case::flatten_nested_single_key_value(
         json!({"key": "value", "nested_key": {"key":"value"}}),
@@ -488,6 +506,59 @@ mod tests {
         assert!(flatten(&mut obj, ".", None, None, None, false).is_err());
     }
 
+    #[test]
+    fn custom_partition_rejects_overwritten_flattened_value() {
+        let mut value = json!({
+            "user_id": "safe",
+            "user": {"id": "../unsafe"}
+        });
+        let err = flatten(
+            &mut value,
+            "_",
+            None,
+            None,
+            Some(&"user_id".to_owned()),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Ingestion failed as field user_id contains a period in the value"
+        );
+    }
+
+    #[test]
+    fn custom_partition_rejects_slash_after_flattening() {
+        let value = json!({"user_id": "unsafe//name"});
+        let map = value.as_object().unwrap();
+        let err = validate_custom_partition(map, Some(&"user_id".to_owned())).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Ingestion failed as field user_id contains an unsafe character in the value"
+        );
+    }
+
+    #[test]
+    fn custom_partition_rejects_overwritten_array_value() {
+        let mut value = json!({
+            "user_id": "safe",
+            "user": [{"id": "unsafe"}]
+        });
+        let err = flatten(
+            &mut value,
+            "_",
+            None,
+            None,
+            Some(&"user_id".to_owned()),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Ingestion failed as field user_id is an array"
+        );
+    }
+
     #[rstest::rstest]
     #[case::flatten_array_nulls_at_start(
         json!([
@@ -540,7 +611,7 @@ mod tests {
     #[rstest::rstest]
     #[case::null(json!(null), JsonFlattenError::FieldEmptyOrNull("a".into()))]
     #[case::empty_string(json!(""), JsonFlattenError::FieldEmptyOrNull("a".into()))]
-    #[case::object(json!({"b": 1}), JsonFlattenError::FieldIsObject("a".into()))]
+    #[case::object(json!({"b": 1}), JsonFlattenError::FieldNotPartOfLog("a".into()))]
     #[case::array(json!(["b", "c"]), JsonFlattenError::FieldIsArray("a".into()))]
     #[case::period(json!("b.c"), JsonFlattenError::FieldContainsPeriod("a".into()))]
     #[case::float(json!(1.0), JsonFlattenError::FieldContainsPeriod("a".into()))]
