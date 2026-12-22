@@ -724,7 +724,10 @@ mod merge_oidc_roles_tests {
             .map(|role| {
                 (
                     role.to_string(),
-                    Role::create_user_role(vec![DefaultPrivilege::Reader { resource: None }]),
+                    Role::create_user_role(vec![DefaultPrivilege::Reader {
+                        resource: None,
+                        row_policy: None,
+                    }]),
                 )
             })
             .collect();

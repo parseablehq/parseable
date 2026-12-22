@@ -35,7 +35,6 @@ use datafusion::sql::sqlparser::parser::ParserError;
 use futures::stream::once;
 use futures::{Stream, StreamExt, future};
 use futures_util::Future;
-use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -55,6 +54,7 @@ use crate::query::{
     CountsRecord, CountsRequest, QUERY_SESSION, Query as LogicalQuery, QueryAdmissionGuard, execute,
 };
 use crate::rbac::Users;
+use crate::rbac::policy::{MandatoryQueryFilters, mandatory_filters_for_session};
 use crate::response::QueryResponse;
 use crate::storage::ObjectStorageError;
 use crate::utils::actix::extract_session_key_from_req;
@@ -107,11 +107,13 @@ pub async fn get_records_and_fields(
         .catalog
         .default_schema = tenant_id.as_deref().unwrap_or("public").to_owned();
 
-    let query: LogicalQuery = into_query(query_request, &session_state, time_range).await?;
-
     let permissions = Users.get_permissions(creds);
 
     user_auth_for_datasets(&permissions, &tables, tenant_id).await?;
+    let mandatory_filters =
+        mandatory_filters_for_session(creds, tenant_id, &tables).map_err(QueryError::RowPolicy)?;
+    let query: LogicalQuery =
+        into_query(query_request, &session_state, time_range, mandatory_filters).await?;
 
     let (records, fields, query_admission) = execute(query, false, tenant_id).await?;
 
@@ -132,6 +134,46 @@ pub async fn get_records_and_fields(
 pub async fn get_records_and_fields_for_authorized_query(
     query_request: &Query,
     authorized_tables: &[String],
+    creds: &SessionKey,
+    tenant_id: &Option<String>,
+) -> Result<
+    (
+        Option<Vec<RecordBatch>>,
+        Option<Vec<String>>,
+        Arc<QueryAdmissionGuard>,
+    ),
+    QueryError,
+> {
+    get_records_and_fields_for_prechecked_query(
+        query_request,
+        authorized_tables,
+        Some(creds),
+        tenant_id,
+    )
+    .await
+}
+
+/// Executes a server-owned query after its streams were authorized when the job was created.
+pub async fn get_records_and_fields_for_trusted_query(
+    query_request: &Query,
+    authorized_tables: &[String],
+    tenant_id: &Option<String>,
+) -> Result<
+    (
+        Option<Vec<RecordBatch>>,
+        Option<Vec<String>>,
+        Arc<QueryAdmissionGuard>,
+    ),
+    QueryError,
+> {
+    get_records_and_fields_for_prechecked_query(query_request, authorized_tables, None, tenant_id)
+        .await
+}
+
+async fn get_records_and_fields_for_prechecked_query(
+    query_request: &Query,
+    authorized_tables: &[String],
+    creds: Option<&SessionKey>,
     tenant_id: &Option<String>,
 ) -> Result<
     (
@@ -158,7 +200,13 @@ pub async fn get_records_and_fields_for_authorized_query(
         .catalog
         .default_schema = tenant_id.as_deref().unwrap_or("public").to_owned();
 
-    let query: LogicalQuery = into_query(query_request, &session_state, time_range).await?;
+    let mandatory_filters = match creds {
+        Some(creds) => mandatory_filters_for_session(creds, tenant_id, &tables)
+            .map_err(QueryError::RowPolicy)?,
+        None => MandatoryQueryFilters::default(),
+    };
+    let query: LogicalQuery =
+        into_query(query_request, &session_state, time_range, mandatory_filters).await?;
     let (records, fields, query_admission) = execute(query, false, tenant_id).await?;
 
     let records = match records {
@@ -195,10 +243,18 @@ pub async fn query_internal(
         .catalog
         .default_schema = tenant_id.as_deref().unwrap_or("public").to_owned();
 
-    let query: LogicalQuery = into_query(&query_request, &session_state, time_range).await?;
     let permissions = Users.get_permissions(creds);
 
     user_auth_for_datasets(&permissions, &tables, tenant_id).await?;
+    let mandatory_filters =
+        mandatory_filters_for_session(creds, tenant_id, &tables).map_err(QueryError::RowPolicy)?;
+    let query: LogicalQuery = into_query(
+        &query_request,
+        &session_state,
+        time_range,
+        mandatory_filters,
+    )
+    .await?;
     let time = Instant::now();
 
     // Track billing metrics for query calls
@@ -537,6 +593,146 @@ mod tests {
     }
 }
 
+async fn get_filtered_counts(
+    body: &CountsRequest,
+    creds: &SessionKey,
+    tenant_id: &Option<String>,
+) -> Result<web::Json<Value>, QueryError> {
+    let group_by_cols = body
+        .conditions
+        .as_ref()
+        .and_then(|conditions| conditions.group_by.as_ref())
+        .cloned()
+        .unwrap_or_default();
+    let has_groups = !group_by_cols.is_empty();
+    let time_partition = PARSEABLE
+        .get_stream(&body.stream, tenant_id)?
+        .get_time_partition()
+        .unwrap_or_else(|| DEFAULT_TIMESTAMP_KEY.into());
+    let sql = if body.conditions.is_some() {
+        body.get_df_sql(time_partition).await?
+    } else {
+        body.get_policy_df_sql(time_partition).await?
+    };
+    let query_request = Query {
+        query: sql,
+        start_time: body.start_time.clone(),
+        end_time: body.end_time.clone(),
+        send_null: true,
+        fields: true,
+        streaming: false,
+        filter_tags: None,
+    };
+    let (records, _, _query_admission) =
+        get_records_and_fields(&query_request, creds, tenant_id).await?;
+    let records =
+        records.ok_or_else(|| QueryError::CustomError("No data returned for counts SQL".into()))?;
+    let json_records = record_batches_to_json(&records)?;
+    let raw_records = json_records
+        .into_iter()
+        .map(Value::Object)
+        .collect::<Vec<_>>();
+    let counts_records: Vec<CountsRecord> =
+        serde_json::from_value(serde_json::to_value(&raw_records)?)?;
+    let start_time: ArrayRef = Arc::new(StringArray::from_iter_values(
+        counts_records
+            .iter()
+            .map(|record| format!("{}+00:00", record.start_time)),
+    ));
+    let end_time: ArrayRef = Arc::new(StringArray::from_iter_values(
+        counts_records
+            .iter()
+            .map(|record| format!("{}+00:00", record.end_time)),
+    ));
+    let count: ArrayRef = Arc::new(UInt64Array::from_iter_values(
+        counts_records.iter().map(|record| record.count),
+    ));
+    let batch = RecordBatch::try_from_iter(vec![
+        ("start_time", start_time),
+        ("end_time", end_time),
+        ("count", count),
+    ])
+    .map_err(|error| QueryError::CustomError(error.to_string()))?;
+    let counts = record_batches_to_json(&[batch])?
+        .into_iter()
+        .map(Value::Object)
+        .collect::<Vec<_>>();
+    let counts = if has_groups {
+        counts
+            .into_iter()
+            .enumerate()
+            .map(|(index, mut record)| {
+                if let (Value::Object(count), Some(Value::Object(raw))) =
+                    (&mut record, raw_records.get(index))
+                {
+                    for column in &group_by_cols {
+                        if let Some(value) = raw.get(column) {
+                            count.insert(column.clone(), value.clone());
+                        }
+                    }
+                }
+                record
+            })
+            .collect()
+    } else {
+        counts
+    };
+    let mut fields = vec!["start_time", "end_time", "count"];
+    fields.extend(group_by_cols.iter().map(String::as_str));
+
+    Ok(web::Json(json!({
+        "fields": fields,
+        "records": counts,
+    })))
+}
+
+/// Return count bins without bypassing row-level policy enforcement.
+///
+/// Manifest counts are safe only when the caller has unrestricted access. Restricted callers
+/// execute an aggregate query so mandatory scan filters are applied before rows are counted.
+pub async fn get_policy_aware_counts(
+    body: &CountsRequest,
+    creds: &SessionKey,
+    tenant_id: &Option<String>,
+) -> Result<Vec<CountsRecord>, QueryError> {
+    if body.conditions.is_some() {
+        return Err(QueryError::CustomError(
+            "policy-aware count records do not support count conditions".to_string(),
+        ));
+    }
+    let mandatory_filters =
+        mandatory_filters_for_session(creds, tenant_id, std::slice::from_ref(&body.stream))
+            .map_err(QueryError::RowPolicy)?;
+    if mandatory_filters.is_empty() {
+        return body.get_bin_density(tenant_id).await;
+    }
+
+    let time_partition = PARSEABLE
+        .get_stream(&body.stream, tenant_id)?
+        .get_time_partition()
+        .unwrap_or_else(|| DEFAULT_TIMESTAMP_KEY.into());
+    let query_request = Query {
+        query: body.get_policy_df_sql(time_partition).await?,
+        start_time: body.start_time.clone(),
+        end_time: body.end_time.clone(),
+        send_null: true,
+        fields: true,
+        streaming: false,
+        filter_tags: None,
+    };
+    let (records, _, _query_admission) =
+        get_records_and_fields(&query_request, creds, tenant_id).await?;
+    let records =
+        records.ok_or_else(|| QueryError::CustomError("No data returned for counts SQL".into()))?;
+    let mut counts: Vec<CountsRecord> =
+        serde_json::from_value(serde_json::to_value(record_batches_to_json(&records)?)?)?;
+    for count in &mut counts {
+        count.start_time.push_str("+00:00");
+        count.end_time.push_str("+00:00");
+    }
+    Ok(counts)
+}
+
 pub async fn get_counts(
     req: HttpRequest,
     counts_request: Json<CountsRequest>,
@@ -548,6 +744,11 @@ pub async fn get_counts(
 
     // does user have access to table?
     user_auth_for_datasets(&permissions, std::slice::from_ref(&body.stream), &tenant_id).await?;
+    create_streams_for_distributed(vec![body.stream.clone()], &tenant_id).await?;
+    let has_mandatory_filters =
+        !mandatory_filters_for_session(&creds, &tenant_id, std::slice::from_ref(&body.stream))
+            .map_err(QueryError::RowPolicy)?
+            .is_empty();
     // Track billing metrics for query calls
     let current_date = chrono::Utc::now().date_naive().to_string();
     increment_query_calls_by_date(
@@ -556,107 +757,8 @@ pub async fn get_counts(
     );
     // if the user has given a sql query (counts call with filters applied), then use this flow
     // this could include filters or group by
-    if body.conditions.is_some() {
-        let group_by_cols: Vec<String> = body
-            .conditions
-            .as_ref()
-            .and_then(|c| c.group_by.as_ref())
-            .cloned()
-            .unwrap_or_default();
-        let has_groups = !group_by_cols.is_empty();
-
-        let time_partition = PARSEABLE
-            .get_stream(&body.stream, &tenant_id)?
-            .get_time_partition()
-            .unwrap_or_else(|| DEFAULT_TIMESTAMP_KEY.into());
-
-        let sql = body.get_df_sql(time_partition).await?;
-
-        let query_request = Query {
-            query: sql,
-            start_time: body.start_time,
-            end_time: body.end_time,
-            send_null: true,
-            fields: true,
-            streaming: false,
-            filter_tags: None,
-        };
-
-        let creds = extract_session_key_from_req(&req)?;
-
-        let (records, _, _query_admission) =
-            get_records_and_fields(&query_request, &creds, &tenant_id).await?;
-
-        if let Some(records) = records {
-            let json_records = record_batches_to_json(&records)?;
-            let raw_records: Vec<Value> = json_records.into_iter().map(Value::Object).collect_vec();
-
-            // Parse into CountsRecord to normalize timestamps
-            let counts_records: Vec<CountsRecord> =
-                serde_json::from_value(serde_json::to_value(&raw_records)?)?;
-
-            let start_time: ArrayRef = Arc::new(StringArray::from_iter_values(
-                counts_records
-                    .iter()
-                    .map(|v| format!("{}+00:00", v.start_time)),
-            ));
-            let end_time: ArrayRef = Arc::new(StringArray::from_iter_values(
-                counts_records
-                    .iter()
-                    .map(|v| format!("{}+00:00", v.end_time)),
-            ));
-            let count: ArrayRef = Arc::new(UInt64Array::from_iter_values(
-                counts_records.iter().map(|v| v.count),
-            ));
-
-            let batch = RecordBatch::try_from_iter(vec![
-                ("start_time", start_time),
-                ("end_time", end_time),
-                ("count", count),
-            ])
-            .map_err(|e| QueryError::CustomError(e.to_string()))?;
-
-            let json_records = record_batches_to_json(&[batch])?;
-            let counts: Vec<Value> = json_records.into_iter().map(Value::Object).collect_vec();
-
-            // When groupBy is present, enrich counts with group column values
-            let counts = if has_groups {
-                counts
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, mut record)| {
-                        if let (Value::Object(rec), Some(Value::Object(raw_obj))) =
-                            (&mut record, raw_records.get(i))
-                        {
-                            for col in &group_by_cols {
-                                if let Some(val) = raw_obj.get(col) {
-                                    rec.insert(col.clone(), val.clone());
-                                }
-                            }
-                        }
-                        record
-                    })
-                    .collect()
-            } else {
-                counts
-            };
-
-            let mut fields = vec!["start_time", "end_time", "count"];
-            if has_groups {
-                fields.extend(group_by_cols.iter().map(|s| s.as_str()));
-            }
-
-            let res = json!({
-                "fields": fields,
-                "records": counts,
-            });
-
-            return Ok(web::Json(res));
-        } else {
-            return Err(QueryError::CustomError(
-                "No data returned for counts SQL".into(),
-            ));
-        }
+    if body.conditions.is_some() || has_mandatory_filters {
+        return get_filtered_counts(&body, &creds, &tenant_id).await;
     }
 
     let mut records = body.get_bin_density(&tenant_id).await?;
@@ -795,6 +897,7 @@ pub async fn into_query(
     query: &Query,
     session_state: &SessionState,
     time_range: TimeRange,
+    mandatory_filters: crate::rbac::policy::MandatoryQueryFilters,
 ) -> Result<LogicalQuery, QueryError> {
     if query.query.is_empty() {
         return Err(QueryError::EmptyQuery);
@@ -813,6 +916,7 @@ pub async fn into_query(
         raw_logical_plan,
         time_range,
         filter_tag: query.filter_tags.clone(),
+        mandatory_filters,
     })
 }
 
@@ -886,6 +990,8 @@ Description: {0}"#
     SerdeJsonError(#[from] serde_json::Error),
     #[error("CustomError: {0}")]
     CustomError(String),
+    #[error("Row policy error: {0}")]
+    RowPolicy(String),
     #[error("No available queriers found")]
     NoAvailableQuerier,
     #[error("{0}")]
