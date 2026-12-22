@@ -198,13 +198,7 @@ parking_lot = "0.12.5"
 indexmap = { version = "2.14.2", features = ["serde"] }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
-tikv-jemallocator = { version = "0.7.0", features = [
-    "profiling",
-    "stats",
-    "background_threads",
-] }
-tikv-jemalloc-ctl = { version = "0.7.0", features = ["stats"] }
-tikv-jemalloc-sys = "0.7.1"
+mimalloc = "0.1.52"
 
 [build-dependencies]
 cargo_toml = "0.22.3"

@@ -233,24 +233,7 @@ async fn monitor_memory_pressure(
 }
 
 #[cfg(not(target_env = "msvc"))]
-fn reclaim_allocator_memory() {
-    let Ok(narenas) = tikv_jemalloc_ctl::arenas::narenas::read() else {
-        return;
-    };
-
-    for arena in 0..narenas {
-        let name = format!("arena.{arena}.purge\0");
-        unsafe {
-            let _ = tikv_jemalloc_sys::mallctl(
-                name.as_ptr().cast(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                0,
-            );
-        }
-    }
-}
+fn reclaim_allocator_memory() {}
 
 #[cfg(target_env = "msvc")]
 fn reclaim_allocator_memory() {}
