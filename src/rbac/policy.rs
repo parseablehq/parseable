@@ -79,6 +79,37 @@ pub fn validate_query_against_mandatory_filters(
     Ok(())
 }
 
+/// Reject explicit values in structured API filters that the row policy does not permit.
+///
+/// Counts and other structured endpoints generate aggregate SQL whose plan can contain repeated
+/// scans or CTEs. Validating the original conditions keeps their authorization behavior aligned
+/// with direct SQL queries without depending on that generated plan shape.
+pub fn validate_conditions_against_mandatory_filters(
+    stream: &str,
+    conditions: &Conditions,
+    schema: &Schema,
+    filters: &MandatoryQueryFilters,
+) -> Result<(), String> {
+    let Some(filter) = filters.get(stream) else {
+        return Ok(());
+    };
+    let requested_filter = compile_conditions(conditions, schema)?;
+    let (allow, deny) = split_policy_filter(filter);
+    let finite_allow = equality_union(allow);
+    let mut denied = HashMap::<String, HashSet<String>>::new();
+    if let Some(deny) = deny {
+        let mut candidate = HashMap::new();
+        if collect_equality_union(deny, &mut candidate) {
+            denied = candidate;
+        }
+    }
+
+    if let Some(rejection) = find_rejection_in_expr(&requested_filter, &finite_allow, &denied) {
+        return Err(rejection.message());
+    }
+    Ok(())
+}
+
 enum PolicyRejection {
     NotAllowed { column: String, value: String },
     Denied { column: String, value: String },
@@ -1127,6 +1158,23 @@ mod tests {
 
         let error = validate_query_against_mandatory_filters(&plan, &filters).unwrap_err();
         assert!(error.contains("requests value 'staging' for column 'env'"));
+    }
+
+    #[test]
+    fn structured_count_condition_with_hidden_value_is_rejected() {
+        let policy = RowPolicy {
+            allow: vec![condition("level", WhereConfigOperator::Equal, Some("warn"))],
+            deny: vec![],
+        };
+        let filter = compile_effective_policy(&[&policy], &schema()).unwrap();
+        let filters = HashMap::from([("logs".to_string(), filter)]);
+        let requested = condition("level", WhereConfigOperator::Equal, Some("error"));
+
+        let error =
+            validate_conditions_against_mandatory_filters("logs", &requested, &schema(), &filters)
+                .unwrap_err();
+
+        assert!(error.contains("requests value 'error' for column 'level'"));
     }
 
     #[tokio::test]
