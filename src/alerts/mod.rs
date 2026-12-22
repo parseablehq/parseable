@@ -21,7 +21,10 @@ use actix_web::http::header::ContentType;
 use arrow_schema::{ArrowError, DataType, Schema};
 use async_trait::async_trait;
 use chrono::Utc;
-use datafusion::logical_expr::{LogicalPlan, Projection, utils::find_aggregate_exprs};
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::logical_expr::{
+    BinaryExpr, LogicalPlan, Operator, Projection, utils::find_aggregate_exprs,
+};
 use datafusion::prelude::Expr;
 use datafusion::sql::sqlparser::parser::ParserError;
 use derive_more::FromStrError;
@@ -869,6 +872,7 @@ pub async fn get_number_of_agg_exprs(
         .await
         .map_err(|err| AlertError::CustomError(format!("Failed to parse query: {err}")))?;
     verify_read_only_plan(&logical_plan)?;
+    check_regex_literals(&logical_plan)?;
 
     // Check if the plan structure indicates an aggregate query
     let aggregate_count = get_number_of_agg_exprs_from_plan(&logical_plan)?;
@@ -876,6 +880,39 @@ pub async fn get_number_of_agg_exprs(
         resolve_alert_output_layout(&logical_plan)?;
     }
     Ok(aggregate_count)
+}
+
+/// Reject a literal pattern of `~`, `~*`, `!~` or `!~*` that is not a valid
+/// regex. Planning accepts it, so the alert would only fail once it runs.
+fn check_regex_literals(plan: &LogicalPlan) -> Result<(), AlertError> {
+    let mut invalid = None;
+    plan.apply_with_subqueries(|node| {
+        node.apply_expressions(|expr| {
+            expr.apply(|expr| {
+                if let Expr::BinaryExpr(BinaryExpr {
+                    op:
+                        Operator::RegexMatch
+                        | Operator::RegexIMatch
+                        | Operator::RegexNotMatch
+                        | Operator::RegexNotIMatch,
+                    right,
+                    ..
+                }) = expr
+                    && let Expr::Literal(value, _) = right.as_ref()
+                    && let Some(Some(pattern)) = value.try_as_str()
+                    && let Err(err) = regex::Regex::new(pattern)
+                {
+                    invalid = Some(format!("Invalid regex '{pattern}': {err}"));
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })
+    })?;
+    match invalid {
+        Some(message) => Err(AlertError::InvalidAlertQuery(message)),
+        None => Ok(()),
+    }
 }
 
 /// Output columns used when evaluating an alert query.
@@ -1824,8 +1861,25 @@ fn get_severity_priority(severity: &Severity) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::alert_tenant_from_storage_key;
+    use super::{AlertError, alert_tenant_from_storage_key, check_regex_literals};
     use crate::parseable::DEFAULT_TENANT;
+    use datafusion::prelude::SessionContext;
+
+    #[tokio::test]
+    async fn invalid_regex_in_alert_sql_is_rejected() {
+        let ctx = SessionContext::new();
+        let check = async |filter: &str| {
+            let sql = format!("SELECT count(*) FROM (VALUES ('a')) AS t(msg) WHERE {filter}");
+            check_regex_literals(&ctx.state().create_logical_plan(&sql).await.unwrap())
+        };
+        for op in ["~", "~*", "!~", "!~*"] {
+            check(&format!("msg {op} '^it''s'")).await.unwrap();
+            let err = check(&format!("msg = 'b' OR msg {op} '('")).await;
+            assert!(matches!(err, Err(AlertError::InvalidAlertQuery(_))));
+        }
+        // Not a pattern.
+        check("msg = '('").await.unwrap();
+    }
 
     #[test]
     fn default_storage_tenant_is_not_an_explicit_tenant() {
