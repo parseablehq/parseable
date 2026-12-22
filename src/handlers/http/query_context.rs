@@ -919,7 +919,7 @@ fn build_log_context_reverse_order_by(match_fields: &[LogContextMatchField]) -> 
 
 #[tracing::instrument(
     name = "query_context.execute_anchor_count",
-    skip(sql, authorized_datasets, tenant_id),
+    skip(sql, authorized_datasets, creds, tenant_id),
     fields(
         tenant = tracing::field::Empty,
         start_time = %start_time,
@@ -972,7 +972,7 @@ async fn execute_log_context_anchor_count(
 
 #[tracing::instrument(
     name = "query_context.execute_rows",
-    skip(payload, authorized_datasets, tenant_id),
+    skip(payload, authorized_datasets, creds, tenant_id),
     fields(
         tenant = tracing::field::Empty,
         start_time = %payload.start_time,
