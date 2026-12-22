@@ -360,7 +360,9 @@ async fn handle_non_streaming_query(
     time: Instant,
     tenant_id: &Option<String>,
 ) -> Result<HttpResponse, QueryError> {
-    let first_table_name = table_name[0].clone();
+    let first_table_name = table_name
+        .first()
+        .ok_or(QueryError::MalformedQuery("No table name found in query"))?;
     let (records, fields, _query_admission) =
         execute(query, query_request.streaming, tenant_id).await?;
     let records = match records {
@@ -376,7 +378,7 @@ async fn handle_non_streaming_query(
 
     QUERY_EXECUTE_TIME
         .with_label_values(&[
-            &first_table_name,
+            first_table_name,
             tenant_id.as_deref().unwrap_or(DEFAULT_TENANT),
         ])
         .observe(time);
@@ -414,7 +416,9 @@ async fn handle_streaming_query(
     time: Instant,
     tenant_id: &Option<String>,
 ) -> Result<HttpResponse, QueryError> {
-    let first_table_name = table_name[0].clone();
+    let first_table_name = table_name
+        .first()
+        .ok_or(QueryError::MalformedQuery("No table name found in query"))?;
     let (records_stream, fields, query_admission) =
         execute(query, query_request.streaming, tenant_id).await?;
     let records_stream = match records_stream {
@@ -429,7 +433,7 @@ async fn handle_streaming_query(
     let time = time.elapsed().as_secs_f64();
     QUERY_EXECUTE_TIME
         .with_label_values(&[
-            &first_table_name,
+            first_table_name,
             tenant_id.as_deref().unwrap_or(DEFAULT_TENANT),
         ])
         .observe(time);
