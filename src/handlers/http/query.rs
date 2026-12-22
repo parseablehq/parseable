@@ -49,9 +49,9 @@ use crate::event::{DEFAULT_TIMESTAMP_KEY, commit_schema};
 use crate::metrics::{QUERY_EXECUTE_TIME, increment_query_calls_by_date};
 use crate::parseable::{DEFAULT_TENANT, PARSEABLE, StreamNotFound};
 use crate::query::error::ExecuteError;
-use crate::query::resolve_stream_names;
 use crate::query::{
-    CountsRecord, CountsRequest, QUERY_SESSION, Query as LogicalQuery, QueryAdmissionGuard, execute,
+    CountsRecord, CountsRequest, QUERY_SESSION, Query as LogicalQuery, QueryAdmissionGuard,
+    execute, resolve_stream_names, verify_read_only_plan,
 };
 use crate::rbac::Users;
 use crate::rbac::policy::{MandatoryQueryFilters, mandatory_filters_for_session};
@@ -915,6 +915,7 @@ pub async fn into_query(
         return Err(QueryError::EmptyEndTime);
     }
     let raw_logical_plan = session_state.create_logical_plan(&query.query).await?;
+    verify_read_only_plan(&raw_logical_plan)?;
 
     Ok(crate::query::Query {
         raw_logical_plan,

@@ -39,7 +39,7 @@ use crate::{
     },
     option::Mode,
     parseable::PARSEABLE,
-    query::{QUERY_SESSION, execute, resolve_stream_names},
+    query::{QUERY_SESSION, execute, resolve_stream_names, verify_read_only_plan},
     tenants::TENANT_METADATA,
     utils::time::TimeRange,
     utils::{ConditionConfig, Conditions, LogicalOperator, WhereConfigOperator},
@@ -119,6 +119,7 @@ async fn execute_local_query(
         .map_err(|err| AlertError::CustomError(format!("Failed to create streams: {err}")))?;
 
     let raw_logical_plan = session_state.create_logical_plan(query).await?;
+    verify_read_only_plan(&raw_logical_plan)?;
     let query = crate::query::Query {
         raw_logical_plan: raw_logical_plan.clone(),
         time_range: time_range.clone(),
@@ -156,6 +157,7 @@ async fn execute_remote_query(
         .catalog
         .default_schema = tenant_id.as_deref().unwrap_or("public").to_owned();
     let raw_logical_plan = session_state.create_logical_plan(query).await?;
+    verify_read_only_plan(&raw_logical_plan)?;
 
     let query_request = Query {
         query: query.to_string(),

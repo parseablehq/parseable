@@ -60,7 +60,7 @@ use crate::alerts::target::{NotificationConfig, TARGETS};
 use crate::handlers::http::fetch_schema;
 use crate::metastore::MetastoreError;
 use crate::parseable::{DEFAULT_TENANT, PARSEABLE, StreamNotFound};
-use crate::query::{QUERY_SESSION, resolve_stream_names};
+use crate::query::{QUERY_SESSION, resolve_stream_names, verify_read_only_plan};
 use crate::rbac::Users;
 use crate::rbac::map::{SessionKey, sessions};
 use crate::rbac::policy::require_writer_access_for_session;
@@ -868,6 +868,7 @@ pub async fn get_number_of_agg_exprs(
         .create_logical_plan(query)
         .await
         .map_err(|err| AlertError::CustomError(format!("Failed to parse query: {err}")))?;
+    verify_read_only_plan(&logical_plan)?;
 
     // Check if the plan structure indicates an aggregate query
     let aggregate_count = get_number_of_agg_exprs_from_plan(&logical_plan)?;
@@ -1004,6 +1005,7 @@ pub async fn get_aggregate_projection(
         .create_logical_plan(query)
         .await
         .map_err(|err| AlertError::CustomError(format!("Failed to parse query: {err}")))?;
+    verify_read_only_plan(&logical_plan)?;
 
     // Check if the plan structure indicates an aggregate query
     _get_aggregate_projection(&logical_plan)

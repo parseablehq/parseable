@@ -26,10 +26,12 @@ use chrono::NaiveDateTime;
 use chrono::{DateTime, Duration, Utc};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::SchemaProvider;
+use datafusion::common::TableReference;
 use datafusion::common::{
     Column,
     tree_node::{Transformed, TreeNode, TreeNodeRecursion},
 };
+use datafusion::config::Dialect;
 use datafusion::error::DataFusionError;
 use datafusion::execution::disk_manager::DiskManager;
 use datafusion::execution::memory_pool::{FairSpillPool, TrackConsumersPool};
@@ -596,6 +598,15 @@ pub struct Query {
     pub mandatory_filters: MandatoryQueryFilters,
 }
 
+pub fn verify_read_only_plan(plan: &LogicalPlan) -> Result<(), DataFusionError> {
+    SQLOptions::new()
+        .with_allow_ddl(false)
+        .with_allow_dml(false)
+        .with_allow_copy(false)
+        .with_allow_statements(false)
+        .verify_plan(plan)
+}
+
 impl Query {
     // create session context for this query
     pub fn create_session_context(storage: Arc<dyn ObjectStorageProvider>) -> SessionContext {
@@ -653,6 +664,9 @@ impl Query {
             // default value is 8192
             .with_batch_size(PARSEABLE.options.execution_batch_size)
             .with_target_partitions(PARSEABLE.options.target_partitions as usize);
+
+        // Use PostgreSQL dialect for SQL executionF to support PostgreSQL syntax only
+        config.options_mut().sql_parser.dialect = Dialect::PostgreSQL;
 
         // Pushdown filters allows DF to push the filters as far down in the plan as possible
         // and thus, reducing the number of rows decoded
@@ -1541,6 +1555,11 @@ pub fn resolve_stream_names(sql: &str) -> Result<Vec<String>, anyhow::Error> {
     let (table_refs, _) = resolve_table_references(&statement, true)?;
     let mut tables = Vec::new();
     for table in table_refs {
+        if !matches!(table, TableReference::Bare { .. }) {
+            return Err(anyhow::anyhow!(
+                "Catalog or schema-qualified table references are not allowed"
+            ));
+        }
         tables.push(table.table().to_string());
     }
     Ok(tables)
@@ -1912,9 +1931,22 @@ mod tests {
     use crate::query::error::ExecuteError;
     use crate::query::{
         CountConditions, CountsRequest, MAX_COUNT_BINS, flatten_objects_for_count,
-        resolve_stream_names,
+        resolve_stream_names, verify_read_only_plan,
     };
     use crate::utils::time::TimeRange;
+
+    #[tokio::test]
+    async fn read_only_plan_rejects_session_changes() {
+        let state = datafusion::prelude::SessionContext::new().state();
+        let plan = state
+            .create_logical_plan("SET datafusion.execution.batch_size = 100")
+            .await
+            .unwrap();
+        assert!(matches!(
+            verify_read_only_plan(&plan),
+            Err(DataFusionError::Plan(_))
+        ));
+    }
 
     #[test]
     fn default_query_pool_matches_main() {
