@@ -27,7 +27,7 @@ use super::{
     map::{SessionKey, read_user_groups, rls_policies, roles},
     role::{
         ParseableResourceType,
-        model::{DefaultPrivilege, RlsPolicy, RlsPolicyStatus, Role, RowPolicy},
+        model::{DefaultPrivilege, RlsPolicy, Role, RowPolicy},
     },
     role_for,
 };
@@ -394,9 +394,6 @@ pub async fn validate_role_rls_references(
         let policy = tenant_policies
             .get(policy_id)
             .ok_or_else(|| format!("RLS policy '{policy_id}' does not exist"))?;
-        if policy.status != RlsPolicyStatus::Enabled {
-            return Err(format!("RLS policy '{}' is disabled", policy.name));
-        }
         match resource {
             Some(ParseableResourceType::Stream(dataset)) if dataset == &policy.dataset => {}
             _ => {
@@ -557,9 +554,7 @@ pub fn stream_has_any_rls_policy(tenant_id: &Option<String>, stream: &str) -> Re
             }
             tenant_policies
                 .and_then(|policies| policies.get(policy_id))
-                .is_some_and(|policy| {
-                    policy.dataset == stream && policy.status == RlsPolicyStatus::Enabled
-                })
+                .is_some_and(|policy| policy.dataset == stream)
         })
     }))
 }
@@ -630,9 +625,6 @@ fn mandatory_filters(
                         let policy = tenant_policies
                             .and_then(|policies| policies.get(policy_id))
                             .ok_or_else(|| format!("RLS policy '{policy_id}' does not exist"))?;
-                        if policy.status != RlsPolicyStatus::Enabled {
-                            return Err(format!("RLS policy '{}' is disabled", policy.name));
-                        }
                         if policy.dataset != **stream {
                             return Err(format!(
                                 "RLS policy '{}' does not apply to dataset '{}'",

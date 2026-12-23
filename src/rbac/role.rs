@@ -259,13 +259,6 @@ pub mod model {
         }
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-    #[serde(rename_all = "lowercase")]
-    pub enum RlsPolicyStatus {
-        Enabled,
-        Disabled,
-    }
-
     #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub struct RlsPolicy {
@@ -274,7 +267,6 @@ pub mod model {
         pub dataset: String,
         #[serde(flatten)]
         pub policy: RowPolicy,
-        pub status: RlsPolicyStatus,
         pub created_by: String,
         pub created_on: DateTime<Utc>,
         pub updated_on: DateTime<Utc>,
