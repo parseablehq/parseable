@@ -46,7 +46,7 @@ pub fn mandatory_filters_cache_identity(filters: &MandatoryQueryFilters) -> u64 
     hasher.finish()
 }
 
-/// Reject explicit equality/IN values that a finite allow-list excludes or a deny-list removes.
+/// Reject explicit equality/IN values that a finite allow-list excludes.
 /// Complex policies remain enforced as filters, but are not treated as statically enumerable.
 pub fn validate_query_against_mandatory_filters(
     plan: &LogicalPlan,
@@ -63,17 +63,9 @@ pub fn validate_query_against_mandatory_filters(
     let Some(filter) = filters.get(&stream) else {
         return Ok(());
     };
-    let (allow, deny) = split_policy_filter(filter);
-    let finite_allow = equality_union(allow);
-    let mut denied = HashMap::<String, HashSet<String>>::new();
-    if let Some(deny) = deny {
-        let mut candidate = HashMap::new();
-        if collect_equality_union(deny, &mut candidate) {
-            denied = candidate;
-        }
-    }
+    let finite_allow = equality_union(filter);
 
-    if let Some(rejection) = find_rejection_in_plan(plan, &stream, &finite_allow, &denied) {
+    if let Some(rejection) = find_rejection_in_plan(plan, &stream, &finite_allow) {
         return Err(rejection.message());
     }
     Ok(())
@@ -93,19 +85,9 @@ pub fn validate_conditions_against_mandatory_filters(
     let Some(filter) = filters.get(stream) else {
         return Ok(());
     };
-    let (allow, deny) = split_policy_filter(filter);
-    let finite_allow = equality_union(allow);
-    let mut denied = HashMap::<String, HashSet<String>>::new();
-    if let Some(deny) = deny {
-        let mut candidate = HashMap::new();
-        if collect_equality_union(deny, &mut candidate) {
-            denied = candidate;
-        }
-    }
+    let finite_allow = equality_union(filter);
 
-    if let Some(rejection) =
-        find_rejection_in_conditions(conditions, schema, &finite_allow, &denied)?
-    {
+    if let Some(rejection) = find_rejection_in_conditions(conditions, schema, &finite_allow)? {
         return Err(rejection.message());
     }
     Ok(())
@@ -115,7 +97,6 @@ fn find_rejection_in_conditions(
     conditions: &Conditions,
     schema: &Schema,
     finite_allow: &Option<(String, HashSet<String>)>,
-    denied: &HashMap<String, HashSet<String>>,
 ) -> Result<Option<PolicyRejection>, String> {
     for condition in &conditions.condition_config {
         if condition.operator != WhereConfigOperator::Equal
@@ -128,8 +109,7 @@ fn find_rejection_in_conditions(
         }
         let policy_controls_column = finite_allow
             .as_ref()
-            .is_some_and(|(column, _)| column == &condition.column)
-            || denied.contains_key(&condition.column);
+            .is_some_and(|(column, _)| column == &condition.column);
         if !policy_controls_column {
             continue;
         }
@@ -155,15 +135,13 @@ fn find_rejection_in_conditions(
             condition.column.clone(),
             std::slice::from_ref(&value),
             finite_allow,
-            denied,
         ) {
             return Ok(Some(rejection));
         }
     }
 
     for group in conditions.groups.as_deref().unwrap_or_default() {
-        if let Some(rejection) = find_rejection_in_conditions(group, schema, finite_allow, denied)?
-        {
+        if let Some(rejection) = find_rejection_in_conditions(group, schema, finite_allow)? {
             return Ok(Some(rejection));
         }
     }
@@ -173,22 +151,14 @@ fn find_rejection_in_conditions(
 
 enum PolicyRejection {
     NotAllowed { column: String, value: String },
-    Denied { column: String, value: String },
 }
 
 impl PolicyRejection {
     fn message(self) -> String {
         match self {
-            Self::NotAllowed { column, value } => {
-                format!(
-                    "the query requests value '{value}' for column '{column}', but your RLS policy does not allow it. Remove this value from the filter or ask an administrator to update your access."
-                )
-            }
-            Self::Denied { column, value } => {
-                format!(
-                    "the query requests value '{value}' for column '{column}', but your RLS policy explicitly denies it. Remove this value from the filter or ask an administrator to update your access."
-                )
-            }
+            Self::NotAllowed { column, value } => format!(
+                "the query requests value '{value}' for column '{column}', but your RLS policy does not allow it. Remove this value from the filter or ask an administrator to update your access."
+            ),
         }
     }
 }
@@ -208,16 +178,6 @@ fn single_table_scan(plan: &LogicalPlan) -> Option<String> {
     } else {
         None
     }
-}
-
-fn split_policy_filter(filter: &Expr) -> (&Expr, Option<&Expr>) {
-    if let Expr::BinaryExpr(binary) = filter
-        && binary.op == Operator::And
-        && let Expr::IsNotTrue(deny) = binary.right.as_ref()
-    {
-        return (binary.left.as_ref(), Some(deny.as_ref()));
-    }
-    (filter, None)
 }
 
 fn equality_union(expression: &Expr) -> Option<(String, HashSet<String>)> {
@@ -257,7 +217,6 @@ fn find_rejection_in_plan(
     plan: &LogicalPlan,
     policy_stream: &str,
     finite_allow: &Option<(String, HashSet<String>)>,
-    denied: &HashMap<String, HashSet<String>>,
 ) -> Option<PolicyRejection> {
     let mut rejection = None;
     plan.apply_with_subqueries(|plan| {
@@ -266,7 +225,7 @@ fn find_rejection_in_plan(
             && let LogicalPlan::TableScan(scan) = filter.input.as_ref()
             && scan.table_name.table() == policy_stream
         {
-            rejection = find_rejection_in_expr(&filter.predicate, finite_allow, denied);
+            rejection = find_rejection_in_expr(&filter.predicate, finite_allow);
         }
         Ok(TreeNodeRecursion::Continue)
     })
@@ -277,22 +236,21 @@ fn find_rejection_in_plan(
 fn find_rejection_in_expr(
     expression: &Expr,
     finite_allow: &Option<(String, HashSet<String>)>,
-    denied: &HashMap<String, HashSet<String>>,
 ) -> Option<PolicyRejection> {
     match expression {
-        Expr::Alias(alias) => find_rejection_in_expr(&alias.expr, finite_allow, denied),
+        Expr::Alias(alias) => find_rejection_in_expr(&alias.expr, finite_allow),
         Expr::BinaryExpr(binary) if binary.op == Operator::And => {
-            find_rejection_in_expr(&binary.left, finite_allow, denied)
-                .or_else(|| find_rejection_in_expr(&binary.right, finite_allow, denied))
+            find_rejection_in_expr(&binary.left, finite_allow)
+                .or_else(|| find_rejection_in_expr(&binary.right, finite_allow))
         }
         Expr::BinaryExpr(binary) if binary.op == Operator::Or => {
-            find_rejection_in_expr(&binary.left, finite_allow, denied)
-                .or_else(|| find_rejection_in_expr(&binary.right, finite_allow, denied))
+            find_rejection_in_expr(&binary.left, finite_allow)
+                .or_else(|| find_rejection_in_expr(&binary.right, finite_allow))
         }
         Expr::Not(_) => None,
         _ => {
             let (column, values) = requested_values(expression)?;
-            reject_requested_values(column, &values, finite_allow, denied)
+            reject_requested_values(column, &values, finite_allow)
         }
     }
 }
@@ -326,7 +284,6 @@ fn reject_requested_values(
     column: String,
     values: &[String],
     finite_allow: &Option<(String, HashSet<String>)>,
-    denied: &HashMap<String, HashSet<String>>,
 ) -> Option<PolicyRejection> {
     let allowed_values = finite_allow
         .as_ref()
@@ -338,15 +295,6 @@ fn reject_requested_values(
         return Some(PolicyRejection::NotAllowed {
             column,
             value: disallowed_value.clone(),
-        });
-    }
-
-    if let Some(denied_values) = denied.get(&column)
-        && let Some(denied_value) = values.iter().find(|value| denied_values.contains(*value))
-    {
-        return Some(PolicyRejection::Denied {
-            column,
-            value: denied_value.clone(),
         });
     }
 
@@ -437,7 +385,7 @@ pub async fn validate_rls_policy(
         return Err("RLS policy dataset cannot be empty".to_string());
     }
     if policy.policy.is_empty() {
-        return Err("RLS policy must contain at least one allow or deny condition".to_string());
+        return Err("RLS policy must contain at least one allow condition".to_string());
     }
     if !PARSEABLE
         .check_or_load_stream(&policy.dataset, tenant_id)
@@ -716,31 +664,14 @@ fn compile_effective_policy(policies: &[&RowPolicy], schema: &Schema) -> Result<
 }
 
 fn compile_policy(policy: &RowPolicy, schema: &Schema) -> Result<Expr, String> {
-    let allow = if policy.allow.is_empty() {
-        lit(true)
-    } else {
-        policy
-            .allow
-            .iter()
-            .map(|conditions| compile_conditions(conditions, schema))
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .reduce(Expr::or)
-            .ok_or_else(|| "RLS policy has no effective allow condition".to_string())?
-    };
-
-    let deny = policy
-        .deny
+    policy
+        .allow
         .iter()
         .map(|conditions| compile_conditions(conditions, schema))
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
-        .reduce(Expr::or);
-
-    Ok(match deny {
-        Some(deny) => allow.and(deny.is_not_true()),
-        None => allow,
-    })
+        .reduce(Expr::or)
+        .ok_or_else(|| "RLS policy has no effective allow condition".to_string())
 }
 
 fn compile_conditions(conditions: &Conditions, schema: &Schema) -> Result<Expr, String> {
@@ -941,7 +872,6 @@ mod tests {
                 condition("env", WhereConfigOperator::Equal, Some("staging")),
                 condition("env", WhereConfigOperator::Equal, Some("prod")),
             ],
-            deny: vec![],
         };
 
         let rendered = compile_effective_policy(&[&policy], &schema())
@@ -953,25 +883,9 @@ mod tests {
     }
 
     #[test]
-    fn deny_uses_is_not_true_so_null_rows_survive() {
-        let policy = RowPolicy {
-            allow: vec![],
-            deny: vec![condition(
-                "env",
-                WhereConfigOperator::Equal,
-                Some("staging"),
-            )],
-        };
-
-        let expression = compile_effective_policy(&[&policy], &schema()).unwrap();
-        assert!(expression.to_string().contains("IS NOT TRUE"));
-    }
-
-    #[test]
     fn unrestricted_privilege_wins_over_other_row_policies() {
         let policy = RowPolicy {
-            allow: vec![],
-            deny: vec![condition(
+            allow: vec![condition(
                 "env",
                 WhereConfigOperator::Equal,
                 Some("staging"),
@@ -983,33 +897,9 @@ mod tests {
     }
 
     #[test]
-    fn multiple_deny_groups_are_combined_with_or() {
-        let policy = RowPolicy {
-            allow: vec![],
-            deny: vec![
-                condition("env", WhereConfigOperator::Equal, Some("prod")),
-                condition("env", WhereConfigOperator::Equal, Some("internal")),
-            ],
-        };
-
-        let rendered = compile_effective_policy(&[&policy], &schema())
-            .unwrap()
-            .to_string();
-        assert!(rendered.contains("env = Utf8(\"prod\")"));
-        assert!(rendered.contains("OR"));
-        assert!(rendered.contains("env = Utf8(\"internal\")"));
-        assert!(rendered.contains("IS NOT TRUE"));
-    }
-
-    #[test]
     fn policies_from_multiple_roles_are_combined_as_independent_grants() {
-        let deny_staging = RowPolicy {
-            allow: vec![],
-            deny: vec![condition(
-                "env",
-                WhereConfigOperator::Equal,
-                Some("staging"),
-            )],
+        let allow_prod = RowPolicy {
+            allow: vec![condition("env", WhereConfigOperator::Equal, Some("prod"))],
         };
         let allow_staging = RowPolicy {
             allow: vec![condition(
@@ -1017,59 +907,15 @@ mod tests {
                 WhereConfigOperator::Equal,
                 Some("staging"),
             )],
-            deny: vec![],
         };
 
-        let rendered = compile_effective_policy(&[&deny_staging, &allow_staging], &schema())
+        let rendered = compile_effective_policy(&[&allow_prod, &allow_staging], &schema())
             .unwrap()
             .to_string();
 
-        assert!(rendered.contains("IS NOT TRUE"));
+        assert!(rendered.contains("env = Utf8(\"prod\")"));
+        assert!(rendered.contains("env = Utf8(\"staging\")"));
         assert!(rendered.contains(" OR "));
-    }
-
-    #[test]
-    fn deny_can_subtract_from_allow() {
-        let policy = RowPolicy {
-            allow: vec![Conditions {
-                operator: Some(LogicalOperator::Or),
-                condition_config: vec![
-                    condition("level", WhereConfigOperator::Equal, Some("info"))
-                        .condition_config
-                        .into_iter()
-                        .next()
-                        .unwrap(),
-                    condition("level", WhereConfigOperator::Equal, Some("debug"))
-                        .condition_config
-                        .into_iter()
-                        .next()
-                        .unwrap(),
-                ],
-                groups: None,
-            }],
-            deny: vec![Conditions {
-                operator: Some(LogicalOperator::Or),
-                condition_config: vec![
-                    condition("level", WhereConfigOperator::Equal, Some("debug"))
-                        .condition_config
-                        .into_iter()
-                        .next()
-                        .unwrap(),
-                    condition("level", WhereConfigOperator::Equal, Some("warn"))
-                        .condition_config
-                        .into_iter()
-                        .next()
-                        .unwrap(),
-                ],
-                groups: None,
-            }],
-        };
-
-        let rendered = compile_effective_policy(&[&policy], &schema())
-            .unwrap()
-            .to_string();
-        assert!(rendered.contains("level = Utf8(\"debug\")"));
-        assert!(rendered.contains("IS NOT TRUE"));
     }
 
     #[test]
@@ -1080,7 +926,6 @@ mod tests {
                 WhereConfigOperator::Equal,
                 Some("value"),
             )],
-            deny: vec![],
         };
 
         let error = compile_effective_policy(&[&policy], &schema()).unwrap_err();
@@ -1095,7 +940,6 @@ mod tests {
                 WhereConfigOperator::Equal,
                 Some("not-a-number"),
             )],
-            deny: vec![],
         };
 
         let error = compile_effective_policy(&[&policy], &schema()).unwrap_err();
@@ -1104,10 +948,7 @@ mod tests {
 
     #[test]
     fn empty_policy_is_rejected() {
-        let policy = RowPolicy {
-            allow: vec![],
-            deny: vec![],
-        };
+        let policy = RowPolicy { allow: vec![] };
         assert!(policy.is_empty());
     }
 
@@ -1163,7 +1004,6 @@ mod tests {
     async fn explicit_value_outside_allow_list_is_rejected() {
         let policy = RowPolicy {
             allow: vec![condition("level", WhereConfigOperator::Equal, Some("info"))],
-            deny: vec![],
         };
         let filter = compile_effective_policy(&[&policy], &schema()).unwrap();
         let plan = query_plan("SELECT * FROM logs WHERE level = 'warn'", &["logs"]).await;
@@ -1175,29 +1015,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn explicit_denied_value_is_rejected() {
-        let policy = RowPolicy {
-            allow: vec![],
-            deny: vec![condition(
-                "level",
-                WhereConfigOperator::Equal,
-                Some("debug"),
-            )],
-        };
-        let filter = compile_effective_policy(&[&policy], &schema()).unwrap();
-        let plan = query_plan("SELECT * FROM logs WHERE level IN ('debug')", &["logs"]).await;
-        let filters = HashMap::from([("logs".to_string(), filter)]);
-
-        let error = validate_query_against_mandatory_filters(&plan, &filters).unwrap_err();
-        assert!(error.contains("requests value 'debug' for column 'level'"));
-        assert!(error.contains("RLS policy explicitly denies it"));
-    }
-
-    #[tokio::test]
     async fn mixed_in_list_with_hidden_value_is_rejected() {
         let policy = RowPolicy {
             allow: vec![condition("env", WhereConfigOperator::Equal, Some("prod"))],
-            deny: vec![],
         };
         let filter = compile_effective_policy(&[&policy], &schema()).unwrap();
         let plan = query_plan(
@@ -1215,7 +1035,6 @@ mod tests {
     fn structured_count_condition_with_hidden_value_is_rejected() {
         let policy = RowPolicy {
             allow: vec![condition("level", WhereConfigOperator::Equal, Some("warn"))],
-            deny: vec![],
         };
         let filter = compile_effective_policy(&[&policy], &schema()).unwrap();
         let filters = HashMap::from([("logs".to_string(), filter)]);
@@ -1232,7 +1051,6 @@ mod tests {
     fn unrelated_list_count_condition_remains_supported() {
         let policy = RowPolicy {
             allow: vec![condition("env", WhereConfigOperator::Equal, Some("prod"))],
-            deny: vec![],
         };
         let filter = compile_effective_policy(&[&policy], &schema()).unwrap();
         let filters = HashMap::from([("logs".to_string(), filter)]);
@@ -1252,78 +1070,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn negated_denied_value_is_not_rejected() {
-        let policy = RowPolicy {
-            allow: vec![],
-            deny: vec![condition("env", WhereConfigOperator::Equal, Some("prod"))],
-        };
-        let filter = compile_effective_policy(&[&policy], &schema()).unwrap();
-        let plan = query_plan("SELECT * FROM logs WHERE NOT (env = 'prod')", &["logs"]).await;
-        let filters = HashMap::from([("logs".to_string(), filter)]);
-
-        validate_query_against_mandatory_filters(&plan, &filters).unwrap();
-    }
-
-    #[tokio::test]
-    async fn or_with_denied_branch_is_rejected() {
-        let policy = RowPolicy {
-            allow: vec![],
-            deny: vec![condition(
-                "env",
-                WhereConfigOperator::Equal,
-                Some("staging"),
-            )],
-        };
-        let filter = compile_effective_policy(&[&policy], &schema()).unwrap();
-        let plan = query_plan(
-            "SELECT * FROM logs WHERE env = 'staging' OR level = 'api'",
-            &["logs"],
-        )
-        .await;
-        let filters = HashMap::from([("logs".to_string(), filter)]);
-
-        let error = validate_query_against_mandatory_filters(&plan, &filters).unwrap_err();
-        assert!(error.contains("requests value 'staging' for column 'env'"));
-    }
-
-    #[tokio::test]
-    async fn or_is_rejected_when_every_branch_is_denied() {
-        let policy = RowPolicy {
-            allow: vec![],
-            deny: vec![Conditions {
-                operator: Some(LogicalOperator::Or),
-                condition_config: vec![
-                    condition("env", WhereConfigOperator::Equal, Some("staging"))
-                        .condition_config
-                        .into_iter()
-                        .next()
-                        .unwrap(),
-                    condition("level", WhereConfigOperator::Equal, Some("api"))
-                        .condition_config
-                        .into_iter()
-                        .next()
-                        .unwrap(),
-                ],
-                groups: None,
-            }],
-        };
-        let filter = compile_effective_policy(&[&policy], &schema()).unwrap();
-        let plan = query_plan(
-            "SELECT * FROM logs WHERE env = 'staging' OR level = 'api'",
-            &["logs"],
-        )
-        .await;
-        let filters = HashMap::from([("logs".to_string(), filter)]);
-
-        let error = validate_query_against_mandatory_filters(&plan, &filters).unwrap_err();
-        assert!(error.contains("denies"));
-    }
-
-    #[tokio::test]
     async fn predicates_on_another_joined_table_are_not_rejected() {
         let policy = RowPolicy {
             allow: vec![condition("env", WhereConfigOperator::Equal, Some("prod"))],
-            deny: vec![],
         };
         let filter = compile_effective_policy(&[&policy], &schema()).unwrap();
         let plan = query_plan(
@@ -1340,7 +1089,6 @@ mod tests {
     async fn predicates_on_renamed_columns_are_not_rejected() {
         let policy = RowPolicy {
             allow: vec![condition("env", WhereConfigOperator::Equal, Some("prod"))],
-            deny: vec![],
         };
         let filter = compile_effective_policy(&[&policy], &schema()).unwrap();
         let plan = query_plan(
@@ -1357,7 +1105,6 @@ mod tests {
     async fn scalar_subqueries_are_inspected_without_panicking() {
         let policy = RowPolicy {
             allow: vec![condition("env", WhereConfigOperator::Equal, Some("prod"))],
-            deny: vec![],
         };
         let filter = compile_effective_policy(&[&policy], &schema()).unwrap();
         let plan = query_plan("SELECT (SELECT COUNT(*) FROM logs) AS n", &["logs"]).await;

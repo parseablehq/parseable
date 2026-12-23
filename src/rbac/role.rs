@@ -249,13 +249,11 @@ pub mod model {
     pub struct RowPolicy {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub allow: Vec<Conditions>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        pub deny: Vec<Conditions>,
     }
 
     impl RowPolicy {
         pub fn is_empty(&self) -> bool {
-            self.allow.is_empty() && self.deny.is_empty()
+            self.allow.is_empty()
         }
     }
 
@@ -547,7 +545,7 @@ pub mod model {
 #[cfg(test)]
 mod tests {
     use super::{Action, ParseableResourceType, Permission, RoleBuilder};
-    use crate::rbac::role::model::DefaultPrivilege;
+    use crate::rbac::role::model::{DefaultPrivilege, RlsPolicyRequest};
 
     #[test]
     fn llm_reader_does_not_receive_stream_or_alert_permissions() {
@@ -617,9 +615,21 @@ mod tests {
         let value = serde_json::json!([{
             "privilege": "reader",
             "resource": { "stream": "logs" },
-            "rowPolicy": { "allow": [], "deny": [] }
+            "rowPolicy": { "allow": [] }
         }]);
 
         assert!(serde_json::from_value::<crate::rbac::role::model::Role>(value).is_err());
+    }
+
+    #[test]
+    fn rls_policy_request_rejects_deny_list() {
+        let value = serde_json::json!({
+            "name": "production logs",
+            "dataset": "logs",
+            "allow": [],
+            "deny": []
+        });
+
+        assert!(serde_json::from_value::<RlsPolicyRequest>(value).is_err());
     }
 }
