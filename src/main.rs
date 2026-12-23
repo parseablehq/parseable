@@ -45,11 +45,11 @@ async fn main() -> anyhow::Result<()> {
     init_logger();
 
     #[cfg(all(not(target_env = "msvc"), not(feature = "hotpath")))]
-    use tikv_jemallocator::Jemalloc;
+    use mimalloc::MiMalloc;
 
     #[cfg(all(not(target_env = "msvc"), not(feature = "hotpath")))]
     #[global_allocator]
-    static GLOBAL: Jemalloc = Jemalloc;
+    static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
     // Install the rustls crypto provider before any TLS operations.
     // This is required for rustls 0.23+ which needs an explicit crypto provider.

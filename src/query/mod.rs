@@ -234,29 +234,6 @@ async fn monitor_memory_pressure(
     }
 }
 
-#[cfg(not(target_env = "msvc"))]
-fn reclaim_allocator_memory() {
-    let Ok(narenas) = tikv_jemalloc_ctl::arenas::narenas::read() else {
-        return;
-    };
-
-    for arena in 0..narenas {
-        let name = format!("arena.{arena}.purge\0");
-        unsafe {
-            let _ = tikv_jemalloc_sys::mallctl(
-                name.as_ptr().cast(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                0,
-            );
-        }
-    }
-}
-
-#[cfg(target_env = "msvc")]
-fn reclaim_allocator_memory() {}
-
 /// Holds a query execution slot until result serialization has released its memory.
 pub struct QueryAdmissionGuard {
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -278,14 +255,7 @@ impl Drop for QueryAdmissionGuard {
         let Some(permit) = self.permit.take() else {
             return;
         };
-        let reclaim_memory = self.cancelled_for_memory_pressure.load(Ordering::Acquire);
         drop(permit);
-
-        if reclaim_memory {
-            QUERY_RUNTIME.spawn(async {
-                let _ = tokio::task::spawn_blocking(reclaim_allocator_memory).await;
-            });
-        }
     }
 }
 
