@@ -79,6 +79,95 @@ pub fn validate_query_against_mandatory_filters(
     Ok(())
 }
 
+/// Reject explicit values in structured API filters that the row policy does not permit.
+///
+/// Counts and other structured endpoints generate aggregate SQL whose plan can contain repeated
+/// scans or CTEs. Validating the original conditions keeps their authorization behavior aligned
+/// with direct SQL queries without depending on that generated plan shape.
+pub fn validate_conditions_against_mandatory_filters(
+    stream: &str,
+    conditions: &Conditions,
+    schema: &Schema,
+    filters: &MandatoryQueryFilters,
+) -> Result<(), String> {
+    let Some(filter) = filters.get(stream) else {
+        return Ok(());
+    };
+    let (allow, deny) = split_policy_filter(filter);
+    let finite_allow = equality_union(allow);
+    let mut denied = HashMap::<String, HashSet<String>>::new();
+    if let Some(deny) = deny {
+        let mut candidate = HashMap::new();
+        if collect_equality_union(deny, &mut candidate) {
+            denied = candidate;
+        }
+    }
+
+    if let Some(rejection) =
+        find_rejection_in_conditions(conditions, schema, &finite_allow, &denied)?
+    {
+        return Err(rejection.message());
+    }
+    Ok(())
+}
+
+fn find_rejection_in_conditions(
+    conditions: &Conditions,
+    schema: &Schema,
+    finite_allow: &Option<(String, HashSet<String>)>,
+    denied: &HashMap<String, HashSet<String>>,
+) -> Result<Option<PolicyRejection>, String> {
+    for condition in &conditions.condition_config {
+        if condition.operator != WhereConfigOperator::Equal
+            || condition
+                .column_type
+                .as_deref()
+                .is_some_and(|column_type| column_type.starts_with("list"))
+        {
+            continue;
+        }
+        let policy_controls_column = finite_allow
+            .as_ref()
+            .is_some_and(|(column, _)| column == &condition.column)
+            || denied.contains_key(&condition.column);
+        if !policy_controls_column {
+            continue;
+        }
+        let Some(raw_value) = condition.value.clone() else {
+            continue;
+        };
+        let field = schema
+            .field_with_name(&condition.column)
+            .map_err(|_| format!("rowPolicy references unknown column '{}'", condition.column))?;
+        let value =
+            ScalarValue::try_from_string(raw_value, field.data_type()).map_err(|error| {
+                format!(
+                    "invalid value for rowPolicy column '{}' of type {}: {error}",
+                    condition.column,
+                    field.data_type()
+                )
+            })?;
+        let value = scalar_value_text(&value);
+        if let Some(rejection) = reject_requested_values(
+            condition.column.clone(),
+            std::slice::from_ref(&value),
+            finite_allow,
+            denied,
+        ) {
+            return Ok(Some(rejection));
+        }
+    }
+
+    for group in conditions.groups.as_deref().unwrap_or_default() {
+        if let Some(rejection) = find_rejection_in_conditions(group, schema, finite_allow, denied)?
+        {
+            return Ok(Some(rejection));
+        }
+    }
+
+    Ok(None)
+}
+
 enum PolicyRejection {
     NotAllowed { column: String, value: String },
     Denied { column: String, value: String },
@@ -88,10 +177,14 @@ impl PolicyRejection {
     fn message(self) -> String {
         match self {
             Self::NotAllowed { column, value } => {
-                format!("unauthorized row-policy value: column '{column}' does not allow '{value}'")
+                format!(
+                    "the query requests value '{value}' for column '{column}', but your row policy does not allow it. Remove this value from the filter or ask an administrator to update your access."
+                )
             }
             Self::Denied { column, value } => {
-                format!("unauthorized row-policy value: column '{column}' denies '{value}'")
+                format!(
+                    "the query requests value '{value}' for column '{column}', but your row policy explicitly denies it. Remove this value from the filter or ask an administrator to update your access."
+                )
             }
         }
     }
@@ -190,12 +283,8 @@ fn find_rejection_in_expr(
                 .or_else(|| find_rejection_in_expr(&binary.right, finite_allow, denied))
         }
         Expr::BinaryExpr(binary) if binary.op == Operator::Or => {
-            let left = find_rejection_in_expr(&binary.left, finite_allow, denied);
-            let right = find_rejection_in_expr(&binary.right, finite_allow, denied);
-            match (left, right) {
-                (Some(rejection), Some(_)) => Some(rejection),
-                _ => None,
-            }
+            find_rejection_in_expr(&binary.left, finite_allow, denied)
+                .or_else(|| find_rejection_in_expr(&binary.right, finite_allow, denied))
         }
         Expr::Not(_) => None,
         _ => {
@@ -240,26 +329,21 @@ fn reject_requested_values(
         .as_ref()
         .filter(|(allow_column, _)| column == *allow_column)
         .map(|(_, allowed)| allowed);
-    let allowed_candidates = values
-        .iter()
-        .filter(|value| allowed_values.is_none_or(|allowed| allowed.contains(*value)))
-        .collect::<Vec<_>>();
-
-    if allowed_candidates.is_empty() && allowed_values.is_some() {
+    if let Some(disallowed_value) =
+        allowed_values.and_then(|allowed| values.iter().find(|value| !allowed.contains(*value)))
+    {
         return Some(PolicyRejection::NotAllowed {
             column,
-            value: values[0].clone(),
+            value: disallowed_value.clone(),
         });
     }
 
     if let Some(denied_values) = denied.get(&column)
-        && allowed_candidates
-            .iter()
-            .all(|value| denied_values.contains(*value))
+        && let Some(denied_value) = values.iter().find(|value| denied_values.contains(*value))
     {
         return Some(PolicyRejection::Denied {
             column,
-            value: (*allowed_candidates[0]).clone(),
+            value: denied_value.clone(),
         });
     }
 
@@ -316,7 +400,7 @@ pub async fn validate_role_policy(role: &Role, tenant_id: &Option<String>) -> Re
             });
         if has_unrestricted_privilege {
             return Err(format!(
-                "role grants both unrestricted and row-policy access to stream '{stream}'"
+                "cannot restrict dataset '{stream}' by row because this role already grants unrestricted access through another privilege (such as Editor). Remove the unrestricted privilege before adding a row policy."
             ));
         }
     }
@@ -1078,7 +1162,8 @@ mod tests {
         ]);
 
         let error = validate_role_policy(&role, &None).await.unwrap_err();
-        assert!(error.contains("both unrestricted and row-policy access"));
+        assert!(error.contains("already grants unrestricted access"));
+        assert!(error.contains("Remove the unrestricted privilege"));
     }
 
     #[tokio::test]
@@ -1092,7 +1177,8 @@ mod tests {
         let filters = HashMap::from([("logs".to_string(), filter)]);
 
         let error = validate_query_against_mandatory_filters(&plan, &filters).unwrap_err();
-        assert!(error.contains("column 'level' does not allow 'warn'"));
+        assert!(error.contains("requests value 'warn' for column 'level'"));
+        assert!(error.contains("row policy does not allow it"));
     }
 
     #[tokio::test]
@@ -1110,11 +1196,12 @@ mod tests {
         let filters = HashMap::from([("logs".to_string(), filter)]);
 
         let error = validate_query_against_mandatory_filters(&plan, &filters).unwrap_err();
-        assert!(error.contains("column 'level' denies 'debug'"));
+        assert!(error.contains("requests value 'debug' for column 'level'"));
+        assert!(error.contains("row policy explicitly denies it"));
     }
 
     #[tokio::test]
-    async fn mixed_in_list_with_visible_value_is_allowed() {
+    async fn mixed_in_list_with_hidden_value_is_rejected() {
         let policy = RowPolicy {
             allow: vec![condition("env", WhereConfigOperator::Equal, Some("prod"))],
             deny: vec![],
@@ -1127,7 +1214,48 @@ mod tests {
         .await;
         let filters = HashMap::from([("logs".to_string(), filter)]);
 
-        validate_query_against_mandatory_filters(&plan, &filters).unwrap();
+        let error = validate_query_against_mandatory_filters(&plan, &filters).unwrap_err();
+        assert!(error.contains("requests value 'staging' for column 'env'"));
+    }
+
+    #[test]
+    fn structured_count_condition_with_hidden_value_is_rejected() {
+        let policy = RowPolicy {
+            allow: vec![condition("level", WhereConfigOperator::Equal, Some("warn"))],
+            deny: vec![],
+        };
+        let filter = compile_effective_policy(&[&policy], &schema()).unwrap();
+        let filters = HashMap::from([("logs".to_string(), filter)]);
+        let requested = condition("level", WhereConfigOperator::Equal, Some("error"));
+
+        let error =
+            validate_conditions_against_mandatory_filters("logs", &requested, &schema(), &filters)
+                .unwrap_err();
+
+        assert!(error.contains("requests value 'error' for column 'level'"));
+    }
+
+    #[test]
+    fn unrelated_list_count_condition_remains_supported() {
+        let policy = RowPolicy {
+            allow: vec![condition("env", WhereConfigOperator::Equal, Some("prod"))],
+            deny: vec![],
+        };
+        let filter = compile_effective_policy(&[&policy], &schema()).unwrap();
+        let filters = HashMap::from([("logs".to_string(), filter)]);
+        let requested = Conditions {
+            operator: Some(LogicalOperator::And),
+            condition_config: vec![ConditionConfig {
+                column: "tags".to_string(),
+                operator: WhereConfigOperator::Contains,
+                value: Some("production".to_string()),
+                column_type: Some("list[string]".to_string()),
+            }],
+            groups: None,
+        };
+
+        validate_conditions_against_mandatory_filters("logs", &requested, &schema(), &filters)
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1144,7 +1272,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn visible_or_branch_avoids_false_rejection() {
+    async fn or_with_denied_branch_is_rejected() {
         let policy = RowPolicy {
             allow: vec![],
             deny: vec![condition(
@@ -1161,7 +1289,8 @@ mod tests {
         .await;
         let filters = HashMap::from([("logs".to_string(), filter)]);
 
-        validate_query_against_mandatory_filters(&plan, &filters).unwrap();
+        let error = validate_query_against_mandatory_filters(&plan, &filters).unwrap_err();
+        assert!(error.contains("requests value 'staging' for column 'env'"));
     }
 
     #[tokio::test]

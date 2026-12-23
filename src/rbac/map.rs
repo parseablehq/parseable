@@ -236,7 +236,10 @@ impl Sessions {
             return true;
         };
 
-        match session.par_iter().find_first(|(sessionid, _)| sessionid.eq(key)) {
+        match session
+            .par_iter()
+            .find_first(|(sessionid, _)| sessionid.eq(key))
+        {
             Some((_, expiry)) => expiry <= &Utc::now(),
             None => true,
         }
@@ -708,9 +711,11 @@ mod session_tests {
         track(&mut sessions, &newest, expiry);
 
         assert!(sessions.get(&expired).is_none());
-        assert!(sessions.user_sessions[DEFAULT_TENANT]["alice"]
-            .iter()
-            .all(|(key, _)| key != &expired));
+        assert!(
+            sessions.user_sessions[DEFAULT_TENANT]["alice"]
+                .iter()
+                .all(|(key, _)| key != &expired)
+        );
         for key in [&valid, &newest] {
             assert!(sessions.get(key).is_some());
             assert!(!sessions.is_session_expired(key));
