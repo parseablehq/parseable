@@ -825,11 +825,12 @@ pub async fn sync_rls_policy_update(
                 .await
                 .map_err(RoleError::Network)?;
             if !response.status().is_success() {
-                error!(
-                    "failed to sync RLS policy to node {}: {}",
-                    node.domain_name,
-                    response.status()
-                );
+                let status = response.status();
+                let body = response.text().await.unwrap_or_default();
+                return Err(RoleError::Anyhow(anyhow::anyhow!(
+                    "node '{}' rejected RLS policy sync with {status}: {body}",
+                    node.domain_name
+                )));
             }
             Ok(())
         }
@@ -861,11 +862,12 @@ pub async fn sync_rls_policy_delete(
                 .await
                 .map_err(RoleError::Network)?;
             if !response.status().is_success() {
-                error!(
-                    "failed to delete RLS policy from node {}: {}",
-                    node.domain_name,
-                    response.status()
-                );
+                let status = response.status();
+                let body = response.text().await.unwrap_or_default();
+                return Err(RoleError::Anyhow(anyhow::anyhow!(
+                    "node '{}' rejected RLS policy deletion with {status}: {body}",
+                    node.domain_name
+                )));
             }
             Ok(())
         }
