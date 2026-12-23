@@ -24,6 +24,7 @@ use arrow::{
 use arrow_array::{ArrayRef, RecordBatch, UInt32Array};
 use arrow_schema::{ArrowError, Field, Fields, Schema, SortOptions};
 use chrono::{NaiveDate, NaiveDateTime, Timelike, Utc};
+use dashmap::DashMap;
 use derive_more::derive::{Deref, DerefMut};
 use itertools::Itertools;
 use once_cell::sync::{Lazy, OnceCell};
@@ -427,6 +428,15 @@ pub struct Stream {
     staging_activity: RwLock<()>,
     /// Cluster-wide schema resolution state (distributed ingestors only).
     pub resolution: ResolutionState,
+    /// Arrow files whose rows are in a finished data file, or are about to be. Added
+    /// before the data file is published and removed once the Arrow file is deleted.
+    converted_arrows: DashMap<PathBuf, ConvertedArrow>,
+}
+
+struct ConvertedArrow {
+    data_file: PathBuf,
+    /// The data file is published, but deleting the Arrow file failed.
+    undeleted: bool,
 }
 
 #[derive(Default)]
@@ -859,6 +869,7 @@ impl Stream {
             ingestor_id,
             staging_activity: RwLock::new(()),
             resolution,
+            converted_arrows: DashMap::new(),
         })
     }
 
@@ -1123,9 +1134,36 @@ impl Stream {
             .collect()
     }
 
-    /// Every Arrow file a query must read: finished and in-progress files in the
-    /// staging root, plus files in `processing_*` directories, whose rows are in no
-    /// readable data file until their conversion finishes.
+    /// The Arrow and data files a query must read. An Arrow file is left out when the
+    /// data file it was converted to is included, so no row is read twice.
+    pub fn query_files(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let mut arrow_files = self.all_arrow_files();
+        // Checked before listing data files: this data file may be uploaded already, so
+        // its absence from the list below does not mean the Arrow file is needed.
+        arrow_files.retain(|file| {
+            !self
+                .converted_arrows
+                .get(file)
+                .is_some_and(|converted| converted.undeleted)
+        });
+
+        // Listed after Arrow files: a data file published in between is seen here, and
+        // its Arrow files are then dropped.
+        let data_files = self.data_files();
+        let listed: HashSet<&PathBuf> = data_files.iter().collect();
+        arrow_files.retain(|file| {
+            !self
+                .converted_arrows
+                .get(file)
+                .is_some_and(|converted| listed.contains(&converted.data_file))
+        });
+
+        (arrow_files, data_files)
+    }
+
+    /// Finished and in-progress Arrow files in the staging root, plus files in
+    /// `processing_*` directories, whose rows are in no readable data file until their
+    /// conversion finishes.
     pub fn all_arrow_files(&self) -> Vec<PathBuf> {
         let Ok(dir) = self.data_path.read_dir() else {
             return vec![];
@@ -2482,8 +2520,20 @@ impl Stream {
             }
         }
 
+        for file in &readable_arrow_files {
+            self.converted_arrows.insert(
+                file.clone(),
+                ConvertedArrow {
+                    data_file: parquet_path.clone(),
+                    undeleted: false,
+                },
+            );
+        }
         if let Err(err) = std::fs::rename(&part_path, &parquet_path) {
             error!("Couldn't rename part file: {part_path:?} -> {parquet_path:?}, error = {err}");
+            for file in &readable_arrow_files {
+                self.converted_arrows.remove(file);
+            }
             Self::remove_partial_parquet_file(&part_path);
             return Err(err.into());
         }
@@ -2802,6 +2852,7 @@ impl Stream {
                     let file_size = meta.len();
                     match remove_file(file) {
                         Ok(_) => {
+                            self.converted_arrows.remove(file);
                             metrics::STORAGE_SIZE
                                 .with_label_values(&[
                                     "staging",
@@ -2812,11 +2863,19 @@ impl Stream {
                                 .sub(file_size as i64);
                         }
                         Err(e) => {
+                            if let Some(mut converted) = self.converted_arrows.get_mut(file) {
+                                converted.undeleted = true;
+                            }
                             warn!("Failed to delete file {}: {e}", file.display());
                         }
                     }
                 }
                 Err(err) => {
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        self.converted_arrows.remove(file);
+                    } else if let Some(mut converted) = self.converted_arrows.get_mut(file) {
+                        converted.undeleted = true;
+                    }
                     warn!("File ({}) not found; Error = {err}", file.display());
                 }
             }

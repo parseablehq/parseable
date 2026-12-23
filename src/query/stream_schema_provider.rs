@@ -929,7 +929,7 @@ impl StandardTableProvider {
         };
 
         // Staging arrow files (finished and in-progress).
-        let arrow_files = staging.all_arrow_files();
+        let (arrow_files, mut parquet_files) = staging.query_files();
         if !arrow_files.is_empty() {
             let predicate = match conjunction(staging_filters(filters)) {
                 Some(expr) => Some(create_physical_expr(
@@ -955,8 +955,7 @@ impl StandardTableProvider {
             )?);
         }
 
-        // Get a list of parquet files still in staging, order by filename
-        let mut parquet_files = staging.data_files();
+        // Parquet files still in staging, ordered by filename
         parquet_files.sort_by(|a, b| a.cmp(b).reverse());
 
         // NOTE: We don't partition among CPUs to ensure consistent results.
@@ -2472,7 +2471,7 @@ mod tests {
             manifest::{File, SortOrder},
             snapshot::ManifestItem,
         },
-        parseable::data_format::{self, parquet_data_format::ParquetDataFormat},
+        parseable::data_format::parquet_data_format::ParquetDataFormat,
     };
 
     use super::{

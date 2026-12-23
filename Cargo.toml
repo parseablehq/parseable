@@ -140,7 +140,6 @@ chrono = "0.4.45"
 chrono-tz = "0.10.4"
 chrono-humanize = "0.2.3"
 humantime = "2.4.0"
-humantime-serde = "1.1.1"
 
 # File System and I/O
 fs_extra = "1.3"
