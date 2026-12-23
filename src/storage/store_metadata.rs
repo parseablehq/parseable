@@ -32,7 +32,7 @@ use crate::{
     option::Mode,
     parseable::{JOIN_COMMUNITY, PARSEABLE},
     rbac::{
-        role::model::Role,
+        role::model::{RlsPolicy, Role},
         user::{User, UserGroup},
     },
     storage::{ObjectStorageError, SETTINGS_ROOT_DIRECTORY, object_storage::parseable_json_path},
@@ -90,6 +90,8 @@ pub struct StorageMetadata {
     #[serde(default)]
     pub roles: HashMap<String, Role>,
     #[serde(default)]
+    pub rls_policies: HashMap<String, RlsPolicy>,
+    #[serde(default)]
     pub default_role: Option<String>,
     pub suspended_services: Option<HashSet<Service>>,
     pub global_query_auth: Option<String>,
@@ -122,6 +124,7 @@ impl Default for StorageMetadata {
             user_groups: Vec::new(),
             streams: Vec::new(),
             roles: HashMap::default(),
+            rls_policies: HashMap::default(),
             default_role: None,
             suspended_services: None,
             global_query_auth: None,

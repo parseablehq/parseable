@@ -726,7 +726,7 @@ mod merge_oidc_roles_tests {
                     role.to_string(),
                     Role::create_user_role(vec![DefaultPrivilege::Reader {
                         resource: None,
-                        row_policy: None,
+                        rls_policy_id: None,
                     }]),
                 )
             })

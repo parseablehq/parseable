@@ -122,7 +122,7 @@ where
                 .map(|privilege| match privilege {
                     "reader" => Ok(DefaultPrivilege::Reader {
                         resource: None,
-                        row_policy: None,
+                        rls_policy_id: None,
                     }),
                     "ingestor" => Ok(DefaultPrivilege::Ingestor { resource: None }),
                     "admin" => Ok(DefaultPrivilege::Admin),

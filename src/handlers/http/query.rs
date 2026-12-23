@@ -608,7 +608,7 @@ mod tests {
         assert!(matches!(&error, QueryError::RowPolicy(_)));
         assert_eq!(
             error.to_string(),
-            "Query blocked by row policy: the query requests a disallowed value"
+            "Query blocked by RLS policy: the query requests a disallowed value"
         );
         assert_eq!(
             actix_web::ResponseError::status_code(&error),
@@ -1029,7 +1029,7 @@ Description: {0}"#
     SerdeJsonError(#[from] serde_json::Error),
     #[error("CustomError: {0}")]
     CustomError(String),
-    #[error("Query blocked by row policy: {0}")]
+    #[error("Query blocked by RLS policy: {0}")]
     RowPolicy(String),
     #[error("No available queriers found")]
     NoAvailableQuerier,

@@ -19,7 +19,7 @@
 use crate::handlers::TENANT_ID;
 use crate::parseable::DEFAULT_TENANT;
 use crate::rbac::role::ParseableResourceType;
-use crate::rbac::role::model::Role;
+use crate::rbac::role::model::{RlsPolicy, Role};
 use crate::rbac::user::{User, UserGroup};
 use crate::{parseable::PARSEABLE, storage::StorageMetadata};
 use std::collections::HashMap;
@@ -40,9 +40,11 @@ use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
 
 pub type Roles = HashMap<String, HashMap<String, Role>>;
+pub type RlsPolicies = HashMap<String, HashMap<String, RlsPolicy>>;
 
 pub static USERS: OnceCell<RwLock<Users>> = OnceCell::new();
 pub static ROLES: OnceCell<RwLock<Roles>> = OnceCell::new();
+pub static RLS_POLICIES: OnceCell<RwLock<RlsPolicies>> = OnceCell::new();
 pub static DEFAULT_ROLE: Lazy<RwLock<HashMap<String, Option<String>>>> =
     Lazy::new(|| RwLock::new(HashMap::new()));
 pub static SESSIONS: OnceCell<RwLock<Sessions>> = OnceCell::new();
@@ -86,6 +88,14 @@ pub fn roles() -> RwLockReadGuard<'static, Roles> {
 pub fn mut_roles() -> RwLockWriteGuard<'static, Roles> {
     ROLES.get().expect("map is set").write()
     // .expect("not poisoned")
+}
+
+pub fn rls_policies() -> RwLockReadGuard<'static, RlsPolicies> {
+    RLS_POLICIES.get().expect("RLS policy map is set").read()
+}
+
+pub fn mut_rls_policies() -> RwLockWriteGuard<'static, RlsPolicies> {
+    RLS_POLICIES.get().expect("RLS policy map is set").write()
 }
 
 pub fn sessions() -> RwLockReadGuard<'static, Sessions> {
@@ -151,6 +161,11 @@ pub fn init(metadata: &StorageMetadata) {
     let mut map = HashMap::new();
     map.insert(DEFAULT_TENANT.to_owned(), roles);
     ROLES.set(RwLock::new(map)).expect("map is only set once");
+    let mut policies = HashMap::new();
+    policies.insert(DEFAULT_TENANT.to_owned(), metadata.rls_policies.clone());
+    RLS_POLICIES
+        .set(RwLock::new(policies))
+        .expect("map is only set once");
 
     // let all_users = Users::from(users.clone());
     // let basic_users = all_users.0.iter()
