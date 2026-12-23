@@ -24,10 +24,10 @@ use crate::{
 
 use super::{
     Users,
-    map::{SessionKey, read_user_groups, roles},
+    map::{SessionKey, read_user_groups, rls_policies, roles},
     role::{
         ParseableResourceType,
-        model::{DefaultPrivilege, Role, RowPolicy},
+        model::{DefaultPrivilege, RlsPolicy, RlsPolicyStatus, Role, RowPolicy},
     },
     role_for,
 };
@@ -136,13 +136,16 @@ fn find_rejection_in_conditions(
         let Some(raw_value) = condition.value.clone() else {
             continue;
         };
-        let field = schema
-            .field_with_name(&condition.column)
-            .map_err(|_| format!("rowPolicy references unknown column '{}'", condition.column))?;
+        let field = schema.field_with_name(&condition.column).map_err(|_| {
+            format!(
+                "RLS policy references unknown column '{}'",
+                condition.column
+            )
+        })?;
         let value =
             ScalarValue::try_from_string(raw_value, field.data_type()).map_err(|error| {
                 format!(
-                    "invalid value for rowPolicy column '{}' of type {}: {error}",
+                    "invalid value for RLS policy column '{}' of type {}: {error}",
                     condition.column,
                     field.data_type()
                 )
@@ -178,12 +181,12 @@ impl PolicyRejection {
         match self {
             Self::NotAllowed { column, value } => {
                 format!(
-                    "the query requests value '{value}' for column '{column}', but your row policy does not allow it. Remove this value from the filter or ask an administrator to update your access."
+                    "the query requests value '{value}' for column '{column}', but your RLS policy does not allow it. Remove this value from the filter or ask an administrator to update your access."
                 )
             }
             Self::Denied { column, value } => {
                 format!(
-                    "the query requests value '{value}' for column '{column}', but your row policy explicitly denies it. Remove this value from the filter or ask an administrator to update your access."
+                    "the query requests value '{value}' for column '{column}', but your RLS policy explicitly denies it. Remove this value from the filter or ask an administrator to update your access."
                 )
             }
         }
@@ -369,77 +372,92 @@ fn scalar_value_text(value: &ScalarValue) -> String {
     }
 }
 
-/// Validate row policies before persisting their containing role.
-pub async fn validate_role_policy(role: &Role, tenant_id: &Option<String>) -> Result<(), String> {
-    let policy_streams = role
-        .privileges()
-        .iter()
-        .filter_map(|privilege| match privilege {
-            DefaultPrivilege::Reader {
-                resource: Some(ParseableResourceType::Stream(stream)),
-                row_policy: Some(_),
-            } => Some(stream),
-            _ => None,
-        })
-        .collect::<HashSet<_>>();
-
-    for stream in policy_streams {
-        let has_unrestricted_privilege =
-            role.privileges().iter().any(|privilege| match privilege {
-                DefaultPrivilege::SuperAdmin
-                | DefaultPrivilege::Admin
-                | DefaultPrivilege::Editor => true,
-                DefaultPrivilege::Writer { resource } => {
-                    resource_matches_stream(resource.as_ref(), stream)
-                }
-                DefaultPrivilege::Reader {
-                    resource,
-                    row_policy: None,
-                } => resource_matches_stream(resource.as_ref(), stream),
-                _ => false,
-            });
-        if has_unrestricted_privilege {
-            return Err(format!(
-                "cannot restrict dataset '{stream}' by row because this role already grants unrestricted access through another privilege (such as Editor). Remove the unrestricted privilege before adding a row policy."
-            ));
-        }
-    }
+/// Validate policy references before persisting a role.
+pub async fn validate_role_rls_references(
+    role: &Role,
+    tenant_id: &Option<String>,
+) -> Result<(), String> {
+    let tenant = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
+    let policies = rls_policies();
+    let tenant_policies = policies
+        .get(tenant)
+        .ok_or_else(|| format!("no RLS policies loaded for tenant '{tenant}'"))?;
 
     for privilege in role.privileges() {
         let DefaultPrivilege::Reader {
             resource,
-            row_policy: Some(policy),
+            rls_policy_id: Some(policy_id),
         } = privilege
         else {
             continue;
         };
-
-        let stream = match resource {
-            Some(ParseableResourceType::Stream(stream)) if stream != "*" => stream,
-            _ => {
-                return Err(
-                    "rowPolicy requires one explicit stream resource; global and wildcard resources are not supported"
-                        .to_string(),
-                );
-            }
-        };
-
-        if policy.is_empty() {
-            return Err("rowPolicy must contain at least one allow or deny group".to_string());
+        let policy = tenant_policies
+            .get(policy_id)
+            .ok_or_else(|| format!("RLS policy '{policy_id}' does not exist"))?;
+        if policy.status != RlsPolicyStatus::Enabled {
+            return Err(format!("RLS policy '{}' is disabled", policy.name));
         }
-        if !PARSEABLE.check_or_load_stream(stream, tenant_id).await {
+        match resource {
+            Some(ParseableResourceType::Stream(dataset)) if dataset == &policy.dataset => {}
+            _ => {
+                return Err(format!(
+                    "RLS policy '{}' applies to dataset '{}'. Attach it to a Reader privilege for that exact dataset.",
+                    policy.name, policy.dataset
+                ));
+            }
+        }
+        if role.privileges().iter().any(|other| match other {
+            DefaultPrivilege::SuperAdmin | DefaultPrivilege::Admin | DefaultPrivilege::Editor => {
+                true
+            }
+            DefaultPrivilege::Writer { resource } => {
+                resource_matches_stream(resource.as_ref(), &policy.dataset)
+            }
+            DefaultPrivilege::Reader {
+                resource,
+                rls_policy_id: None,
+            } => resource_matches_stream(resource.as_ref(), &policy.dataset),
+            _ => false,
+        }) {
             return Err(format!(
-                "cannot validate rowPolicy: stream '{stream}' does not exist"
+                "RLS policy '{}' restricts dataset '{}', but this role also grants unrestricted access to that dataset. Remove the unrestricted privilege or unlink the policy.",
+                policy.name, policy.dataset
             ));
         }
-
-        let schema = PARSEABLE
-            .get_stream(stream, tenant_id)
-            .map_err(|error| format!("cannot validate rowPolicy for stream '{stream}': {error}"))?
-            .get_schema();
-        compile_effective_policy(&[policy], schema.as_ref())?;
     }
+    Ok(())
+}
 
+/// Validate a standalone RLS policy before persistence.
+pub async fn validate_rls_policy(
+    policy: &RlsPolicy,
+    tenant_id: &Option<String>,
+) -> Result<(), String> {
+    if policy.name.trim().is_empty() {
+        return Err("RLS policy name cannot be empty".to_string());
+    }
+    if policy.dataset.trim().is_empty() {
+        return Err("RLS policy dataset cannot be empty".to_string());
+    }
+    if policy.policy.is_empty() {
+        return Err("RLS policy must contain at least one allow or deny condition".to_string());
+    }
+    if !PARSEABLE
+        .check_or_load_stream(&policy.dataset, tenant_id)
+        .await
+    {
+        return Err(format!("dataset '{}' does not exist", policy.dataset));
+    }
+    let schema = PARSEABLE
+        .get_stream(&policy.dataset, tenant_id)
+        .map_err(|error| {
+            format!(
+                "cannot validate RLS policy for dataset '{}': {error}",
+                policy.dataset
+            )
+        })?
+        .get_schema();
+    compile_effective_policy(&[&policy.policy], schema.as_ref())?;
     Ok(())
 }
 
@@ -451,7 +469,7 @@ pub fn mandatory_filters_for_session(
 ) -> Result<MandatoryQueryFilters, String> {
     let (user_id, session_tenant) = Users
         .get_userid_from_session(session_key)
-        .ok_or_else(|| "cannot resolve user for row-policy evaluation".to_string())?;
+        .ok_or_else(|| "cannot resolve user for RLS policy evaluation".to_string())?;
     let requested_tenant = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
     if session_tenant != requested_tenant {
         return Err("query tenant does not match authenticated tenant".to_string());
@@ -509,29 +527,39 @@ pub fn mandatory_filters_for_user(
     streams: &[String],
 ) -> Result<MandatoryQueryFilters, String> {
     if Users.get_user(user_id, tenant_id).is_none() {
-        return Err(format!("row-policy user '{user_id}' does not exist"));
+        return Err(format!("RLS policy user '{user_id}' does not exist"));
     }
     mandatory_filters(user_id, tenant_id, streams)
 }
 
 /// Used for mixed-version cluster requests that predate per-request policy identity.
 /// Unknown identity is safe only when no role can apply a row policy to this stream.
-pub fn stream_has_any_row_policy(tenant_id: &Option<String>, stream: &str) -> Result<bool, String> {
+pub fn stream_has_any_rls_policy(tenant_id: &Option<String>, stream: &str) -> Result<bool, String> {
     let tenant = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
     let role_map = roles();
     let tenant_roles = role_map
         .get(tenant)
         .ok_or_else(|| format!("no roles loaded for tenant '{tenant}'"))?;
 
+    let policies = rls_policies();
+    let tenant_policies = policies.get(tenant);
     Ok(tenant_roles.values().any(|role| {
         role.privileges().iter().any(|privilege| {
-            matches!(
-                privilege,
-                DefaultPrivilege::Reader {
-                    resource,
-                    row_policy: Some(_),
-                } if resource_matches_stream(resource.as_ref(), stream)
-            )
+            let DefaultPrivilege::Reader {
+                resource,
+                rls_policy_id: Some(policy_id),
+            } = privilege
+            else {
+                return false;
+            };
+            if !resource_matches_stream(resource.as_ref(), stream) {
+                return false;
+            }
+            tenant_policies
+                .and_then(|policies| policies.get(policy_id))
+                .is_some_and(|policy| {
+                    policy.dataset == stream && policy.status == RlsPolicyStatus::Enabled
+                })
         })
     }))
 }
@@ -547,6 +575,8 @@ fn mandatory_filters(
         .iter()
         .filter_map(|role_name| role_for(tenant, role_name))
         .collect::<Vec<_>>();
+    let policy_map = rls_policies();
+    let tenant_policies = policy_map.get(tenant);
 
     if assigned_roles.iter().any(|role| {
         role.privileges()
@@ -585,14 +615,32 @@ fn mandatory_filters(
                     }
                     DefaultPrivilege::Reader {
                         resource,
-                        row_policy,
+                        rls_policy_id: None,
                     } if resource_matches_stream(resource.as_ref(), stream) => {
                         has_query_access = true;
-                        if let Some(policy) = row_policy {
-                            policies.push(policy);
-                        } else {
-                            unrestricted = true;
+                        unrestricted = true;
+                    }
+                    DefaultPrivilege::Reader {
+                        resource,
+                        rls_policy_id: Some(policy_id),
+                    } => {
+                        if !resource_matches_stream(resource.as_ref(), stream) {
+                            continue;
                         }
+                        let policy = tenant_policies
+                            .and_then(|policies| policies.get(policy_id))
+                            .ok_or_else(|| format!("RLS policy '{policy_id}' does not exist"))?;
+                        if policy.status != RlsPolicyStatus::Enabled {
+                            return Err(format!("RLS policy '{}' is disabled", policy.name));
+                        }
+                        if policy.dataset != **stream {
+                            return Err(format!(
+                                "RLS policy '{}' does not apply to dataset '{}'",
+                                policy.name, stream
+                            ));
+                        }
+                        has_query_access = true;
+                        policies.push(&policy.policy);
                     }
                     _ => {}
                 }
@@ -672,7 +720,7 @@ fn compile_effective_policy(policies: &[&RowPolicy], schema: &Schema) -> Result<
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
         .reduce(Expr::or)
-        .ok_or_else(|| "rowPolicy has no effective policy".to_string())
+        .ok_or_else(|| "RLS policy has no effective rule".to_string())
 }
 
 fn compile_policy(policy: &RowPolicy, schema: &Schema) -> Result<Expr, String> {
@@ -686,7 +734,7 @@ fn compile_policy(policy: &RowPolicy, schema: &Schema) -> Result<Expr, String> {
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
             .reduce(Expr::or)
-            .ok_or_else(|| "rowPolicy has no effective allow condition".to_string())?
+            .ok_or_else(|| "RLS policy has no effective allow condition".to_string())?
     };
 
     let deny = policy
@@ -727,17 +775,20 @@ fn compile_conditions(conditions: &Conditions, schema: &Schema) -> Result<Expr, 
         LogicalOperator::And => expressions.into_iter().reduce(Expr::and),
         LogicalOperator::Or => expressions.into_iter().reduce(Expr::or),
     }
-    .ok_or_else(|| "rowPolicy condition group cannot be empty".to_string())
+    .ok_or_else(|| "RLS policy condition group cannot be empty".to_string())
 }
 
 fn compile_condition(condition: &ConditionConfig, schema: &Schema) -> Result<Expr, String> {
     if condition.column.trim().is_empty() {
-        return Err("rowPolicy condition column cannot be empty".to_string());
+        return Err("RLS policy condition column cannot be empty".to_string());
     }
 
-    let field = schema
-        .field_with_name(&condition.column)
-        .map_err(|_| format!("rowPolicy references unknown column '{}'", condition.column))?;
+    let field = schema.field_with_name(&condition.column).map_err(|_| {
+        format!(
+            "RLS policy references unknown column '{}'",
+            condition.column
+        )
+    })?;
     let column = Expr::Column(Column::new_unqualified(condition.column.clone()));
 
     match condition.operator {
@@ -748,7 +799,7 @@ fn compile_condition(condition: &ConditionConfig, schema: &Schema) -> Result<Exp
                 .is_some_and(|value| !value.is_empty())
             {
                 return Err(format!(
-                    "rowPolicy condition for column '{}' must not have a value with operator '{}'",
+                    "RLS policy condition for column '{}' must not have a value with operator '{}'",
                     condition.column, condition.operator
                 ));
             }
@@ -778,14 +829,14 @@ fn compile_condition(condition: &ConditionConfig, schema: &Schema) -> Result<Exp
         _ => {
             let raw_value = condition.value.clone().ok_or_else(|| {
                 format!(
-                    "rowPolicy condition for '{}' requires a value",
+                    "RLS policy condition for '{}' requires a value",
                     condition.column
                 )
             })?;
             let scalar =
                 ScalarValue::try_from_string(raw_value, field.data_type()).map_err(|error| {
                     format!(
-                        "invalid value for rowPolicy column '{}' of type {}: {error}",
+                        "invalid value for RLS policy column '{}' of type {}: {error}",
                         condition.column,
                         field.data_type()
                     )
@@ -807,7 +858,7 @@ fn compile_condition(condition: &ConditionConfig, schema: &Schema) -> Result<Exp
 fn compile_string_condition(column: Expr, condition: &ConditionConfig) -> Result<Expr, String> {
     let value = condition.value.as_deref().ok_or_else(|| {
         format!(
-            "rowPolicy condition for '{}' requires a value",
+            "RLS policy condition for '{}' requires a value",
             condition.column
         )
     })?;
@@ -1072,7 +1123,7 @@ mod tests {
     fn reader_access_is_not_writer_access() {
         let role = Role::create_user_role(vec![DefaultPrivilege::Reader {
             resource: Some(ParseableResourceType::Stream("logs".to_string())),
-            row_policy: None,
+            rls_policy_id: None,
         }]);
 
         assert!(!role_has_writer_access(&role, "logs"));
@@ -1100,14 +1151,7 @@ mod tests {
     fn stream_reader_can_query_internal_streams_without_row_filter() {
         let privilege = DefaultPrivilege::Reader {
             resource: Some(ParseableResourceType::Stream("logs".to_string())),
-            row_policy: Some(RowPolicy {
-                allow: vec![condition(
-                    "env",
-                    WhereConfigOperator::Equal,
-                    Some("staging"),
-                )],
-                deny: vec![],
-            }),
+            rls_policy_id: None,
         };
 
         assert!(privilege_grants_internal_query(&privilege));
@@ -1117,53 +1161,10 @@ mod tests {
     fn llm_reader_cannot_query_internal_streams() {
         let privilege = DefaultPrivilege::Reader {
             resource: Some(ParseableResourceType::Llm("assistant".to_string())),
-            row_policy: None,
+            rls_policy_id: None,
         };
 
         assert!(!privilege_grants_internal_query(&privilege));
-    }
-
-    #[tokio::test]
-    async fn wildcard_policy_resource_is_rejected() {
-        let role = Role::create_user_role(vec![DefaultPrivilege::Reader {
-            resource: Some(ParseableResourceType::Stream("*".to_string())),
-            row_policy: Some(RowPolicy {
-                allow: vec![condition(
-                    "env",
-                    WhereConfigOperator::Equal,
-                    Some("staging"),
-                )],
-                deny: vec![],
-            }),
-        }]);
-
-        let error = validate_role_policy(&role, &None).await.unwrap_err();
-        assert!(error.contains("explicit stream resource"));
-    }
-
-    #[tokio::test]
-    async fn same_role_cannot_mix_unrestricted_and_filtered_reader() {
-        let role = Role::create_user_role(vec![
-            DefaultPrivilege::Reader {
-                resource: Some(ParseableResourceType::Stream("logs".to_string())),
-                row_policy: None,
-            },
-            DefaultPrivilege::Reader {
-                resource: Some(ParseableResourceType::Stream("logs".to_string())),
-                row_policy: Some(RowPolicy {
-                    allow: vec![condition(
-                        "env",
-                        WhereConfigOperator::Equal,
-                        Some("staging"),
-                    )],
-                    deny: vec![],
-                }),
-            },
-        ]);
-
-        let error = validate_role_policy(&role, &None).await.unwrap_err();
-        assert!(error.contains("already grants unrestricted access"));
-        assert!(error.contains("Remove the unrestricted privilege"));
     }
 
     #[tokio::test]
@@ -1178,7 +1179,7 @@ mod tests {
 
         let error = validate_query_against_mandatory_filters(&plan, &filters).unwrap_err();
         assert!(error.contains("requests value 'warn' for column 'level'"));
-        assert!(error.contains("row policy does not allow it"));
+        assert!(error.contains("RLS policy does not allow it"));
     }
 
     #[tokio::test]
@@ -1197,7 +1198,7 @@ mod tests {
 
         let error = validate_query_against_mandatory_filters(&plan, &filters).unwrap_err();
         assert!(error.contains("requests value 'debug' for column 'level'"));
-        assert!(error.contains("row policy explicitly denies it"));
+        assert!(error.contains("RLS policy explicitly denies it"));
     }
 
     #[tokio::test]

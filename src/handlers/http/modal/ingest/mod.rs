@@ -18,7 +18,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::rbac::role::model::Role;
+use crate::rbac::role::model::{RlsPolicy, Role};
 
 pub mod ingestor_logstream;
 pub mod ingestor_rbac;
@@ -36,5 +36,17 @@ impl SyncRole {
             privileges,
             tenant_id,
         }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct SyncRlsPolicy {
+    pub policy: RlsPolicy,
+    pub tenant_id: Option<String>,
+}
+
+impl SyncRlsPolicy {
+    pub fn new(policy: RlsPolicy, tenant_id: Option<String>) -> Self {
+        Self { policy, tenant_id }
     }
 }

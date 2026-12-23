@@ -43,7 +43,7 @@ use url::Url;
 use utils::{IngestionStats, QueriedStats, StorageStats, check_liveness, to_url_string};
 
 use crate::INTRA_CLUSTER_CLIENT;
-use crate::handlers::http::modal::ingest::SyncRole;
+use crate::handlers::http::modal::ingest::{SyncRlsPolicy, SyncRole};
 use crate::handlers::http::modal::query_server::QUERIER_META;
 use crate::handlers::http::query::{Query, QueryError, TIME_ELAPSED_HEADER};
 use crate::metrics::get_metrics_helper;
@@ -791,6 +791,82 @@ pub async fn sync_role_delete(
                 );
             }
 
+            Ok(())
+        }
+    })
+    .await
+}
+
+pub async fn sync_rls_policy_update(
+    req: &HttpRequest,
+    policy: crate::rbac::role::model::RlsPolicy,
+    tenant_id: &Option<String>,
+    caller_userid: &str,
+) -> Result<(), RoleError> {
+    let tenant = tenant_id.to_owned();
+    let userid = caller_userid.to_owned();
+    let headers = req.headers().clone();
+    let policy_id = policy.id.clone();
+    for_each_live_node(tenant_id, move |node| {
+        let url = format!(
+            "{}{}/rls/{}/sync",
+            node.domain_name,
+            base_path_without_preceding_slash(),
+            policy_id
+        );
+        let headermap = create_intracluster_auth_headermap(&headers, &node.token, &userid);
+        let payload = SyncRlsPolicy::new(policy.clone(), tenant.clone());
+        async move {
+            let response = INTRA_CLUSTER_CLIENT
+                .put(url)
+                .headers(headermap)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(RoleError::Network)?;
+            if !response.status().is_success() {
+                error!(
+                    "failed to sync RLS policy to node {}: {}",
+                    node.domain_name,
+                    response.status()
+                );
+            }
+            Ok(())
+        }
+    })
+    .await
+}
+
+pub async fn sync_rls_policy_delete(
+    req: &HttpRequest,
+    policy_id: String,
+    tenant_id: &Option<String>,
+    caller_userid: &str,
+) -> Result<(), RoleError> {
+    let userid = caller_userid.to_owned();
+    let headers = req.headers().clone();
+    for_each_live_node(tenant_id, move |node| {
+        let url = format!(
+            "{}{}/rls/{}/sync",
+            node.domain_name,
+            base_path_without_preceding_slash(),
+            policy_id
+        );
+        let headermap = create_intracluster_auth_headermap(&headers, &node.token, &userid);
+        async move {
+            let response = INTRA_CLUSTER_CLIENT
+                .delete(url)
+                .headers(headermap)
+                .send()
+                .await
+                .map_err(RoleError::Network)?;
+            if !response.status().is_success() {
+                error!(
+                    "failed to delete RLS policy from node {}: {}",
+                    node.domain_name,
+                    response.status()
+                );
+            }
             Ok(())
         }
     })
@@ -2042,7 +2118,7 @@ pub async fn send_query_request(
         let err_text = res.text().await?;
         if status == reqwest::StatusCode::FORBIDDEN {
             let err_text = err_text
-                .strip_prefix("Query blocked by row policy: ")
+                .strip_prefix("Query blocked by RLS policy: ")
                 .or_else(|| err_text.strip_prefix("Row policy error: "))
                 .or_else(|| err_text.strip_prefix("Execution Error: "))
                 .unwrap_or(&err_text)

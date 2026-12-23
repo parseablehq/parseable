@@ -59,7 +59,7 @@ pub fn system_role(name: &str) -> Option<Role> {
         },
         GLOBAL_QUERIER_ROLE => DefaultPrivilege::Reader {
             resource: Some(ParseableResourceType::Stream("*".to_string())),
-            row_policy: None,
+            rls_policy_id: None,
         },
         _ => return None,
     };

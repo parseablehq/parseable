@@ -70,7 +70,7 @@ use crate::{
     option::Mode,
     rbac::{
         Users,
-        map::{mut_roles, mut_users, write_user_groups},
+        map::{mut_rls_policies, mut_roles, mut_users, write_user_groups},
     },
     static_schema::{StaticSchema, convert_static_schema_to_arrow_schema},
     storage::{
@@ -1318,6 +1318,7 @@ impl Parseable {
 
         // delete roles
         mut_roles().remove(tenant_id);
+        mut_rls_policies().remove(tenant_id);
 
         // delete user group
         write_user_groups().remove(tenant_id);
