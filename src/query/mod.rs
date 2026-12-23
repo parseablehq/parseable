@@ -63,7 +63,6 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
-use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 use tokio::runtime::Runtime;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
@@ -77,6 +76,7 @@ use self::stream_schema_provider::{
     hot_tier_stream_key as default_hot_tier_stream_key,
 };
 use crate::alerts::alerts_utils::get_filter_string;
+use crate::analytics::SYS_INFO;
 use crate::catalog::Snapshot as CatalogSnapshot;
 use crate::catalog::column::{Int64Type, TypedStatistics};
 use crate::catalog::manifest::Manifest;
@@ -457,27 +457,12 @@ impl InMemorySessionContext {
 }
 
 fn current_memory_usage() -> u64 {
-    if let Some(usage) = [
-        "/sys/fs/cgroup/memory.current",
-        "/sys/fs/cgroup/memory/memory.usage_in_bytes",
-    ]
-    .into_iter()
-    .find_map(|path| {
-        std::fs::read_to_string(path)
-            .ok()?
-            .trim()
-            .parse::<u64>()
-            .ok()
-    }) {
-        return usage;
+    let mut sys = SYS_INFO.lock().unwrap();
+    if let Some(cgroup) = sys.cgroup_limits() {
+        return cgroup.rss;
     }
-
-    let system = System::new_with_specifics(
-        RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()),
-    );
-    system
-        .cgroup_limits()
-        .map_or_else(|| system.used_memory(), |cgroup| cgroup.rss)
+    sys.refresh_memory();
+    sys.used_memory()
 }
 
 async fn wait_for_memory_headroom() {

@@ -30,7 +30,7 @@ use crate::metrics::{EVENTS_STORAGE_SIZE_DATE, LIFETIME_EVENTS_STORAGE_SIZE, STO
 use crate::option::Mode;
 use crate::parseable::DEFAULT_TENANT;
 use crate::parseable::data_format::DataFormat;
-use crate::parseable::{LogStream, PARSEABLE, Stream, StreamNotFound};
+use crate::parseable::{LogStream, PARSEABLE, Stream, StreamNotFound, UPLOADED_FILE_EXTENSION};
 use crate::stats;
 use crate::stats::FullStats;
 use crate::storage::SETTINGS_ROOT_DIRECTORY;
@@ -57,7 +57,7 @@ use relative_path::RelativePathBuf;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt::Debug;
-use std::fs::{File, remove_file};
+use std::fs::{File, remove_file, rename};
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::path::PathBuf;
@@ -1153,11 +1153,13 @@ pub trait ObjectStorage: Debug + Send + Sync + 'static {
         let upload_context = UploadContext::new(stream);
 
         // Process parquet files concurrently and collect results
-        let uploaded_files =
+        let mut uploaded_files =
             process_parquet_files(&upload_context, stream_name, tenant_id.clone()).await?;
 
         // Update snapshot with collected manifest files
         update_snapshot_with_manifests(stream_name, &uploaded_files, &tenant_id).await?;
+
+        rename_uploaded_staged_files(&mut uploaded_files);
 
         // Calculate stats after snapshot update so uploads are visible before stats work starts.
         calculate_stats_for_uploaded_files(
@@ -1354,6 +1356,25 @@ async fn update_snapshot_with_manifests(
         catalog::update_snapshot(stream_name, manifest_files, tenant_id).await?;
     }
     Ok(())
+}
+
+/// Renames files that are in the manifest so staging scans and uploads skip them.
+/// A file that cannot be renamed keeps its name until it is deleted.
+fn rename_uploaded_staged_files(uploaded_files: &mut [UploadedParquetFile]) {
+    for uploaded_file in uploaded_files {
+        let mut hidden_path = uploaded_file.file_path.clone();
+        hidden_path.add_extension(UPLOADED_FILE_EXTENSION);
+        match rename(&uploaded_file.file_path, &hidden_path) {
+            Ok(()) => {
+                ACTIVE_OBJECT_STORE_SYNC_FILES.remove(&uploaded_file.file_path);
+                uploaded_file.file_path = hidden_path;
+            }
+            Err(err) => warn!(
+                "Failed to rename uploaded staged file {}: {err}",
+                uploaded_file.file_path.display()
+            ),
+        }
+    }
 }
 
 async fn calculate_stats_for_uploaded_files(

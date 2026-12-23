@@ -102,7 +102,7 @@ use crate::{
 
 use super::{
     ARROW_FILE_EXTENSION, ARROW_PART_FILE_SUFFIX, LogStream, PARQUET_PART_FILE_SUFFIX,
-    PART_FILE_EXTENSION, StreamCreationGuard,
+    PART_FILE_EXTENSION, StreamCreationGuard, UPLOADED_FILE_EXTENSION,
     staging::{
         StagingError,
         reader::{
@@ -1123,6 +1123,9 @@ impl Stream {
             .collect()
     }
 
+    /// Every Arrow file a query must read: finished and in-progress files in the
+    /// staging root, plus files in `processing_*` directories, whose rows are in no
+    /// readable data file until their conversion finishes.
     pub fn all_arrow_files(&self) -> Vec<PathBuf> {
         let Ok(dir) = self.data_path.read_dir() else {
             return vec![];
@@ -1139,6 +1142,9 @@ impl Stream {
                             || name.ends_with(ARROW_PART_FILE_SUFFIX)
                     })
             })
+            // Lazy, so it is listed after the root: a file moved in between is seen
+            // twice, not missed, and its stale root path yields nothing when scanned.
+            .chain(std::iter::once_with(|| self.inprocess_arrow_files()).flatten())
             .filter_map(|f| {
                 let modified = f.metadata().ok().and_then(|m| m.modified().ok());
                 modified.map(|modified_time| (f, modified_time))
@@ -3228,7 +3234,8 @@ impl Stream {
             && magic == *b"PAR1"
     }
 
-    /// Recovers orphaned Arrow parts and removes rebuildable Parquet parts.
+    /// Recovers orphaned Arrow parts and removes rebuildable Parquet parts and
+    /// already uploaded files.
     fn recover_orphan_part_files(&self) {
         let Ok(dir) = self.data_path.read_dir() else {
             return;
@@ -3237,6 +3244,17 @@ impl Stream {
         for entry in dir.flatten() {
             let path = entry.path();
             if path
+                .extension()
+                .is_some_and(|ext| ext == UPLOADED_FILE_EXTENSION)
+            {
+                info!(
+                    "Removing already uploaded file: {:?} for stream {}",
+                    path, self.stream_name
+                );
+                if let Err(e) = remove_file(&path) {
+                    error!("Failed to remove already uploaded file {:?}: {e}", path);
+                }
+            } else if path
                 .extension()
                 .is_some_and(|ext| ext == PART_FILE_EXTENSION)
             {
