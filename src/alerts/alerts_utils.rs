@@ -616,6 +616,8 @@ fn scalar_condition_expr(
         WhereConfigOperator::DoesNotEndWith => {
             format!("NOT LIKE '%{}' ESCAPE '\\'", escape_like(value))
         }
+        WhereConfigOperator::Matches => format!("~ {}", regex_literal(value)?),
+        WhereConfigOperator::DoesNotMatch => format!("!~ {}", regex_literal(value)?),
         _ => {
             let formatted = match column_type {
                 Some("bool") | Some("boolean") => value
@@ -637,6 +639,13 @@ fn scalar_condition_expr(
         }
     };
     Ok(format!("{column} {operator_and_value}"))
+}
+
+/// `pattern` as an SQL string literal, or an error when it is not a valid
+/// regex.
+fn regex_literal(pattern: &str) -> Result<String, String> {
+    regex::Regex::new(pattern).map_err(|err| format!("Invalid regex '{pattern}': {err}"))?;
+    Ok(format!("'{}'", pattern.replace('\'', "''")))
 }
 
 fn quote_identifier(value: &str) -> String {
@@ -1043,5 +1052,21 @@ mod tests {
             list,
             "array_has_all(\"tags\"\" OR 1=1 --\", ARRAY['admin'])"
         );
+    }
+
+    #[test]
+    fn regex_operators_quote_and_reject_invalid_patterns() {
+        let expr = |op, value| scalar_condition_expr("msg", &op, value, None);
+        assert_eq!(
+            expr(WhereConfigOperator::Matches, r"^it's \d+$").unwrap(),
+            r#""msg" ~ '^it''s \d+$'"#
+        );
+        // Always a string literal, even when the pattern looks numeric.
+        assert_eq!(
+            expr(WhereConfigOperator::DoesNotMatch, "404").unwrap(),
+            r#""msg" !~ '404'"#
+        );
+        assert!(expr(WhereConfigOperator::Matches, "(").is_err());
+        assert!(list_condition_expr("tags", &WhereConfigOperator::Matches, "a").is_err());
     }
 }

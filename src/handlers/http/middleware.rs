@@ -903,7 +903,7 @@ where
                 })
             }
 
-            Mode::Index | Mode::Prism => {
+            Mode::Index | Mode::Prism | Mode::Compact => {
                 let fut = self.service.call(req);
 
                 Box::pin(async move {

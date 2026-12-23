@@ -101,7 +101,7 @@ pub async fn start_otel_generator(
                 }
             }
         }
-        Mode::Index => unavailable_in_mode(),
+        Mode::Index | Mode::Compact => unavailable_in_mode(),
     }
 }
 
@@ -117,7 +117,7 @@ pub async fn stop_otel_generator(req: HttpRequest) -> HttpResponse {
         Mode::Ingest | Mode::All => {
             HttpResponse::Ok().json(OTEL_GENERATOR.stop(tenant_id.as_deref()))
         }
-        Mode::Index => unavailable_in_mode(),
+        Mode::Index | Mode::Compact => unavailable_in_mode(),
     }
 }
 
@@ -131,7 +131,7 @@ pub async fn get_otel_generator_status(req: HttpRequest) -> HttpResponse {
         Mode::Ingest | Mode::All => {
             HttpResponse::Ok().json(OTEL_GENERATOR.status(tenant_id.as_deref()))
         }
-        Mode::Index => unavailable_in_mode(),
+        Mode::Index | Mode::Compact => unavailable_in_mode(),
     }
 }
 

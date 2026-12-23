@@ -47,17 +47,21 @@ use parquet_data_format::ParquetDataFormat;
 /// DataFusion format and file source for one scan.
 pub type ScanComponents = (Arc<dyn FileFormat>, Arc<dyn FileSource>);
 
+/// Record batches handed to [`DataFormat::write_batches`], in output order.
+pub type BatchIter =
+    Box<dyn Iterator<Item = Result<arrow_array::RecordBatch, arrow_schema::ArrowError>> + Send>;
+
 /// Local batches consumed by the field statistics collector.
 pub type FieldStatsReader = Box<dyn arrow_array::RecordBatchReader>;
 
 /// Id of the data format every build can read and write.
 pub const DEFAULT_DATA_FORMAT: &str = ParquetDataFormat::EXTENSION;
 
-/// What a [`DataFormat`] needs to know to write one conversion group.
+/// What a [`DataFormat`] needs to know to write one file.
 pub struct WriteContext<'a> {
-    /// Stream the group belongs to.
+    /// Stream the file belongs to.
     pub stream: &'a Stream,
-    /// Merged schema every batch of the group is adapted to.
+    /// Schema every batch is adapted to.
     pub schema: &'a Arc<Schema>,
     pub time_partition: Option<&'a String>,
     pub custom_partition: Option<&'a String>,
@@ -66,7 +70,9 @@ pub struct WriteContext<'a> {
 /// The columnar file format a dataset's staged Arrow is converted into.
 ///
 /// `Stream` owns grouping, parallelism, the `.part` file lifecycle and Arrow
-/// cleanup; an implementation only writes one group's batches to a file.
+/// cleanup; an implementation only encodes batches to a file. The enterprise
+/// compactor encodes through [`DataFormat::write_batches`] too, so staged and
+/// compacted files get the same writer settings.
 pub trait DataFormat: Debug + Send + Sync + 'static {
     /// File extension of written files, without the dot. Also the format's
     /// id in the registry and in dataset metadata.
@@ -74,6 +80,11 @@ pub trait DataFormat: Debug + Send + Sync + 'static {
 
     /// Open a local file on the blocking thread that consumes its batches.
     fn field_stats_reader(&self, path: &Path) -> anyhow::Result<FieldStatsReader>;
+
+    /// Like [`DataFormat::field_stats_reader`], decoding only those of
+    /// `columns` the file has. Rows come in the same order.
+    fn projected_reader(&self, path: &Path, columns: &[String])
+    -> anyhow::Result<FieldStatsReader>;
 
     /// Whether a finished file in staging is readable and safe to upload.
     /// Writers rename `.part` files only after a complete write, so the
@@ -104,20 +115,33 @@ pub trait DataFormat: Debug + Send + Sync + 'static {
         fs_path: &Path,
     ) -> anyhow::Result<manifest::File>;
 
-    /// Writes `reader`'s batches to `part_path`.
+    /// Encodes `batches` to `path` with the format's own writer settings
+    /// (for metric datasets, the per-block `metric_name` sort).
     ///
     /// - `Ok(true)`: written and valid.
-    /// - `Ok(false)`: output invalid; the caller removes it and keeps the
-    ///   Arrow files for a later retry.
-    /// - `Err(StagingError::Arrow)`: an Arrow source failed to decode; the
-    ///   caller finds and drops the bad file.
+    /// - `Ok(false)`: output invalid or empty; the caller removes it.
+    /// - `Err(StagingError::Arrow)`: a source batch failed to decode.
     /// - Any other `Err` is propagated.
+    fn write_batches(
+        &self,
+        path: &Path,
+        batches: BatchIter,
+        ctx: &WriteContext<'_>,
+    ) -> Result<bool, StagingError>;
+
+    /// Writes one staging conversion group to `part_path`: newest-first for
+    /// logs, source order for metrics. Same result contract as
+    /// [`DataFormat::write_batches`]; on `Err(StagingError::Arrow)` the
+    /// caller finds and drops the bad Arrow file.
     fn write_group(
         &self,
         part_path: &Path,
         reader: ConversionRecordReader,
         ctx: &WriteContext<'_>,
-    ) -> Result<bool, StagingError>;
+    ) -> Result<bool, StagingError> {
+        let batches = reader.merged_iter(ctx.schema.clone(), ctx.time_partition.cloned());
+        self.write_batches(part_path, batches, ctx)
+    }
 }
 
 static REGISTRY: LazyLock<RwLock<BTreeMap<&'static str, Arc<dyn DataFormat>>>> =
