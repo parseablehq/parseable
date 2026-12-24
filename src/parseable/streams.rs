@@ -431,6 +431,10 @@ pub struct Stream {
     /// Arrow files whose rows are in a finished data file, or are about to be. Added
     /// before the data file is published and removed once the Arrow file is deleted.
     converted_arrows: DashMap<PathBuf, ConvertedArrow>,
+    /// Serializes file selection with moves and publication, never with conversion I/O.
+    pub(crate) staging_paths: parking_lot::Mutex<()>,
+    /// Keep uploaded files available from snapshot fetch until local selection.
+    pub(crate) upload_cleanup: Arc<tokio::sync::RwLock<()>>,
 }
 
 struct ConvertedArrow {
@@ -870,6 +874,8 @@ impl Stream {
             staging_activity: RwLock::new(()),
             resolution,
             converted_arrows: DashMap::new(),
+            staging_paths: Default::default(),
+            upload_cleanup: Default::default(),
         })
     }
 
@@ -1386,6 +1392,7 @@ impl Stream {
     }
 
     fn return_files_to_root(&self, files: &[PathBuf]) {
+        let _paths = self.staging_paths.lock();
         for file in files {
             let Some(name) = file.file_name() else {
                 continue;
@@ -1496,6 +1503,7 @@ impl Stream {
 
     /// Moves eligible arrow files to the inprocess folder and groups them by parquet path.
     fn move_arrow_files(&self, arrow_files: Vec<PathBuf>, inprocess_dir: &Path) {
+        let _paths = self.staging_paths.lock();
         for arrow_file_path in arrow_files {
             match arrow_file_path.metadata() {
                 Ok(meta) if meta.len() == 0 => {
@@ -2544,6 +2552,7 @@ impl Stream {
             }
         }
 
+        let _paths = self.staging_paths.lock();
         for file in &readable_arrow_files {
             self.converted_arrows.insert(
                 file.clone(),
@@ -3326,7 +3335,16 @@ impl Stream {
 
         for entry in dir.flatten() {
             let path = entry.path();
-            if path
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".query-pins-")
+                && path.is_dir()
+            {
+                if let Err(err) = fs::remove_dir_all(&path) {
+                    warn!("Failed to clean up query pins at {path:?}: {err}");
+                }
+            } else if path
                 .extension()
                 .is_some_and(|ext| ext == UPLOADED_FILE_EXTENSION)
             {

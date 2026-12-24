@@ -1159,7 +1159,10 @@ pub trait ObjectStorage: Debug + Send + Sync + 'static {
         // Update snapshot with collected manifest files
         update_snapshot_with_manifests(stream_name, &uploaded_files, &tenant_id).await?;
 
-        rename_uploaded_staged_files(&mut uploaded_files);
+        {
+            let _paths = upload_context.stream.staging_paths.lock();
+            rename_uploaded_staged_files(&mut uploaded_files);
+        }
 
         // Calculate stats after snapshot update so uploads are visible before stats work starts.
         calculate_stats_for_uploaded_files(
@@ -1170,7 +1173,10 @@ pub trait ObjectStorage: Debug + Send + Sync + 'static {
         )
         .await;
 
-        cleanup_uploaded_staged_files(uploaded_files).await;
+        if !uploaded_files.is_empty() {
+            let _cleanup = upload_context.stream.upload_cleanup.write().await;
+            cleanup_uploaded_staged_files(uploaded_files).await;
+        }
 
         // Process schema files
         process_schema_files(&upload_context, stream_name, &tenant_id).await?;
@@ -1197,7 +1203,10 @@ async fn process_parquet_files(
     stream_name: &str,
     tenant_id: Option<String>,
 ) -> Result<Vec<UploadedParquetFile>, ObjectStorageError> {
-    retry_pending_staged_file_cleanup();
+    if !UPLOADED_STAGED_FILES_PENDING_CLEANUP.is_empty() {
+        let _cleanup = upload_context.stream.upload_cleanup.write().await;
+        retry_pending_staged_file_cleanup(&upload_context.stream.data_path);
+    }
 
     let mut join_set = JoinSet::new();
     let object_store = PARSEABLE.storage().get_object_store();
@@ -1448,9 +1457,10 @@ fn remove_uploaded_staged_file(path: PathBuf) {
 }
 
 /// Retries local deletion for files whose remote upload already succeeded.
-fn retry_pending_staged_file_cleanup() {
+fn retry_pending_staged_file_cleanup(root: &std::path::Path) {
     UPLOADED_STAGED_FILES_PENDING_CLEANUP
         .iter()
+        .filter(|entry| entry.key().parent() == Some(root))
         .map(|entry| entry.key().clone())
         .collect::<Vec<_>>()
         .into_par_iter()
@@ -2282,7 +2292,7 @@ mod staged_file_cleanup_tests {
 
         // Once deletion becomes possible, the retry clears the pending entry.
         fs::remove_dir(&path).unwrap();
-        retry_pending_staged_file_cleanup();
+        retry_pending_staged_file_cleanup(temp_dir.path());
         assert!(!UPLOADED_STAGED_FILES_PENDING_CLEANUP.contains(&path));
     }
 }
