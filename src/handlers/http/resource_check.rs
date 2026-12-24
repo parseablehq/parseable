@@ -370,9 +370,15 @@ pub fn spawn_resource_monitor(shutdown_rx: tokio::sync::oneshot::Receiver<()>) {
 
                     let mut resource_ok = true;
 
-                    let mut s = System::new_with_specifics(
+                    let mut s = match System::new_with_specifics(
                         RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()),
-                    );
+                    ) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            warn!("{e}");
+                            continue;
+                        }
+                    };
                     if let Some(cgroup) = s.cgroup_limits() {
                         if (cgroup.rss as f64) > memory_threshold * (cgroup.total_memory as f64) {
                             resource_ok = false;

@@ -24,6 +24,7 @@ use arrow::{
 use arrow_array::{ArrayRef, RecordBatch, UInt32Array};
 use arrow_schema::{ArrowError, Field, Fields, Schema, SortOptions};
 use chrono::{NaiveDate, NaiveDateTime, Timelike, Utc};
+use dashmap::DashMap;
 use derive_more::derive::{Deref, DerefMut};
 use itertools::Itertools;
 use once_cell::sync::{Lazy, OnceCell};
@@ -102,7 +103,7 @@ use crate::{
 
 use super::{
     ARROW_FILE_EXTENSION, ARROW_PART_FILE_SUFFIX, LogStream, PARQUET_PART_FILE_SUFFIX,
-    PART_FILE_EXTENSION, StreamCreationGuard,
+    PART_FILE_EXTENSION, StreamCreationGuard, UPLOADED_FILE_EXTENSION,
     staging::{
         StagingError,
         reader::{
@@ -427,6 +428,19 @@ pub struct Stream {
     staging_activity: RwLock<()>,
     /// Cluster-wide schema resolution state (distributed ingestors only).
     pub resolution: ResolutionState,
+    /// Arrow files whose rows are in a finished data file, or are about to be. Added
+    /// before the data file is published and removed once the Arrow file is deleted.
+    converted_arrows: DashMap<PathBuf, ConvertedArrow>,
+    /// Serializes file selection with moves and publication, never with conversion I/O.
+    pub(crate) staging_paths: parking_lot::Mutex<()>,
+    /// Keep uploaded files available from snapshot fetch until local selection.
+    pub(crate) upload_cleanup: Arc<tokio::sync::RwLock<()>>,
+}
+
+struct ConvertedArrow {
+    data_file: PathBuf,
+    /// The data file is published, but deleting the Arrow file failed.
+    undeleted: bool,
 }
 
 #[derive(Default)]
@@ -859,6 +873,9 @@ impl Stream {
             ingestor_id,
             staging_activity: RwLock::new(()),
             resolution,
+            converted_arrows: DashMap::new(),
+            staging_paths: parking_lot::Mutex::new(()),
+            upload_cleanup: Arc::new(tokio::sync::RwLock::new(())),
         })
     }
 
@@ -1123,6 +1140,36 @@ impl Stream {
             .collect()
     }
 
+    /// The Arrow and data files a query must read. An Arrow file is left out when the
+    /// data file it was converted to is included, so no row is read twice.
+    pub fn query_files(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let mut arrow_files = self.all_arrow_files();
+        // Checked before listing data files: this data file may be uploaded already, so
+        // its absence from the list below does not mean the Arrow file is needed.
+        arrow_files.retain(|file| {
+            !self
+                .converted_arrows
+                .get(file)
+                .is_some_and(|converted| converted.undeleted)
+        });
+
+        // Listed after Arrow files: a data file published in between is seen here, and
+        // its Arrow files are then dropped.
+        let data_files = self.data_files();
+        let listed: HashSet<&PathBuf> = data_files.iter().collect();
+        arrow_files.retain(|file| {
+            !self
+                .converted_arrows
+                .get(file)
+                .is_some_and(|converted| listed.contains(&converted.data_file))
+        });
+
+        (arrow_files, data_files)
+    }
+
+    /// Finished and in-progress Arrow files in the staging root, plus files in
+    /// `processing_*` directories, whose rows are in no readable data file until their
+    /// conversion finishes.
     pub fn all_arrow_files(&self) -> Vec<PathBuf> {
         let Ok(dir) = self.data_path.read_dir() else {
             return vec![];
@@ -1139,6 +1186,9 @@ impl Stream {
                             || name.ends_with(ARROW_PART_FILE_SUFFIX)
                     })
             })
+            // Lazy, so it is listed after the root: a file moved in between is seen
+            // twice, not missed, and its stale root path yields nothing when scanned.
+            .chain(std::iter::once_with(|| self.inprocess_arrow_files()).flatten())
             .filter_map(|f| {
                 let modified = f.metadata().ok().and_then(|m| m.modified().ok());
                 modified.map(|modified_time| (f, modified_time))
@@ -1342,6 +1392,7 @@ impl Stream {
     }
 
     fn return_files_to_root(&self, files: &[PathBuf]) {
+        let _paths = self.staging_paths.lock();
         for file in files {
             let Some(name) = file.file_name() else {
                 continue;
@@ -1452,6 +1503,7 @@ impl Stream {
 
     /// Moves eligible arrow files to the inprocess folder and groups them by parquet path.
     fn move_arrow_files(&self, arrow_files: Vec<PathBuf>, inprocess_dir: &Path) {
+        let _paths = self.staging_paths.lock();
         for arrow_file_path in arrow_files {
             match arrow_file_path.metadata() {
                 Ok(meta) if meta.len() == 0 => {
@@ -1528,6 +1580,30 @@ impl Stream {
                 file.extension()
                     .is_some_and(|ext| ext.eq(format.extension()))
                     && format.is_valid_file(file, &self.stream_name)
+            })
+            .collect()
+    }
+
+    /// Uploaded data files awaiting deletion, renamed to `*.uploaded`. A query whose
+    /// snapshot was read before their upload committed still needs them. They were
+    /// validated before upload, so they are not checked again.
+    pub fn uploaded_data_files(&self) -> Vec<PathBuf> {
+        let Ok(format) = self.data_format() else {
+            return vec![];
+        };
+        let Ok(dir) = self.data_path.read_dir() else {
+            return vec![];
+        };
+
+        dir.flatten()
+            .map(|file| file.path())
+            .filter(|file| {
+                file.extension()
+                    .is_some_and(|ext| ext == UPLOADED_FILE_EXTENSION)
+                    && file
+                        .with_extension("")
+                        .extension()
+                        .is_some_and(|ext| ext.eq(format.extension()))
             })
             .collect()
     }
@@ -2476,8 +2552,21 @@ impl Stream {
             }
         }
 
+        let _paths = self.staging_paths.lock();
+        for file in &readable_arrow_files {
+            self.converted_arrows.insert(
+                file.clone(),
+                ConvertedArrow {
+                    data_file: parquet_path.clone(),
+                    undeleted: false,
+                },
+            );
+        }
         if let Err(err) = std::fs::rename(&part_path, &parquet_path) {
             error!("Couldn't rename part file: {part_path:?} -> {parquet_path:?}, error = {err}");
+            for file in &readable_arrow_files {
+                self.converted_arrows.remove(file);
+            }
             Self::remove_partial_parquet_file(&part_path);
             return Err(err.into());
         }
@@ -2796,6 +2885,7 @@ impl Stream {
                     let file_size = meta.len();
                     match remove_file(file) {
                         Ok(_) => {
+                            self.converted_arrows.remove(file);
                             metrics::STORAGE_SIZE
                                 .with_label_values(&[
                                     "staging",
@@ -2806,11 +2896,19 @@ impl Stream {
                                 .sub(file_size as i64);
                         }
                         Err(e) => {
+                            if let Some(mut converted) = self.converted_arrows.get_mut(file) {
+                                converted.undeleted = true;
+                            }
                             warn!("Failed to delete file {}: {e}", file.display());
                         }
                     }
                 }
                 Err(err) => {
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        self.converted_arrows.remove(file);
+                    } else if let Some(mut converted) = self.converted_arrows.get_mut(file) {
+                        converted.undeleted = true;
+                    }
                     warn!("File ({}) not found; Error = {err}", file.display());
                 }
             }
@@ -3228,7 +3326,8 @@ impl Stream {
             && magic == *b"PAR1"
     }
 
-    /// Recovers orphaned Arrow parts and removes rebuildable Parquet parts.
+    /// Recovers orphaned Arrow parts and removes rebuildable Parquet parts and
+    /// already uploaded files.
     fn recover_orphan_part_files(&self) {
         let Ok(dir) = self.data_path.read_dir() else {
             return;
@@ -3236,7 +3335,27 @@ impl Stream {
 
         for entry in dir.flatten() {
             let path = entry.path();
-            if path
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".query-pins-")
+                && path.is_dir()
+            {
+                if let Err(err) = fs::remove_dir_all(&path) {
+                    warn!("Failed to clean up query pins at {path:?}: {err}");
+                }
+            } else if path
+                .extension()
+                .is_some_and(|ext| ext == UPLOADED_FILE_EXTENSION)
+            {
+                info!(
+                    "Removing already uploaded file: {:?} for stream {}",
+                    path, self.stream_name
+                );
+                if let Err(e) = remove_file(&path) {
+                    error!("Failed to remove already uploaded file {:?}: {e}", path);
+                }
+            } else if path
                 .extension()
                 .is_some_and(|ext| ext == PART_FILE_EXTENSION)
             {

@@ -51,7 +51,13 @@ use crate::{
 const ANALYTICS_SERVER_URL: &str = "https://analytics.parseable.io:80";
 const ANALYTICS_SEND_INTERVAL_SECONDS: Interval = clokwerk::Interval::Hours(1);
 
-pub static SYS_INFO: Lazy<Mutex<System>> = Lazy::new(|| Mutex::new(System::new_all()));
+pub static SYS_INFO: Lazy<Mutex<System>> = Lazy::new(|| {
+    Mutex::new(
+        System::new_all()
+            .map_err(|e| error!("SYS_INFO creation error-{e}"))
+            .unwrap(),
+    )
+});
 
 pub fn refresh_sys_info() {
     let mut sys_info = SYS_INFO.lock().unwrap();
@@ -365,7 +371,7 @@ async fn build_metrics() -> HashMap<String, Value> {
     for cpu in sys.cpus() {
         metrics.insert(
             format!("cpu_{}_usage_percent", cpu.name()),
-            cpu.cpu_usage().into(),
+            cpu.usage().into(),
         );
     }
     metrics
