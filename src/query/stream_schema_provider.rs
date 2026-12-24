@@ -1781,7 +1781,9 @@ impl StagingSnapshot {
         self.pin_with(snapshot, true, staged_file_manifest_path)
     }
 
-    /// Flight requests exclude committed files but never reintroduce hidden uploads.
+    /// Flight requests exclude files in the querier's snapshot and, like local
+    /// queries, include uploaded files that snapshot predates. Without a
+    /// snapshot, uploaded files stay hidden.
     pub fn pin_for_flight(
         self,
         tenant: &Option<String>,
@@ -1790,7 +1792,7 @@ impl StagingSnapshot {
         let paths = committed.map(|paths| paths.iter().map(String::as_str).collect());
         self.pin_with(
             paths.as_ref().map(|paths| (tenant, paths)),
-            false,
+            true,
             staged_file_manifest_path,
         )
     }
