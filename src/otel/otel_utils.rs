@@ -82,11 +82,16 @@ fn normalise_missing_otel_collection_values(value: &mut Value) -> bool {
 // Value can be one of types - String, Bool, Int, Double, ArrayValue, AnyValue, KeyValueList, Byte
 pub fn collect_json_from_value(key: &str, value: OtelValue) -> Map<String, Value> {
     let mut value_json: Map<String, Value> = Map::new();
-    insert_json_from_value(&mut value_json, key, value);
+    insert_json_from_value(&mut value_json, key, value, false);
     value_json
 }
 
-fn insert_json_from_value(map: &mut Map<String, Value>, key: &str, value: OtelValue) {
+fn insert_json_from_value(
+    map: &mut Map<String, Value>,
+    key: &str,
+    value: OtelValue,
+    preserve_nested_json: bool,
+) {
     match value {
         OtelValue::StringValue(str_val) => {
             map.insert(key.to_string(), Value::String(str_val));
@@ -103,8 +108,11 @@ fn insert_json_from_value(map: &mut Map<String, Value>, key: &str, value: OtelVa
             }
         }
         OtelValue::ArrayValue(array_val) => {
-            let json_array_value = collect_json_from_array_value(&array_val);
-            // Convert the array to a JSON string
+            let json_array_value = collect_json_from_array_value(&array_val, preserve_nested_json);
+            if preserve_nested_json {
+                map.insert(key.to_string(), json_array_value);
+                return;
+            }
             let json_array_string = match serde_json::to_string(&json_array_value) {
                 Ok(s) => s,
                 Err(e) => {
@@ -116,9 +124,12 @@ fn insert_json_from_value(map: &mut Map<String, Value>, key: &str, value: OtelVa
             map.insert(key.to_string(), Value::String(json_array_string));
         }
         OtelValue::KvlistValue(kv_list_val) => {
-            // Create a JSON object to store the key-value list
-            let kv_object = collect_json_from_key_value_list(kv_list_val);
-            map.extend(kv_object);
+            let kv_object = collect_json_from_key_value_list(kv_list_val, preserve_nested_json);
+            if preserve_nested_json {
+                map.insert(key.to_string(), Value::Object(kv_object));
+            } else {
+                map.extend(kv_object);
+            }
         }
         OtelValue::BytesValue(bytes_val) => {
             map.insert(
@@ -137,7 +148,7 @@ fn insert_json_from_value(map: &mut Map<String, Value>, key: &str, value: OtelVa
 /// Recursively converts an ArrayValue into a JSON Value
 /// This handles nested array values and key-value lists by recursively
 /// converting them to JSON
-fn collect_json_from_array_value(array_value: &ArrayValue) -> Value {
+fn collect_json_from_array_value(array_value: &ArrayValue, preserve_nested_json: bool) -> Value {
     let mut json_array = Vec::with_capacity(array_value.values.len());
     for value in &array_value.values {
         if let Some(val) = &value.value {
@@ -157,12 +168,13 @@ fn collect_json_from_array_value(array_value: &ArrayValue) -> Value {
                 }
                 OtelValue::ArrayValue(arr) => {
                     // Recursively collect JSON from nested array values
-                    let nested_json = collect_json_from_array_value(arr);
+                    let nested_json = collect_json_from_array_value(arr, preserve_nested_json);
                     json_array.push(nested_json);
                 }
                 OtelValue::KvlistValue(kv_list) => {
                     // Recursively collect JSON from nested key-value lists
-                    let nested_json = collect_json_from_key_value_list(kv_list.clone());
+                    let nested_json =
+                        collect_json_from_key_value_list(kv_list.clone(), preserve_nested_json);
                     json_array.push(Value::Object(nested_json));
                 }
                 OtelValue::StringValueStrindex(str_index) => {
@@ -179,12 +191,20 @@ fn collect_json_from_array_value(array_value: &ArrayValue) -> Value {
 /// Recursively converts an OpenTelemetry KeyValueList into a JSON Map
 /// The function iterates through the key-value pairs in the list
 /// and collects their JSON representations into a single Map
-fn collect_json_from_key_value_list(key_value_list: KeyValueList) -> Map<String, Value> {
+fn collect_json_from_key_value_list(
+    key_value_list: KeyValueList,
+    preserve_nested_json: bool,
+) -> Map<String, Value> {
     let mut kv_list_json: Map<String, Value> = Map::with_capacity(key_value_list.values.len());
     for key_value in key_value_list.values {
         if let Some(val) = key_value.value {
             if let Some(val) = val.value {
-                insert_json_from_value(&mut kv_list_json, &key_value.key, val);
+                insert_json_from_value(
+                    &mut kv_list_json,
+                    &key_value.key,
+                    val,
+                    preserve_nested_json,
+                );
             } else {
                 tracing::warn!("Key '{}' has no value in key-value list", key_value.key);
             }
@@ -198,12 +218,16 @@ pub fn collect_json_from_anyvalue(key: &str, value: AnyValue) -> Map<String, Val
 }
 
 // traverse through Value by calling function ollect_json_from_any_value
-pub fn collect_json_from_values(values: &Option<AnyValue>, key: &str) -> Map<String, Value> {
+pub fn collect_json_from_values(
+    values: &Option<AnyValue>,
+    key: &str,
+    preserve_nested_json: bool,
+) -> Map<String, Value> {
     let mut value_json: Map<String, Value> = Map::with_capacity(1);
 
     for value in values.iter() {
         if let Some(value) = value.value.clone() {
-            insert_json_from_value(&mut value_json, key, value);
+            insert_json_from_value(&mut value_json, key, value, preserve_nested_json);
         }
     }
 
@@ -218,9 +242,12 @@ pub fn value_to_string(value: serde_json::Value) -> String {
     }
 }
 
-pub fn flatten_attributes(attributes: &[KeyValue]) -> Map<String, Value> {
+pub fn flatten_attributes(
+    attributes: &[KeyValue],
+    preserve_nested_json: bool,
+) -> Map<String, Value> {
     let mut attributes_json = Map::with_capacity(attributes.len());
-    insert_attributes(&mut attributes_json, attributes);
+    insert_attributes(&mut attributes_json, attributes, preserve_nested_json);
     attributes_json
 }
 
@@ -244,12 +271,16 @@ pub fn insert_bool_if_some(map: &mut Map<String, Value>, key: &str, option: &Opt
     }
 }
 
-pub fn insert_attributes(map: &mut Map<String, Value>, attributes: &[KeyValue]) {
+pub fn insert_attributes(
+    map: &mut Map<String, Value>,
+    attributes: &[KeyValue],
+    preserve_nested_json: bool,
+) {
     for attribute in attributes {
         if let Some(value) = &attribute.value
             && let Some(value) = value.value.clone()
         {
-            insert_json_from_value(map, &attribute.key, value);
+            insert_json_from_value(map, &attribute.key, value, preserve_nested_json);
         }
     }
 }
@@ -288,6 +319,65 @@ mod tests {
             convert_epoch_nano_to_timestamp(1_000_000_000),
             "1970-01-01T00:00:01.000000000Z"
         );
+    }
+
+    #[test]
+    fn nested_otel_array_value_remains_an_array_when_enabled() {
+        let value: AnyValue = serde_json::from_value(serde_json::json!({
+            "arrayValue": {
+                "values": [
+                    {"stringValue": "one"},
+                    {"stringValue": "two"}
+                ]
+            }
+        }))
+        .unwrap();
+
+        let preserved = collect_json_from_values(&Some(value.clone()), "tags", true);
+        let legacy = collect_json_from_values(&Some(value), "tags", false);
+
+        assert_eq!(preserved["tags"], serde_json::json!(["one", "two"]));
+        assert_eq!(legacy["tags"], serde_json::json!(r#"["one","two"]"#));
+    }
+
+    #[test]
+    fn nested_otel_kvlist_value_keeps_its_attribute_key_when_enabled() {
+        let value: AnyValue = serde_json::from_value(serde_json::json!({
+            "kvlistValue": {
+                "values": [
+                    {"key": "method", "value": {"stringValue": "GET"}},
+                    {
+                        "key": "headers",
+                        "value": {
+                            "kvlistValue": {
+                                "values": [{
+                                    "key": "content_type",
+                                    "value": {"stringValue": "application/json"}
+                                }]
+                            }
+                        }
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        let preserved = collect_json_from_values(&Some(value.clone()), "request", true);
+        let legacy = collect_json_from_values(&Some(value), "request", false);
+
+        assert_eq!(
+            preserved["request"],
+            serde_json::json!({
+                "method": "GET",
+                "headers": {"content_type": "application/json"}
+            })
+        );
+        assert_eq!(legacy["method"], serde_json::json!("GET"));
+        assert_eq!(
+            legacy["content_type"],
+            serde_json::json!("application/json")
+        );
+        assert!(!legacy.contains_key("request"));
     }
 
     fn logs_with_omitted_empty_collection_values() -> Value {

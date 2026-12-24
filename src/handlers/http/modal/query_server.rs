@@ -19,6 +19,7 @@
 use std::sync::Arc;
 
 use crate::handlers::airplane;
+use crate::handlers::dataset_config::load_all_dataset_configs;
 use crate::handlers::http::cluster;
 use crate::handlers::http::logstream;
 use crate::handlers::http::max_event_payload_size;
@@ -102,6 +103,7 @@ impl ParseableServer for QueryServer {
 
         let mut parseable_json = PARSEABLE.validate_storage().await?;
         migration::run_metadata_migration(&PARSEABLE, &mut parseable_json, &None).await?;
+        load_all_dataset_configs().await?;
         Ok(parseable_json)
     }
 

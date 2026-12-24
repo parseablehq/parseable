@@ -96,7 +96,7 @@ use crate::{
     storage::{StreamType, object_storage::to_bytes, retention::Retention},
     sync::FLUSH_AND_CONVERT_RUNTIME,
     utils::{
-        arrow::adapt_batch,
+        arrow::{adapt_batch, schema_without_empty_structs},
         time::{Minute, TimeRange},
     },
 };
@@ -2511,6 +2511,7 @@ impl Stream {
             );
             StagingError::Arrow(err)
         })?;
+        let merged_schema = schema_without_empty_structs(&merged_schema);
         let schema = Arc::new(merged_schema.clone());
         let mut part_path = parquet_path.clone();
         part_path.add_extension(PART_FILE_EXTENSION);

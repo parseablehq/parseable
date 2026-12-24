@@ -343,7 +343,7 @@ async fn load_registry(
             .get_object(&authoritative_schema_path(stream, tenant_id), tenant_id)
             .await,
     )?;
-    let mut persisted_fields = 0;
+    let mut persisted_fields = HashMap::new();
     if let Some(schema) = &authoritative {
         registry.version = schema
             .metadata()
@@ -351,7 +351,7 @@ async fn load_registry(
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
         registry.seed(schema.fields().iter().map(|f| f.as_ref()));
-        persisted_fields = registry.fields.len();
+        persisted_fields.clone_from(&registry.fields);
     }
 
     let others = PARSEABLE
@@ -367,7 +367,7 @@ async fn load_registry(
         );
     }
 
-    if registry.fields.len() != persisted_fields || authoritative.is_none() {
+    if registry.fields != persisted_fields || authoritative.is_none() {
         registry.version += 1;
         PARSEABLE
             .metastore

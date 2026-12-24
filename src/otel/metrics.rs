@@ -221,12 +221,24 @@ fn exemplar_value_to_json(value: &ExemplarValue) -> Value {
 }
 
 /// Build one JSON object for a single exemplar. Used to populate the nested
-/// `exemplars` array so every exemplar of a data point is preserved. The field
-/// names match the legacy flat columns, so switching representations via the
-/// flag changes only the shape, not the field names.
-fn exemplar_to_json(exemplar: &Exemplar) -> Value {
-    let mut exemplar_json = Map::with_capacity(exemplar.filtered_attributes.len() + 4);
-    insert_attributes(&mut exemplar_json, &exemplar.filtered_attributes);
+/// `exemplars` array so every exemplar of a data point is preserved.
+///
+/// Filtered attributes remain a nested JSON object. Datasets configured to
+/// preserve nested JSON store that object as an Arrow struct, without changing
+/// the attribute values.
+fn exemplar_to_json(exemplar: &Exemplar, preserve_nested_json: bool) -> Value {
+    let mut filtered_attributes = Map::with_capacity(exemplar.filtered_attributes.len());
+    insert_attributes(
+        &mut filtered_attributes,
+        &exemplar.filtered_attributes,
+        preserve_nested_json,
+    );
+
+    let mut exemplar_json = Map::with_capacity(5);
+    exemplar_json.insert(
+        "filtered_attributes".to_string(),
+        Value::Object(filtered_attributes),
+    );
     exemplar_json.insert(
         "exemplar_time_unix_nano".to_string(),
         Value::String(convert_epoch_nano_to_timestamp(
@@ -241,9 +253,14 @@ fn exemplar_to_json(exemplar: &Exemplar) -> Value {
         "exemplar_trace_id".to_string(),
         Value::String(hex::encode(&exemplar.trace_id)),
     );
-    if let Some(value) = &exemplar.value {
-        exemplar_json.insert("exemplar_value".to_string(), exemplar_value_to_json(value));
-    }
+    exemplar_json.insert(
+        "exemplar_value".to_string(),
+        exemplar
+            .value
+            .as_ref()
+            .map(exemplar_value_to_json)
+            .unwrap_or(Value::Null),
+    );
     Value::Object(exemplar_json)
 }
 
@@ -254,13 +271,21 @@ fn exemplar_to_json(exemplar: &Exemplar) -> Value {
 /// (`exemplar_*`) are emitted instead; because they share static keys, only
 /// the last exemplar of the data point survives (kept for backward
 /// compatibility with deployments already querying those columns).
-fn insert_exemplars(map: &mut Map<String, Value>, exemplars: &[Exemplar], flatten_exemplars: bool) {
+fn insert_exemplars(
+    map: &mut Map<String, Value>,
+    exemplars: &[Exemplar],
+    flatten_exemplars: bool,
+    preserve_nested_json: bool,
+) {
     if exemplars.is_empty() {
         return;
     }
 
     if !flatten_exemplars {
-        let exemplars_json = exemplars.iter().map(exemplar_to_json).collect();
+        let exemplars_json = exemplars
+            .iter()
+            .map(|exemplar| exemplar_to_json(exemplar, preserve_nested_json))
+            .collect();
         map.insert("exemplars".to_string(), Value::Array(exemplars_json));
         return;
     }
@@ -268,7 +293,7 @@ fn insert_exemplars(map: &mut Map<String, Value>, exemplars: &[Exemplar], flatte
     // Legacy behavior: flatten each exemplar into shared columns. The final
     // exemplar wins as each iteration overwrites the previous one.
     for exemplar in exemplars {
-        insert_attributes(map, &exemplar.filtered_attributes);
+        insert_attributes(map, &exemplar.filtered_attributes, preserve_nested_json);
         map.insert(
             "exemplar_time_unix_nano".to_string(),
             Value::String(convert_epoch_nano_to_timestamp(
@@ -296,12 +321,17 @@ fn insert_exemplars(map: &mut Map<String, Value>, exemplars: &[Exemplar], flatte
 fn flatten_number_data_points(
     data_points: &[NumberDataPoint],
     flatten_exemplars: bool,
+    preserve_nested_json: bool,
 ) -> Vec<Map<String, Value>> {
     data_points
         .iter()
         .map(|data_point| {
             let mut data_point_json = Map::with_capacity(data_point.attributes.len() + 8);
-            insert_attributes(&mut data_point_json, &data_point.attributes);
+            insert_attributes(
+                &mut data_point_json,
+                &data_point.attributes,
+                preserve_nested_json,
+            );
             data_point_json.extend([
                 (
                     "start_time_unix_nano".into(),
@@ -317,6 +347,7 @@ fn flatten_number_data_points(
                 &mut data_point_json,
                 &data_point.exemplars,
                 flatten_exemplars,
+                preserve_nested_json,
             );
 
             insert_data_point_flags(&mut data_point_json, data_point.flags);
@@ -347,16 +378,25 @@ fn flatten_number_data_points(
 /// each gauge object has json array for data points
 /// this function flatten the gauge json object
 /// and returns a `Vec` of `Map` for each data point
-fn flatten_gauge(gauge: &Gauge, flatten_exemplars: bool) -> Vec<Map<String, Value>> {
-    flatten_number_data_points(&gauge.data_points, flatten_exemplars)
+fn flatten_gauge(
+    gauge: &Gauge,
+    flatten_exemplars: bool,
+    preserve_nested_json: bool,
+) -> Vec<Map<String, Value>> {
+    flatten_number_data_points(&gauge.data_points, flatten_exemplars, preserve_nested_json)
 }
 
 /// otel metrics event has json object for sum
 /// each sum object has json array for data points
 /// this function flatten the sum json object
 /// and returns a `Vec` of `Map` for each data point
-fn flatten_sum(sum: &Sum, flatten_exemplars: bool) -> Vec<Map<String, Value>> {
-    let mut data_points = flatten_number_data_points(&sum.data_points, flatten_exemplars);
+fn flatten_sum(
+    sum: &Sum,
+    flatten_exemplars: bool,
+    preserve_nested_json: bool,
+) -> Vec<Map<String, Value>> {
+    let mut data_points =
+        flatten_number_data_points(&sum.data_points, flatten_exemplars, preserve_nested_json);
     for dp in &mut data_points {
         insert_aggregation_temporality(dp, sum.aggregation_temporality);
         dp.insert("is_monotonic".to_string(), Value::Bool(sum.is_monotonic));
@@ -368,11 +408,19 @@ fn flatten_sum(sum: &Sum, flatten_exemplars: bool) -> Vec<Map<String, Value>> {
 /// each histogram object has json array for data points
 /// this function flatten the histogram json object
 /// and returns a `Vec` of `Map` for each data point
-fn flatten_histogram(histogram: &Histogram, flatten_exemplars: bool) -> Vec<Map<String, Value>> {
+fn flatten_histogram(
+    histogram: &Histogram,
+    flatten_exemplars: bool,
+    preserve_nested_json: bool,
+) -> Vec<Map<String, Value>> {
     let mut data_points_json = Vec::with_capacity(histogram.data_points.len());
     for data_point in &histogram.data_points {
         let mut data_point_json = Map::with_capacity(data_point.attributes.len() + 10);
-        insert_attributes(&mut data_point_json, &data_point.attributes);
+        insert_attributes(
+            &mut data_point_json,
+            &data_point.attributes,
+            preserve_nested_json,
+        );
         data_point_json.extend([
             (
                 "start_time_unix_nano".into(),
@@ -415,6 +463,7 @@ fn flatten_histogram(histogram: &Histogram, flatten_exemplars: bool) -> Vec<Map<
             &mut data_point_json,
             &data_point.exemplars,
             flatten_exemplars,
+            preserve_nested_json,
         );
 
         insert_data_point_flags(&mut data_point_json, data_point.flags);
@@ -452,11 +501,16 @@ fn flatten_buckets(bucket: &Buckets) -> Map<String, Value> {
 fn flatten_exp_histogram(
     exp_histogram: &ExponentialHistogram,
     flatten_exemplars: bool,
+    preserve_nested_json: bool,
 ) -> Vec<Map<String, Value>> {
     let mut data_points_json = Vec::with_capacity(exp_histogram.data_points.len());
     for data_point in &exp_histogram.data_points {
         let mut data_point_json = Map::with_capacity(data_point.attributes.len() + 12);
-        insert_attributes(&mut data_point_json, &data_point.attributes);
+        insert_attributes(
+            &mut data_point_json,
+            &data_point.attributes,
+            preserve_nested_json,
+        );
         data_point_json.extend([
             (
                 "start_time_unix_nano".into(),
@@ -489,6 +543,7 @@ fn flatten_exp_histogram(
             &mut data_point_json,
             &data_point.exemplars,
             flatten_exemplars,
+            preserve_nested_json,
         );
 
         insert_data_point_flags(&mut data_point_json, data_point.flags);
@@ -502,11 +557,15 @@ fn flatten_exp_histogram(
 /// each summary object has json array for data points
 /// this function flatten the summary json object
 /// and returns a `Vec` of `Map` for each data point
-fn flatten_summary(summary: &Summary) -> Vec<Map<String, Value>> {
+fn flatten_summary(summary: &Summary, preserve_nested_json: bool) -> Vec<Map<String, Value>> {
     let mut data_points_json = Vec::with_capacity(summary.data_points.len());
     for data_point in &summary.data_points {
         let mut data_point_json = Map::with_capacity(data_point.attributes.len() + 6);
-        insert_attributes(&mut data_point_json, &data_point.attributes);
+        insert_attributes(
+            &mut data_point_json,
+            &data_point.attributes,
+            preserve_nested_json,
+        );
         data_point_json.extend([
             (
                 "start_time_unix_nano".into(),
@@ -564,18 +623,28 @@ fn flatten_summary(summary: &Summary) -> Vec<Map<String, Value>> {
 pub fn flatten_metrics_record(
     metrics_record: &Metric,
     flatten_exemplars: bool,
+    preserve_nested_json: bool,
 ) -> Vec<Map<String, Value>> {
     let (mut data_points, metric_type) = match &metrics_record.data {
-        Some(metric::Data::Gauge(gauge)) => (flatten_gauge(gauge, flatten_exemplars), "gauge"),
-        Some(metric::Data::Sum(sum)) => (flatten_sum(sum, flatten_exemplars), "sum"),
-        Some(metric::Data::Histogram(histogram)) => {
-            (flatten_histogram(histogram, flatten_exemplars), "histogram")
-        }
+        Some(metric::Data::Gauge(gauge)) => (
+            flatten_gauge(gauge, flatten_exemplars, preserve_nested_json),
+            "gauge",
+        ),
+        Some(metric::Data::Sum(sum)) => (
+            flatten_sum(sum, flatten_exemplars, preserve_nested_json),
+            "sum",
+        ),
+        Some(metric::Data::Histogram(histogram)) => (
+            flatten_histogram(histogram, flatten_exemplars, preserve_nested_json),
+            "histogram",
+        ),
         Some(metric::Data::ExponentialHistogram(exp_histogram)) => (
-            flatten_exp_histogram(exp_histogram, flatten_exemplars),
+            flatten_exp_histogram(exp_histogram, flatten_exemplars, preserve_nested_json),
             "exponential_histogram",
         ),
-        Some(metric::Data::Summary(summary)) => (flatten_summary(summary), "summary"),
+        Some(metric::Data::Summary(summary)) => {
+            (flatten_summary(summary, preserve_nested_json), "summary")
+        }
         None => return Vec::new(),
     };
 
@@ -585,7 +654,11 @@ pub fn flatten_metrics_record(
     let metric_unit = Value::String(metrics_record.unit.clone());
     let metric_type_val = Value::String(metric_type.to_string());
     let mut metadata = Map::with_capacity(metrics_record.metadata.len());
-    insert_attributes(&mut metadata, &metrics_record.metadata);
+    insert_attributes(
+        &mut metadata,
+        &metrics_record.metadata,
+        preserve_nested_json,
+    );
 
     if data_points.is_empty() {
         let mut single = Map::with_capacity(metadata.len() + 8);
@@ -648,6 +721,7 @@ fn process_resource_metrics<T, S, M>(
     get_metric: fn(&M) -> &Metric,
     tenant_id: &str,
     flatten_exemplars: bool,
+    preserve_nested_json: bool,
 ) -> Vec<Value> {
     let _span = info_span!(
         "process_resource_metrics",
@@ -665,7 +739,11 @@ fn process_resource_metrics<T, S, M>(
                 + 2,
         );
         if let Some(resource) = get_resource(resource_metric) {
-            insert_attributes(&mut resource_fields, &resource.attributes);
+            insert_attributes(
+                &mut resource_fields,
+                &resource.attributes,
+                preserve_nested_json,
+            );
             resource_fields.insert(
                 "resource_dropped_attributes_count".to_string(),
                 Value::Number(resource.dropped_attributes_count.into()),
@@ -694,7 +772,7 @@ fn process_resource_metrics<T, S, M>(
                     "scope_version".to_string(),
                     Value::String(scope.version.clone()),
                 );
-                insert_attributes(&mut envelope, &scope.attributes);
+                insert_attributes(&mut envelope, &scope.attributes, preserve_nested_json);
                 envelope.insert(
                     "scope_dropped_attributes_count".to_string(),
                     Value::Number(scope.dropped_attributes_count.into()),
@@ -722,7 +800,11 @@ fn process_resource_metrics<T, S, M>(
 
             // Flatten each metric's data points and merge envelope in one pass
             for metric in metrics {
-                let data_points = flatten_metrics_record(get_metric(metric), flatten_exemplars);
+                let data_points = flatten_metrics_record(
+                    get_metric(metric),
+                    flatten_exemplars,
+                    preserve_nested_json,
+                );
                 for mut dp in data_points {
                     if let Some(Value::String(timestamp)) = dp.get("time_unix_nano")
                         && target_timestamp
@@ -767,7 +849,11 @@ fn process_resource_metrics<T, S, M>(
 /// this function performs the custom flattening of the otel metrics
 /// and returns a `Vec` of `Value::Object` of the flattened json
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-pub fn flatten_otel_metrics(message: MetricsData, tenant_id: &str) -> Vec<Value> {
+pub fn flatten_otel_metrics(
+    message: MetricsData,
+    tenant_id: &str,
+    preserve_nested_json: bool,
+) -> Vec<Value> {
     process_resource_metrics(
         &message.resource_metrics,
         |record| record.resource.as_ref(),
@@ -779,6 +865,7 @@ pub fn flatten_otel_metrics(message: MetricsData, tenant_id: &str) -> Vec<Value>
         |metric| metric,
         tenant_id,
         PARSEABLE.options.otel_flatten_exemplars,
+        preserve_nested_json,
     )
 }
 
@@ -786,6 +873,7 @@ pub fn flatten_otel_metrics(message: MetricsData, tenant_id: &str) -> Vec<Value>
 pub fn flatten_otel_metrics_protobuf(
     message: &ExportMetricsServiceRequest,
     tenant_id: &str,
+    preserve_nested_json: bool,
 ) -> Vec<Value> {
     let span = info_span!(
         "flatten_otel_metrics_protobuf",
@@ -805,6 +893,7 @@ pub fn flatten_otel_metrics_protobuf(
         |metric| metric,
         tenant_id,
         PARSEABLE.options.otel_flatten_exemplars,
+        preserve_nested_json,
     );
 
     span.record("output_count", result.len());
@@ -875,6 +964,46 @@ mod tests {
         }
     }
 
+    fn string_array_attribute(key: &str, values: &[&str]) -> KeyValue {
+        KeyValue {
+            key: key.to_string(),
+            value: Some(AnyValue {
+                value: Some(any_value::Value::ArrayValue(
+                    opentelemetry_proto::tonic::common::v1::ArrayValue {
+                        values: values
+                            .iter()
+                            .map(|value| AnyValue {
+                                value: Some(any_value::Value::StringValue((*value).to_string())),
+                            })
+                            .collect(),
+                    },
+                )),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn metric_attributes_follow_preserve_nested_json_setting() {
+        let metric = gauge_metric(
+            "requests",
+            1_000_000_000,
+            vec![string_array_attribute("deployment.zones", &["a", "b"])],
+        );
+
+        let preserved = flatten_metrics_record(&metric, false, true);
+        let legacy = flatten_metrics_record(&metric, false, false);
+
+        assert_eq!(
+            preserved[0].get("deployment.zones"),
+            Some(&serde_json::json!(["a", "b"]))
+        );
+        assert_eq!(
+            legacy[0].get("deployment.zones"),
+            Some(&serde_json::json!(r#"["a","b"]"#))
+        );
+    }
+
     fn flatten_for_test(message: &MetricsData) -> Vec<Value> {
         process_resource_metrics(
             &message.resource_metrics,
@@ -887,6 +1016,7 @@ mod tests {
             |metric| metric,
             "test-tenant",
             false,
+            false,
         )
     }
 
@@ -896,12 +1026,15 @@ mod tests {
             ExponentialHistogramDataPoint, SummaryDataPoint,
         };
 
-        let summary = flatten_summary(&Summary {
-            data_points: vec![SummaryDataPoint {
-                flags: 1,
-                ..Default::default()
-            }],
-        });
+        let summary = flatten_summary(
+            &Summary {
+                data_points: vec![SummaryDataPoint {
+                    flags: 1,
+                    ..Default::default()
+                }],
+            },
+            false,
+        );
         let exponential = flatten_exp_histogram(
             &ExponentialHistogram {
                 data_points: vec![ExponentialHistogramDataPoint {
@@ -910,6 +1043,7 @@ mod tests {
                 }],
                 ..Default::default()
             },
+            false,
             false,
         );
 
@@ -1230,7 +1364,7 @@ mod tests {
             make_exemplar(b"\xbb\xbb", b"\x22\x22", 2_000_000_000, 2.5),
         ];
         let mut map = Map::new();
-        insert_exemplars(&mut map, &exemplars, false);
+        insert_exemplars(&mut map, &exemplars, false, false);
 
         let arr = map
             .get("exemplars")
@@ -1258,6 +1392,50 @@ mod tests {
     }
 
     #[test]
+    fn exemplar_filtered_attributes_remain_a_nested_object() {
+        let without_attributes = make_exemplar(b"\xaa", b"\x11", 1_000_000_000, 1.5);
+        let mut with_attributes = make_exemplar(b"\xbb", b"\x22", 2_000_000_000, 2.5);
+        with_attributes.filtered_attributes = vec![
+            string_attribute("server.address", "api"),
+            KeyValue {
+                key: "server.secure".to_string(),
+                value: Some(AnyValue {
+                    value: Some(any_value::Value::BoolValue(true)),
+                }),
+                ..Default::default()
+            },
+        ];
+
+        let first = exemplar_to_json(&without_attributes, false);
+        let second = exemplar_to_json(&with_attributes, false);
+        let first = first.as_object().unwrap();
+        let second = second.as_object().unwrap();
+
+        assert_eq!(
+            first.keys().collect::<Vec<_>>(),
+            second.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            first.get("filtered_attributes"),
+            Some(&Value::Object(Map::new()))
+        );
+        assert_eq!(
+            second
+                .get("filtered_attributes")
+                .and_then(Value::as_object)
+                .and_then(|attributes| attributes.get("server.address")),
+            Some(&Value::String("api".to_string()))
+        );
+        assert_eq!(
+            second
+                .get("filtered_attributes")
+                .and_then(Value::as_object)
+                .and_then(|attributes| attributes.get("server.secure")),
+            Some(&Value::Bool(true))
+        );
+    }
+
+    #[test]
     fn exemplars_legacy_flat_mode_keeps_last() {
         // With the flag set, the legacy flat columns are emitted and the last
         // exemplar wins (documented backward-compatible behavior).
@@ -1266,7 +1444,7 @@ mod tests {
             make_exemplar(b"\xbb\xbb", b"\x22\x22", 2_000_000_000, 2.5),
         ];
         let mut map = Map::new();
-        insert_exemplars(&mut map, &exemplars, true);
+        insert_exemplars(&mut map, &exemplars, true, false);
 
         assert!(map.get("exemplars").is_none());
         assert_eq!(
@@ -1279,9 +1457,9 @@ mod tests {
     #[test]
     fn exemplars_empty_inserts_nothing() {
         let mut map = Map::new();
-        insert_exemplars(&mut map, &[], false);
+        insert_exemplars(&mut map, &[], false, false);
         assert!(map.is_empty());
-        insert_exemplars(&mut map, &[], true);
+        insert_exemplars(&mut map, &[], true, false);
         assert!(map.is_empty());
     }
 
@@ -1302,7 +1480,7 @@ mod tests {
 
         // Array (default) mode: nested exemplar_value is a float.
         let mut map = Map::new();
-        insert_exemplars(&mut map, std::slice::from_ref(&int_exemplar), false);
+        insert_exemplars(&mut map, std::slice::from_ref(&int_exemplar), false, false);
         let arr = map.get("exemplars").and_then(Value::as_array).unwrap();
         let value = arr[0].as_object().unwrap().get("exemplar_value").unwrap();
         assert!(value.is_f64(), "expected f64, got {value:?}");
@@ -1310,7 +1488,7 @@ mod tests {
 
         // Legacy flat mode: same normalization.
         let mut flat = Map::new();
-        insert_exemplars(&mut flat, std::slice::from_ref(&int_exemplar), true);
+        insert_exemplars(&mut flat, std::slice::from_ref(&int_exemplar), true, false);
         let flat_value = flat.get("exemplar_value").unwrap();
         assert!(flat_value.is_f64(), "expected f64, got {flat_value:?}");
         assert_eq!(flat_value.as_f64().unwrap(), 42.0);
@@ -1336,7 +1514,7 @@ mod tests {
             ..Default::default()
         };
 
-        let out = flatten_metrics_record(&metric, false);
+        let out = flatten_metrics_record(&metric, false, false);
         assert_eq!(out.len(), 1);
         let arr = out[0]
             .get("exemplars")

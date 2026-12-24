@@ -539,11 +539,7 @@ pub fn detect_schema_conflicts(
                     .filter_map(|v| v.get(field.name()))
                     .filter(|v| {
                         !v.is_null()
-                            && !value_compatible_with_type(
-                                v,
-                                existing_field.data_type(),
-                                schema_version,
-                            )
+                            && !value_fits_type(v, existing_field.data_type(), schema_version)
                     })
                     .collect();
 
