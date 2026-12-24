@@ -874,8 +874,8 @@ impl Stream {
             staging_activity: RwLock::new(()),
             resolution,
             converted_arrows: DashMap::new(),
-            staging_paths: Default::default(),
-            upload_cleanup: Default::default(),
+            staging_paths: parking_lot::Mutex::new(()),
+            upload_cleanup: Arc::new(tokio::sync::RwLock::new(())),
         })
     }
 

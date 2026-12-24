@@ -1546,6 +1546,7 @@ impl TableProvider for StandardTableProvider {
         TableType::Base
     }
 
+    // skipcq: RS-R1000
     async fn scan(
         &self,
         state: &dyn Session,
@@ -4293,7 +4294,11 @@ mod staging_arrow_tests {
                 Some(file.file_stem()?.to_str()?.to_owned())
             };
         let (_, files) = snapshot
-            .pin_with(Some((&None, &Default::default())), true, manifest_path)
+            .pin_with(
+                Some((&None, &std::collections::HashSet::new())),
+                true,
+                manifest_path,
+            )
             .unwrap();
         assert_eq!(files.len(), 1);
         let current = super::StagingSnapshot::new(stream.clone()).await;
