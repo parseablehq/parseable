@@ -1576,6 +1576,30 @@ impl Stream {
             .collect()
     }
 
+    /// Uploaded data files awaiting deletion, renamed to `*.uploaded`. A query whose
+    /// snapshot was read before their upload committed still needs them. They were
+    /// validated before upload, so they are not checked again.
+    pub fn uploaded_data_files(&self) -> Vec<PathBuf> {
+        let Ok(format) = self.data_format() else {
+            return vec![];
+        };
+        let Ok(dir) = self.data_path.read_dir() else {
+            return vec![];
+        };
+
+        dir.flatten()
+            .map(|file| file.path())
+            .filter(|file| {
+                file.extension()
+                    .is_some_and(|ext| ext == UPLOADED_FILE_EXTENSION)
+                    && file
+                        .with_extension("")
+                        .extension()
+                        .is_some_and(|ext| ext.eq(format.extension()))
+            })
+            .collect()
+    }
+
     pub fn schema_files(&self) -> Vec<PathBuf> {
         let Ok(dir) = self.data_path.read_dir() else {
             return vec![];

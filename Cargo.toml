@@ -160,7 +160,7 @@ crossterm = "0.29.0"
 hostname = "0.4.2"
 human-size = "0.4.4"
 num_cpus = "1.17.0"
-sysinfo = { version = "0.34.2", features = ["multithread"] }
+sysinfo = { version = "0.40.5", features = ["multithread"] }
 uptime_lib = "0.3.2"
 
 # Utility Libraries

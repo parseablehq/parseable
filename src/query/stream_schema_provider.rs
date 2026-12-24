@@ -104,7 +104,7 @@ use crate::{
     },
     option::Mode,
     parseable::{DEFAULT_TENANT, PARSEABLE, STREAM_EXISTS},
-    storage::{ObjectStorage, ObjectStoreFormat},
+    storage::{ObjectStorage, ObjectStoreFormat, object_storage::staged_file_manifest_path},
     utils::arrow::batch_adapter::adapt_batch_fallible,
 };
 
@@ -914,7 +914,10 @@ impl StandardTableProvider {
         Ok(())
     }
 
-    /// Create an execution plan over the records in arrows and parquet that are still in staging, awaiting push to object storage
+    /// Create an execution plan over the records in arrows and parquet that are still in staging, awaiting push to object storage.
+    /// `committed` holds the manifest paths of the query's snapshot files: a staged file
+    /// among them is read from the object store instead.
+    #[allow(clippy::too_many_arguments)]
     async fn get_staging_execution_plan(
         &self,
         execution_plans: &mut Vec<Arc<dyn ExecutionPlan>>,
@@ -923,6 +926,7 @@ impl StandardTableProvider {
         limit: Option<usize>,
         state: &dyn Session,
         time_partition: Option<&String>,
+        committed: &HashSet<&str>,
     ) -> Result<(), DataFusionError> {
         let Ok(staging) = PARSEABLE.get_stream(&self.stream, &self.tenant_id) else {
             return Ok(());
@@ -930,6 +934,14 @@ impl StandardTableProvider {
 
         // Staging arrow files (finished and in-progress).
         let (arrow_files, mut parquet_files) = staging.query_files();
+        // Uploaded files stay readable until deleted, for a snapshot read before
+        // their upload committed; any file the snapshot has is dropped here.
+        parquet_files.extend(staging.uploaded_data_files());
+        let custom_partition = staging.get_custom_partition();
+        parquet_files.retain(|file| {
+            staged_file_manifest_path(&self.stream, file, &custom_partition, &self.tenant_id)
+                .is_none_or(|path| !committed.contains(path.as_str()))
+        });
         if !arrow_files.is_empty() {
             let predicate = match conjunction(staging_filters(filters)) {
                 Some(expr) => Some(create_physical_expr(
@@ -1389,6 +1401,25 @@ pub async fn collect_from_snapshot(
     state: &dyn Session,
     time_partition: Option<&str>,
 ) -> Result<Vec<File>, DataFusionError> {
+    let manifest_files = snapshot_files(snapshot, time_filters, stream_name, tenant_id).await?;
+    Ok(select_snapshot_files(
+        manifest_files,
+        filters,
+        limit,
+        schema,
+        state,
+        time_partition,
+    ))
+}
+
+/// Every file the snapshot's manifests in the time range list, newest first,
+/// before pruning or limiting.
+pub async fn snapshot_files(
+    snapshot: &Snapshot,
+    time_filters: &[PartialTimeFilter],
+    stream_name: &str,
+    tenant_id: &Option<String>,
+) -> Result<Vec<File>, DataFusionError> {
     // Manifest fetches are one object store GET each and are pure round trip
     // latency, so run them concurrently instead of serially. `buffered` keeps
     // the snapshot ordering, which the `rev()` below depends on.
@@ -1427,20 +1458,26 @@ pub async fn collect_from_snapshot(
         .try_collect::<Vec<_>>()
         .await?;
 
-    let manifest_files: Vec<_> = manifest_files
+    Ok(manifest_files
         .into_iter()
         .flatten()
         .flat_map(|manifest| manifest.files)
         .rev()
-        .collect();
+        .collect())
+}
 
+/// The files of `snapshot_files` a query must read: pruned by `filters`, then cut
+/// at `limit`.
+pub fn select_snapshot_files(
+    manifest_files: Vec<File>,
+    filters: &[Expr],
+    limit: Option<usize>,
+    schema: &SchemaRef,
+    state: &dyn Session,
+    time_partition: Option<&str>,
+) -> Vec<File> {
     let manifest_files = prune_manifest_files(manifest_files, filters, schema, state);
-    Ok(limit_manifest_files(
-        manifest_files,
-        filters,
-        limit,
-        time_partition,
-    ))
+    limit_manifest_files(manifest_files, filters, limit, time_partition)
 }
 
 fn limit_manifest_files(
@@ -1569,18 +1606,10 @@ impl TableProvider for StandardTableProvider {
 
         let time_partition = object_store_format.time_partition;
         let mut time_filters = extract_primary_filter(filters, &time_partition);
-        // Only standalone reads local staging; distributed nodes don't.
-        if PARSEABLE.options.mode == Mode::All && is_within_staging_window(&time_filters) {
-            self.get_staging_execution_plan(
-                &mut staging_plans,
-                projection,
-                filters,
-                limit,
-                state,
-                time_partition.as_ref(),
-            )
-            .await?;
-        };
+        // Only standalone reads local staging; distributed nodes don't. Checked before
+        // the listing split below narrows `time_filters`.
+        let read_staging =
+            PARSEABLE.options.mode == Mode::All && is_within_staging_window(&time_filters);
         let mut merged_snapshot = Snapshot::default();
         if PARSEABLE.options.mode == Mode::Query || PARSEABLE.options.mode == Mode::Prism {
             let obs = PARSEABLE
@@ -1623,18 +1652,41 @@ impl TableProvider for StandardTableProvider {
             }
         }
 
-        let mut manifest_files = collect_from_snapshot(
+        let manifest_files = snapshot_files(
             &merged_snapshot,
             &time_filters,
-            filters,
-            limit,
             &self.stream,
             &self.tenant_id,
+        )
+        .await?;
+
+        // Staging is listed after the snapshot is read, so a file uploaded in between
+        // is read from staging.
+        if read_staging {
+            let committed: HashSet<&str> = manifest_files
+                .iter()
+                .map(|file| file.file_path.as_str())
+                .collect();
+            self.get_staging_execution_plan(
+                &mut staging_plans,
+                projection,
+                filters,
+                limit,
+                state,
+                time_partition.as_ref(),
+                &committed,
+            )
+            .await?;
+        };
+
+        let mut manifest_files = select_snapshot_files(
+            manifest_files,
+            filters,
+            limit,
             &self.schema,
             state,
             time_partition.as_deref(),
-        )
-        .await?;
+        );
 
         if manifest_files.is_empty() {
             return self.final_plan(staging_plans, execution_plans, projection, limit);

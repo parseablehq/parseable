@@ -1510,6 +1510,34 @@ fn stream_relative_path(
     }
 }
 
+/// The manifest path of a staged data file once uploaded, as
+/// `upload_single_parquet_file` records it. A `.uploaded` suffix is ignored.
+pub fn staged_file_manifest_path(
+    stream_name: &str,
+    file: &Path,
+    custom_partition: &Option<String>,
+    tenant_id: &Option<String>,
+) -> Option<String> {
+    let file = if file
+        .extension()
+        .is_some_and(|ext| ext == UPLOADED_FILE_EXTENSION)
+    {
+        file.with_extension("")
+    } else {
+        file.to_path_buf()
+    };
+    let filename = file.file_name()?.to_str()?;
+    let relative = stream_relative_path(stream_name, filename, custom_partition, tenant_id);
+    let relative = RelativePath::from_path(&relative).ok()?;
+    Some(
+        PARSEABLE
+            .storage()
+            .get_object_store()
+            .absolute_url(relative)
+            .to_string(),
+    )
+}
+
 /// Dedupes concurrent background deletion jobs for the same (tenant, stream)
 /// so a repeat DELETE request, or a restart-triggered resume racing a job
 /// already spawned before the restart, can't run `delete_stream` twice
