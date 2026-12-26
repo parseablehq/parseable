@@ -104,7 +104,7 @@ use crate::{
     },
     option::Mode,
     parseable::{DEFAULT_TENANT, PARSEABLE, STREAM_EXISTS},
-    storage::{ObjectStorage, ObjectStoreFormat},
+    storage::{ObjectStorage, ObjectStoreFormat, object_storage::staged_file_manifest_path},
     utils::arrow::batch_adapter::adapt_batch_fallible,
 };
 
@@ -914,7 +914,10 @@ impl StandardTableProvider {
         Ok(())
     }
 
-    /// Create an execution plan over the records in arrows and parquet that are still in staging, awaiting push to object storage
+    /// Create an execution plan over the records in arrows and parquet that are still in staging, awaiting push to object storage.
+    /// `committed` holds the manifest paths of the query's snapshot files: a staged file
+    /// among them is read from the object store instead.
+    #[allow(clippy::too_many_arguments)]
     async fn get_staging_execution_plan(
         &self,
         execution_plans: &mut Vec<Arc<dyn ExecutionPlan>>,
@@ -923,13 +926,10 @@ impl StandardTableProvider {
         limit: Option<usize>,
         state: &dyn Session,
         time_partition: Option<&String>,
+        committed: &HashSet<&str>,
+        snapshot: StagingSnapshot,
     ) -> Result<(), DataFusionError> {
-        let Ok(staging) = PARSEABLE.get_stream(&self.stream, &self.tenant_id) else {
-            return Ok(());
-        };
-
-        // Staging arrow files (finished and in-progress).
-        let arrow_files = staging.all_arrow_files();
+        let (arrow_files, partitioned_files) = snapshot.pin(Some((&self.tenant_id, committed)))?;
         if !arrow_files.is_empty() {
             let predicate = match conjunction(staging_filters(filters)) {
                 Some(expr) => Some(create_physical_expr(
@@ -955,37 +955,10 @@ impl StandardTableProvider {
             )?);
         }
 
-        // Get a list of parquet files still in staging, order by filename
-        let mut parquet_files = staging.data_files();
-        parquet_files.sort_by(|a, b| a.cmp(b).reverse());
-
-        // NOTE: We don't partition among CPUs to ensure consistent results.
-        // i.e. We were seeing in-consistent ordering when querying over parquets in staging.
-        let mut partitioned_files = Vec::with_capacity(parquet_files.len());
-        for file_path in parquet_files {
-            let Ok(file_meta) = file_path.metadata() else {
-                continue;
-            };
-            let file = PartitionedFile::new(file_path.display().to_string(), file_meta.len());
-            partitioned_files.push(file)
-        }
-
-        // Do not put an empty staging scan in a UnionExec. Besides adding a
-        // useless source to every object-store query, UnionExec blocks
-        // DataFusion's sort-pushdown traversal, so TopK cannot reorder and
-        // lazily open object-store files.
         if partitioned_files.is_empty() {
             return Ok(());
         }
 
-        // // NOTE: There is the possibility of a parquet file being pushed to object store
-        // // and deleted from staging in the time it takes for datafusion to get to it.
-        // // Staging parquet execution plan
-        // let object_store_url = if let Some(tenant_id) = self.tenant_id.as_ref() {
-        //     &format!("file://{tenant_id}/")
-        // } else {
-        //     "file:///"
-        // };
         let object_store_url = "file:///";
         // Same rounded end as the mem scan, so both staging sources agree.
         self.create_parquet_physical_plan(
@@ -1390,6 +1363,25 @@ pub async fn collect_from_snapshot(
     state: &dyn Session,
     time_partition: Option<&str>,
 ) -> Result<Vec<File>, DataFusionError> {
+    let manifest_files = snapshot_files(snapshot, time_filters, stream_name, tenant_id).await?;
+    Ok(select_snapshot_files(
+        manifest_files,
+        filters,
+        limit,
+        schema,
+        state,
+        time_partition,
+    ))
+}
+
+/// Every file the snapshot's manifests in the time range list, newest first,
+/// before pruning or limiting.
+pub async fn snapshot_files(
+    snapshot: &Snapshot,
+    time_filters: &[PartialTimeFilter],
+    stream_name: &str,
+    tenant_id: &Option<String>,
+) -> Result<Vec<File>, DataFusionError> {
     // Manifest fetches are one object store GET each and are pure round trip
     // latency, so run them concurrently instead of serially. `buffered` keeps
     // the snapshot ordering, which the `rev()` below depends on.
@@ -1428,20 +1420,26 @@ pub async fn collect_from_snapshot(
         .try_collect::<Vec<_>>()
         .await?;
 
-    let manifest_files: Vec<_> = manifest_files
+    Ok(manifest_files
         .into_iter()
         .flatten()
         .flat_map(|manifest| manifest.files)
         .rev()
-        .collect();
+        .collect())
+}
 
+/// The files of `snapshot_files` a query must read: pruned by `filters`, then cut
+/// at `limit`.
+pub fn select_snapshot_files(
+    manifest_files: Vec<File>,
+    filters: &[Expr],
+    limit: Option<usize>,
+    schema: &SchemaRef,
+    state: &dyn Session,
+    time_partition: Option<&str>,
+) -> Vec<File> {
     let manifest_files = prune_manifest_files(manifest_files, filters, schema, state);
-    Ok(limit_manifest_files(
-        manifest_files,
-        filters,
-        limit,
-        time_partition,
-    ))
+    limit_manifest_files(manifest_files, filters, limit, time_partition)
 }
 
 fn limit_manifest_files(
@@ -1548,6 +1546,7 @@ impl TableProvider for StandardTableProvider {
         TableType::Base
     }
 
+    // skipcq: RS-R1000
     async fn scan(
         &self,
         state: &dyn Session,
@@ -1559,6 +1558,13 @@ impl TableProvider for StandardTableProvider {
         let mut staging_plans = vec![];
         let glob_storage = PARSEABLE.storage.get_object_store();
 
+        let staging_snapshot = if matches!(PARSEABLE.options.mode, Mode::All)
+            && let Ok(stream) = PARSEABLE.get_stream(&self.stream, &self.tenant_id)
+        {
+            Some(StagingSnapshot::new(stream).await)
+        } else {
+            None
+        };
         let object_store_format: ObjectStoreFormat = serde_json::from_slice(
             &PARSEABLE
                 .metastore
@@ -1570,18 +1576,10 @@ impl TableProvider for StandardTableProvider {
 
         let time_partition = object_store_format.time_partition;
         let mut time_filters = extract_primary_filter(filters, &time_partition);
-        // Only standalone reads local staging; distributed nodes don't.
-        if PARSEABLE.options.mode == Mode::All && is_within_staging_window(&time_filters) {
-            self.get_staging_execution_plan(
-                &mut staging_plans,
-                projection,
-                filters,
-                limit,
-                state,
-                time_partition.as_ref(),
-            )
-            .await?;
-        };
+        // Only standalone reads local staging; distributed nodes don't. Checked before
+        // the listing split below narrows `time_filters`.
+        let read_staging =
+            PARSEABLE.options.mode == Mode::All && is_within_staging_window(&time_filters);
         let mut merged_snapshot = Snapshot::default();
         if PARSEABLE.options.mode == Mode::Query || PARSEABLE.options.mode == Mode::Prism {
             let obs = PARSEABLE
@@ -1624,18 +1622,40 @@ impl TableProvider for StandardTableProvider {
             }
         }
 
-        let mut manifest_files = collect_from_snapshot(
+        let manifest_files = snapshot_files(
             &merged_snapshot,
             &time_filters,
-            filters,
-            limit,
             &self.stream,
             &self.tenant_id,
+        )
+        .await?;
+
+        if let Some(snapshot) = staging_snapshot.filter(|_| read_staging) {
+            let committed: HashSet<&str> = manifest_files
+                .iter()
+                .map(|file| file.file_path.as_str())
+                .collect();
+            self.get_staging_execution_plan(
+                &mut staging_plans,
+                projection,
+                filters,
+                limit,
+                state,
+                time_partition.as_ref(),
+                &committed,
+                snapshot,
+            )
+            .await?;
+        };
+
+        let mut manifest_files = select_snapshot_files(
+            manifest_files,
+            filters,
+            limit,
             &self.schema,
             state,
             time_partition.as_deref(),
-        )
-        .await?;
+        );
 
         if manifest_files.is_empty() {
             return self.final_plan(staging_plans, execution_plans, projection, limit);
@@ -1719,11 +1739,137 @@ impl TableProvider for StandardTableProvider {
     }
 }
 
+/// Acquire before fetching manifests. Upload can publish and rename while the
+/// snapshot is read, but must leave the local copy until selection finishes.
+pub struct StagingSnapshot {
+    stream: Arc<crate::parseable::Stream>,
+    _cleanup: tokio::sync::OwnedRwLockReadGuard<()>,
+}
+
+#[derive(Debug)]
+pub struct StagingArrows {
+    files: Vec<PathBuf>,
+    pins: Option<Arc<tempfile::TempDir>>,
+}
+
+impl From<Vec<PathBuf>> for StagingArrows {
+    fn from(files: Vec<PathBuf>) -> Self {
+        Self { files, pins: None }
+    }
+}
+
+impl StagingArrows {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+}
+
+impl StagingSnapshot {
+    pub async fn new(stream: Arc<crate::parseable::Stream>) -> Self {
+        let cleanup = stream.upload_cleanup.clone().read_owned().await;
+        Self {
+            stream,
+            _cleanup: cleanup,
+        }
+    }
+
+    /// Local queries also need uploaded files absent from their earlier snapshot.
+    pub fn pin(
+        self,
+        snapshot: Option<(&Option<String>, &HashSet<&str>)>,
+    ) -> Result<(StagingArrows, Vec<PartitionedFile>), DataFusionError> {
+        self.pin_with(snapshot, true, staged_file_manifest_path)
+    }
+
+    /// Flight requests exclude files in the querier's snapshot and, like local
+    /// queries, include uploaded files that snapshot predates. Without a
+    /// snapshot, uploaded files stay hidden.
+    pub fn pin_for_flight(
+        self,
+        tenant: &Option<String>,
+        committed: Option<&HashSet<String>>,
+    ) -> Result<(StagingArrows, Vec<PartitionedFile>), DataFusionError> {
+        let paths = committed.map(|paths| paths.iter().map(String::as_str).collect());
+        self.pin_with(
+            paths.as_ref().map(|paths| (tenant, paths)),
+            true,
+            staged_file_manifest_path,
+        )
+    }
+
+    fn pin_with(
+        self,
+        snapshot: Option<(&Option<String>, &HashSet<&str>)>,
+        include_uploaded: bool,
+        manifest_path: impl Fn(
+            &str,
+            &std::path::Path,
+            &Option<String>,
+            &Option<String>,
+        ) -> Option<String>,
+    ) -> Result<(StagingArrows, Vec<PartitionedFile>), DataFusionError> {
+        let stream = &self.stream;
+        let custom_partition = stream.get_custom_partition();
+        // DiskWriter finalizes .arrows.part under the writer lock.
+        let _writer = stream
+            .writer
+            .lock()
+            .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+        let _paths = stream.staging_paths.lock();
+        let (mut arrows, mut data) = stream.query_files();
+        if let Some((tenant, committed)) = snapshot {
+            if include_uploaded {
+                data.extend(stream.uploaded_data_files());
+            }
+            data.retain(|file| {
+                manifest_path(&stream.stream_name, file, &custom_partition, tenant)
+                    .is_none_or(|path| !committed.contains(path.as_str()))
+            });
+        }
+        if arrows.is_empty() && data.is_empty() {
+            return Ok((arrows.into(), Vec::new()));
+        }
+
+        // Hard links survive moves and unlinks without opening every file.
+        // Each lazy scan owns the directory until its last plan reference drops.
+        let pins = Arc::new(
+            tempfile::Builder::new()
+                .prefix(".query-pins-")
+                .tempdir_in(&stream.data_path)?,
+        );
+        for (idx, path) in arrows.iter_mut().enumerate() {
+            let target = pins.path().join(format!("{idx}.arrows"));
+            std::fs::hard_link(&*path, &target)?;
+            *path = target;
+        }
+        data.sort_unstable_by(|a, b| b.cmp(a));
+        let mut files = Vec::with_capacity(data.len());
+        for path in data {
+            let target = pins
+                .path()
+                .join(path.file_name().expect("listed staging file"));
+            std::fs::hard_link(&path, &target)?;
+            files.push(
+                PartitionedFile::new(target.display().to_string(), target.metadata()?.len())
+                    .with_extension(pins.clone()),
+            );
+        }
+        Ok((
+            StagingArrows {
+                files: arrows,
+                pins: Some(pins),
+            },
+            files,
+        ))
+    }
+}
+
 /// Streams one staging arrow file, adapted to the table schema. Stops at a torn
 /// tail (file still being written), skips batches that don't fit the schema, and
 /// yields nothing if the file was renamed or converted since listing.
 #[derive(Debug)]
 struct StagingArrowPartition {
+    _pins: Option<Arc<tempfile::TempDir>>,
     path: PathBuf,
     schema: SchemaRef,
 }
@@ -1780,16 +1926,18 @@ impl PartitionStream for StagingArrowPartition {
 /// reference columns outside the projection. `limit` is only pushed when there is
 /// no predicate.
 pub fn staging_arrow_exec(
-    files: Vec<PathBuf>,
+    files: impl Into<StagingArrows>,
     schema: SchemaRef,
     predicate: Option<Arc<dyn PhysicalExpr>>,
     projection: Option<&[usize]>,
     limit: Option<usize>,
 ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
+    let StagingArrows { files, pins } = files.into();
     let partitions = files
         .into_iter()
         .map(|path| {
             Arc::new(StagingArrowPartition {
+                _pins: pins.clone(),
                 path,
                 schema: schema.clone(),
             }) as Arc<dyn PartitionStream>
@@ -1826,7 +1974,7 @@ pub fn staging_arrow_exec(
 /// limit. Unlimited scans, empty projections (e.g. `count(*)`), and schemas without
 /// the time column stay unsorted because their consumers do not benefit from order.
 pub fn sorted_staging_arrow_exec(
-    files: Vec<PathBuf>,
+    files: impl Into<StagingArrows>,
     schema: SchemaRef,
     predicate: Option<Arc<dyn PhysicalExpr>>,
     projection: Option<&[usize]>,
@@ -4063,6 +4211,122 @@ mod staging_arrow_tests {
         );
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn pin_test_stream(root: &std::path::Path) -> Arc<crate::parseable::Stream> {
+        let stream = crate::parseable::Stream::new(
+            Arc::new(crate::cli::Options {
+                local_staging_path: root.to_owned(),
+                ..Default::default()
+            }),
+            "pin_test",
+            crate::metadata::LogStreamMetadata::default(),
+            None,
+            &None,
+        );
+        fs::create_dir_all(&stream.data_path).unwrap();
+        stream
+    }
+
+    #[tokio::test]
+    async fn staging_pins_survive_arrow_cleanup_and_release_on_cancel() {
+        let root = tempfile::tempdir().unwrap();
+        let stream = pin_test_stream(root.path());
+        let path = stream.data_path.join("sample.data.arrows.part");
+        write_stream(&path, &[batch_a(vec![1, 2])]);
+        let (arrows, _) = super::StagingSnapshot::new(stream.clone())
+            .await
+            .pin(None)
+            .unwrap();
+        let pinned = arrows.files[0].clone();
+        let plan = staging_arrow_exec(arrows, table_schema(), None, None, None).unwrap();
+        let (cancelled, _) = super::StagingSnapshot::new(stream).await.pin(None).unwrap();
+        let other = cancelled.files[0].clone();
+        drop(staging_arrow_exec(cancelled, table_schema(), None, None, None).unwrap());
+        assert!(!other.exists());
+        fs::remove_file(path).unwrap();
+        assert!(pinned.exists());
+        let rows = collect(plan, SessionContext::new().task_ctx())
+            .await
+            .unwrap();
+        assert_eq!(rows[0].num_rows(), 2);
+        assert!(!pinned.exists());
+    }
+
+    #[tokio::test]
+    async fn flight_excludes_committed_parquet_before_rename() {
+        let root = tempfile::tempdir().unwrap();
+        let stream = pin_test_stream(root.path());
+        for name in [
+            "committed.parquet",
+            "pending.parquet",
+            "hidden.parquet.uploaded",
+        ] {
+            let batch = batch_a(vec![1, 2]);
+            let file = fs::File::create(stream.data_path.join(name)).unwrap();
+            let mut writer =
+                parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+        let committed = std::collections::HashSet::from(["tenant/pin_test/committed.parquet"]);
+        let (_, files) = super::StagingSnapshot::new(stream)
+            .await
+            .pin_with(
+                Some((&Some("tenant".to_owned()), &committed)),
+                false,
+                |stream, path, _, tenant| {
+                    Some(format!(
+                        "{}/{stream}/{}",
+                        tenant.as_ref()?,
+                        path.file_name()?.to_str()?
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            files[0].object_meta.location.filename(),
+            Some("pending.parquet")
+        );
+    }
+
+    #[tokio::test]
+    async fn staging_pins_follow_snapshot_across_upload() {
+        let root = tempfile::tempdir().unwrap();
+        let stream = pin_test_stream(root.path());
+        let snapshot = super::StagingSnapshot::new(stream.clone()).await;
+        assert!(stream.upload_cleanup.try_write().is_err());
+        let path = stream
+            .data_path
+            .join("date=2026-01-01.hour=01.minute=02.x.parquet.uploaded");
+        fs::write(&path, b"uploaded").unwrap();
+        // Avoid initializing the server CLI and object store in this unit test.
+        let manifest_path =
+            |_: &str, file: &std::path::Path, _: &Option<String>, _: &Option<String>| {
+                Some(file.file_stem()?.to_str()?.to_owned())
+            };
+        let (_, files) = snapshot
+            .pin_with(
+                Some((&None, &std::collections::HashSet::new())),
+                true,
+                manifest_path,
+            )
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        let current = super::StagingSnapshot::new(stream.clone()).await;
+        let committed =
+            std::collections::HashSet::from(["date=2026-01-01.hour=01.minute=02.x.parquet"]);
+        let (_, duplicate) = current
+            .pin_with(Some((&None, &committed)), true, manifest_path)
+            .unwrap();
+        assert!(duplicate.is_empty());
+        let _cleanup = stream.upload_cleanup.try_write().unwrap();
+        fs::remove_file(&path).unwrap();
+        let pinned = std::path::Path::new("/").join(files[0].object_meta.location.as_ref());
+        assert_eq!(fs::read(&pinned).unwrap(), b"uploaded");
+        drop(files);
+        assert!(!pinned.exists());
     }
 
     #[tokio::test]

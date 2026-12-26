@@ -101,10 +101,10 @@ pub enum DatasetTag {
     ServiceMap,
 }
 
-impl TryFrom<&str> for DatasetTag {
-    type Error = &'static str;
+impl core::str::FromStr for DatasetTag {
+    type Err = &'static str;
 
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
             "agent-observability" => Ok(DatasetTag::AgentObservability),
             "k8s-observability" => Ok(DatasetTag::K8sObservability),
@@ -147,7 +147,7 @@ pub fn parse_dataset_tags(header_value: &str) -> Vec<DatasetTag> {
             if trimmed.is_empty() {
                 None
             } else {
-                match DatasetTag::try_from(trimmed) {
+                match trimmed.parse::<DatasetTag>() {
                     Ok(tag) => Some(tag),
                     Err(err) => {
                         warn!("Invalid dataset tag '{trimmed}': {err}");

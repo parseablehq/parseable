@@ -30,7 +30,7 @@ use crate::metrics::{EVENTS_STORAGE_SIZE_DATE, LIFETIME_EVENTS_STORAGE_SIZE, STO
 use crate::option::Mode;
 use crate::parseable::DEFAULT_TENANT;
 use crate::parseable::data_format::DataFormat;
-use crate::parseable::{LogStream, PARSEABLE, Stream, StreamNotFound};
+use crate::parseable::{LogStream, PARSEABLE, Stream, StreamNotFound, UPLOADED_FILE_EXTENSION};
 use crate::stats;
 use crate::stats::FullStats;
 use crate::storage::SETTINGS_ROOT_DIRECTORY;
@@ -57,7 +57,7 @@ use relative_path::RelativePathBuf;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt::Debug;
-use std::fs::{File, remove_file};
+use std::fs::{File, remove_file, rename};
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::path::PathBuf;
@@ -1153,11 +1153,16 @@ pub trait ObjectStorage: Debug + Send + Sync + 'static {
         let upload_context = UploadContext::new(stream);
 
         // Process parquet files concurrently and collect results
-        let uploaded_files =
+        let mut uploaded_files =
             process_parquet_files(&upload_context, stream_name, tenant_id.clone()).await?;
 
         // Update snapshot with collected manifest files
         update_snapshot_with_manifests(stream_name, &uploaded_files, &tenant_id).await?;
+
+        {
+            let _paths = upload_context.stream.staging_paths.lock();
+            rename_uploaded_staged_files(&mut uploaded_files);
+        }
 
         // Calculate stats after snapshot update so uploads are visible before stats work starts.
         calculate_stats_for_uploaded_files(
@@ -1168,7 +1173,10 @@ pub trait ObjectStorage: Debug + Send + Sync + 'static {
         )
         .await;
 
-        cleanup_uploaded_staged_files(uploaded_files).await;
+        if !uploaded_files.is_empty() {
+            let _cleanup = upload_context.stream.upload_cleanup.write().await;
+            cleanup_uploaded_staged_files(uploaded_files).await;
+        }
 
         // Process schema files
         process_schema_files(&upload_context, stream_name, &tenant_id).await?;
@@ -1195,7 +1203,10 @@ async fn process_parquet_files(
     stream_name: &str,
     tenant_id: Option<String>,
 ) -> Result<Vec<UploadedParquetFile>, ObjectStorageError> {
-    retry_pending_staged_file_cleanup();
+    if !UPLOADED_STAGED_FILES_PENDING_CLEANUP.is_empty() {
+        let _cleanup = upload_context.stream.upload_cleanup.write().await;
+        retry_pending_staged_file_cleanup(&upload_context.stream.data_path);
+    }
 
     let mut join_set = JoinSet::new();
     let object_store = PARSEABLE.storage().get_object_store();
@@ -1356,6 +1367,25 @@ async fn update_snapshot_with_manifests(
     Ok(())
 }
 
+/// Renames files that are in the manifest so staging scans and uploads skip them.
+/// A file that cannot be renamed keeps its name until it is deleted.
+fn rename_uploaded_staged_files(uploaded_files: &mut [UploadedParquetFile]) {
+    for uploaded_file in uploaded_files {
+        let mut hidden_path = uploaded_file.file_path.clone();
+        hidden_path.add_extension(UPLOADED_FILE_EXTENSION);
+        match rename(&uploaded_file.file_path, &hidden_path) {
+            Ok(()) => {
+                ACTIVE_OBJECT_STORE_SYNC_FILES.remove(&uploaded_file.file_path);
+                uploaded_file.file_path = hidden_path;
+            }
+            Err(err) => warn!(
+                "Failed to rename uploaded staged file {}: {err}",
+                uploaded_file.file_path.display()
+            ),
+        }
+    }
+}
+
 async fn calculate_stats_for_uploaded_files(
     uploaded_files: &[UploadedParquetFile],
     stream_name: &str,
@@ -1427,9 +1457,10 @@ fn remove_uploaded_staged_file(path: PathBuf) {
 }
 
 /// Retries local deletion for files whose remote upload already succeeded.
-fn retry_pending_staged_file_cleanup() {
+fn retry_pending_staged_file_cleanup(root: &std::path::Path) {
     UPLOADED_STAGED_FILES_PENDING_CLEANUP
         .iter()
+        .filter(|entry| entry.key().parent() == Some(root))
         .map(|entry| entry.key().clone())
         .collect::<Vec<_>>()
         .into_par_iter()
@@ -1487,6 +1518,34 @@ fn stream_relative_path(
     } else {
         format!("{stream_name}/{file_suffix}")
     }
+}
+
+/// The manifest path of a staged data file once uploaded, as
+/// `upload_single_parquet_file` records it. A `.uploaded` suffix is ignored.
+pub fn staged_file_manifest_path(
+    stream_name: &str,
+    file: &Path,
+    custom_partition: &Option<String>,
+    tenant_id: &Option<String>,
+) -> Option<String> {
+    let file = if file
+        .extension()
+        .is_some_and(|ext| ext == UPLOADED_FILE_EXTENSION)
+    {
+        file.with_extension("")
+    } else {
+        file.to_path_buf()
+    };
+    let filename = file.file_name()?.to_str()?;
+    let relative = stream_relative_path(stream_name, filename, custom_partition, tenant_id);
+    let relative = RelativePath::from_path(&relative).ok()?;
+    Some(
+        PARSEABLE
+            .storage()
+            .get_object_store()
+            .absolute_url(relative)
+            .to_string(),
+    )
 }
 
 /// Dedupes concurrent background deletion jobs for the same (tenant, stream)
@@ -2233,7 +2292,7 @@ mod staged_file_cleanup_tests {
 
         // Once deletion becomes possible, the retry clears the pending entry.
         fs::remove_dir(&path).unwrap();
-        retry_pending_staged_file_cleanup();
+        retry_pending_staged_file_cleanup(temp_dir.path());
         assert!(!UPLOADED_STAGED_FILES_PENDING_CLEANUP.contains(&path));
     }
 }

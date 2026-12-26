@@ -1,6 +1,6 @@
 [package]
 name = "parseable"
-version = "3.2.9"
+version = "3.2.10"
 authors = ["Parseable Team <hi@parseable.com>"]
 edition = "2024"
 rust-version = "1.95.0"
@@ -160,7 +160,7 @@ crossterm = "0.29.0"
 hostname = "0.4.2"
 human-size = "0.4.4"
 num_cpus = "1.17.0"
-sysinfo = { version = "0.34.2", features = ["multithread"] }
+sysinfo = { version = "0.40.5", features = ["multithread"] }
 uptime_lib = "0.3.2"
 
 # Utility Libraries
@@ -197,13 +197,7 @@ parking_lot = "0.12.5"
 indexmap = { version = "2.14.2", features = ["serde"] }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
-tikv-jemallocator = { version = "0.7.0", features = [
-    "profiling",
-    "stats",
-    "background_threads",
-] }
-tikv-jemalloc-ctl = { version = "0.7.0", features = ["stats"] }
-tikv-jemalloc-sys = "0.7.1"
+mimalloc = "3.7.3"
 
 [build-dependencies]
 cargo_toml = "0.22.3"
@@ -229,8 +223,8 @@ arrow = "~60.1.0"
 temp-dir = "0.1.16"
 
 [package.metadata.parseable_ui]
-assets-url = "https://parseableprismbuild.blob.core.windows.net/parseable-prism-build/v3.2.9/build.zip"
-assets-sha1 = "c20a00aaf675b01faabbce795564f8452eae3ea6"
+assets-url = "https://parseableprismbuild.blob.core.windows.net/parseable-prism-build/v3.2.10/build.zip"
+assets-sha1 = "7a376d8ae1f13cfa27a09f2db5da73ea9a78c3b3"
 
 [features]
 debug = []

@@ -119,11 +119,10 @@ pub async fn ingest(
         .and_then(|h| h.to_str().ok())
         .map_or(TelemetryType::default(), TelemetryType::from);
 
-    let extract_log = req.headers().get(EXTRACT_LOG_KEY).and_then(|h| {
-        h.to_str()
-            .ok()
-            .map_or_else(|| None, |h| Some(h.to_string()))
-    });
+    let extract_log = req
+        .headers()
+        .get(EXTRACT_LOG_KEY)
+        .and_then(|h| h.to_str().ok().map(ToString::to_string));
 
     if matches!(
         log_source,

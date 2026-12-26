@@ -98,6 +98,10 @@ const ARROW_PART_FILE_SUFFIX: &str = ".arrows.part";
 /// Filename suffix for incomplete Parquet files.
 const PARQUET_PART_FILE_SUFFIX: &str = ".parquet.part";
 
+/// Extension added to a staged data file once it is in the manifest. Queries and
+/// uploads skip it; it stays on disk only until its field stats are calculated.
+pub(crate) const UPLOADED_FILE_EXTENSION: &str = "uploaded";
+
 /// Name of a Stream
 /// NOTE: this used to be a struct, flattened out for simplicity
 pub type LogStream = String;

@@ -18,7 +18,6 @@
 
 use clap::{Parser, value_parser};
 use std::{env, fs, path::PathBuf};
-use sysinfo::System;
 
 use url::Url;
 
@@ -26,6 +25,7 @@ use url::Url;
 use crate::connectors::kafka::config::KafkaConfig;
 
 use crate::{
+    analytics::SYS_INFO,
     oidc::{self, OpenidConfig},
     option::{Compression, Mode, validation},
     storage::{AzureBlobConfig, FSConfig, GcsConfig, S3Config},
@@ -48,26 +48,12 @@ fn target_partitions_for_resources(cpus: usize, total_memory: u64) -> u64 {
 }
 
 pub(crate) fn detected_memory_limit() -> u64 {
-    let mut system = System::new();
-    system.refresh_memory();
-
-    let cgroup_file_limit = [
-        "/sys/fs/cgroup/memory.max",
-        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-    ]
-    .into_iter()
-    .find_map(|path| fs::read_to_string(path).ok()?.trim().parse::<u64>().ok());
-
-    [
-        Some(system.total_memory()),
-        system.cgroup_limits().map(|cgroup| cgroup.total_memory),
-        cgroup_file_limit,
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|limit| *limit > 0)
-    .min()
-    .unwrap_or_else(|| system.total_memory())
+    let sys = SYS_INFO.lock().unwrap();
+    if let Some(cgroup) = sys.cgroup_limits() {
+        cgroup.total_memory
+    } else {
+        sys.total_memory()
+    }
 }
 
 fn default_target_partitions() -> u64 {
