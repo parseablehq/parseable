@@ -479,10 +479,10 @@ mod tests {
         });
 
         // Try to extract with a non-existent format
-        if let Value::Object(ref mut obj) = json_value {
-            if let Some(schema) = processor.schema_definitions.get("nonexistent_format") {
-                schema.check_or_extract(obj, Some("raw_log"));
-            }
+        if let Value::Object(ref mut obj) = json_value
+            && let Some(schema) = processor.schema_definitions.get("nonexistent_format")
+        {
+            schema.check_or_extract(obj, Some("raw_log"));
         }
 
         // Should return original JSON without modification
@@ -522,7 +522,7 @@ mod tests {
             .get("boomi_container_log")
             .unwrap();
 
-        let test_logs = vec![
+        let test_logs = [
             // INFO - process scheduling
             (
                 "Dec 21, 2023 12:00:00 AM UTC INFO [com.boomi.process.ProcessListener%ProcessRunner run] Skipping execution of process Main:PDM9000ToMarxLogicPartsDataProc [alstomtransport-BFJG449], schedules are paused.",
@@ -623,7 +623,7 @@ mod tests {
             .get("boomi_container_log")
             .unwrap();
 
-        let invalid_logs = vec![
+        let invalid_logs = [
             "This is not a Boomi log line",
             "2024-01-15T01:03:36Z INFO [some.logger] Not Boomi timestamp format",
             "Jan 15, 2024 01:03:36 AM UTC DEBUG [com.boomi.test] Debug is not a valid Boomi level",
@@ -651,7 +651,7 @@ mod tests {
             .get("boomi_webserver_log")
             .unwrap();
 
-        let test_logs = vec![
+        let test_logs = [
             // Standard POST with 200
             (
                 r#"192.168.1.200 - - [15/Jan/2024:00:00:55 +0000] "POST /ws/rest/v1/invoices HTTP/1.1" 200 481480 "-" "python-requests/2.31.0" 10530ms"#,
@@ -800,7 +800,7 @@ mod tests {
             .get("boomi_webserver_log")
             .unwrap();
 
-        let invalid_logs = vec![
+        let invalid_logs = [
             "This is not a web server log",
             // Missing duration suffix
             r#"192.168.1.200 - - [15/Jan/2024:00:00:55 +0000] "POST /ws/rest/v1/invoices HTTP/1.1" 200 481480 "-" "python-requests/2.31.0""#,
@@ -864,7 +864,7 @@ mod tests {
             .get("parseable_server_logs")
             .unwrap();
 
-        let test_logs = vec![
+        let test_logs = [
             // Current parseable format with ThreadId
             "01K4SHM6VQASBJ7G8V0STZN6N1 01K4SHM6VQASBJ7G8V0STZN6N1 01K4SHM6VQASBJ7G8V0STZN6N1 01K4SHM6VQASBJ7G8V0STZN6N1 2025-09-06T10:43:01.628980875Z  WARN main ThreadId(01) parseable::handlers::http::cluster:919: node http://0.0.0.0:8010/ is not live",
             "01K4SHM6VQASBJ7G8V0STZN6N1 01K4SHM6VQASBJ7G8V0STZN6N1 01K4SHM6VQASBJ7G8V0STZN6N1 01K4SHM6VQASBJ7G8V0STZN6N1 2025-09-06T10:44:12.62276265Z ERROR actix-rt|system:0|arbiter:17 ThreadId(163) parseable_enterprise::http::handlers::query:43: JsonParse(\"Datafusion Error: Schema error: No field named a. Valid fields are serverlogs.log\")",

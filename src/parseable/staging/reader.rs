@@ -1008,8 +1008,7 @@ mod tests {
         write_test_batches(&file_path, &schema, &batches)?;
 
         // Now read them back in reverse order
-        let mut reader =
-            MergedReverseRecordReader::try_new(&[file_path.into()]).merged_iter(schema, None);
+        let mut reader = MergedReverseRecordReader::try_new(&[file_path]).merged_iter(schema, None);
 
         // We should get batches in reverse order: 3, 2, 1
         // But first message should be schema, so we'll still read them in order
@@ -1199,8 +1198,7 @@ mod tests {
         // Write batch to file
         write_test_batches(&file_path, &schema, &[batch])?;
 
-        let mut reader =
-            MergedReverseRecordReader::try_new(&[file_path.into()]).merged_iter(schema, None);
+        let mut reader = MergedReverseRecordReader::try_new(&[file_path]).merged_iter(schema, None);
 
         // Should get the batch
         let result_batch = reader
@@ -1237,8 +1235,8 @@ mod tests {
         assert_eq!(read_bytes, 8000);
 
         // All bytes should be 1
-        for i in 0..read_bytes {
-            assert_eq!(buffer[i], 1);
+        for byte in buffer.iter().take(read_bytes) {
+            assert_eq!(*byte, 1);
         }
     }
 }
