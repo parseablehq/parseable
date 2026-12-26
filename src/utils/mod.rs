@@ -360,37 +360,6 @@ pub async fn user_auth_for_datasets(
     Ok(())
 }
 
-#[cfg(test)]
-mod dataset_authorization_tests {
-    use super::user_auth_for_datasets;
-    use crate::rbac::role::{Action, ParseableResourceType, Permission};
-
-    #[tokio::test]
-    async fn all_datasets_ingestion_permission_does_not_grant_query_access() {
-        let permissions = [Permission::Resource(
-            Action::Ingest,
-            Some(ParseableResourceType::All),
-        )];
-
-        let result =
-            user_auth_for_datasets(&permissions, &["unrelated-stream".to_owned()], &None).await;
-
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn all_datasets_query_permission_grants_query_access() {
-        let permissions = [Permission::Resource(
-            Action::Query,
-            Some(ParseableResourceType::All),
-        )];
-
-        let result = user_auth_for_datasets(&permissions, &["any-stream".to_owned()], &None).await;
-
-        assert!(result.is_ok());
-    }
-}
-
 pub fn is_admin(req: &HttpRequest) -> Result<bool, anyhow::Error> {
     let session_key =
         extract_session_key_from_req(req).map_err(|e| anyhow::Error::msg(e.to_string()))?;
@@ -459,4 +428,35 @@ pub fn create_intracluster_auth_headermap(
         );
     }
     map
+}
+
+#[cfg(test)]
+mod dataset_authorization_tests {
+    use super::user_auth_for_datasets;
+    use crate::rbac::role::{Action, ParseableResourceType, Permission};
+
+    #[tokio::test]
+    async fn all_datasets_ingestion_permission_does_not_grant_query_access() {
+        let permissions = [Permission::Resource(
+            Action::Ingest,
+            Some(ParseableResourceType::All),
+        )];
+
+        let result =
+            user_auth_for_datasets(&permissions, &["unrelated-stream".to_owned()], &None).await;
+
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn all_datasets_query_permission_grants_query_access() {
+        let permissions = [Permission::Resource(
+            Action::Query,
+            Some(ParseableResourceType::All),
+        )];
+
+        let result = user_auth_for_datasets(&permissions, &["any-stream".to_owned()], &None).await;
+
+        assert!(result.is_ok());
+    }
 }

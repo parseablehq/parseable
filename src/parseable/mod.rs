@@ -40,6 +40,18 @@ use tracing::error;
 
 pub const DEFAULT_TENANT: &str = "DEFAULT_TENANT";
 
+fn parse_cli() -> Result<Cli, clap::Error> {
+    #[cfg(test)]
+    {
+        Cli::try_parse_from(["parseable", "local-store"])
+    }
+
+    #[cfg(not(test))]
+    {
+        Cli::try_parse()
+    }
+}
+
 /// Shared with blocking staging cleanup so cancellation cannot permit recreation.
 pub type StreamCreationGuard = Arc<tokio::sync::MutexGuard<'static, ()>>;
 
@@ -171,7 +183,7 @@ pub static PARSEABLE: Lazy<Parseable> = Lazy::new(|| {
         let collected_envs = crate::interactive::prompt_missing_envs();
 
         // Use try_parse so we can avoid persisting bad values on failure.
-        let cli = match Cli::try_parse() {
+        let cli = match parse_cli() {
             Ok(cli) => {
                 // Clap accepted all values — safe to persist to .parseable.env
                 crate::interactive::save_collected_envs(&collected_envs);
@@ -198,7 +210,7 @@ pub static PARSEABLE: Lazy<Parseable> = Lazy::new(|| {
     let collected_envs = crate::interactive::prompt_missing_envs();
 
     // Use try_parse so we can avoid persisting bad values on failure.
-    let cli = match Cli::try_parse() {
+    let cli = match parse_cli() {
         Ok(cli) => {
             // Clap accepted all values — safe to persist to .parseable.env
             crate::interactive::save_collected_envs(&collected_envs);

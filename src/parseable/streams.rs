@@ -3986,8 +3986,10 @@ mod tests {
             row_group_size: 5,
             ..Default::default()
         });
-        let mut metadata = LogStreamMetadata::default();
-        metadata.log_source = vec![LogSourceEntry::new(LogSource::OtelMetrics, HashSet::new())];
+        let metadata = LogStreamMetadata {
+            log_source: vec![LogSourceEntry::new(LogSource::OtelMetrics, HashSet::new())],
+            ..Default::default()
+        };
         let staging = Stream::new(options, "metric_stream", metadata, None, &None);
         let schema = Arc::new(Schema::new(vec![
             Field::new("metric_name", DataType::Utf8, false),

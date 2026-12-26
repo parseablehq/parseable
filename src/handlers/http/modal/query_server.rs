@@ -89,6 +89,7 @@ impl ParseableServer for QueryServer {
                     .service(Server::get_traces_webscope())
                     .service(Server::get_dataset_stats_webscope()),
             )
+            .service(crate::mcp::resource::<crate::mcp::OssTools>())
             .service(Server::get_generated());
     }
 
