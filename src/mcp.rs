@@ -626,10 +626,11 @@ mod tests {
 
     #[actix_web::test]
     async fn production_resource_enforces_route_and_tool_permissions() {
-        ROLES.get_or_init(|| parking_lot::RwLock::new(Default::default()));
-        USERS.get_or_init(|| parking_lot::RwLock::new(Default::default()));
-        SESSIONS.get_or_init(|| parking_lot::RwLock::new(Default::default()));
-        USER_GROUPS.get_or_init(|| parking_lot::RwLock::new(Default::default()));
+        ROLES.get_or_init(|| parking_lot::RwLock::new(crate::rbac::map::Roles::default()));
+        USERS.get_or_init(|| parking_lot::RwLock::new(crate::rbac::map::Users::default()));
+        SESSIONS.get_or_init(|| parking_lot::RwLock::new(crate::rbac::map::Sessions::default()));
+        USER_GROUPS
+            .get_or_init(|| parking_lot::RwLock::new(crate::rbac::map::UserGroups::default()));
 
         let app =
             test::init_service(App::new().service(resource_with_origins::<OssTools>(Vec::new())))
