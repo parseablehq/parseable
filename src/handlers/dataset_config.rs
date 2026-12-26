@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use actix_web::http::{StatusCode, header::HeaderMap};
 use dashmap::DashMap;
 use futures::{StreamExt, TryStreamExt};
@@ -112,12 +114,12 @@ pub async fn load_all_dataset_configs() -> anyhow::Result<()> {
             let streams = match PARSEABLE.metastore.list_streams(&tenant_id).await {
                 Ok(streams) => streams,
                 Err(MetastoreError::ObjectStorageError(ObjectStorageError::NoSuchKey(_))) => {
-                    Default::default()
+                    HashSet::<String>::default()
                 }
                 Err(MetastoreError::ObjectStorageError(ObjectStorageError::IoError(error)))
                     if error.kind() == std::io::ErrorKind::NotFound =>
                 {
-                    Default::default()
+                    HashSet::<String>::default()
                 }
                 Err(error) => return Err(error.into()),
             };
@@ -172,11 +174,11 @@ mod tests {
     fn dataset_config_uses_stream_config_path() {
         assert_eq!(
             dataset_config_path("events", &Some("tenant-a".to_owned())).as_str(),
-            "tenant-a/events/.stream/config.json"
+            "tenant-a/events/.stream/.config.json"
         );
         assert_eq!(
             dataset_config_path("events", &None).as_str(),
-            "events/.stream/config.json"
+            "events/.stream/.config.json"
         );
     }
 

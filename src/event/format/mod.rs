@@ -707,12 +707,31 @@ fn place_record_values(
     record
 }
 
-/// Whether `value` can be stored in a column of `data_type`. Nested values are left to
-/// arrow when the column is nested too: `value_compatible_with_type` cannot judge them.
+/// Whether `value` can be stored in a column of `data_type`.
+///
+/// Nested values are checked recursively for children already present in the schema. Missing
+/// or new struct children remain compatible because dynamic schemas may widen, while an array
+/// whose elements conflict with the registered list element type must use a typed sibling.
 fn value_fits_type(value: &Value, data_type: &DataType, schema_version: SchemaVersion) -> bool {
-    ((value.is_array() || value.is_object())
-        && (data_type.is_list() || matches!(data_type, DataType::Struct(_) | DataType::Map(_, _))))
-        || value_compatible_with_type(value, data_type, schema_version)
+    match (value, data_type) {
+        (Value::Null, _) | (_, DataType::Null) => true,
+        (Value::Array(values), DataType::List(item) | DataType::LargeList(item)) => values
+            .iter()
+            .all(|value| value_fits_type(value, item.data_type(), schema_version)),
+        (Value::Array(values), DataType::FixedSizeList(item, size)) => {
+            usize::try_from(*size).is_ok_and(|size| values.len() == size)
+                && values
+                    .iter()
+                    .all(|value| value_fits_type(value, item.data_type(), schema_version))
+        }
+        (Value::Object(values), DataType::Struct(fields)) => values.iter().all(|(name, value)| {
+            fields
+                .find(name)
+                .is_none_or(|(_, field)| value_fits_type(value, field.data_type(), schema_version))
+        }),
+        (Value::Object(_), DataType::Map(_, _)) => true,
+        _ => value_compatible_with_type(value, data_type, schema_version),
+    }
 }
 
 /// Per-record fallback when batch-level conflict detection misses a type
@@ -916,6 +935,34 @@ mod tests {
 
         // No conflicts - types match for existing field
         assert!(conflicts.is_empty());
+    }
+
+    #[test]
+    fn incompatible_list_elements_are_routed_to_a_typed_sibling() {
+        let existing_schema = HashMap::from([(
+            "a".to_string(),
+            Arc::new(Field::new_list(
+                "a",
+                Arc::new(Field::new_list_field(DataType::Int64, true)),
+                true,
+            )),
+        )]);
+        let inferred_schema = Schema::new(vec![Field::new_list(
+            "a",
+            Arc::new(Field::new_list_field(DataType::Utf8, true)),
+            true,
+        )]);
+        let values = vec![json!({"a": ["x"]})];
+
+        let conflicts = detect_schema_conflicts(
+            &inferred_schema,
+            &existing_schema,
+            &values,
+            SchemaVersion::V0,
+            true,
+        );
+
+        assert_eq!(conflicts.get("a"), Some(&"a_list_utf8".to_string()));
     }
 
     #[test]

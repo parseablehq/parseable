@@ -223,22 +223,25 @@ fn exemplar_value_to_json(value: &ExemplarValue) -> Value {
 /// Build one JSON object for a single exemplar. Used to populate the nested
 /// `exemplars` array so every exemplar of a data point is preserved.
 ///
-/// Filtered attributes remain a nested JSON object. Datasets configured to
-/// preserve nested JSON store that object as an Arrow struct, without changing
-/// the attribute values.
+/// With nested preservation enabled, filtered attributes remain a nested JSON
+/// object. Otherwise they keep the legacy shape at the exemplar root so the
+/// default setting does not change existing flattened column names.
 fn exemplar_to_json(exemplar: &Exemplar, preserve_nested_json: bool) -> Value {
-    let mut filtered_attributes = Map::with_capacity(exemplar.filtered_attributes.len());
-    insert_attributes(
-        &mut filtered_attributes,
-        &exemplar.filtered_attributes,
-        preserve_nested_json,
-    );
-
-    let mut exemplar_json = Map::with_capacity(5);
-    exemplar_json.insert(
-        "filtered_attributes".to_string(),
-        Value::Object(filtered_attributes),
-    );
+    let mut exemplar_json = Map::with_capacity(exemplar.filtered_attributes.len() + 5);
+    if preserve_nested_json {
+        let mut filtered_attributes = Map::with_capacity(exemplar.filtered_attributes.len());
+        insert_attributes(
+            &mut filtered_attributes,
+            &exemplar.filtered_attributes,
+            true,
+        );
+        exemplar_json.insert(
+            "filtered_attributes".to_string(),
+            Value::Object(filtered_attributes),
+        );
+    } else {
+        insert_attributes(&mut exemplar_json, &exemplar.filtered_attributes, false);
+    }
     exemplar_json.insert(
         "exemplar_time_unix_nano".to_string(),
         Value::String(convert_epoch_nano_to_timestamp(
@@ -253,14 +256,11 @@ fn exemplar_to_json(exemplar: &Exemplar, preserve_nested_json: bool) -> Value {
         "exemplar_trace_id".to_string(),
         Value::String(hex::encode(&exemplar.trace_id)),
     );
-    exemplar_json.insert(
-        "exemplar_value".to_string(),
-        exemplar
-            .value
-            .as_ref()
-            .map(exemplar_value_to_json)
-            .unwrap_or(Value::Null),
-    );
+    if let Some(value) = exemplar.value.as_ref() {
+        exemplar_json.insert("exemplar_value".to_string(), exemplar_value_to_json(value));
+    } else if preserve_nested_json {
+        exemplar_json.insert("exemplar_value".to_string(), Value::Null);
+    }
     Value::Object(exemplar_json)
 }
 
@@ -1392,7 +1392,7 @@ mod tests {
     }
 
     #[test]
-    fn exemplar_filtered_attributes_remain_a_nested_object() {
+    fn exemplar_filtered_attributes_remain_a_nested_object_when_preserved() {
         let without_attributes = make_exemplar(b"\xaa", b"\x11", 1_000_000_000, 1.5);
         let mut with_attributes = make_exemplar(b"\xbb", b"\x22", 2_000_000_000, 2.5);
         with_attributes.filtered_attributes = vec![
@@ -1406,8 +1406,8 @@ mod tests {
             },
         ];
 
-        let first = exemplar_to_json(&without_attributes, false);
-        let second = exemplar_to_json(&with_attributes, false);
+        let first = exemplar_to_json(&without_attributes, true);
+        let second = exemplar_to_json(&with_attributes, true);
         let first = first.as_object().unwrap();
         let second = second.as_object().unwrap();
 
@@ -1433,6 +1433,30 @@ mod tests {
                 .and_then(|attributes| attributes.get("server.secure")),
             Some(&Value::Bool(true))
         );
+    }
+
+    #[test]
+    fn exemplar_default_mode_keeps_legacy_attribute_shape() {
+        let mut exemplar = make_exemplar(b"\xaa", b"\x11", 1_000_000_000, 1.5);
+        exemplar.filtered_attributes = vec![string_attribute("server.address", "api")];
+
+        let value = exemplar_to_json(&exemplar, false);
+        let exemplar = value.as_object().unwrap();
+
+        assert_eq!(
+            exemplar.get("server.address"),
+            Some(&Value::String("api".to_string()))
+        );
+        assert!(exemplar.get("filtered_attributes").is_none());
+    }
+
+    #[test]
+    fn exemplar_default_mode_omits_missing_value_like_legacy_output() {
+        let mut exemplar = make_exemplar(b"\xaa", b"\x11", 1_000_000_000, 1.5);
+        exemplar.value = None;
+
+        let value = exemplar_to_json(&exemplar, false);
+        assert!(value.as_object().unwrap().get("exemplar_value").is_none());
     }
 
     #[test]
