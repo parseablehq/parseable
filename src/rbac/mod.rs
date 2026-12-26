@@ -17,6 +17,7 @@
  */
 
 pub mod map;
+pub mod policy;
 pub mod role;
 pub mod user;
 pub mod utils;
@@ -58,6 +59,7 @@ pub fn system_role(name: &str) -> Option<Role> {
         },
         GLOBAL_QUERIER_ROLE => DefaultPrivilege::Reader {
             resource: Some(ParseableResourceType::Stream("*".to_string())),
+            rls_policy_id: None,
         },
         _ => return None,
     };

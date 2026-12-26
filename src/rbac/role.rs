@@ -212,15 +212,17 @@ fn action_applies_to_resource(
 // we can put same model in the backend
 // user -> Vec<DefaultRoles>
 pub mod model {
+    use chrono::{DateTime, Utc};
     use serde::{Deserialize, Serialize, Serializer, de};
     use serde_json::Value;
 
     use crate::rbac::role::ParseableResourceType;
+    use crate::utils::Conditions;
 
     use super::{Action, RoleBuilder};
 
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Hash)]
-    #[serde(tag = "privilege", rename_all = "lowercase")]
+    #[serde(tag = "privilege", rename_all = "lowercase", deny_unknown_fields)]
     pub enum DefaultPrivilege {
         SuperAdmin,
         Admin,
@@ -233,7 +235,48 @@ pub mod model {
         },
         Reader {
             resource: Option<ParseableResourceType>,
+            #[serde(
+                rename = "rlsPolicyId",
+                default,
+                skip_serializing_if = "Option::is_none"
+            )]
+            rls_policy_id: Option<String>,
         },
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct RowPolicy {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub allow: Vec<Conditions>,
+    }
+
+    impl RowPolicy {
+        pub fn is_empty(&self) -> bool {
+            self.allow.is_empty()
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct RlsPolicy {
+        pub id: String,
+        pub name: String,
+        pub dataset: String,
+        #[serde(flatten)]
+        pub policy: RowPolicy,
+        pub created_by: String,
+        pub created_on: DateTime<Utc>,
+        pub updated_on: DateTime<Utc>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct RlsPolicyRequest {
+        pub name: String,
+        pub dataset: String,
+        #[serde(flatten)]
+        pub policy: RowPolicy,
     }
 
     #[derive(Debug, Clone)]
@@ -287,6 +330,18 @@ pub mod model {
                 .iter()
                 .any(|p| p.eq(&DefaultPrivilege::SuperAdmin))
         }
+
+        pub fn has_rls_policy(&self) -> bool {
+            self.actions.iter().any(|privilege| {
+                matches!(
+                    privilege,
+                    DefaultPrivilege::Reader {
+                        rls_policy_id: Some(_),
+                        ..
+                    }
+                )
+            })
+        }
     }
 
     impl<'de> Deserialize<'de> for Role {
@@ -336,7 +391,7 @@ pub mod model {
                         writer_perm_builder()
                     }
                 }
-                DefaultPrivilege::Reader { resource } => {
+                DefaultPrivilege::Reader { resource, .. } => {
                     if let Some(resource) = resource.as_ref() {
                         reader_perm_builder().with_resource(resource.to_owned())
                     } else {
@@ -490,13 +545,14 @@ pub mod model {
 #[cfg(test)]
 mod tests {
     use super::{Action, ParseableResourceType, Permission, RoleBuilder};
-    use crate::rbac::role::model::DefaultPrivilege;
+    use crate::rbac::role::model::{DefaultPrivilege, RlsPolicyRequest};
 
     #[test]
     fn llm_reader_does_not_receive_stream_or_alert_permissions() {
         let resource = ParseableResourceType::Llm("*".to_owned());
         let permissions = RoleBuilder::from(&DefaultPrivilege::Reader {
             resource: Some(resource.clone()),
+            rls_policy_id: None,
         })
         .build();
 
@@ -513,6 +569,7 @@ mod tests {
         let resource = ParseableResourceType::Stream("logs".to_owned());
         let permissions = RoleBuilder::from(&DefaultPrivilege::Reader {
             resource: Some(resource.clone()),
+            rls_policy_id: None,
         })
         .build();
 
@@ -522,5 +579,57 @@ mod tests {
             permission,
             Permission::Resource(Action::GetLLM | Action::QueryLLM | Action::ListLLM, _)
         )));
+    }
+
+    #[test]
+    fn reader_role_round_trips_rls_policy_reference() {
+        let value = serde_json::json!({
+            "actions": [{
+                "privilege": "reader",
+                "resource": { "stream": "logs" },
+                "rlsPolicyId": "01RLS"
+            }],
+            "roleType": "user"
+        });
+
+        let role: crate::rbac::role::model::Role = serde_json::from_value(value).unwrap();
+        assert!(role.has_rls_policy());
+        let serialized = serde_json::to_value(&role).unwrap();
+        let reparsed: crate::rbac::role::model::Role = serde_json::from_value(serialized).unwrap();
+        assert_eq!(reparsed, role);
+    }
+
+    #[test]
+    fn dataset_reader_has_no_rls_policy_reference() {
+        let value = serde_json::json!([{
+            "privilege": "reader",
+            "resource": { "stream": "logs" }
+        }]);
+
+        let role: crate::rbac::role::model::Role = serde_json::from_value(value).unwrap();
+        assert!(!role.has_rls_policy());
+    }
+
+    #[test]
+    fn inline_row_policy_is_rejected() {
+        let value = serde_json::json!([{
+            "privilege": "reader",
+            "resource": { "stream": "logs" },
+            "rowPolicy": { "allow": [] }
+        }]);
+
+        assert!(serde_json::from_value::<crate::rbac::role::model::Role>(value).is_err());
+    }
+
+    #[test]
+    fn rls_policy_request_rejects_deny_list() {
+        let value = serde_json::json!({
+            "name": "production logs",
+            "dataset": "logs",
+            "allow": [],
+            "deny": []
+        });
+
+        assert!(serde_json::from_value::<RlsPolicyRequest>(value).is_err());
     }
 }

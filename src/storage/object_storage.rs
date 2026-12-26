@@ -29,7 +29,8 @@ use crate::metrics::increment_parquets_stored_size_by_date;
 use crate::metrics::{EVENTS_STORAGE_SIZE_DATE, LIFETIME_EVENTS_STORAGE_SIZE, STORAGE_SIZE};
 use crate::option::Mode;
 use crate::parseable::DEFAULT_TENANT;
-use crate::parseable::{LogStream, PARSEABLE, Stream};
+use crate::parseable::data_format::DataFormat;
+use crate::parseable::{LogStream, PARSEABLE, Stream, StreamNotFound, UPLOADED_FILE_EXTENSION};
 use crate::stats;
 use crate::stats::FullStats;
 use crate::storage::SETTINGS_ROOT_DIRECTORY;
@@ -56,7 +57,7 @@ use relative_path::RelativePathBuf;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt::Debug;
-use std::fs::{File, remove_file};
+use std::fs::{File, remove_file, rename};
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::path::PathBuf;
@@ -166,6 +167,7 @@ struct UploadedParquetFile {
 )]
 async fn upload_single_parquet_file(
     store: Arc<dyn ObjectStorage>,
+    data_format: Arc<dyn DataFormat>,
     path: std::path::PathBuf,
     stream_relative_path: String,
     stream_name: String,
@@ -241,7 +243,8 @@ async fn upload_single_parquet_file(
         .absolute_url(RelativePath::from_path(&stream_relative_path).expect("valid relative path"))
         .to_string();
 
-    let manifest = catalog::create_from_parquet_file(absolute_path, &path)
+    let manifest = data_format
+        .manifest_file(absolute_path, &path)
         .map_err(|e| (path.clone(), ObjectStorageError::from(e)))?;
 
     Ok(UploadResult {
@@ -263,19 +266,32 @@ fn update_storage_metrics(
         .metadata()
         .map(|m| m.len())
         .map_err(|e| ObjectStorageError::Custom(format!("metadata failed for {filename}: {e}")))?;
+    let storage_format =
+        crate::stats::storage_format_label(stream_name, &Some(tenant_id.to_string()));
     STORAGE_SIZE
-        .with_label_values(&["data", stream_name, "parquet", tenant_id])
+        .with_label_values(&["data", stream_name, storage_format, tenant_id])
         .add(compressed_size as i64);
     EVENTS_STORAGE_SIZE_DATE
-        .with_label_values(&["data", stream_name, "parquet", file_date_part, tenant_id])
+        .with_label_values(&[
+            "data",
+            stream_name,
+            storage_format,
+            file_date_part,
+            tenant_id,
+        ])
         .inc_by(compressed_size);
     LIFETIME_EVENTS_STORAGE_SIZE
-        .with_label_values(&["data", stream_name, "parquet", tenant_id])
+        .with_label_values(&["data", stream_name, storage_format, tenant_id])
         .add(compressed_size as i64);
 
-    // billing metrics for parquet storage
-    increment_parquets_stored_by_date(file_date_part, tenant_id);
-    increment_parquets_stored_size_by_date(compressed_size, file_date_part, tenant_id);
+    // billing metrics for data file storage
+    increment_parquets_stored_by_date(file_date_part, storage_format, tenant_id);
+    increment_parquets_stored_size_by_date(
+        compressed_size,
+        file_date_part,
+        storage_format,
+        tenant_id,
+    );
 
     Ok(())
 }
@@ -286,11 +302,19 @@ async fn calculate_stats_if_enabled(
     path: &std::path::Path,
     schema: &Arc<Schema>,
     tenant_id: Option<String>,
+    data_format: Arc<dyn DataFormat>,
 ) {
     if stream_name != DATASET_STATS_STREAM_NAME {
         let max_field_statistics = PARSEABLE.options.max_field_statistics;
-        if let Err(err) =
-            calculate_field_stats(stream_name, path, schema, max_field_statistics, &tenant_id).await
+        if let Err(err) = calculate_field_stats(
+            stream_name,
+            path,
+            schema,
+            max_field_statistics,
+            &tenant_id,
+            data_format,
+        )
+        .await
         {
             tracing::trace!(
                 "Error calculating field stats for stream {}: {}",
@@ -887,7 +911,10 @@ pub trait ObjectStorage: Debug + Send + Sync + 'static {
     ) -> Result<Bytes, ObjectStorageError> {
         // On the schema authority, serialise this writer of the stream-level `.schema`
         // with resolutions, and make the authority re-read it afterwards.
-        let _authority_guard = if matches!(PARSEABLE.options.mode, Mode::Query | Mode::Prism) {
+        let _authority_guard = if matches!(
+            PARSEABLE.options.mode,
+            Mode::All | Mode::Query | Mode::Prism
+        ) {
             Some(
                 crate::schema_registry::authority::SCHEMA_AUTHORITY
                     .lock_and_invalidate(tenant_id, stream_name)
@@ -896,6 +923,20 @@ pub trait ObjectStorage: Debug + Send + Sync + 'static {
         } else {
             None
         };
+
+        // The stream may have been deleted while this reload waited for the
+        // authority lock. Do not recreate its schema after deletion.
+        if is_tombstoned(self, stream_name, tenant_id).await?
+            || !PARSEABLE
+                .metastore
+                .list_streams(tenant_id)
+                .await
+                .map_err(|e| ObjectStorageError::MetastoreError(Box::new(e.to_detail())))?
+                .contains(stream_name)
+        {
+            return Err(StreamNotFound(stream_name.to_owned()).into());
+        }
+
         let schema = fetch_schema(stream_name, tenant_id).await?;
         let schema_bytes = Bytes::from(serde_json::to_vec(&schema)?);
         // convert to bytes
@@ -1112,11 +1153,16 @@ pub trait ObjectStorage: Debug + Send + Sync + 'static {
         let upload_context = UploadContext::new(stream);
 
         // Process parquet files concurrently and collect results
-        let uploaded_files =
+        let mut uploaded_files =
             process_parquet_files(&upload_context, stream_name, tenant_id.clone()).await?;
 
         // Update snapshot with collected manifest files
         update_snapshot_with_manifests(stream_name, &uploaded_files, &tenant_id).await?;
+
+        {
+            let _paths = upload_context.stream.staging_paths.lock();
+            rename_uploaded_staged_files(&mut uploaded_files);
+        }
 
         // Calculate stats after snapshot update so uploads are visible before stats work starts.
         calculate_stats_for_uploaded_files(
@@ -1127,7 +1173,10 @@ pub trait ObjectStorage: Debug + Send + Sync + 'static {
         )
         .await;
 
-        cleanup_uploaded_staged_files(uploaded_files).await;
+        if !uploaded_files.is_empty() {
+            let _cleanup = upload_context.stream.upload_cleanup.write().await;
+            cleanup_uploaded_staged_files(uploaded_files).await;
+        }
 
         // Process schema files
         process_schema_files(&upload_context, stream_name, &tenant_id).await?;
@@ -1154,7 +1203,10 @@ async fn process_parquet_files(
     stream_name: &str,
     tenant_id: Option<String>,
 ) -> Result<Vec<UploadedParquetFile>, ObjectStorageError> {
-    retry_pending_staged_file_cleanup();
+    if !UPLOADED_STAGED_FILES_PENDING_CLEANUP.is_empty() {
+        let _cleanup = upload_context.stream.upload_cleanup.write().await;
+        retry_pending_staged_file_cleanup(&upload_context.stream.data_path);
+    }
 
     let mut join_set = JoinSet::new();
     let object_store = PARSEABLE.storage().get_object_store();
@@ -1162,7 +1214,7 @@ async fn process_parquet_files(
     // collect all parquet files to upload
     let parquet_paths: Vec<PathBuf> = upload_context
         .stream
-        .parquet_files()
+        .data_files()
         .into_par_iter()
         .filter_map(claim_staged_file_for_upload)
         .collect();
@@ -1216,6 +1268,17 @@ async fn spawn_parquet_upload_task(
     path: std::path::PathBuf,
     tenant_id: Option<String>,
 ) {
+    // Unknown formats keep their files staged until the format is registered.
+    let data_format = match upload_context.stream.data_format() {
+        Ok(data_format) => data_format,
+        Err(err) => {
+            error!(
+                "Skipping upload of {} for {stream_name}: {err}",
+                path.display()
+            );
+            return;
+        }
+    };
     let filename = path
         .file_name()
         .expect("only parquet files are returned by iterator")
@@ -1235,8 +1298,15 @@ async fn spawn_parquet_upload_task(
         async move {
             let _permit = semaphore.acquire().await.expect("semaphore is not closed");
 
-            upload_single_parquet_file(store, path, stream_relative_path, stream_name, tenant_id)
-                .await
+            upload_single_parquet_file(
+                store,
+                data_format,
+                path,
+                stream_relative_path,
+                stream_name,
+                tenant_id,
+            )
+            .await
         },
         handle,
     );
@@ -1297,6 +1367,25 @@ async fn update_snapshot_with_manifests(
     Ok(())
 }
 
+/// Renames files that are in the manifest so staging scans and uploads skip them.
+/// A file that cannot be renamed keeps its name until it is deleted.
+fn rename_uploaded_staged_files(uploaded_files: &mut [UploadedParquetFile]) {
+    for uploaded_file in uploaded_files {
+        let mut hidden_path = uploaded_file.file_path.clone();
+        hidden_path.add_extension(UPLOADED_FILE_EXTENSION);
+        match rename(&uploaded_file.file_path, &hidden_path) {
+            Ok(()) => {
+                ACTIVE_OBJECT_STORE_SYNC_FILES.remove(&uploaded_file.file_path);
+                uploaded_file.file_path = hidden_path;
+            }
+            Err(err) => warn!(
+                "Failed to rename uploaded staged file {}: {err}",
+                uploaded_file.file_path.display()
+            ),
+        }
+    }
+}
+
 async fn calculate_stats_for_uploaded_files(
     uploaded_files: &[UploadedParquetFile],
     stream_name: &str,
@@ -1307,6 +1396,14 @@ async fn calculate_stats_for_uploaded_files(
         return;
     }
 
+    let data_format = match upload_context.stream.data_format() {
+        Ok(data_format) => data_format,
+        Err(err) => {
+            warn!("Skipping field stats for stream {stream_name}: {err}");
+            return;
+        }
+    };
+
     let mut join_set = JoinSet::new();
     let handle = FLUSH_AND_CONVERT_RUNTIME.handle();
 
@@ -1315,10 +1412,12 @@ async fn calculate_stats_for_uploaded_files(
         let path = uploaded_file.file_path.clone();
         let schema = upload_context.schema.clone();
         let tenant_id = tenant_id.clone();
+        let data_format = data_format.clone();
 
         join_set.spawn_on(
             async move {
-                calculate_stats_if_enabled(&stream_name, &path, &schema, tenant_id).await;
+                calculate_stats_if_enabled(&stream_name, &path, &schema, tenant_id, data_format)
+                    .await;
             },
             handle,
         );
@@ -1358,9 +1457,10 @@ fn remove_uploaded_staged_file(path: PathBuf) {
 }
 
 /// Retries local deletion for files whose remote upload already succeeded.
-fn retry_pending_staged_file_cleanup() {
+fn retry_pending_staged_file_cleanup(root: &std::path::Path) {
     UPLOADED_STAGED_FILES_PENDING_CLEANUP
         .iter()
+        .filter(|entry| entry.key().parent() == Some(root))
         .map(|entry| entry.key().clone())
         .collect::<Vec<_>>()
         .into_par_iter()
@@ -1418,6 +1518,34 @@ fn stream_relative_path(
     } else {
         format!("{stream_name}/{file_suffix}")
     }
+}
+
+/// The manifest path of a staged data file once uploaded, as
+/// `upload_single_parquet_file` records it. A `.uploaded` suffix is ignored.
+pub fn staged_file_manifest_path(
+    stream_name: &str,
+    file: &Path,
+    custom_partition: &Option<String>,
+    tenant_id: &Option<String>,
+) -> Option<String> {
+    let file = if file
+        .extension()
+        .is_some_and(|ext| ext == UPLOADED_FILE_EXTENSION)
+    {
+        file.with_extension("")
+    } else {
+        file.to_path_buf()
+    };
+    let filename = file.file_name()?.to_str()?;
+    let relative = stream_relative_path(stream_name, filename, custom_partition, tenant_id);
+    let relative = RelativePath::from_path(&relative).ok()?;
+    Some(
+        PARSEABLE
+            .storage()
+            .get_object_store()
+            .absolute_url(relative)
+            .to_string(),
+    )
 }
 
 /// Dedupes concurrent background deletion jobs for the same (tenant, stream)
@@ -1610,6 +1738,20 @@ async fn run_stream_deletion(
             "background deletion failed for {stream_name}: {e}. tombstone left in place, retried on next restart or repeat DELETE"
         ),
     }
+}
+
+pub(crate) async fn evict_deleted_query_stream(
+    object_store: &dyn ObjectStorage,
+    streams: &crate::parseable::Streams,
+    creation_lock: &tokio::sync::Mutex<()>,
+    stream_name: &str,
+    tenant_id: &Option<String>,
+) -> Result<(), ObjectStorageError> {
+    let _creation_guard = creation_lock.lock().await;
+    if !is_tombstoned(object_store, stream_name, tenant_id).await? {
+        streams.delete_if_still_deleting(stream_name, tenant_id);
+    }
+    Ok(())
 }
 
 // Extracted out of sync_all_streams to keep its own cyclomatic complexity
@@ -1809,7 +1951,7 @@ pub fn sync_all_streams(joinset: &mut JoinSet<Result<(), ObjectStorageError>>) {
                     );
                     continue;
                 }
-                if stream.parquet_files().is_empty() && stream.schema_files().is_empty() {
+                if stream.data_files().is_empty() && stream.schema_files().is_empty() {
                     continue;
                 }
             }
@@ -2150,7 +2292,7 @@ mod staged_file_cleanup_tests {
 
         // Once deletion becomes possible, the retry clears the pending entry.
         fs::remove_dir(&path).unwrap();
-        retry_pending_staged_file_cleanup();
+        retry_pending_staged_file_cleanup(temp_dir.path());
         assert!(!UPLOADED_STAGED_FILES_PENDING_CLEANUP.contains(&path));
     }
 }

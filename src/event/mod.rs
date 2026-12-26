@@ -126,8 +126,6 @@ impl Event {
             tenant,
         );
 
-        crate::livetail::LIVETAIL.process(&self.stream_name, &self.rb);
-
         Ok(())
     }
 

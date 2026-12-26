@@ -16,14 +16,17 @@
  *
  */
 
-use arrow_array::RecordBatch;
 use arrow_flight::PollInfo;
 use arrow_flight::flight_service_server::FlightServiceServer;
 use arrow_schema::ArrowError;
-use serde_json::json;
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Instant;
 use tonic::codec::CompressionEncoding;
+use tonic::metadata::MetadataMap;
+use tower_http::cors::CorsLayer;
 use tracing::{error, info};
 
 use futures_util::{Future, TryFutureExt};
@@ -31,18 +34,12 @@ use futures_util::{Future, TryFutureExt};
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 use tonic_web::GrpcWebLayer;
 
-use crate::handlers::http::cluster::get_node_info;
-use crate::handlers::http::modal::{NodeMetadata, NodeType};
 use crate::handlers::http::query::into_query;
-use crate::handlers::livetail::cross_origin_config;
 use crate::metrics::QUERY_EXECUTE_TIME;
-use crate::option::Mode;
-use crate::parseable::PARSEABLE;
-use crate::query::{QUERY_SESSION, execute, resolve_stream_names};
-use crate::utils::arrow::flight::{
-    append_temporary_events, get_query_from_ticket, into_flight_data, run_do_get_rpc,
-    send_to_ingester,
-};
+use crate::parseable::{DEFAULT_TENANT, PARSEABLE};
+use crate::query::{QUERY_SESSION, QueryAdmissionGuard, execute, resolve_stream_names};
+use crate::rbac::map::SessionKey;
+use crate::utils::arrow::flight::{DoGetStream, get_query_from_ticket, into_flight_data};
 use crate::utils::time::TimeRange;
 use crate::utils::{get_tenant_id_from_key, user_auth_for_datasets};
 use arrow_flight::{
@@ -51,15 +48,31 @@ use arrow_flight::{
     flight_service_server::FlightService,
 };
 use arrow_ipc::writer::IpcWriteOptions;
-use futures::stream;
+use futures::{Stream, stream};
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::handlers::livetail::extract_session_key;
+use crate::handlers::SESSION_COOKIE_NAME;
 use crate::rbac;
 use crate::rbac::Users;
+use crate::rbac::policy::mandatory_filters_for_session;
+use cookie::Cookie;
+use http_auth_basic::Credentials;
 
 #[derive(Clone, Debug)]
 pub struct AirServiceImpl {}
+
+struct AdmissionGuardedFlightStream<S> {
+    inner: S,
+    _query_admission: Arc<QueryAdmissionGuard>,
+}
+
+impl<S: Stream + Unpin> Stream for AdmissionGuardedFlightStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.inner).poll_next(cx)
+    }
+}
 
 #[tonic::async_trait]
 impl FlightService for AirServiceImpl {
@@ -134,7 +147,12 @@ impl FlightService for AirServiceImpl {
             }
             rbac::Response::Suspended(_) => return Err(Status::permission_denied("Suspended")),
         }
-        let tenant_id = get_tenant_id_from_key(&key);
+        let session_tenant_id = get_tenant_id_from_key(&key);
+        let tenant_id = if PARSEABLE.options.is_multi_tenant() {
+            session_tenant_id.clone()
+        } else {
+            None
+        };
 
         let schema = PARSEABLE
             .get_stream(&table_name, &tenant_id)
@@ -153,64 +171,6 @@ impl FlightService for AirServiceImpl {
         let key = extract_session_key(req.metadata())
             .map_err(|e| Status::unauthenticated(e.to_string()))?;
 
-        let ticket =
-            get_query_from_ticket(&req).map_err(|e| Status::invalid_argument(e.to_string()))?;
-        let streams = resolve_stream_names(&ticket.query).map_err(|e| {
-            error!("Failed to extract table names from SQL: {}", e);
-            Status::invalid_argument("Invalid SQL query syntax")
-        })?;
-        info!("query requested to airplane: {:?}", ticket);
-
-        // get the query session_state
-        let session_state = QUERY_SESSION.get_ctx().state();
-
-        let time_range = TimeRange::parse_human_time(&ticket.start_time, &ticket.end_time)
-            .map_err(|e| Status::internal(e.to_string()))?;
-        // create a visitor to extract the table name
-
-        let stream_name = streams
-            .first()
-            .ok_or_else(|| Status::aborted("Malformed SQL Provided, Table Name Not Found"))?
-            .to_owned();
-
-        // map payload to query
-        let query = into_query(&ticket, &session_state, time_range)
-            .await
-            .map_err(|_| Status::internal("Failed to parse query"))?;
-
-        let event = if PARSEABLE.options.mode != Mode::All
-            && send_to_ingester(
-                query.time_range.start.timestamp_millis(),
-                query.time_range.end.timestamp_millis(),
-            ) {
-            let sql = format!("select * from \"{}\"", stream_name);
-            let start_time = ticket.start_time.clone();
-            let end_time = ticket.end_time.clone();
-            let out_ticket = json!({
-                "query": sql,
-                "startTime": start_time,
-                "endTime": end_time
-            })
-            .to_string();
-
-            let ingester_metadatas: Vec<NodeMetadata> = get_node_info(NodeType::Ingestor, &None)
-                .await
-                .map_err(|err| Status::failed_precondition(err.to_string()))?;
-            let mut minute_result: Vec<RecordBatch> = vec![];
-
-            for im in ingester_metadatas {
-                if let Ok(mut batches) = run_do_get_rpc(im, out_ticket.clone()).await {
-                    minute_result.append(&mut batches);
-                }
-            }
-            let mr = minute_result.iter().collect::<Vec<_>>();
-            let event = append_temporary_events(&stream_name, mr).await?;
-            Some(event)
-        } else {
-            None
-        };
-
-        // try authorize
         match Users.authorize(key.clone(), rbac::role::Action::Query, None, None) {
             rbac::Response::Authorized => (),
             rbac::Response::UnAuthorized => {
@@ -223,17 +183,54 @@ impl FlightService for AirServiceImpl {
             }
             rbac::Response::Suspended(_) => return Err(Status::permission_denied("Suspended")),
         }
+        let session_tenant_id = get_tenant_id_from_key(&key);
+        let tenant_id = if PARSEABLE.options.is_multi_tenant() {
+            session_tenant_id.clone()
+        } else {
+            None
+        };
+
+        let ticket =
+            get_query_from_ticket(&req).map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let streams = resolve_stream_names(&ticket.query).map_err(|e| {
+            error!("Failed to extract table names from SQL: {}", e);
+            Status::invalid_argument("Invalid SQL query syntax")
+        })?;
+        info!("query requested to airplane: {:?}", ticket);
+
+        // get the query session_state
+        let mut session_state = QUERY_SESSION.get_ctx().state();
+        session_state
+            .config_mut()
+            .options_mut()
+            .catalog
+            .default_schema = tenant_id.as_deref().unwrap_or("public").to_owned();
+
+        let time_range = TimeRange::parse_human_time(&ticket.start_time, &ticket.end_time)
+            .map_err(|e| Status::internal(e.to_string()))?;
+        // create a visitor to extract the table name
+
+        let stream_name = streams
+            .first()
+            .ok_or_else(|| Status::aborted("Malformed SQL Provided, Table Name Not Found"))?
+            .to_owned();
 
         let permissions = Users.get_permissions(&key);
-
-        user_auth_for_datasets(&permissions, &streams, &None)
+        user_auth_for_datasets(&permissions, &streams, &tenant_id)
             .await
             .map_err(|_| {
                 Status::permission_denied("User Does not have permission to access this")
             })?;
+        let mandatory_filters = mandatory_filters_for_session(&key, &session_tenant_id, &streams)
+            .map_err(Status::permission_denied)?;
+
+        // map payload to query
+        let query = into_query(&ticket, &session_state, time_range, mandatory_filters)
+            .await
+            .map_err(|_| Status::internal("Failed to parse query"))?;
         let time = Instant::now();
 
-        let (records, _) = execute(query, false, &None)
+        let (records, _, query_admission) = execute(query, false, &tenant_id)
             .await
             .map_err(|err| Status::internal(err.to_string()))?;
 
@@ -258,16 +255,22 @@ impl FlightService for AirServiceImpl {
         let schema = Schema::try_merge(schemas).map_err(|err| Status::internal(err.to_string()))?;
          */
         // Taxi out airplane
-        let out = into_flight_data(records);
-
-        if event.is_some() {
-            // Clear staging of stream once airplane has taxied
-            let _ = PARSEABLE.get_or_create_stream(&stream_name, &None).clear();
-        }
+        query_admission.stop_memory_pressure_monitor();
+        let out = into_flight_data(records).map(|response| {
+            response.map(|stream| {
+                Box::pin(AdmissionGuardedFlightStream {
+                    inner: stream,
+                    _query_admission: query_admission,
+                }) as DoGetStream
+            })
+        });
 
         let time = time.elapsed().as_secs_f64();
         QUERY_EXECUTE_TIME
-            .with_label_values(&[&format!("flight-query-{stream_name}")])
+            .with_label_values(&[
+                &format!("flight-query-{stream_name}"),
+                session_tenant_id.as_deref().unwrap_or(DEFAULT_TENANT),
+            ])
             .observe(time);
 
         // Airplane takes off 🛫
@@ -383,4 +386,56 @@ pub fn server() -> impl Future<Output = Result<(), Box<dyn std::error::Error + S
             .serve(addr)
             .map_err(err_map_fn),
     }
+}
+
+#[inline(always)]
+pub fn cross_origin_config() -> CorsLayer {
+    CorsLayer::very_permissive().allow_credentials(true)
+}
+
+pub fn extract_session_key(headers: &MetadataMap) -> Result<SessionKey, Box<Status>> {
+    // Extract username and password from the request using basic auth extractor.
+    let basic = extract_basic_auth(headers).map(|creds| SessionKey::BasicAuth {
+        username: creds.user_id,
+        password: creds.password,
+    });
+
+    if let Some(basic) = basic {
+        return Ok(basic);
+    }
+
+    let session = extract_cookie(headers)
+        .map(|cookie| ulid::Ulid::from_string(cookie.value()))
+        .transpose()
+        .map_err(|_| Status::invalid_argument("Cookie is tampered with or invalid"))?;
+
+    if let Some(session) = session {
+        return Ok(SessionKey::SessionId(session));
+    }
+
+    Err(Box::new(Status::unauthenticated(
+        "No authentication method supplied",
+    )))
+}
+
+fn extract_basic_auth(header: &MetadataMap) -> Option<Credentials> {
+    header
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| Credentials::from_header(value.to_string()).ok())
+}
+
+fn extract_cookie(header: &MetadataMap) -> Option<Cookie<'_>> {
+    // extract the cookie from the request
+    let cookies = header.get_all("cookie");
+    let cookies: Vec<_> = cookies
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(Cookie::split_parse)
+        .map(|value| value.expect("cookie is parseable"))
+        .collect();
+
+    cookies
+        .into_iter()
+        .find(|cookie| cookie.name() == SESSION_COOKIE_NAME)
 }

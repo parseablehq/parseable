@@ -57,10 +57,14 @@ pub async fn put(
     }
     let tenant_id = get_tenant_id_from_request(&req);
 
-    // validate the role name
+    // Validate the role name before loading its persisted state.
     validator::user_role_name(&name).map_err(RoleError::ValidationError)?;
 
     let mut metadata = get_metadata(&tenant_id).await?;
+    if rls_management_forbidden(&role, metadata.roles.get(&name)) {
+        return Err(RoleError::RlsEnterpriseOnly);
+    }
+
     metadata.roles.insert(name.clone(), role.clone());
 
     put_metadata(&metadata, &tenant_id).await?;
@@ -97,6 +101,10 @@ pub async fn put(
     }
 
     Ok(HttpResponse::Ok().finish())
+}
+
+pub(crate) fn rls_management_forbidden(replacement: &Role, existing: Option<&Role>) -> bool {
+    replacement.has_rls_policy() || existing.is_some_and(Role::has_rls_policy)
 }
 
 // Handler for GET /api/v1/role/{name}
@@ -168,6 +176,9 @@ pub async fn delete(
 
     // check if the role is being used by any user or group
     let mut metadata = get_metadata(&tenant_id).await?;
+    if metadata.roles.get(&name).is_some_and(Role::has_rls_policy) {
+        return Err(RoleError::RlsEnterpriseOnly);
+    }
     if metadata.users.iter().any(|user| user.roles.contains(&name)) {
         return Err(RoleError::RoleInUse);
     }
@@ -266,6 +277,10 @@ pub enum RoleError {
     ValidationError(#[from] UsernameValidationError),
     #[error("Cannot create a role with superadmin privilege.")]
     SuperAdminPrivilege,
+    #[error("Invalid RLS policy: {0}")]
+    PolicyValidation(String),
+    #[error("RLS policy management requires Parseable Enterprise.")]
+    RlsEnterpriseOnly,
 }
 
 impl actix_web::ResponseError for RoleError {
@@ -274,6 +289,8 @@ impl actix_web::ResponseError for RoleError {
             Self::ObjectStorageError(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::RoleInUse => StatusCode::BAD_REQUEST,
             Self::SuperAdminPrivilege => StatusCode::BAD_REQUEST,
+            Self::PolicyValidation(_) => StatusCode::BAD_REQUEST,
+            Self::RlsEnterpriseOnly => StatusCode::FORBIDDEN,
             Self::ProtectedRole => StatusCode::BAD_REQUEST,
             Self::SystemRoleDeletion(_) | Self::SystemRolePrivilegesLocked(_) => {
                 StatusCode::BAD_REQUEST
@@ -289,5 +306,47 @@ impl actix_web::ResponseError for RoleError {
         actix_web::HttpResponse::build(self.status_code())
             .insert_header(ContentType::plaintext())
             .body(self.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RoleError, rls_management_forbidden};
+    use crate::rbac::role::{
+        ParseableResourceType,
+        model::{DefaultPrivilege, Role},
+    };
+    use actix_web::{ResponseError, http::StatusCode};
+
+    fn unrestricted_role() -> Role {
+        Role::create_user_role(vec![DefaultPrivilege::Reader {
+            resource: Some(ParseableResourceType::Stream("logs".to_string())),
+            rls_policy_id: None,
+        }])
+    }
+
+    fn policy_role() -> Role {
+        Role::create_user_role(vec![DefaultPrivilege::Reader {
+            resource: Some(ParseableResourceType::Stream("logs".to_string())),
+            rls_policy_id: Some("01RLS".to_string()),
+        }])
+    }
+
+    #[test]
+    fn oss_blocks_creating_or_replacing_policy_roles() {
+        let plain = unrestricted_role();
+        let policy = policy_role();
+
+        assert!(rls_management_forbidden(&policy, None));
+        assert!(rls_management_forbidden(&plain, Some(&policy)));
+        assert!(!rls_management_forbidden(&plain, None));
+    }
+
+    #[test]
+    fn enterprise_only_error_is_forbidden() {
+        assert_eq!(
+            RoleError::RlsEnterpriseOnly.status_code(),
+            StatusCode::FORBIDDEN
+        );
     }
 }

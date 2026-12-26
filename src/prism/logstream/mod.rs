@@ -32,7 +32,7 @@ use crate::{
             utils::{IngestionStats, QueriedStats, StorageStats, merge_queried_stats},
         },
         logstream::error::StreamError,
-        query::{QueryError, update_schema_when_distributed},
+        query::{QueryError, get_policy_aware_counts, update_schema_when_distributed},
     },
     hottier::HotTierError,
     option::Mode,
@@ -134,7 +134,7 @@ async fn get_stats(
             stats.current_stats.storage,
             stats.lifetime_stats.storage,
             stats.deleted_stats.storage,
-            "parquet",
+            crate::stats::storage_format_label(stream_name, tenant_id),
         );
 
         QueriedStats::new(stream_name, time, ingestion_stats, storage_stats)
@@ -297,7 +297,8 @@ impl PrismDatasetRequest {
         // Process stream data
         match get_prism_logstream_info(&stream, tenant_id).await {
             Ok(info) => Ok(Some(
-                self.build_dataset_response(stream, info, tenant_id).await?,
+                self.build_dataset_response(stream, info, &key, tenant_id)
+                    .await?,
             )),
             Err(err) => Err(err),
         }
@@ -318,10 +319,11 @@ impl PrismDatasetRequest {
         &self,
         stream: String,
         info: PrismLogstreamInfo,
+        key: &SessionKey,
         tenant_id: &Option<String>,
     ) -> Result<PrismDatasetResponse, PrismLogstreamError> {
         // Get counts
-        let counts = self.get_counts(&stream, tenant_id).await?;
+        let counts = self.get_counts(&stream, key, tenant_id).await?;
 
         let res = PrismDatasetResponse {
             stream,
@@ -338,6 +340,7 @@ impl PrismDatasetRequest {
     async fn get_counts(
         &self,
         stream: &str,
+        key: &SessionKey,
         tenant_id: &Option<String>,
     ) -> Result<CountsResponse, PrismLogstreamError> {
         let count_request = CountsRequest {
@@ -348,7 +351,7 @@ impl PrismDatasetRequest {
             conditions: None,
         };
 
-        let records = count_request.get_bin_density(tenant_id).await?;
+        let records = get_policy_aware_counts(&count_request, key, tenant_id).await?;
         Ok(CountsResponse {
             fields: vec!["start_time".into(), "end_time".into(), "count".into()],
             records,

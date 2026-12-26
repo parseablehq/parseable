@@ -16,6 +16,7 @@
  *
  */
 
+use crate::parseable::data_format::default_data_format_id;
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use chrono::{NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
@@ -99,6 +100,8 @@ pub struct LogStreamMetadata {
     pub dataset_tags: Vec<DatasetTag>,
     pub dataset_labels: Vec<String>,
     pub infer_timestamp: bool,
+    /// Id of the data format the dataset is stored in; fixed at creation.
+    pub data_format: String,
     /// Transient, in-memory only — never persisted to `ObjectStoreFormat`.
     /// Set once a deletion has been initiated for this stream so that
     /// readers/writers reached via an already-resident `Arc<Stream>` reject
@@ -126,6 +129,7 @@ impl Default for LogStreamMetadata {
             dataset_tags: Vec::new(),
             dataset_labels: Vec::new(),
             infer_timestamp: true,
+            data_format: default_data_format_id(),
             deleting: false,
         }
     }
@@ -210,7 +214,14 @@ pub async fn update_data_type_time_partition(
     Ok(())
 }
 
-pub fn load_daily_metrics(manifests: &Vec<ManifestItem>, stream_name: &str, tenant_id: &str) {
+/// `storage_format` is the dataset's data format id, used as the storage
+/// metrics' format label.
+pub fn load_daily_metrics(
+    manifests: &Vec<ManifestItem>,
+    stream_name: &str,
+    tenant_id: &str,
+    storage_format: &str,
+) {
     // In standalone (All) mode a single `.stream.json` accumulates snapshot entries across
     // restarts. Because the container hostname changes on restart, those entries belong to
     // different writer lineages, yet EVENTS_INGESTED_DATE carries no writer dimension. Summing
@@ -238,7 +249,13 @@ pub fn load_daily_metrics(manifests: &Vec<ManifestItem>, stream_name: &str, tena
             .with_label_values(&[stream_name, "json", &manifest_date, tenant_id])
             .inc_by(ingestion_size);
         EVENTS_STORAGE_SIZE_DATE
-            .with_label_values(&["data", stream_name, "parquet", &manifest_date, tenant_id])
+            .with_label_values(&[
+                "data",
+                stream_name,
+                storage_format,
+                &manifest_date,
+                tenant_id,
+            ])
             .inc_by(storage_size);
     }
 }

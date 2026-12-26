@@ -45,17 +45,25 @@ async fn main() -> anyhow::Result<()> {
     init_logger();
 
     #[cfg(all(not(target_env = "msvc"), not(feature = "hotpath")))]
-    use tikv_jemallocator::Jemalloc;
-
-    #[cfg(all(not(target_env = "msvc"), not(feature = "hotpath")))]
     #[global_allocator]
-    static GLOBAL: Jemalloc = Jemalloc;
+    static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
     // Install the rustls crypto provider before any TLS operations.
     // This is required for rustls 0.23+ which needs an explicit crypto provider.
     // If the installation fails, log a warning but continue execution.
+    // Ring remains our selected rustls provider. Rustls deprecated its provider
+    // constructor because Ring does not offer post-quantum key exchange, but there
+    // is no replacement Ring constructor.
+    #[allow(deprecated)]
     if let Err(e) = rustls::crypto::ring::default_provider().install_default() {
         warn!("Failed to install rustls crypto provider: {:?}", e);
+    }
+
+    if let Err(err) =
+        parseable::parseable::data_format::validate_default(&PARSEABLE.options.data_format)
+    {
+        eprintln!("Invalid P_DATA_FORMAT: {err}");
+        std::process::exit(1);
     }
 
     // these are empty ptrs so mem footprint should be minimal

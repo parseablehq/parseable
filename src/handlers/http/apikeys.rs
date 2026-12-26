@@ -120,7 +120,10 @@ where
                 .split(',')
                 .map(str::trim)
                 .map(|privilege| match privilege {
-                    "reader" => Ok(DefaultPrivilege::Reader { resource: None }),
+                    "reader" => Ok(DefaultPrivilege::Reader {
+                        resource: None,
+                        rls_policy_id: None,
+                    }),
                     "ingestor" => Ok(DefaultPrivilege::Ingestor { resource: None }),
                     "admin" => Ok(DefaultPrivilege::Admin),
                     "writer" => Ok(DefaultPrivilege::Writer { resource: None }),

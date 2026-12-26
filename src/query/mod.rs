@@ -26,16 +26,22 @@ use chrono::NaiveDateTime;
 use chrono::{DateTime, Duration, Utc};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::SchemaProvider;
-use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
+use datafusion::common::TableReference;
+use datafusion::common::{
+    Column,
+    tree_node::{Transformed, TreeNode, TreeNodeRecursion},
+};
+use datafusion::config::Dialect;
 use datafusion::error::DataFusionError;
 use datafusion::execution::disk_manager::DiskManager;
+use datafusion::execution::memory_pool::{FairSpillPool, TrackConsumersPool};
 use datafusion::execution::{
     RecordBatchStream, SendableRecordBatchStream, SessionState, SessionStateBuilder,
 };
 use datafusion::logical_expr::expr::Alias;
 use datafusion::logical_expr::{
-    Aggregate, Explain, Filter, LogicalPlan, PlanType, Projection, ScalarUDF, TableSource,
-    ToStringifiedPlan,
+    Aggregate, Analyze, Explain, Filter, Limit, LogicalPlan, LogicalPlanBuilder, PlanType,
+    Projection, ScalarUDF, TableSource, ToStringifiedPlan,
 };
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
@@ -45,21 +51,21 @@ use datafusion::prelude::*;
 use datafusion::sql::parser::DFParser;
 use datafusion::sql::resolve::resolve_table_references;
 use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
-use futures::Stream;
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use itertools::Itertools;
 use once_cell::sync::{Lazy, OnceCell};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use std::num::NonZeroUsize;
 use std::ops::Bound;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
-use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 use tokio::runtime::Runtime;
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use self::error::ExecuteError;
@@ -69,27 +75,80 @@ use self::stream_schema_provider::{
     guarded_hot_tier_table_source as default_guarded_hot_tier_table_source,
     hot_tier_stream_key as default_hot_tier_stream_key,
 };
-use crate::alerts::alert_structs::Conditions;
 use crate::alerts::alerts_utils::get_filter_string;
+use crate::analytics::SYS_INFO;
 use crate::catalog::Snapshot as CatalogSnapshot;
 use crate::catalog::column::{Int64Type, TypedStatistics};
 use crate::catalog::manifest::Manifest;
 use crate::catalog::snapshot::Snapshot;
+use crate::cli::{DEFAULT_MAX_CONCURRENT_QUERIES, detected_memory_limit};
 use crate::event::DEFAULT_TIMESTAMP_KEY;
 use crate::handlers::http::query::QueryError;
 use crate::hottier::{GLOBAL_HOTTIER, HotTierQueryGuard};
 use crate::metrics::increment_bytes_scanned_in_query_by_date;
 use crate::option::Mode;
 use crate::parseable::{DEFAULT_TENANT, PARSEABLE};
+use crate::rbac::policy::{MandatoryQueryFilters, validate_query_against_mandatory_filters};
 use crate::storage::{ObjectStorage, ObjectStorageProvider, ObjectStoreFormat};
+use crate::utils::Conditions;
 use crate::utils::time::{DATE_BIN_EPOCH_ANCHOR, TimeRange, count_api_bin_interval};
 
 /// Boxed record-batch stream used as the streaming half of query results.
 type BoxedBatchStream = SendableRecordBatchStream;
 
-/// Result type returned by query execution: either collected batches or a streaming adapter, plus field names.
-type QueryResult = Result<(Either<Vec<RecordBatch>, BoxedBatchStream>, Vec<String>), ExecuteError>;
+/// Result type returned by query execution: batches or a stream, field names, and admission guard.
+type QueryResult = Result<
+    (
+        Either<Vec<RecordBatch>, BoxedBatchStream>,
+        Vec<String>,
+        Arc<QueryAdmissionGuard>,
+    ),
+    ExecuteError,
+>;
 const DEFAULT_COUNTS_TOP_K: usize = 10;
+const DEFAULT_QUERY_MEMORY_PERCENT: u64 = 85;
+const MEMORY_PRESSURE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+const MEMORY_PRESSURE_RESUME_THRESHOLD_RATIO: f64 = 0.9;
+
+#[derive(Clone, Copy)]
+enum QueryAdmissionMode {
+    Shared,
+    Exclusive,
+}
+
+impl QueryAdmissionMode {
+    fn permits(self, max_concurrent_queries: u32) -> u32 {
+        match self {
+            Self::Shared => 1,
+            Self::Exclusive => max_concurrent_queries,
+        }
+    }
+}
+
+fn max_concurrent_queries() -> u32 {
+    PARSEABLE
+        .options
+        .max_concurrent_queries
+        .unwrap_or(DEFAULT_MAX_CONCURRENT_QUERIES)
+}
+
+fn default_query_memory_pool_size(total_memory: u64) -> usize {
+    usize::try_from(total_memory.saturating_mul(DEFAULT_QUERY_MEMORY_PERCENT) / 100)
+        .unwrap_or(usize::MAX)
+        .max(1)
+}
+
+fn should_check_memory_pressure(enabled: bool, threshold: f32) -> bool {
+    enabled && threshold < 100.0
+}
+
+fn is_count_projection(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column(column) => column.name.eq_ignore_ascii_case("count(*)"),
+        Expr::Alias(alias) => is_count_projection(&alias.expr),
+        _ => false,
+    }
+}
 
 pub static SCHEMA_PROVIDER: OnceCell<Box<dyn ParseableSchemaProvider>> = OnceCell::new();
 
@@ -105,6 +164,163 @@ pub static QUERY_SESSION_STATE: Lazy<SessionState> =
 /// Dedicated multi-threaded runtime to run all queries on
 pub static QUERY_RUNTIME: Lazy<Runtime> =
     Lazy::new(|| Runtime::new().expect("Runtime should be constructible"));
+
+static QUERY_ADMISSION: Lazy<Arc<tokio::sync::Semaphore>> = Lazy::new(|| {
+    Arc::new(tokio::sync::Semaphore::new(
+        max_concurrent_queries() as usize
+    ))
+});
+
+static MEMORY_PRESSURE_VICTIM: AtomicBool = AtomicBool::new(false);
+
+struct MemoryPressureVictim;
+
+impl Drop for MemoryPressureVictim {
+    fn drop(&mut self) {
+        MEMORY_PRESSURE_VICTIM.store(false, Ordering::Release);
+    }
+}
+
+fn memory_pressure_limit(total_memory: u64, threshold: f32) -> u64 {
+    (total_memory as f64 * threshold as f64 / 100.0) as u64
+}
+
+fn memory_pressure_resume_threshold(total_memory: u64, threshold: f32) -> u64 {
+    (memory_pressure_limit(total_memory, threshold) as f64 * MEMORY_PRESSURE_RESUME_THRESHOLD_RATIO)
+        as u64
+}
+
+async fn monitor_memory_pressure(
+    monitor_stop: CancellationToken,
+    pressure_cancellation: CancellationToken,
+    cancelled_for_memory_pressure: Arc<AtomicBool>,
+) {
+    let limit = memory_pressure_limit(
+        detected_memory_limit(),
+        PARSEABLE.options.memory_utilization_threshold,
+    );
+
+    loop {
+        tokio::select! {
+            _ = monitor_stop.cancelled() => return,
+            _ = tokio::time::sleep(MEMORY_PRESSURE_POLL_INTERVAL) => {}
+        }
+
+        if current_memory_usage() < limit
+            || MEMORY_PRESSURE_VICTIM
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            continue;
+        }
+
+        let _victim = MemoryPressureVictim;
+        if current_memory_usage() < limit {
+            continue;
+        }
+
+        tracing::warn!(
+            memory_usage = current_memory_usage(),
+            memory_limit = limit,
+            "Cancelling query because memory utilization threshold was exceeded"
+        );
+        cancelled_for_memory_pressure.store(true, Ordering::Release);
+        pressure_cancellation.cancel();
+
+        // Keep the victim claim until the cancelled query has dropped its guard. This lets
+        // its allocations unwind before another query is selected if pressure remains high.
+        monitor_stop.cancelled().await;
+        return;
+    }
+}
+
+/// Holds a query execution slot until result serialization has released its memory.
+pub struct QueryAdmissionGuard {
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    monitor_stop: CancellationToken,
+    pressure_cancellation: CancellationToken,
+    cancelled_for_memory_pressure: Arc<AtomicBool>,
+}
+
+impl QueryAdmissionGuard {
+    /// Stops memory-pressure cancellation while retaining the query admission permit.
+    pub fn stop_memory_pressure_monitor(&self) {
+        self.monitor_stop.cancel();
+    }
+}
+
+impl Drop for QueryAdmissionGuard {
+    fn drop(&mut self) {
+        self.monitor_stop.cancel();
+        let Some(permit) = self.permit.take() else {
+            return;
+        };
+        drop(permit);
+    }
+}
+
+async fn acquire_query_admission(
+    mode: QueryAdmissionMode,
+) -> Result<QueryAdmissionGuard, ExecuteError> {
+    // Queue behind active queries. The request or SQL timeout remains responsible for
+    // cancellation; a short admission timeout creates retry storms under concurrent load.
+    let permit = QUERY_ADMISSION
+        .clone()
+        .acquire_many_owned(mode.permits(max_concurrent_queries()))
+        .await
+        .map_err(|_| ExecuteError::AdmissionTimeout)?;
+
+    let check_memory_pressure = should_check_memory_pressure(
+        PARSEABLE.options.resource_check_enabled,
+        PARSEABLE.options.memory_utilization_threshold,
+    );
+
+    if check_memory_pressure {
+        wait_for_memory_headroom().await;
+    }
+
+    let monitor_stop = CancellationToken::new();
+    let pressure_cancellation = CancellationToken::new();
+    let cancelled_for_memory_pressure = Arc::new(AtomicBool::new(false));
+    if check_memory_pressure {
+        QUERY_RUNTIME.spawn(monitor_memory_pressure(
+            monitor_stop.clone(),
+            pressure_cancellation.clone(),
+            cancelled_for_memory_pressure.clone(),
+        ));
+    }
+
+    Ok(QueryAdmissionGuard {
+        permit: Some(permit),
+        monitor_stop,
+        pressure_cancellation,
+        cancelled_for_memory_pressure,
+    })
+}
+
+fn should_retry_exclusively(is_streaming: bool, error: &ExecuteError) -> bool {
+    !is_streaming
+        && (matches!(error, ExecuteError::ServerBusy)
+            || matches!(
+                error,
+                ExecuteError::Datafusion(error)
+                    if matches!(error.find_root(), DataFusionError::ResourcesExhausted(_))
+            ))
+}
+
+async fn execute_attempt(
+    query: &Query,
+    is_streaming: bool,
+    tenant_id: &Option<String>,
+    query_admission: QueryAdmissionGuard,
+) -> QueryResult {
+    let pressure_cancellation = query_admission.pressure_cancellation.clone();
+    tokio::select! {
+        biased;
+        _ = pressure_cancellation.cancelled() => Err(ExecuteError::ServerBusy),
+        result = query.execute(is_streaming, tenant_id, query_admission) => result,
+    }
+}
 
 /// A dropped caller must not leave query planning running on QUERY_RUNTIME.
 struct AbortQueryOnDrop<T>(tokio::task::JoinHandle<T>);
@@ -210,75 +426,121 @@ impl InMemorySessionContext {
     }
 }
 
-async fn enough_available_memory() -> Result<(), ExecuteError> {
-    let mut s = System::new_with_specifics(
-        RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()),
-    );
-    let threshold = (PARSEABLE.options.memory_utilization_threshold / 100.0) as f64;
-    let f = async {
-        loop {
-            if let Some(cgroup) = s.cgroup_limits() {
-                if (cgroup.rss as f64) < threshold * (cgroup.total_memory as f64) {
-                    return;
-                }
-            } else {
-                s.refresh_memory();
-                if (s.used_memory() as f64) < threshold * (s.total_memory() as f64) {
-                    return;
-                }
-            }
-            tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-        }
-    };
-    if let Err(e) = tokio::time::timeout(tokio::time::Duration::from_secs(10), f).await {
-        Err(ExecuteError::ServerBusy(e))
-    } else {
-        Ok(())
+fn current_memory_usage() -> u64 {
+    let mut sys = SYS_INFO.lock().unwrap();
+    if let Some(cgroup) = sys.cgroup_limits() {
+        return cgroup.rss;
     }
+    sys.refresh_memory();
+    sys.used_memory()
+}
+
+async fn wait_for_memory_headroom() {
+    let memory_limit = detected_memory_limit();
+    let resume_threshold = memory_pressure_resume_threshold(
+        memory_limit,
+        PARSEABLE.options.memory_utilization_threshold,
+    );
+
+    while current_memory_usage() >= resume_threshold {
+        tokio::time::sleep(MEMORY_PRESSURE_POLL_INTERVAL).await;
+    }
+}
+
+async fn run_with_query_timeout(
+    future: impl std::future::Future<Output = QueryResult>,
+    sql_timeout: u64,
+) -> QueryResult {
+    tokio::time::timeout(std::time::Duration::from_secs(sql_timeout), future)
+        .await
+        .map_err(|error| ExecuteError::Timeout(error, sql_timeout))?
 }
 
 /// This function executes a query on the dedicated runtime, ensuring that the query is not isolated to a single thread/CPU
 /// at a time and has access to the entire thread pool, enabling better concurrent processing, and thus quicker results.
 pub async fn execute(query: Query, is_streaming: bool, tenant_id: &Option<String>) -> QueryResult {
     let id = tenant_id.clone();
+    let sql_timeout = PARSEABLE.options.sql_timeout;
 
-    // before executing query, check whether enough memory is available or not
-    // use resource check env var as gate
-    if PARSEABLE.options.resource_check_enabled {
-        enough_available_memory().await?;
-    }
     let mut task = AbortQueryOnDrop(QUERY_RUNTIME.spawn(async move {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(PARSEABLE.options.sql_timeout),
-            query.execute(is_streaming, &id),
+        run_with_query_timeout(
+            async {
+                let query_admission = acquire_query_admission(QueryAdmissionMode::Shared).await?;
+                let result = execute_attempt(&query, is_streaming, &id, query_admission).await;
+                let Err(error) = result else {
+                    return result;
+                };
+                if !should_retry_exclusively(is_streaming, &error) {
+                    return Err(error);
+                }
+
+                tracing::warn!(
+                    %error,
+                    "Retrying memory-constrained query with exclusive admission"
+                );
+                let exclusive_admission =
+                    acquire_query_admission(QueryAdmissionMode::Exclusive).await?;
+                execute_attempt(&query, is_streaming, &id, exclusive_admission).await
+            },
+            sql_timeout,
         )
         .await
-        .map_err(|e| ExecuteError::Timeout(e, PARSEABLE.options.sql_timeout))?
     }));
     (&mut task.0)
         .await
         .expect("The Join should have been successful")
 }
 
-/// Stop polling DataFusion as soon as the result receiver is dropped. A
-/// detached partition task must not keep scanning after its client cancels.
+/// Stops forwarding as soon as the HTTP response is dropped. The bounded
+/// channel lets response backpressure reach every DataFusion partition.
 async fn forward_partition_batches(
     mut stream: SendableRecordBatchStream,
-    tx: tokio::sync::mpsc::UnboundedSender<Result<RecordBatch, DataFusionError>>,
+    tx: tokio::sync::mpsc::Sender<Result<RecordBatch, DataFusionError>>,
+    cancellation: CancellationToken,
+    cancelled_for_memory_pressure: Arc<AtomicBool>,
+    cancellation_error_sent: Arc<AtomicBool>,
 ) {
+    let mut cancelled = false;
     loop {
         tokio::select! {
             biased;
+            _ = cancellation.cancelled() => {
+                cancelled = true;
+                break;
+            },
             _ = tx.closed() => break,
             next = stream.next() => match next {
                 Some(batch) => {
-                    if tx.send(batch).is_err() {
-                        break;
+                    tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => {
+                            cancelled = true;
+                            break;
+                        },
+                        _ = tx.closed() => break,
+                        result = tx.send(batch) => {
+                            if result.is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
                 None => break,
             },
         }
+    }
+
+    // Release the DataFusion stream and its reservations before waiting for channel capacity.
+    drop(stream);
+    if cancelled
+        && cancelled_for_memory_pressure.load(Ordering::Acquire)
+        && !cancellation_error_sent.swap(true, Ordering::AcqRel)
+    {
+        let _ = tx
+            .send(Err(DataFusionError::ResourcesExhausted(
+                "Query cancelled because memory utilization threshold was exceeded".to_owned(),
+            )))
+            .await;
     }
 }
 
@@ -288,6 +550,16 @@ pub struct Query {
     pub raw_logical_plan: LogicalPlan,
     pub time_range: TimeRange,
     pub filter_tag: Option<Vec<String>>,
+    pub mandatory_filters: MandatoryQueryFilters,
+}
+
+pub fn verify_read_only_plan(plan: &LogicalPlan) -> Result<(), DataFusionError> {
+    SQLOptions::new()
+        .with_allow_ddl(false)
+        .with_allow_dml(false)
+        .with_allow_copy(false)
+        .with_allow_statements(false)
+        .verify_plan(plan)
 }
 
 impl Query {
@@ -327,21 +599,14 @@ impl Query {
             .with_disk_manager_builder(DiskManager::builder())
             .with_metadata_cache_limit(PARSEABLE.options.parquet_metadata_cache_size);
 
-        let (pool_size, fraction) = match PARSEABLE.options.query_memory_pool_size {
-            Some(size) => (size, 1.),
-            None => {
-                let mut system = System::new();
-                system.refresh_memory();
-                let available_mem = if let Some(cgroup) = system.cgroup_limits() {
-                    cgroup.total_memory
-                } else {
-                    system.total_memory()
-                };
-                (available_mem as usize, 0.85)
-            }
-        };
+        let pool_size = PARSEABLE
+            .options
+            .query_memory_pool_size
+            .unwrap_or_else(|| default_query_memory_pool_size(detected_memory_limit()));
 
-        let runtime_config = runtime_config.with_memory_limit(pool_size, fraction);
+        let memory_pool =
+            TrackConsumersPool::new(FairSpillPool::new(pool_size), NonZeroUsize::new(5).unwrap());
+        let runtime_config = runtime_config.with_memory_pool(Arc::new(memory_pool));
         let runtime = Arc::new(runtime_config.build().unwrap());
 
         // All the config options are explained here -
@@ -351,9 +616,12 @@ impl Query {
             .with_prefer_existing_sort(true)
             .with_collect_statistics(true)
             //batch size has been made configurable via environment variable
-            //default value is 20000
+            // default value is 8192
             .with_batch_size(PARSEABLE.options.execution_batch_size)
             .with_target_partitions(PARSEABLE.options.target_partitions as usize);
+
+        // Use PostgreSQL dialect for SQL executionF to support PostgreSQL syntax only
+        config.options_mut().sql_parser.dialect = Dialect::PostgreSQL;
 
         // Pushdown filters allows DF to push the filters as far down in the plan as possible
         // and thus, reducing the number of rows decoded
@@ -427,15 +695,20 @@ impl Query {
     /// if streaming is false, it returns a vector of record batches
     #[tracing::instrument(
         name = "datafusion.execute",
-        skip(self, is_streaming, tenant_id),
+        skip(self, is_streaming, tenant_id, query_admission),
         fields(
             db.system.name = "datafusion",
             db.operation.name = "SELECT",
         )
     )]
-    pub async fn execute(&self, is_streaming: bool, tenant_id: &Option<String>) -> QueryResult {
+    async fn execute(
+        &self,
+        is_streaming: bool,
+        tenant_id: &Option<String>,
+        query_admission: QueryAdmissionGuard,
+    ) -> QueryResult {
         let ctx = QUERY_SESSION.get_ctx();
-        let mut logical_plan = self.final_logical_plan(tenant_id);
+        let mut logical_plan = self.final_logical_plan(tenant_id)?;
         let (hot_tier_guards, guarded_hot_tier_streams) =
             hot_tier_query_guards(&logical_plan, &self.time_range).await?;
         if !guarded_hot_tier_streams.is_empty() {
@@ -450,9 +723,9 @@ impl Query {
             .map(|f| f.name())
             .cloned()
             .collect_vec();
-
         if fields.is_empty() && !is_streaming {
-            return Ok((Either::Left(vec![]), fields));
+            let query_admission = Arc::new(query_admission);
+            return Ok((Either::Left(vec![]), fields, query_admission));
         }
 
         let plan = ctx.state().create_physical_plan(df.logical_plan()).await?;
@@ -485,27 +758,36 @@ impl Query {
                 _hot_tier_guards: hot_tier_guards,
             });
 
-            let partition_streams = execute_stream_partitioned(plan.clone(), task_ctx.clone())?;
+            let partition_streams = execute_stream_partitioned(plan.clone(), task_ctx)?;
+            let (tx, rx) = tokio::sync::mpsc::channel(output_partitions.max(1));
+            let cancellation = query_admission.pressure_cancellation.clone();
+            let cancelled_for_memory_pressure =
+                query_admission.cancelled_for_memory_pressure.clone();
+            let cancellation_error_sent = Arc::new(AtomicBool::new(false));
 
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<
-                Result<RecordBatch, datafusion::error::DataFusionError>,
-            >();
-
-            for s in partition_streams.into_iter() {
-                let wrapped =
-                    PartitionedMetricMonitor::new(s, monitor_state.clone(), tenant_id.clone());
-                let tx = tx.clone();
+            for stream in partition_streams {
+                let monitored =
+                    PartitionedMetricMonitor::new(stream, monitor_state.clone(), tenant_id.clone());
                 let span = tracing::Span::current();
-                tokio::spawn(forward_partition_batches(Box::pin(wrapped), tx).instrument(span));
+                tokio::spawn(
+                    forward_partition_batches(
+                        Box::pin(monitored),
+                        tx.clone(),
+                        cancellation.clone(),
+                        cancelled_for_memory_pressure.clone(),
+                        cancellation_error_sent.clone(),
+                    )
+                    .instrument(span),
+                );
             }
             drop(tx);
 
-            let merged = UnboundedReceiverStream::new(rx);
-            let final_stream = RecordBatchStreamAdapter::new(plan.schema(), merged);
+            let final_stream =
+                RecordBatchStreamAdapter::new(plan.schema(), ReceiverStream::new(rx));
             Either::Right(Box::pin(final_stream) as SendableRecordBatchStream)
         };
 
-        Ok((results, fields))
+        Ok((results, fields, Arc::new(query_admission)))
     }
 
     pub async fn get_dataframe(
@@ -514,63 +796,95 @@ impl Query {
     ) -> Result<DataFrame, ExecuteError> {
         let df = QUERY_SESSION
             .get_ctx()
-            .execute_logical_plan(self.final_logical_plan(tenant_id))
+            .execute_logical_plan(self.final_logical_plan(tenant_id)?)
             .await?;
 
         Ok(df)
     }
 
     /// return logical plan with all time filters applied through
-    fn final_logical_plan(&self, tenant_id: &Option<String>) -> LogicalPlan {
+    fn final_logical_plan(&self, tenant_id: &Option<String>) -> Result<LogicalPlan, ExecuteError> {
+        validate_query_against_mandatory_filters(&self.raw_logical_plan, &self.mandatory_filters)
+            .map_err(ExecuteError::Unauthorized)?;
         // see https://github.com/apache/arrow-datafusion/pull/8400
         // this can be eliminated in later version of datafusion but with slight caveat
         // transform cannot modify stringified plans by itself
         // we by knowing this plan is not in the optimization procees chose to overwrite the stringified plan
 
-        match self.raw_logical_plan.clone() {
-            LogicalPlan::Explain(plan) => {
+        Ok(match self.raw_logical_plan.clone() {
+            LogicalPlan::Analyze(plan) => {
+                let policy_filtered =
+                    inject_mandatory_filters(plan.input.as_ref().clone(), &self.mandatory_filters)?;
                 let transformed = transform(
-                    plan.plan.as_ref().clone(),
+                    policy_filtered,
                     self.time_range.start.naive_utc(),
                     self.time_range.end.naive_utc(),
                     tenant_id,
                 );
+                LogicalPlan::Analyze(Analyze {
+                    verbose: plan.verbose,
+                    format: plan.format,
+                    input: Arc::new(default_latest_order(transformed.data)),
+                    schema: plan.schema,
+                    analyze_level: plan.analyze_level,
+                    analyze_categories: plan.analyze_categories,
+                })
+            }
+            LogicalPlan::Explain(plan) => {
+                let policy_filtered =
+                    inject_mandatory_filters(plan.plan.as_ref().clone(), &self.mandatory_filters)?;
+                let transformed = transform(
+                    policy_filtered,
+                    self.time_range.start.naive_utc(),
+                    self.time_range.end.naive_utc(),
+                    tenant_id,
+                );
+                let transformed = default_latest_order(transformed.data);
                 LogicalPlan::Explain(Explain {
                     explain_format: plan.explain_format,
                     verbose: plan.verbose,
                     show_statistics: plan.show_statistics,
                     stringified_plans: vec![
-                        transformed
-                            .data
-                            .to_stringified(PlanType::InitialLogicalPlan),
+                        transformed.to_stringified(PlanType::InitialLogicalPlan),
                     ],
-                    plan: Arc::new(transformed.data),
+                    plan: Arc::new(transformed),
                     schema: plan.schema,
                     logical_optimization_succeeded: plan.logical_optimization_succeeded,
                 })
             }
             x => {
-                transform(
-                    x,
+                let policy_filtered = inject_mandatory_filters(x, &self.mandatory_filters)?;
+                let transformed = transform(
+                    policy_filtered,
                     self.time_range.start.naive_utc(),
                     self.time_range.end.naive_utc(),
                     tenant_id,
-                )
-                .data
+                );
+                default_latest_order(transformed.data)
             }
-        }
+        })
     }
 
     /// Evaluates to Some("count(*)") | Some("column_name") if the logical plan is a Projection: SELECT COUNT(*) | SELECT COUNT(*) as column_name
     pub fn is_logical_plan_count_without_filters(&self) -> Option<&String> {
+        if !self.mandatory_filters.is_empty() {
+            return None;
+        }
+
         // Check if the raw logical plan is a Projection: SELECT
         let LogicalPlan::Projection(Projection { input, expr, .. }) = &self.raw_logical_plan else {
             return None;
         };
-        // Check if the input of the Projection is an Aggregate: COUNT(*)
-        let LogicalPlan::Aggregate(Aggregate { input, .. }) = &**input else {
+        // Check if the input of the Projection is an ungrouped Aggregate: COUNT(*)
+        let LogicalPlan::Aggregate(Aggregate {
+            input, group_expr, ..
+        }) = &**input
+        else {
             return None;
         };
+        if !group_expr.is_empty() {
+            return None;
+        }
 
         // Ensure the input of the Aggregate is a TableScan and there is exactly one expression: SELECT COUNT(*)
         if !matches!(&**input, LogicalPlan::TableScan { .. }) || expr.len() != 1 {
@@ -586,18 +900,102 @@ impl Query {
                 expr: inner_expr,
                 name: alias_name,
                 ..
-            }) => {
-                if let Expr::Column(Column { name, .. }) = &**inner_expr
-                    && name.to_lowercase() == "count(*)"
-                {
-                    return Some(alias_name);
-                }
-                None
-            }
+            }) if is_count_projection(inner_expr) => Some(alias_name),
             // Unsupported expression type
             _ => None,
         }
     }
+}
+
+/// Apply the UI/API default for event-list queries: newest rows first.
+///
+/// This is deliberately limited to a top-level, bounded row-preserving query.
+/// Aggregate, time-series, distinct, window, set-operation, and explicitly
+/// sorted plans do not match this shape and retain their SQL ordering semantics.
+/// `LogicalPlanBuilder::sort` carries `p_timestamp` through an existing
+/// projection as a hidden column and projects it away again after sorting.
+fn default_latest_order(plan: LogicalPlan) -> LogicalPlan {
+    let LogicalPlan::Limit(limit) = &plan else {
+        return plan;
+    };
+    if limit.fetch.is_none() {
+        return plan;
+    }
+    let Some(timestamp_column) = event_timestamp_column(limit.input.as_ref()) else {
+        return plan;
+    };
+
+    let sorted = sort_event_rows(limit.input.as_ref(), &timestamp_column);
+    let Ok(sorted) = sorted else {
+        return plan;
+    };
+
+    LogicalPlan::Limit(Limit {
+        skip: limit.skip.clone(),
+        fetch: limit.fetch.clone(),
+        input: Arc::new(sorted),
+    })
+}
+
+/// Insert the sort below projections so a projected alias named
+/// `p_timestamp` cannot shadow the source event timestamp.
+fn sort_event_rows(
+    plan: &LogicalPlan,
+    timestamp_column: &Column,
+) -> datafusion::common::Result<LogicalPlan> {
+    if let LogicalPlan::Projection(projection) = plan {
+        let sorted_input = sort_event_rows(projection.input.as_ref(), timestamp_column)?;
+        return LogicalPlanBuilder::from(sorted_input)
+            .project(projection.expr.clone())?
+            .build();
+    }
+
+    LogicalPlanBuilder::from(plan.clone())
+        .sort([Expr::Column(timestamp_column.clone()).sort(false, false)])?
+        .build()
+}
+
+/// Return the qualified timestamp for a single-table plan made exclusively of
+/// row-preserving nodes. Qualification distinguishes the source timestamp from
+/// a projected user alias also named `p_timestamp`.
+fn event_timestamp_column(plan: &LogicalPlan) -> Option<Column> {
+    match plan {
+        LogicalPlan::Projection(projection) if !projection.expr.iter().any(contains_subquery) => {
+            event_timestamp_column(projection.input.as_ref())
+        }
+        LogicalPlan::Filter(filter) if !contains_subquery(&filter.predicate) => {
+            event_timestamp_column(filter.input.as_ref())
+        }
+        LogicalPlan::SubqueryAlias(alias) => {
+            event_timestamp_column(alias.input.as_ref())?;
+            Some(Column::new(
+                Some(alias.alias.clone()),
+                DEFAULT_TIMESTAMP_KEY,
+            ))
+        }
+        LogicalPlan::TableScan(scan) => (!scan.filters.iter().any(contains_subquery)
+            && scan
+                .source
+                .schema()
+                .fields()
+                .iter()
+                .any(|field| field.name() == DEFAULT_TIMESTAMP_KEY))
+        .then(|| Column::new(Some(scan.table_name.clone()), DEFAULT_TIMESTAMP_KEY)),
+        _ => None,
+    }
+}
+
+fn contains_subquery(expr: &Expr) -> bool {
+    expr.exists(|expr| {
+        Ok(matches!(
+            expr,
+            Expr::Exists(_)
+                | Expr::InSubquery(_)
+                | Expr::SetComparison(_)
+                | Expr::ScalarSubquery(_)
+        ))
+    })
+    .unwrap_or(true)
 }
 
 /// Pins the queried time range for every hot-tier stream referenced by the query, including
@@ -739,6 +1137,11 @@ pub struct CountsRequest {
     pub conditions: Option<CountConditions>,
 }
 
+/// Rows newer than this may still sit in staging, outside manifests.
+const COUNTS_STAGING_WINDOW_MINUTES: i64 = 5;
+/// Prevent caller-controlled bin counts from causing excessive allocations or SQL expansion.
+const MAX_COUNT_BINS: u64 = 10_000;
+
 fn quote_identifier(value: &str) -> String {
     format!("\"{}\"", value.replace('"', "\"\""))
 }
@@ -757,7 +1160,8 @@ impl CountsRequest {
             .get_time_partition()
             .unwrap_or_else(|| DEFAULT_TIMESTAMP_KEY.to_owned());
         // get time range
-        let time_range = TimeRange::parse_human_time(&self.start_time, &self.end_time)?;
+        let time_range =
+            TimeRange::parse_human_time(&self.start_time, &self.end_time)?.into_minute_aligned();
         let all_manifest_files = get_manifest_list(&self.stream, &time_range, tenant_id).await?;
         // get bounds
         let counts = self.get_bounds(&time_range)?;
@@ -804,28 +1208,40 @@ impl CountsRequest {
 
     /// Calculate the end time for each bin based on the number of bins
     fn get_bounds(&self, time_range: &TimeRange) -> Result<Vec<TimeBounds>, QueryError> {
-        let total_minutes = time_range
-            .end
-            .signed_duration_since(time_range.start)
-            .num_minutes() as u64;
+        let duration = time_range.end.signed_duration_since(time_range.start);
+        let total_nanos = duration
+            .num_nanoseconds()
+            .ok_or_else(|| QueryError::CustomError("counts time range is too large".to_string()))?;
+        if total_nanos <= 0 {
+            return Err(QueryError::CustomError(
+                "counts end time must be after start time".to_string(),
+            ));
+        }
 
-        let num_bins = if let Some(num_bins) = self.num_bins {
-            num_bins
+        let nanos_per_minute = Duration::minutes(1).num_nanoseconds().unwrap();
+        let total_minutes = (total_nanos as u64).div_ceil(nanos_per_minute as u64);
+
+        let (num_bins, default_bin_nanos) = if let Some(num_bins) = self.num_bins {
+            (num_bins, None)
         } else {
-            // create number of bins based on total minutes
-            if total_minutes <= 60 * 5 {
+            let bin_minutes = if total_minutes <= 60 * 5 {
                 // till 5 hours, 1 bin = 1 min
-                total_minutes
+                1
             } else if total_minutes <= 60 * 24 {
                 // till 1 day, 1 bin = 5 min
-                total_minutes.div_ceil(5)
+                5
             } else if total_minutes <= 60 * 24 * 10 {
                 // till 10 days, 1 bin = 1 hour
-                total_minutes.div_ceil(60)
+                60
             } else {
                 // > 10 days, 1 bin = 1 day
-                total_minutes.div_ceil(1440)
-            }
+                1440
+            };
+            let bin_nanos = Duration::minutes(bin_minutes).num_nanoseconds().unwrap();
+            (
+                (total_nanos as u64).div_ceil(bin_nanos as u64),
+                Some(bin_nanos),
+            )
         };
 
         if num_bins == 0 {
@@ -833,45 +1249,173 @@ impl CountsRequest {
                 "numBins must be greater than 0".to_string(),
             ));
         }
+        if num_bins > MAX_COUNT_BINS {
+            return Err(QueryError::CustomError(format!(
+                "numBins cannot exceed {MAX_COUNT_BINS}"
+            )));
+        }
+        let num_bins_i64 = i64::try_from(num_bins)
+            .map_err(|_| QueryError::CustomError("numBins is too large".to_string()))?;
+        if num_bins_i64 > total_nanos {
+            return Err(QueryError::CustomError(
+                "numBins is too large for the requested time range".to_string(),
+            ));
+        }
 
-        // divide minutes by num bins to get minutes per bin
-        let quotient = total_minutes / num_bins;
-        let remainder = total_minutes % num_bins;
-        let have_remainder = remainder > 0;
-
-        // now create multiple bounds [startTime, endTime)
-        // Should we exclude the last one???
-        let mut bounds = vec![];
-
+        let quotient = total_nanos / num_bins_i64;
+        let remainder = total_nanos % num_bins_i64;
+        let mut bounds = Vec::with_capacity(num_bins as usize);
         let mut start = time_range.start;
 
-        let loop_end = if have_remainder {
-            num_bins
-        } else {
-            num_bins - 1
-        };
-
-        // Create bins for all but the last date
-        for _ in 0..loop_end {
-            let end = start + Duration::minutes(quotient as i64);
+        for index in 0..num_bins_i64 {
+            let end = if index == num_bins_i64 - 1 {
+                time_range.end
+            } else if let Some(bin_nanos) = default_bin_nanos {
+                start + Duration::nanoseconds(bin_nanos)
+            } else {
+                let width = quotient + i64::from(index < remainder);
+                start + Duration::nanoseconds(width)
+            };
             bounds.push(TimeBounds { start, end });
             start = end;
         }
 
-        // Add the last bin, accounting for any remainder, should we include it?
-        if have_remainder {
-            bounds.push(TimeBounds {
-                start,
-                end: start + Duration::minutes(remainder as i64),
-            });
-        } else {
-            bounds.push(TimeBounds {
-                start,
-                end: start + Duration::minutes(quotient as i64),
-            });
-        }
-
         Ok(bounds)
+    }
+
+    /// True when the range ends at "now", whose minute in progress is cut off
+    /// by the minute-truncated end.
+    fn ends_now(&self) -> bool {
+        self.end_time.trim().eq_ignore_ascii_case("now")
+    }
+
+    /// Adds the bin still filling (from the last bin's end, one bin wide) when the
+    /// range ends at "now". Returns whether a bin was added; fill it with
+    /// `recount_staging_tail`, and drop it if that fails.
+    pub fn push_current_bin(&self, counts: &mut Vec<CountsRecord>) -> bool {
+        if !self.ends_now() {
+            return false;
+        }
+        let parse = |t: &str| {
+            DateTime::parse_from_rfc3339(t)
+                .ok()
+                .map(|t| t.with_timezone(&Utc))
+        };
+        let (Some(first), Some(last)) = (counts.first(), counts.last()) else {
+            return false;
+        };
+        let (Some(start), Some(end), Some(last_end)) = (
+            parse(&first.start_time),
+            parse(&first.end_time),
+            parse(&last.end_time),
+        ) else {
+            return false;
+        };
+        counts.push(CountsRecord {
+            start_time: last_end.to_rfc3339(),
+            end_time: (last_end + (end - start)).to_rfc3339(),
+            count: 0,
+        });
+        true
+    }
+
+    /// Manifests miss rows still in staging. Recount the bins that overlap the
+    /// staging window with SQL, which reads object store and staging, so these
+    /// bins replace the manifest counts. `run` executes the SQL and returns rows.
+    pub async fn recount_staging_tail<F, Fut>(
+        &self,
+        tenant_id: &Option<String>,
+        counts: &mut [CountsRecord],
+        run: F,
+    ) -> Result<(), QueryError>
+    where
+        F: FnOnce(crate::handlers::http::query::Query) -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<Value>, QueryError>>,
+    {
+        let parse = |t: &str| {
+            DateTime::parse_from_rfc3339(t)
+                .map(|t| t.with_timezone(&Utc))
+                .map_err(|e| QueryError::CustomError(e.to_string()))
+        };
+        let bins = counts
+            .iter()
+            .map(|c| Ok((parse(&c.start_time)?, parse(&c.end_time)?)))
+            .collect::<Result<Vec<_>, QueryError>>()?;
+
+        let now = Utc::now().timestamp();
+        let cutoff = DateTime::from_timestamp(now - now % 60, 0).unwrap_or_default()
+            - Duration::minutes(COUNTS_STAGING_WINDOW_MINUTES);
+        let Some(first) = bins.iter().position(|(_, end)| *end > cutoff) else {
+            return Ok(());
+        };
+        let Some(&(_, tail_end)) = bins.last() else {
+            return Ok(());
+        };
+
+        let time_partition = PARSEABLE
+            .get_stream(&self.stream, tenant_id)
+            .map_err(|err| anyhow::Error::msg(err.to_string()))?
+            .get_time_partition()
+            .unwrap_or_else(|| DEFAULT_TIMESTAMP_KEY.to_owned());
+        let sql = format!(
+            "SELECT to_unixtime(date_trunc('minute', {})) AS minute, COUNT(*) AS count FROM {} GROUP BY minute",
+            quote_identifier(&time_partition),
+            quote_identifier(&self.stream),
+        );
+        let rows = run(crate::handlers::http::query::Query {
+            query: sql,
+            start_time: bins[first].0.to_rfc3339(),
+            end_time: tail_end.to_rfc3339(),
+            send_null: false,
+            fields: true,
+            streaming: false,
+            filter_tags: None,
+        })
+        .await?;
+
+        let mut tail = vec![0u64; bins.len() - first];
+        for row in &rows {
+            let (Some(minute), Some(count)) = (
+                row.get("minute").and_then(Value::as_i64),
+                row.get("count").and_then(Value::as_u64),
+            ) else {
+                continue;
+            };
+            let Some(minute) = DateTime::from_timestamp(minute, 0) else {
+                continue;
+            };
+            if let Some(i) = bins[first..]
+                .iter()
+                .position(|(start, end)| *start <= minute && minute < *end)
+            {
+                tail[i] += count;
+            }
+        }
+        for (record, count) in counts[first..].iter_mut().zip(tail) {
+            record.count = count;
+        }
+        Ok(())
+    }
+
+    /// Build counts SQL with request-aligned bins. Used when row policies require scanning data
+    /// even though the caller did not supply count conditions.
+    pub async fn get_policy_df_sql(&self, time_column: String) -> Result<String, QueryError> {
+        let time_range = TimeRange::parse_human_time(&self.start_time, &self.end_time)?;
+        let table_ref = quote_identifier(&self.stream);
+        let time_column_ref = format!("{}.{}", table_ref, quote_identifier(&time_column));
+        let queries = self
+            .get_bounds(&time_range)?
+            .into_iter()
+            .map(|bound| {
+                let start = bound.start.naive_utc();
+                let end = bound.end.naive_utc();
+                format!(
+                    "SELECT CAST(TIMESTAMP '{start}' AS TEXT) AS _bin_start_time_, TIMESTAMP '{end}' AS _bin_end_time_, COUNT(*) AS count FROM {table_ref} WHERE {time_column_ref} >= TIMESTAMP '{start}' AND {time_column_ref} < TIMESTAMP '{end}'"
+                )
+            })
+            .join(" UNION ALL ");
+
+        Ok(format!("{queries} ORDER BY _bin_end_time_"))
     }
 
     /// This function will get executed only if self.conditions is some
@@ -966,6 +1510,11 @@ pub fn resolve_stream_names(sql: &str) -> Result<Vec<String>, anyhow::Error> {
     let (table_refs, _) = resolve_table_references(&statement, true)?;
     let mut tables = Vec::new();
     for table in table_refs {
+        if !matches!(table, TableReference::Bare { .. }) {
+            return Err(anyhow::anyhow!(
+                "Catalog or schema-qualified table references are not allowed"
+            ));
+        }
         tables.push(table.table().to_string());
     }
     Ok(tables)
@@ -1100,6 +1649,27 @@ fn transform(
     .expect("transform processes all plan nodes")
 }
 
+pub fn inject_mandatory_filters(
+    plan: LogicalPlan,
+    mandatory_filters: &MandatoryQueryFilters,
+) -> datafusion::error::Result<LogicalPlan> {
+    if mandatory_filters.is_empty() {
+        return Ok(plan);
+    }
+
+    let transformed = plan.transform_up_with_subqueries(&|plan| match plan {
+        LogicalPlan::TableScan(table) => {
+            let Some(filter) = mandatory_filters.get(table.table_name.table()) else {
+                return Ok(Transformed::no(LogicalPlan::TableScan(table)));
+            };
+            let filter = Filter::try_new(filter.clone(), Arc::new(LogicalPlan::TableScan(table)))?;
+            Ok(Transformed::yes(LogicalPlan::Filter(filter)))
+        }
+        _ => Ok(Transformed::no(plan)),
+    })?;
+    Ok(transformed.data)
+}
+
 fn table_contains_any_time_filters(
     table: &datafusion::logical_expr::TableScan,
     time_partition: Option<&String>,
@@ -1185,8 +1755,12 @@ pub mod error {
         StreamNotFound(#[from] StreamNotFound),
         #[error("{0}: {1}s")]
         Timeout(Elapsed, u64),
-        #[error("{0}: Not enough memory available to serve the request")]
-        ServerBusy(Elapsed),
+        #[error("Not enough memory available to serve the request")]
+        ServerBusy,
+        #[error("All query execution slots are busy")]
+        AdmissionTimeout,
+        #[error("{0}")]
+        Unauthorized(String),
     }
 
     impl actix_web::ResponseError for ExecuteError {
@@ -1196,7 +1770,9 @@ pub mod error {
                 ExecuteError::Datafusion(_) => StatusCode::INTERNAL_SERVER_ERROR,
                 ExecuteError::StreamNotFound(_) => StatusCode::NOT_FOUND,
                 ExecuteError::Timeout(_, _) => StatusCode::REQUEST_TIMEOUT,
-                ExecuteError::ServerBusy(_) => StatusCode::SERVICE_UNAVAILABLE,
+                ExecuteError::ServerBusy => StatusCode::SERVICE_UNAVAILABLE,
+                ExecuteError::AdmissionTimeout => StatusCode::SERVICE_UNAVAILABLE,
+                ExecuteError::Unauthorized(_) => StatusCode::FORBIDDEN,
             }
         }
 
@@ -1301,15 +1877,326 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        AbortQueryOnDrop, DataFusionError, RecordBatch, RecordBatchStreamAdapter,
-        forward_partition_batches,
+        AbortQueryOnDrop, DataFusionError, QueryAdmissionGuard, QueryAdmissionMode, RecordBatch,
+        RecordBatchStreamAdapter, default_latest_order, default_query_memory_pool_size,
+        forward_partition_batches, is_count_projection, memory_pressure_limit,
+        memory_pressure_resume_threshold, run_with_query_timeout, should_check_memory_pressure,
+        should_retry_exclusively,
     };
+    use crate::query::error::ExecuteError;
     use crate::query::{
-        CountConditions, CountsRequest, flatten_objects_for_count, resolve_stream_names,
+        CountConditions, CountsRequest, MAX_COUNT_BINS, flatten_objects_for_count,
+        resolve_stream_names, verify_read_only_plan,
     };
+    use crate::utils::time::TimeRange;
 
     #[tokio::test]
-    async fn test_partition_scan_stops_when_receiver_drops() {
+    async fn read_only_plan_rejects_session_changes() {
+        let state = datafusion::prelude::SessionContext::new().state();
+        let plan = state
+            .create_logical_plan("SET datafusion.execution.batch_size = 100")
+            .await
+            .unwrap();
+        assert!(matches!(
+            verify_read_only_plan(&plan),
+            Err(DataFusionError::Plan(_))
+        ));
+    }
+
+    #[test]
+    fn default_query_pool_matches_main() {
+        assert_eq!(
+            default_query_memory_pool_size(1024 * 1024 * 1024),
+            1024 * 1024 * 1024 * 85 / 100
+        );
+    }
+
+    #[test]
+    fn memory_pressure_check_is_disabled_at_full_threshold() {
+        assert!(!should_check_memory_pressure(true, 100.0));
+        assert!(!should_check_memory_pressure(false, 80.0));
+        assert!(should_check_memory_pressure(true, 80.0));
+    }
+
+    #[test]
+    fn memory_pressure_uses_hysteresis_for_new_queries() {
+        let gib = 1024 * 1024 * 1024;
+        let pressure_limit = memory_pressure_limit(32 * gib, 70.0);
+        assert_eq!(
+            memory_pressure_resume_threshold(32 * gib, 70.0),
+            (pressure_limit as f64 * 0.9) as u64
+        );
+    }
+
+    #[test]
+    fn only_batch_memory_failures_use_exclusive_retry() {
+        let exhausted = ExecuteError::Datafusion(DataFusionError::ResourcesExhausted(
+            "test pool exhausted".to_owned(),
+        ));
+        let wrapped_exhausted = ExecuteError::Datafusion(DataFusionError::Context(
+            "collect partition".to_owned(),
+            Box::new(DataFusionError::ResourcesExhausted(
+                "test pool exhausted".to_owned(),
+            )),
+        ));
+        assert!(should_retry_exclusively(false, &exhausted));
+        assert!(should_retry_exclusively(false, &wrapped_exhausted));
+        assert!(should_retry_exclusively(false, &ExecuteError::ServerBusy));
+        assert!(!should_retry_exclusively(true, &exhausted));
+        assert!(!should_retry_exclusively(true, &ExecuteError::ServerBusy));
+    }
+
+    #[tokio::test]
+    async fn exclusive_admission_owns_every_query_slot() {
+        let max_concurrent_queries = 5;
+        let semaphore =
+            std::sync::Arc::new(tokio::sync::Semaphore::new(max_concurrent_queries as usize));
+        let exclusive = semaphore
+            .clone()
+            .acquire_many_owned(QueryAdmissionMode::Exclusive.permits(max_concurrent_queries))
+            .await
+            .unwrap();
+
+        assert!(semaphore.clone().try_acquire_owned().is_err());
+        drop(exclusive);
+        assert!(semaphore.try_acquire_owned().is_ok());
+    }
+
+    #[tokio::test]
+    async fn query_timeout_includes_admission_wait() {
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let _active_query = semaphore.clone().acquire_owned().await.unwrap();
+
+        let result = run_with_query_timeout(
+            async move {
+                let _queued_query = semaphore.acquire_owned().await.unwrap();
+                unreachable!("the queued query should time out before admission")
+            },
+            0,
+        )
+        .await;
+
+        assert!(matches!(result, Err(ExecuteError::Timeout(_, 0))));
+    }
+
+    #[test]
+    fn nested_count_alias_is_still_a_count_projection() {
+        let expr = datafusion::prelude::col("count(*)")
+            .alias("count(*)")
+            .alias("rows");
+        assert!(is_count_projection(&expr));
+    }
+
+    #[tokio::test]
+    async fn bounded_event_rows_default_to_latest_without_returning_timestamp() {
+        use std::sync::Arc;
+
+        use datafusion::arrow::{
+            array::{Int64Array, StringArray},
+            datatypes::{DataType, Field, Schema},
+        };
+        use datafusion::datasource::MemTable;
+        use datafusion::prelude::SessionContext;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("p_timestamp", DataType::Int64, false),
+            Field::new("message", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 3, 2])),
+                Arc::new(StringArray::from(vec!["old", "newest", "middle"])),
+            ],
+        )
+        .unwrap();
+        let table = MemTable::try_new(schema, vec![vec![batch]]).unwrap();
+        let context = SessionContext::new();
+        context.register_table("logs", Arc::new(table)).unwrap();
+
+        let raw = context
+            .state()
+            .create_logical_plan("SELECT message FROM logs LIMIT 2")
+            .await
+            .unwrap();
+        let plan = default_latest_order(raw);
+        let display = plan.display_indent().to_string();
+        assert!(
+            display.contains("Sort: logs.p_timestamp DESC NULLS LAST"),
+            "{display}"
+        );
+        assert_eq!(
+            plan.schema()
+                .fields()
+                .iter()
+                .map(|field| field.name().as_str())
+                .collect::<Vec<_>>(),
+            ["message"]
+        );
+
+        let batches = context
+            .execute_logical_plan(plan)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let messages = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap()
+                    .iter()
+                    .map(|value| value.unwrap().to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(messages, ["newest", "middle"]);
+
+        let alias_plan = context
+            .state()
+            .create_logical_plan("SELECT message AS p_timestamp FROM logs LIMIT 2")
+            .await
+            .unwrap();
+        let alias_plan = default_latest_order(alias_plan);
+        let display = alias_plan.display_indent().to_string();
+        assert!(
+            display.contains("Sort: logs.p_timestamp DESC NULLS LAST"),
+            "{display}"
+        );
+        let batches = context
+            .execute_logical_plan(alias_plan)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let messages = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap()
+                    .iter()
+                    .map(|value| value.unwrap().to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(messages, ["newest", "middle"]);
+    }
+
+    #[tokio::test]
+    async fn default_latest_does_not_change_aggregate_or_explicit_order() {
+        use std::sync::Arc;
+
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::datasource::MemTable;
+        use datafusion::prelude::SessionContext;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("p_timestamp", DataType::Int64, false),
+            Field::new("message", DataType::Utf8, false),
+        ]));
+        let table = MemTable::try_new(schema.clone(), vec![vec![]]).unwrap();
+        let other = MemTable::try_new(schema, vec![vec![]]).unwrap();
+        let context = SessionContext::new();
+        context.register_table("logs", Arc::new(table)).unwrap();
+        context.register_table("other", Arc::new(other)).unwrap();
+
+        let aggregate = context
+            .state()
+            .create_logical_plan("SELECT COUNT(*) FROM logs LIMIT 1")
+            .await
+            .unwrap();
+        let aggregate = default_latest_order(aggregate);
+        assert!(!aggregate.display_indent().to_string().contains("Sort:"));
+
+        let explicit = context
+            .state()
+            .create_logical_plan("SELECT message FROM logs ORDER BY message ASC LIMIT 2")
+            .await
+            .unwrap();
+        let explicit = default_latest_order(explicit);
+        let display = explicit.display_indent().to_string();
+        assert!(
+            display.contains("Sort: logs.message ASC NULLS LAST"),
+            "{display}"
+        );
+        assert!(!display.contains("p_timestamp DESC"), "{display}");
+
+        let join = context
+            .state()
+            .create_logical_plan(
+                "SELECT logs.message FROM logs JOIN other ON logs.message = other.message LIMIT 2",
+            )
+            .await
+            .unwrap();
+        let join = default_latest_order(join);
+        assert!(!join.display_indent().to_string().contains("Sort:"));
+
+        let subquery = context
+            .state()
+            .create_logical_plan(
+                "SELECT message FROM logs WHERE p_timestamp > (SELECT MAX(p_timestamp) FROM other) LIMIT 2",
+            )
+            .await
+            .unwrap();
+        let subquery = default_latest_order(subquery);
+        assert!(!subquery.display_indent().to_string().contains("Sort:"));
+    }
+
+    #[tokio::test]
+    async fn query_admission_releases_with_last_owner() {
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let monitor_stop = tokio_util::sync::CancellationToken::new();
+        let pressure_cancellation = tokio_util::sync::CancellationToken::new();
+        let permit = std::sync::Arc::new(QueryAdmissionGuard {
+            permit: Some(semaphore.clone().acquire_owned().await.unwrap()),
+            monitor_stop: monitor_stop.clone(),
+            pressure_cancellation: pressure_cancellation.clone(),
+            cancelled_for_memory_pressure: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                false,
+            )),
+        });
+        let response = permit.clone();
+
+        drop(permit);
+        assert!(semaphore.clone().try_acquire_owned().is_err());
+
+        drop(response);
+        assert!(semaphore.try_acquire_owned().is_ok());
+        assert!(monitor_stop.is_cancelled());
+        assert!(!pressure_cancellation.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn stopping_pressure_monitor_retains_query_admission() {
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let monitor_stop = tokio_util::sync::CancellationToken::new();
+        let permit = QueryAdmissionGuard {
+            permit: Some(semaphore.clone().acquire_owned().await.unwrap()),
+            monitor_stop: monitor_stop.clone(),
+            pressure_cancellation: tokio_util::sync::CancellationToken::new(),
+            cancelled_for_memory_pressure: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                false,
+            )),
+        };
+
+        permit.stop_memory_pressure_monitor();
+
+        assert!(monitor_stop.is_cancelled());
+        assert!(semaphore.clone().try_acquire_owned().is_err());
+        drop(permit);
+        assert!(semaphore.try_acquire_owned().is_ok());
+    }
+
+    #[tokio::test]
+    async fn partition_scan_stops_when_receiver_drops() {
         let schema = std::sync::Arc::new(datafusion::arrow::datatypes::Schema::empty());
         let (polled_tx, polled_rx) = tokio::sync::oneshot::channel();
         let mut polled_tx = Some(polled_tx);
@@ -1320,8 +2207,14 @@ mod tests {
             std::task::Poll::<Option<Result<RecordBatch, DataFusionError>>>::Pending
         });
         let stream = RecordBatchStreamAdapter::new(schema, pending);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let worker = tokio::spawn(forward_partition_batches(Box::pin(stream), tx));
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let worker = tokio::spawn(forward_partition_batches(
+            Box::pin(stream),
+            tx,
+            tokio_util::sync::CancellationToken::new(),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ));
         tokio::time::timeout(std::time::Duration::from_secs(1), polled_rx)
             .await
             .expect("partition must be polled")
@@ -1331,6 +2224,101 @@ mod tests {
             .await
             .expect("partition must stop when its receiver drops")
             .expect("partition worker panicked");
+    }
+
+    #[tokio::test]
+    async fn memory_pressure_cancels_stream_with_resource_error() {
+        let schema = std::sync::Arc::new(datafusion::arrow::datatypes::Schema::empty());
+        let pending = futures::stream::pending::<Result<RecordBatch, DataFusionError>>();
+        let stream = RecordBatchStreamAdapter::new(schema, pending);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let cancelled_for_memory_pressure =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let worker = tokio::spawn(forward_partition_batches(
+            Box::pin(stream),
+            tx,
+            cancellation.clone(),
+            cancelled_for_memory_pressure,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ));
+
+        cancellation.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("cancellation error must arrive")
+            .expect("stream must send a cancellation error");
+        assert!(matches!(
+            result,
+            Err(DataFusionError::ResourcesExhausted(_))
+        ));
+        worker.await.expect("partition worker must stop");
+    }
+
+    #[tokio::test]
+    async fn memory_pressure_interrupts_blocked_partition_send() {
+        struct SignalOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for SignalOnDrop {
+            fn drop(&mut self) {
+                if let Some(sender) = self.0.take() {
+                    let _ = sender.send(());
+                }
+            }
+        }
+
+        let schema = std::sync::Arc::new(datafusion::arrow::datatypes::Schema::empty());
+        let batch_schema = schema.clone();
+        let (stream_dropped_tx, stream_dropped_rx) = tokio::sync::oneshot::channel();
+        let stream_drop_signal = SignalOnDrop(Some(stream_dropped_tx));
+        let (second_batch_tx, second_batch_rx) = tokio::sync::oneshot::channel();
+        let mut second_batch_tx = Some(second_batch_tx);
+        let mut batch_index = 0;
+        let batches = futures::stream::poll_fn(move |_| {
+            let _keep_drop_signal_alive = &stream_drop_signal;
+            if batch_index >= 2 {
+                return std::task::Poll::Pending;
+            }
+            batch_index += 1;
+            if batch_index == 2
+                && let Some(sender) = second_batch_tx.take()
+            {
+                let _ = sender.send(());
+            }
+            std::task::Poll::Ready(Some(Ok(RecordBatch::new_empty(batch_schema.clone()))))
+        });
+        let stream = RecordBatchStreamAdapter::new(schema, batches);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let worker = tokio::spawn(forward_partition_batches(
+            Box::pin(stream),
+            tx,
+            cancellation.clone(),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ));
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), second_batch_rx)
+            .await
+            .expect("second batch must be polled")
+            .expect("second batch poll notification must arrive");
+        cancellation.cancel();
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), stream_dropped_rx)
+            .await
+            .expect("stream must be dropped while the output channel is full")
+            .expect("stream drop notification must arrive");
+
+        assert!(
+            rx.recv()
+                .await
+                .expect("first batch must be buffered")
+                .is_ok()
+        );
+        assert!(matches!(
+            rx.recv().await.expect("cancellation error must arrive"),
+            Err(DataFusionError::ResourcesExhausted(_))
+        ));
+        worker.await.expect("partition worker must stop");
     }
 
     #[tokio::test]
@@ -1373,6 +2361,101 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(conditions.top_k, Some(3));
+    }
+
+    #[test]
+    fn current_bin_only_when_ending_now() {
+        use super::CountsRecord;
+
+        let request = |end_time: &str| CountsRequest {
+            stream: "logs".to_string(),
+            start_time: "10m".to_string(),
+            end_time: end_time.to_string(),
+            num_bins: None,
+            conditions: None,
+        };
+        let bins = || {
+            vec![
+                CountsRecord {
+                    start_time: "2024-01-01T00:00:00+00:00".to_string(),
+                    end_time: "2024-01-01T00:05:00+00:00".to_string(),
+                    count: 1,
+                },
+                CountsRecord {
+                    start_time: "2024-01-01T00:05:00+00:00".to_string(),
+                    end_time: "2024-01-01T00:07:00+00:00".to_string(),
+                    count: 2,
+                },
+            ]
+        };
+
+        // One regular bin wide, starting where the last (remainder) bin ends.
+        let mut counts = bins();
+        assert!(request("now").push_current_bin(&mut counts));
+        assert_eq!(counts[2].start_time, "2024-01-01T00:07:00+00:00");
+        assert_eq!(counts[2].end_time, "2024-01-01T00:12:00+00:00");
+        assert_eq!(counts[2].count, 0);
+
+        let mut counts = bins();
+        assert!(!request("2024-01-01T00:07:00Z").push_current_bin(&mut counts));
+        assert_eq!(counts.len(), 2);
+        assert!(!request("now").push_current_bin(&mut Vec::new()));
+    }
+
+    #[test]
+    fn count_bounds_include_partial_final_minute() {
+        let request = CountsRequest {
+            stream: "logs".to_string(),
+            start_time: "2024-01-01T12:00:00Z".to_string(),
+            end_time: "2024-01-01T12:01:30Z".to_string(),
+            num_bins: None,
+            conditions: None,
+        };
+        let range = TimeRange::parse_human_time(&request.start_time, &request.end_time).unwrap();
+
+        let bounds = request.get_bounds(&range).unwrap();
+
+        assert_eq!(bounds.len(), 2);
+        assert_eq!(bounds[0].end.to_rfc3339(), "2024-01-01T12:01:00+00:00");
+        assert_eq!(bounds[1].start, bounds[0].end);
+        assert_eq!(bounds[1].end, range.end);
+    }
+
+    #[test]
+    fn one_count_bin_covers_sub_minute_range() {
+        let request = CountsRequest {
+            stream: "logs".to_string(),
+            start_time: "2024-01-01T12:00:00Z".to_string(),
+            end_time: "2024-01-01T12:00:30Z".to_string(),
+            num_bins: Some(1),
+            conditions: None,
+        };
+        let range = TimeRange::parse_human_time(&request.start_time, &request.end_time).unwrap();
+
+        let bounds = request.get_bounds(&range).unwrap();
+
+        assert_eq!(bounds.len(), 1);
+        assert_eq!(bounds[0].start, range.start);
+        assert_eq!(bounds[0].end, range.end);
+    }
+
+    #[test]
+    fn count_bounds_reject_excessive_bin_count() {
+        let request = CountsRequest {
+            stream: "logs".to_string(),
+            start_time: "2024-01-01T00:00:00Z".to_string(),
+            end_time: "2024-01-02T00:00:00Z".to_string(),
+            num_bins: Some(MAX_COUNT_BINS + 1),
+            conditions: None,
+        };
+        let range = TimeRange::parse_human_time(&request.start_time, &request.end_time).unwrap();
+
+        let error = request
+            .get_bounds(&range)
+            .err()
+            .expect("excessive bin count must be rejected");
+
+        assert!(error.to_string().contains("numBins cannot exceed 10000"));
     }
 
     #[tokio::test]

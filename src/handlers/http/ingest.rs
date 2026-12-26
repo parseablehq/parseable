@@ -119,11 +119,10 @@ pub async fn ingest(
         .and_then(|h| h.to_str().ok())
         .map_or(TelemetryType::default(), TelemetryType::from);
 
-    let extract_log = req.headers().get(EXTRACT_LOG_KEY).and_then(|h| {
-        h.to_str()
-            .ok()
-            .map_or_else(|| None, |h| Some(h.to_string()))
-    });
+    let extract_log = req
+        .headers()
+        .get(EXTRACT_LOG_KEY)
+        .and_then(|h| h.to_str().ok().map(ToString::to_string));
 
     if matches!(
         log_source,
@@ -530,6 +529,7 @@ pub async fn post_event(
 pub async fn push_logs_unchecked(
     batches: RecordBatch,
     stream_name: &str,
+    tenant_id: &Option<String>,
 ) -> Result<event::Event, PostError> {
     let unchecked_event = event::Event {
         rb: batches,
@@ -542,7 +542,7 @@ pub async fn push_logs_unchecked(
         custom_partition_values: HashMap::new(), // should be an empty map for unchecked push
         stream_type: StreamType::UserDefined,
         telemetry_type: TelemetryType::Logs,
-        tenant_id: None,
+        tenant_id: tenant_id.clone(),
     };
     unchecked_event.process_unchecked()?;
 

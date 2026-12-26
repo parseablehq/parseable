@@ -125,6 +125,12 @@ impl ToolSpec {
         }
     }
 
+    /// MCP tool annotations derived from this tool's effect. Clients use these
+    /// hints to decide which calls need user confirmation.
+    pub fn annotations(&self) -> Value {
+        tool_annotations(self.name, self.effect())
+    }
+
     pub fn validate_arguments(&self, arguments: &Value) -> Result<(), String> {
         validate_tool_arguments(&self.input_schema, arguments)
     }
@@ -829,6 +835,27 @@ pub fn registry_http_response(request: &HttpRequest, tools: Vec<Value>) -> HttpR
         .body(body)
 }
 
+/// MCP tool annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`,
+/// `openWorldHint`) for a tool with the given name and effect.
+///
+/// Annotations are hints for MCP clients, not access control: RBAC on the
+/// caller's session still decides whether a call succeeds.
+pub fn tool_annotations(name: &str, effect: ToolEffect) -> Value {
+    let read_only = matches!(effect, ToolEffect::ReadOnly | ToolEffect::ExpensiveRead);
+    let overwrites_or_deletes = name.starts_with("delete_") || name.starts_with("update_");
+    let destructive = !read_only && overwrites_or_deletes;
+    let idempotent = read_only
+        || (overwrites_or_deletes && name != "update_alert")
+        || matches!(name, "enable_alert" | "disable_alert");
+    let open_world = matches!(effect, ToolEffect::ExternalSideEffect) || name == "update_alert";
+    json!({
+        "readOnlyHint": read_only,
+        "destructiveHint": destructive,
+        "idempotentHint": idempotent,
+        "openWorldHint": open_world,
+    })
+}
+
 /// `GET /api/prism/v1/llm/tools/list`
 pub async fn list_tool_registry(request: HttpRequest) -> HttpResponse {
     let tools = oss_tool_specs()
@@ -838,6 +865,7 @@ pub async fn list_tool_registry(request: HttpRequest) -> HttpResponse {
                 "name": tool.name,
                 "title": tool.title,
                 "description": tool.description,
+                "annotations": tool.annotations(),
                 "inputSchema": tool.input_schema,
             })
         })
@@ -929,6 +957,134 @@ mod tests {
             tool.effect(),
             ToolEffect::Mutation | ToolEffect::ExternalSideEffect
         )));
+    }
+
+    #[actix_web::test]
+    async fn annotations_match_tool_effects() {
+        for tool in oss_tool_specs() {
+            let annotations = tool.annotations();
+            let read_only = matches!(
+                tool.effect(),
+                ToolEffect::ReadOnly | ToolEffect::ExpensiveRead
+            );
+            assert_eq!(
+                annotations["readOnlyHint"], read_only,
+                "readOnlyHint mismatch for {}",
+                tool.name
+            );
+            if read_only {
+                assert!(
+                    !annotations["destructiveHint"].as_bool().unwrap(),
+                    "{}",
+                    tool.name
+                );
+                assert!(
+                    !annotations["openWorldHint"].as_bool().unwrap(),
+                    "{}",
+                    tool.name
+                );
+            }
+        }
+
+        let annotations_for = |name: &str| {
+            oss_tool_specs()
+                .into_iter()
+                .find(|tool| tool.name == name)
+                .unwrap_or_else(|| panic!("{name} must exist"))
+                .annotations()
+        };
+        for name in [
+            "delete_alert",
+            "delete_alert_target",
+            "delete_dashboard",
+            "update_alert_target",
+            "update_dashboard",
+        ] {
+            assert!(
+                annotations_for(name)["destructiveHint"].as_bool().unwrap(),
+                "{name}"
+            );
+            assert!(
+                annotations_for(name)["idempotentHint"].as_bool().unwrap(),
+                "{name}"
+            );
+        }
+        assert!(
+            annotations_for("update_alert")["destructiveHint"]
+                .as_bool()
+                .unwrap()
+        );
+        assert!(
+            !annotations_for("update_alert")["idempotentHint"]
+                .as_bool()
+                .unwrap()
+        );
+        assert!(
+            annotations_for("update_alert")["openWorldHint"]
+                .as_bool()
+                .unwrap()
+        );
+        for name in [
+            "create_alert",
+            "create_alert_target",
+            "create_dashboard",
+            "save_tile",
+        ] {
+            assert!(
+                !annotations_for(name)["destructiveHint"].as_bool().unwrap(),
+                "{name}"
+            );
+            assert!(
+                !annotations_for(name)["idempotentHint"].as_bool().unwrap(),
+                "{name}"
+            );
+        }
+        assert!(
+            annotations_for("disable_alert")["idempotentHint"]
+                .as_bool()
+                .unwrap()
+        );
+        assert!(
+            annotations_for("evaluate_alert")["openWorldHint"]
+                .as_bool()
+                .unwrap()
+        );
+        assert!(
+            !annotations_for("evaluate_alert")["readOnlyHint"]
+                .as_bool()
+                .unwrap()
+        );
+    }
+
+    #[actix_web::test]
+    async fn registry_api_returns_annotations_for_every_tool() {
+        let app =
+            test::init_service(App::new().route("/tools/list", web::get().to(list_tool_registry)))
+                .await;
+        let response: Value = test::call_and_read_body_json(
+            &app,
+            test::TestRequest::get().uri("/tools/list").to_request(),
+        )
+        .await;
+
+        for tool in response["tools"].as_array().unwrap() {
+            assert!(
+                tool["annotations"]["readOnlyHint"].is_boolean(),
+                "{} is missing annotations",
+                tool["name"]
+            );
+        }
+        let delete_alert = response["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "delete_alert")
+            .unwrap();
+        assert!(
+            delete_alert["annotations"]["destructiveHint"]
+                .as_bool()
+                .unwrap()
+        );
     }
 
     #[actix_web::test]
