@@ -39,6 +39,7 @@ use crate::storage::field_stats::DATASET_STATS_STREAM_NAME;
 use crate::storage::field_stats::calculate_field_stats;
 use crate::storage::field_stats::extract_datetime_from_parquet_path_regex;
 use crate::sync::{ACTIVE_OBJECT_STORE_SYNC_FILES, FLUSH_AND_CONVERT_RUNTIME};
+use crate::utils::arrow::schema_without_empty_structs;
 use arrow_schema::Schema;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -2004,7 +2005,8 @@ pub async fn commit_schema_to_storage(
         .await
         .map_err(|e| ObjectStorageError::MetastoreError(Box::new(e.to_detail())))?;
 
-    let stored = serde_json::from_slice::<Schema>(&stream_schema)?;
+    let schema = schema_without_empty_structs(&schema);
+    let stored = schema_without_empty_structs(&serde_json::from_slice::<Schema>(&stream_schema)?);
     let new_schema =
         if PARSEABLE.options.mode == Mode::Ingest && PARSEABLE.options.schema_resolution {
             // This node's own file: a type resolved by the schema authority replaces the type

@@ -35,15 +35,30 @@ pub mod strict;
 /// in case when Vec<Value> is returned, converts the Vec<Value> to Value of Array
 /// this is to ensure recursive flattening does not happen for heavily nested jsons
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
+#[allow(clippy::too_many_arguments)]
 pub fn flatten_json_body(
-    body: Value,
+    mut body: Value,
     time_partition: Option<&String>,
     time_partition_limit: Option<NonZeroU32>,
     custom_partition: Option<&String>,
     schema_version: SchemaVersion,
     validation_required: bool,
     log_source: &LogSource,
+    preserve_nested_json: bool,
 ) -> Result<Value, anyhow::Error> {
+    if preserve_nested_json && validation_required {
+        flatten::validate_partitions(
+            &body,
+            time_partition,
+            time_partition_limit,
+            custom_partition,
+        )?;
+    }
+    if preserve_nested_json {
+        replace_nested_empty_objects_with_null(&mut body, true);
+        return Ok(body);
+    }
+
     // The common V1 ingestion shape is already an array of flat objects.  The
     // generic flattener clones every key and value, then `flatten` rebuilds
     // every object map even though neither operation can change this shape.
@@ -77,6 +92,29 @@ pub fn flatten_json_body(
         validation_required,
     )?;
     Ok(nested_value)
+}
+
+/// Arrow represents `{}` as `Struct([])`, but Parquet cannot encode a struct without children.
+/// An empty object has no queryable value, so preserve its position as null while leaving event
+/// root objects and every non-empty nested object unchanged.
+fn replace_nested_empty_objects_with_null(value: &mut Value, event_root: bool) {
+    match value {
+        Value::Object(object) => {
+            if !event_root && object.is_empty() {
+                *value = Value::Null;
+            } else {
+                for value in object.values_mut() {
+                    replace_nested_empty_objects_with_null(value, false);
+                }
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                replace_nested_empty_objects_with_null(value, event_root);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Returns true when flattening cannot alter the event shape. Arrays nested
@@ -156,7 +194,22 @@ fn process_partitioned_element(
     custom_partition: Option<&String>,
     schema_version: SchemaVersion,
     log_source: &LogSource,
+    preserve_nested_json: bool,
 ) -> Result<Vec<Value>, anyhow::Error> {
+    if preserve_nested_json {
+        let preserved = flatten_json_body(
+            element,
+            time_partition,
+            time_partition_limit,
+            custom_partition,
+            schema_version,
+            true,
+            log_source,
+            true,
+        )?;
+        return Ok(vec![preserved]);
+    }
+
     if should_apply_generic_flattening(&element, schema_version, log_source) {
         apply_generic_flattening_for_partition(
             element,
@@ -186,6 +239,7 @@ fn process_partitioned_array(
     custom_partition: Option<&String>,
     schema_version: SchemaVersion,
     log_source: &LogSource,
+    preserve_nested_json: bool,
 ) -> Result<Vec<Value>, anyhow::Error> {
     let mut result = Vec::new();
 
@@ -197,6 +251,7 @@ fn process_partitioned_array(
             custom_partition,
             schema_version,
             log_source,
+            preserve_nested_json,
         )?;
         result.extend(processed_elements);
     }
@@ -212,6 +267,7 @@ fn process_partitioned_non_array(
     custom_partition: Option<&String>,
     schema_version: SchemaVersion,
     log_source: &LogSource,
+    preserve_nested_json: bool,
 ) -> Result<Vec<Value>, anyhow::Error> {
     // convert to an array for processing
     let arr = vec![body];
@@ -222,6 +278,7 @@ fn process_partitioned_non_array(
         custom_partition,
         schema_version,
         log_source,
+        preserve_nested_json,
     )?;
     Ok(processed_elements)
 }
@@ -235,6 +292,7 @@ fn process_non_partitioned(
     custom_partition: Option<&String>,
     schema_version: SchemaVersion,
     log_source: &LogSource,
+    preserve_nested_json: bool,
 ) -> Result<Vec<Value>, anyhow::Error> {
     let data = flatten_json_body(
         body,
@@ -244,6 +302,7 @@ fn process_non_partitioned(
         schema_version,
         true,
         log_source,
+        preserve_nested_json,
     )?;
 
     // For non-partitioned processing, return the flattened data as a single item
@@ -259,6 +318,7 @@ pub fn convert_array_to_object(
     custom_partition: Option<&String>,
     schema_version: SchemaVersion,
     log_source: &LogSource,
+    preserve_nested_json: bool,
 ) -> Result<Vec<Value>, anyhow::Error> {
     let _span = info_span!("convert_array_to_object").entered();
     if time_partition.is_some() || custom_partition.is_some() {
@@ -270,6 +330,7 @@ pub fn convert_array_to_object(
                 custom_partition,
                 schema_version,
                 log_source,
+                preserve_nested_json,
             ),
             _ => process_partitioned_non_array(
                 body,
@@ -278,6 +339,7 @@ pub fn convert_array_to_object(
                 custom_partition,
                 schema_version,
                 log_source,
+                preserve_nested_json,
             ),
         }
     } else {
@@ -288,6 +350,7 @@ pub fn convert_array_to_object(
             custom_partition,
             schema_version,
             log_source,
+            preserve_nested_json,
         )
     }
 }
@@ -474,7 +537,8 @@ mod tests {
                 None,
                 SchemaVersion::V0,
                 false,
-                &crate::event::format::LogSource::default()
+                &crate::event::format::LogSource::default(),
+                false,
             )
             .is_err()
         )
@@ -510,6 +574,7 @@ mod tests {
             SchemaVersion::V0,
             false,
             &crate::event::format::LogSource::default(),
+            false,
         )
         .unwrap();
 
@@ -540,6 +605,153 @@ mod tests {
     }
 
     #[test]
+    fn preserve_nested_json_keeps_objects_and_arrays_native() {
+        let json = json!([{
+            "repository": {
+                "owner": {"login": "parseablehq"},
+                "topics": ["security", "rust"]
+            },
+            "commits": [{"id": "abc"}, {"id": "def"}]
+        }]);
+
+        let preserved = flatten_json_body(
+            json.clone(),
+            None,
+            None,
+            None,
+            SchemaVersion::V1,
+            true,
+            &crate::event::format::LogSource::Json,
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(preserved, json);
+    }
+
+    #[test]
+    fn preserve_nested_json_rejects_nested_custom_partition() {
+        let error = flatten_json_body(
+            json!([{
+                "repository": {
+                    "owner": {"login": "parseablehq"}
+                }
+            }]),
+            None,
+            None,
+            Some(&"repository.owner.login".to_owned()),
+            SchemaVersion::V1,
+            true,
+            &crate::event::format::LogSource::Json,
+            true,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Ingestion failed as field repository.owner.login is not part of the log"
+        );
+    }
+
+    #[test]
+    fn preserve_nested_json_rejects_nested_time_partition() {
+        let error = flatten_json_body(
+            json!([{
+                "event": {
+                    "timestamp": "2026-12-24T10:00:00Z"
+                }
+            }]),
+            Some(&"event.timestamp".to_owned()),
+            None,
+            None,
+            SchemaVersion::V1,
+            true,
+            &crate::event::format::LogSource::Json,
+            true,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Ingestion failed as field event.timestamp is not part of the log"
+        );
+    }
+
+    #[test]
+    fn preserve_nested_json_rejects_container_as_custom_partition() {
+        let error = flatten_json_body(
+            json!([{
+                "repository": {
+                    "name": "parseable"
+                }
+            }]),
+            None,
+            None,
+            Some(&"repository".to_owned()),
+            SchemaVersion::V1,
+            true,
+            &crate::event::format::LogSource::Json,
+            true,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Ingestion failed as field repository is an object"
+        );
+    }
+
+    #[test]
+    fn preserve_nested_json_represents_empty_nested_objects_as_null() {
+        let preserved = flatten_json_body(
+            json!([{
+                "custom_properties": {},
+                "items": [{}, {"name": "kept"}]
+            }]),
+            None,
+            None,
+            None,
+            SchemaVersion::V1,
+            true,
+            &crate::event::format::LogSource::Json,
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(
+            preserved,
+            json!([{
+                "custom_properties": null,
+                "items": [null, {"name": "kept"}]
+            }])
+        );
+    }
+
+    #[test]
+    fn preserve_nested_json_keeps_otel_metric_arrays_native() {
+        let json = json!([{
+            "data_point_bucket_counts": [1, 2, 3],
+            "data_point_explicit_bounds": [0.0, 5.0, 10.0],
+            "exemplars": [{"exemplar_value": 4.2}],
+            "data_point_quantile_values": [{"quantile": 0.99, "value": 12.5}]
+        }]);
+
+        let preserved = flatten_json_body(
+            json.clone(),
+            None,
+            None,
+            None,
+            SchemaVersion::V1,
+            true,
+            &crate::event::format::LogSource::OtelMetrics,
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(preserved, json);
+    }
+
+    #[test]
     fn test_convert_array_to_object_without_time_partition() {
         let json = json!([
             {
@@ -559,6 +771,7 @@ mod tests {
             None,
             SchemaVersion::V0,
             &crate::event::format::LogSource::default(),
+            false,
         );
 
         assert!(result.is_ok());

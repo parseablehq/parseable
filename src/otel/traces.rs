@@ -67,11 +67,15 @@ pub const OTEL_TRACES_KNOWN_FIELD_LIST: [&str; 32] = [
 ];
 /// this function flattens the `ScopeSpans` object
 /// and returns a `Vec` of `Map` of the flattened json
-fn flatten_scope_span(scope_span: &ScopeSpans, tenant_id: &str) -> Vec<Map<String, Value>> {
+fn flatten_scope_span(
+    scope_span: &ScopeSpans,
+    tenant_id: &str,
+    preserve_nested_json: bool,
+) -> Vec<Map<String, Value>> {
     let mut vec_scope_span_json = Vec::new();
     let mut scope_span_json = Map::new();
     for span in &scope_span.spans {
-        let span_record_json = flatten_span_record(span);
+        let span_record_json = flatten_span_record(span, preserve_nested_json);
         vec_scope_span_json.extend(span_record_json);
     }
 
@@ -84,7 +88,11 @@ fn flatten_scope_span(scope_span: &ScopeSpans, tenant_id: &str) -> Vec<Map<Strin
             "scope_version".to_string(),
             Value::String(scope.version.clone()),
         );
-        insert_attributes(&mut scope_span_json, &scope.attributes);
+        insert_attributes(
+            &mut scope_span_json,
+            &scope.attributes,
+            preserve_nested_json,
+        );
         scope_span_json.insert(
             "scope_dropped_attributes_count".to_string(),
             Value::Number(scope.dropped_attributes_count.into()),
@@ -114,6 +122,7 @@ fn process_resource_spans<T>(
     get_scope_spans: fn(&T) -> &[ScopeSpans],
     get_schema_url: fn(&T) -> &str,
     tenant_id: &str,
+    preserve_nested_json: bool,
 ) -> Vec<Value>
 where
     T: std::fmt::Debug,
@@ -125,7 +134,11 @@ where
 
         // Process resource attributes if present
         if let Some(resource) = get_resource(resource_span) {
-            insert_attributes(&mut resource_span_json, &resource.attributes);
+            insert_attributes(
+                &mut resource_span_json,
+                &resource.attributes,
+                preserve_nested_json,
+            );
             resource_span_json.insert(
                 "resource_dropped_attributes_count".to_string(),
                 Value::Number(resource.dropped_attributes_count.into()),
@@ -135,7 +148,7 @@ where
         // Process scope spans
         let mut vec_resource_spans_json = Vec::new();
         for scope_span in get_scope_spans(resource_span) {
-            let scope_span_json = flatten_scope_span(scope_span, tenant_id);
+            let scope_span_json = flatten_scope_span(scope_span, tenant_id, preserve_nested_json);
             vec_resource_spans_json.extend(scope_span_json);
         }
 
@@ -159,6 +172,7 @@ where
 pub fn flatten_otel_traces_protobuf(
     message: &ExportTraceServiceRequest,
     tenant_id: &str,
+    preserve_nested_json: bool,
 ) -> Vec<Value> {
     process_resource_spans(
         &message.resource_spans,
@@ -166,25 +180,35 @@ pub fn flatten_otel_traces_protobuf(
         |rs| &rs.scope_spans,
         |rs| &rs.schema_url,
         tenant_id,
+        preserve_nested_json,
     )
 }
 
 /// this function performs the custom flattening of the otel traces event
 /// and returns a `Vec` of `Value::Object` of the flattened json
-pub fn flatten_otel_traces(message: &TracesData, tenant_id: &str) -> Vec<Value> {
+pub fn flatten_otel_traces(
+    message: &TracesData,
+    tenant_id: &str,
+    preserve_nested_json: bool,
+) -> Vec<Value> {
     process_resource_spans(
         &message.resource_spans,
         |rs| rs.resource.as_ref(),
         |rs| &rs.scope_spans,
         |rs| &rs.schema_url,
         tenant_id,
+        preserve_nested_json,
     )
 }
 
 /// otel traces has json array of events
 /// this function flattens the `Event` object
 /// and returns a `Vec` of `Map` of the flattened json
-fn flatten_events(events: &[Event], span_start_time_unix_nano: u64) -> Vec<Map<String, Value>> {
+fn flatten_events(
+    events: &[Event],
+    span_start_time_unix_nano: u64,
+    preserve_nested_json: bool,
+) -> Vec<Map<String, Value>> {
     events
         .iter()
         .map(|event| {
@@ -211,7 +235,7 @@ fn flatten_events(events: &[Event], span_start_time_unix_nano: u64) -> Vec<Map<S
                 Value::Number(serde_json::Number::from(duration_nanos)),
             );
 
-            insert_events_attributes(&mut event_json, &event.attributes);
+            insert_events_attributes(&mut event_json, &event.attributes, preserve_nested_json);
             event_json.insert(
                 "event_dropped_attributes_count".to_string(),
                 Value::Number(event.dropped_attributes_count.into()),
@@ -224,7 +248,7 @@ fn flatten_events(events: &[Event], span_start_time_unix_nano: u64) -> Vec<Map<S
 /// otel traces has json array of links
 /// this function flattens the `Link` object
 /// and returns a `Vec` of `Map` of the flattened json
-fn flatten_links(links: &[Link]) -> Vec<Map<String, Value>> {
+fn flatten_links(links: &[Link], preserve_nested_json: bool) -> Vec<Map<String, Value>> {
     links
         .iter()
         .map(|link| {
@@ -233,7 +257,7 @@ fn flatten_links(links: &[Link]) -> Vec<Map<String, Value>> {
                 ("link_trace_id".into(), hex::encode(&link.trace_id).into()),
             ]);
 
-            insert_links_attributes(&mut link_json, &link.attributes);
+            insert_links_attributes(&mut link_json, &link.attributes, preserve_nested_json);
             link_json.insert(
                 "link_dropped_attributes_count".to_string(),
                 Value::Number(link.dropped_attributes_count.into()),
@@ -302,7 +326,7 @@ fn flatten_kind(kind: i32) -> Map<String, Value> {
 /// this function flattens the `Span` object
 /// and returns a `Vec` of `Map` of the flattened json
 /// this function is called recursively for each span record object in the otel traces event
-fn flatten_span_record(span_record: &Span) -> Vec<Map<String, Value>> {
+fn flatten_span_record(span_record: &Span, preserve_nested_json: bool) -> Vec<Map<String, Value>> {
     let mut span_records_json = Vec::new();
     let mut span_record_json = Map::new();
     span_record_json.insert(
@@ -359,18 +383,26 @@ fn flatten_span_record(span_record: &Span) -> Vec<Map<String, Value>> {
         Value::Number(serde_json::Number::from(duration_nanos)),
     );
 
-    insert_attributes(&mut span_record_json, &span_record.attributes);
+    insert_attributes(
+        &mut span_record_json,
+        &span_record.attributes,
+        preserve_nested_json,
+    );
     span_record_json.insert(
         "span_dropped_attributes_count".to_string(),
         Value::Number(span_record.dropped_attributes_count.into()),
     );
-    let events_json = flatten_events(&span_record.events, span_record.start_time_unix_nano);
+    let events_json = flatten_events(
+        &span_record.events,
+        span_record.start_time_unix_nano,
+        preserve_nested_json,
+    );
     span_records_json.extend(events_json);
     span_record_json.insert(
         "span_dropped_events_count".to_string(),
         Value::Number(span_record.dropped_events_count.into()),
     );
-    let links_json = flatten_links(&span_record.links);
+    let links_json = flatten_links(&span_record.links, preserve_nested_json);
     span_records_json.extend(links_json);
 
     span_record_json.insert(
@@ -395,15 +427,23 @@ fn flatten_span_record(span_record: &Span) -> Vec<Map<String, Value>> {
     span_records_json
 }
 
-pub fn insert_events_attributes(map: &mut Map<String, Value>, attributes: &[KeyValue]) {
-    let attributes_json = flatten_attributes(attributes);
+pub fn insert_events_attributes(
+    map: &mut Map<String, Value>,
+    attributes: &[KeyValue],
+    preserve_nested_json: bool,
+) {
+    let attributes_json = flatten_attributes(attributes, preserve_nested_json);
     for (key, value) in attributes_json {
         map.insert(format!("event_{}", key), value);
     }
 }
 
-pub fn insert_links_attributes(map: &mut Map<String, Value>, attributes: &[KeyValue]) {
-    let attributes_json = flatten_attributes(attributes);
+pub fn insert_links_attributes(
+    map: &mut Map<String, Value>,
+    attributes: &[KeyValue],
+    preserve_nested_json: bool,
+) {
+    let attributes_json = flatten_attributes(attributes, preserve_nested_json);
     for (key, value) in attributes_json {
         map.insert(format!("link_{}", key), value);
     }
@@ -549,7 +589,7 @@ mod tests {
             },
         ];
 
-        let result = flatten_events(&events, 1640995200000000000);
+        let result = flatten_events(&events, 1640995200000000000, false);
 
         assert_eq!(result.len(), 2, "Should have two flattened events");
 
@@ -587,7 +627,7 @@ mod tests {
             flags: 0,
         }];
 
-        let result = flatten_links(&links);
+        let result = flatten_links(&links, false);
 
         assert_eq!(result.len(), 1, "Should have one flattened link");
 
@@ -630,7 +670,7 @@ mod tests {
             ..Default::default()
         };
 
-        let result = flatten_span_record(&span);
+        let result = flatten_span_record(&span, false);
 
         // Should have 2 records: one for event and one for link
         assert_eq!(result.len(), 2, "Should have records for event and link");
@@ -668,7 +708,7 @@ mod tests {
             ..Default::default()
         };
 
-        let result = flatten_span_record(&span);
+        let result = flatten_span_record(&span, false);
 
         assert_eq!(
             result.len(),
@@ -681,6 +721,55 @@ mod tests {
         assert!(!record.contains_key("event_name"));
         assert!(!record.contains_key("link_trace_id"));
         assert!(!record.contains_key("span_status_code"));
+    }
+
+    #[test]
+    fn span_attributes_follow_preserve_nested_json_setting() {
+        let span = Span {
+            trace_id: sample_trace_id(),
+            span_id: sample_span_id(),
+            attributes: vec![KeyValue {
+                key: "deployment.zones".to_string(),
+                value: Some(AnyValue {
+                    value: Some(
+                        opentelemetry_proto::tonic::common::v1::any_value::Value::ArrayValue(
+                            opentelemetry_proto::tonic::common::v1::ArrayValue {
+                                values: vec![
+                                    AnyValue {
+                                        value: Some(
+                                            opentelemetry_proto::tonic::common::v1::any_value::Value::StringValue(
+                                                "a".to_string(),
+                                            ),
+                                        ),
+                                    },
+                                    AnyValue {
+                                        value: Some(
+                                            opentelemetry_proto::tonic::common::v1::any_value::Value::StringValue(
+                                                "b".to_string(),
+                                            ),
+                                        ),
+                                    },
+                                ],
+                            },
+                        ),
+                    ),
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let preserved = flatten_span_record(&span, true);
+        let legacy = flatten_span_record(&span, false);
+
+        assert_eq!(
+            preserved[0].get("deployment.zones"),
+            Some(&serde_json::json!(["a", "b"]))
+        );
+        assert_eq!(
+            legacy[0].get("deployment.zones"),
+            Some(&serde_json::json!(r#"["a","b"]"#))
+        );
     }
 
     #[test]
@@ -702,7 +791,7 @@ mod tests {
             ..Default::default()
         };
 
-        let result = flatten_span_record(&span);
+        let result = flatten_span_record(&span, false);
 
         for record in &result {
             if let Some(Value::String(hex_trace_id)) = record.get("span_trace_id") {
@@ -775,7 +864,7 @@ mod tests {
             }],
         };
 
-        let result = flatten_otel_traces(&traces_data, DEFAULT_TENANT);
+        let result = flatten_otel_traces(&traces_data, DEFAULT_TENANT, false);
 
         assert_eq!(result.len(), 1, "Should have one flattened record");
 
@@ -867,7 +956,7 @@ mod tests {
         // flatten_events on an empty slice must return an empty Vec —
         // the caller (flatten_span_record) relies on this to detect
         // "no events" and fall back to a single span-only record.
-        let result = flatten_events(&[], 1640995200000000000);
+        let result = flatten_events(&[], 1640995200000000000, false);
         assert!(
             result.is_empty(),
             "flatten_events on an empty slice should return an empty Vec"
@@ -879,7 +968,7 @@ mod tests {
         // flatten_links on an empty slice must return an empty Vec —
         // the caller (flatten_span_record) relies on this to detect
         // "no links" and fall back to a single span-only record.
-        let result = flatten_links(&[]);
+        let result = flatten_links(&[], false);
         assert!(
             result.is_empty(),
             "flatten_links on an empty slice should return an empty Vec"
@@ -912,7 +1001,7 @@ mod tests {
             ..Default::default()
         };
 
-        let result = flatten_span_record(&span);
+        let result = flatten_span_record(&span, false);
 
         assert_eq!(result.len(), 2, "One record per event when links are empty");
         assert_eq!(result[0]["event_name"], serde_json::json!("evt-a"));
@@ -942,7 +1031,7 @@ mod tests {
             ..Default::default()
         };
 
-        let result = flatten_span_record(&span);
+        let result = flatten_span_record(&span, false);
 
         assert_eq!(result.len(), 1, "One record per link when events are empty");
         assert!(result[0].contains_key("link_trace_id"));

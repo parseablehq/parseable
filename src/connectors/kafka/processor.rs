@@ -113,7 +113,7 @@ fn build_and_process_event(
     let mut p_custom_fields = HashMap::new();
     p_custom_fields.insert(USER_AGENT_KEY.to_string(), "kafka".to_string());
 
-    json::Event::new(Value::Array(json_vec), Utc::now())
+    json::Event::new(Value::Array(json_vec), Utc::now(), false)
         .into_event(
             stream_name,
             total_payload_size,

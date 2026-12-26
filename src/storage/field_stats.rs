@@ -204,6 +204,7 @@ async fn calculate_field_stats_inner(
         json::Event {
             json,
             p_timestamp: parquet_ts,
+            preserve_nested_json: false,
         }
         .into_event(
             DATASET_STATS_STREAM_NAME.to_string(),

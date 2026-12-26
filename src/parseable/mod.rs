@@ -53,6 +53,7 @@ use crate::{
     },
     handlers::{
         DatasetTag, TelemetryType,
+        dataset_config::load_dataset_config,
         http::{
             ingest::PostError,
             logstream::error::{CreateStreamError, StreamError},
@@ -491,9 +492,10 @@ impl Parseable {
         if !streams.contains(stream_name) {
             return Ok(false);
         }
-        let (stream_metadata_bytes, schema_bytes) = try_join!(
+        let (stream_metadata_bytes, schema_bytes, _) = try_join!(
             storage.create_stream_from_ingestor(stream_name, tenant_id),
-            storage.create_schema_from_metastore(stream_name, tenant_id)
+            storage.create_schema_from_metastore(stream_name, tenant_id),
+            load_dataset_config(stream_name, tenant_id)
         )?;
         let stream_metadata = if stream_metadata_bytes.is_empty() {
             ObjectStoreFormat::default()

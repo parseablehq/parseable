@@ -37,9 +37,8 @@ pub const VIEW_FILE_NAME: &str = ".field_resolution.json";
 
 /// Resolved fields and renames for one stream on one ingestor.
 ///
-/// Append-only by construction (it mirrors a write-once registry), so an older snapshot is
-/// always a prefix-preserving subset of a newer one: a file converts the same way under any
-/// later view.
+/// Rename decisions are append-only. Canonical nested types may widen as ingestors contribute
+/// children, and old files remain compatible because conversion adapts missing children to null.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct ResolvedView {
     pub registry_version: u64,
@@ -291,6 +290,24 @@ mod tests {
     use super::*;
     use arrow_array::{ArrayRef, Int64Array, StringArray};
 
+    fn nested_type(with_title: bool) -> DataType {
+        DataType::Struct(
+            vec![
+                Field::new("id", DataType::Utf8, true),
+                Field::new(
+                    "title",
+                    if with_title {
+                        DataType::Utf8
+                    } else {
+                        DataType::Null
+                    },
+                    true,
+                ),
+            ]
+            .into(),
+        )
+    }
+
     fn renamed_view() -> ResolvedView {
         ResolvedView::default().with_resolutions(
             2,
@@ -315,6 +332,30 @@ mod tests {
         assert_eq!(v.fields["a"], DataType::Int64);
         assert_eq!(v.fields["a_utf8"], DataType::Utf8);
         assert_eq!(v.registry_version, 2);
+    }
+
+    #[test]
+    fn nested_subset_is_resolved_but_nested_widening_is_not() {
+        let full = nested_type(true);
+        let partial = nested_type(false);
+
+        let full_view = ResolvedView {
+            fields: HashMap::from([("repository".into(), full.clone())]),
+            ..Default::default()
+        };
+        assert_eq!(
+            full_view.field_state("repository", &partial),
+            FieldState::Resolved
+        );
+
+        let partial_view = ResolvedView {
+            fields: HashMap::from([("repository".into(), partial)]),
+            ..Default::default()
+        };
+        assert_eq!(
+            partial_view.field_state("repository", &full),
+            FieldState::Unresolved
+        );
     }
 
     #[test]
