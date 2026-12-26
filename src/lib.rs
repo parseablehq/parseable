@@ -36,6 +36,7 @@ pub mod handlers;
 pub mod hottier;
 pub mod interactive;
 pub mod license;
+pub mod mcp;
 pub mod metadata;
 pub mod metastore;
 pub mod metrics;
