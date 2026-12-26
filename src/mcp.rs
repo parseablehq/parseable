@@ -38,7 +38,7 @@ use crate::{
 };
 
 /// MCP protocol versions this endpoint can speak, newest first.
-pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18"];
 
 const PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
 const TOOL_PROFILE_HEADER: &str = "x-parseable-tool-profile";
@@ -138,6 +138,10 @@ pub fn resource<P: McpToolProvider + 'static>() -> Resource {
             trusted_origins.push(configured);
         }
     }
+    resource_with_origins::<P>(trusted_origins)
+}
+
+fn resource_with_origins<P: McpToolProvider + 'static>(trusted_origins: Vec<String>) -> Resource {
     web::resource("/mcp")
         .app_data(web::Data::new(McpHttpConfig { trusted_origins }))
         .route(web::post().to(post::<P>).authorize(Action::Query))
@@ -387,14 +391,25 @@ fn valid_response(message: &Map<String, Value>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use actix_web::{App, http::StatusCode, test, web};
+    use std::collections::HashSet;
+
+    use actix_web::{App, cookie::Cookie, http::StatusCode, test, web};
+    use chrono::TimeDelta;
     use serde_json::{Value, json};
+    use ulid::Ulid;
 
     use super::{
         INVALID_PARAMS, McpCallError, McpToolProvider, OssTools, SUPPORTED_PROTOCOL_VERSIONS,
-        method_not_allowed, post,
+        method_not_allowed, post, resource_with_origins,
     };
-    use crate::tool_catalog::ToolCallResult;
+    use crate::{
+        rbac::{
+            GLOBAL_QUERIER_ROLE, Users,
+            map::{ROLES, SESSIONS, SessionKey, USER_GROUPS, USERS},
+            user::User,
+        },
+        tool_catalog::ToolCallResult,
+    };
 
     struct FakeTools;
 
@@ -486,6 +501,19 @@ mod tests {
             response["result"]["protocolVersion"],
             SUPPORTED_PROTOCOL_VERSIONS[0]
         );
+
+        let response: Value = test::call_and_read_body_json(
+            &app,
+            test::TestRequest::post()
+                .uri("/mcp")
+                .set_json(initialize(3, "2025-03-26"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(
+            response["result"]["protocolVersion"],
+            SUPPORTED_PROTOCOL_VERSIONS[0]
+        );
     }
 
     #[actix_web::test]
@@ -515,7 +543,11 @@ mod tests {
         .await;
         let tools = response["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 2);
-        assert_eq!(tools[1]["annotations"]["destructiveHint"], true);
+        assert!(
+            tools[1]["annotations"]["destructiveHint"]
+                .as_bool()
+                .unwrap()
+        );
 
         let response: Value = test::call_and_read_body_json(
             &app,
@@ -550,7 +582,7 @@ mod tests {
                 .to_request(),
         )
         .await;
-        assert_eq!(response["result"]["isError"], false);
+        assert!(!response["result"]["isError"].as_bool().unwrap());
         assert_eq!(
             response["result"]["structuredContent"]["result"]["arguments"]["limit"],
             5
@@ -590,6 +622,74 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[actix_web::test]
+    async fn production_resource_enforces_route_and_tool_permissions() {
+        ROLES.get_or_init(|| parking_lot::RwLock::new(Default::default()));
+        USERS.get_or_init(|| parking_lot::RwLock::new(Default::default()));
+        SESSIONS.get_or_init(|| parking_lot::RwLock::new(Default::default()));
+        USER_GROUPS.get_or_init(|| parking_lot::RwLock::new(Default::default()));
+
+        let app =
+            test::init_service(App::new().service(resource_with_origins::<OssTools>(Vec::new())))
+                .await;
+        let missing_credentials = test::try_call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/mcp")
+                .set_json(rpc(20, "tools/list", json!({})))
+                .to_request(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            missing_credentials.as_response_error().status_code(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let username = format!("mcp-query-test-{}", Ulid::new());
+        let tenant = format!("mcp-query-test-{}", Ulid::new());
+        let (mut user, _) = User::new_basic(username, Some(tenant), false);
+        user.roles = HashSet::from([GLOBAL_QUERIER_ROLE.to_owned()]);
+        Users.put_user(user.clone());
+        let session_id = Ulid::new();
+        Users.new_session(
+            &user,
+            SessionKey::SessionId(session_id),
+            TimeDelta::hours(1),
+        );
+
+        let permitted: Value = test::call_and_read_body_json(
+            &app,
+            test::TestRequest::post()
+                .uri("/mcp")
+                .cookie(Cookie::new("session", session_id.to_string()))
+                .set_json(rpc(21, "tools/list", json!({})))
+                .to_request(),
+        )
+        .await;
+        assert!(permitted["result"]["tools"].is_array());
+
+        let denied: Value = test::call_and_read_body_json(
+            &app,
+            test::TestRequest::post()
+                .uri("/mcp")
+                .cookie(Cookie::new("session", session_id.to_string()))
+                .set_json(rpc(
+                    22,
+                    "tools/call",
+                    json!({ "name": "create_alert", "arguments": { "spec": {} } }),
+                ))
+                .to_request(),
+        )
+        .await;
+        assert!(denied["result"]["isError"].as_bool().unwrap());
+        assert!(
+            denied["result"]["content"][0]["text"]
+                .as_str()
+                .is_some_and(|message| message.contains("not authorized to perform PutAlert"))
+        );
     }
 
     #[actix_web::test]
@@ -667,6 +767,7 @@ mod tests {
         let app = app!();
         for (name, value) in [
             ("mcp-protocol-version", "1999-01-01"),
+            ("mcp-protocol-version", "2025-03-26"),
             ("x-parseable-tool-profile", "minimal"),
         ] {
             let response = test::call_service(
