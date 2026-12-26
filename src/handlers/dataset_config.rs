@@ -65,15 +65,14 @@ pub fn set_dataset_config(stream_name: &str, tenant_id: &Option<String>, config:
     DATASET_CONFIGS.insert(dataset_key(stream_name, tenant_id), config);
 }
 
+/// Refresh a dataset configuration from object storage and install it in memory.
+/// Lazy stream loading uses this to recover from a missed creation sync and to
+/// replace configuration left behind by a deleted dataset with the same name.
 pub async fn load_dataset_config(
     stream_name: &str,
     tenant_id: &Option<String>,
 ) -> Result<DatasetConfig, ObjectStorageError> {
     let key = dataset_key(stream_name, tenant_id);
-    if let Some(config) = DATASET_CONFIGS.get(&key) {
-        return Ok(*config.value());
-    }
-
     let config = match PARSEABLE
         .storage
         .get_object_store()
