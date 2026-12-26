@@ -23,8 +23,10 @@ use opentelemetry_proto::tonic::common::v1::{
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
-/// Deserializes an OTLP/JSON payload and optionally retries after restoring
-/// omitted empty `values` fields in `ArrayValue` and `KeyValueList` messages.
+/// Deserializes an OTLP/JSON payload, falling back on serde missing-field errors
+/// to fill proto3 default fields omitted by OTLP/JSON exporters (such as empty
+/// `schemaUrl` strings on Resource*/Scope* envelopes, and additionally empty
+/// `values` arrays in `ArrayValue`/`KeyValueList` when `normalise_on_failure` is enabled).
 pub fn deserialize_otel_json<T>(
     mut json: Value,
     normalise_on_failure: bool,
@@ -32,6 +34,8 @@ pub fn deserialize_otel_json<T>(
 where
     T: DeserializeOwned,
 {
+    normalise_missing_otel_schema_urls(&mut json);
+
     if !normalise_on_failure {
         return serde_json::from_value(json);
     }
@@ -46,6 +50,58 @@ where
             serde_json::from_value(json)
         }
     }
+}
+
+fn normalise_missing_otel_schema_urls(value: &mut Value) -> bool {
+    let Value::Object(root) = value else {
+        return false;
+    };
+
+    let mut changed = false;
+    for (resources_key, scopes_key) in [
+        ("resourceLogs", "scopeLogs"),
+        ("resourceMetrics", "scopeMetrics"),
+        ("resourceSpans", "scopeSpans"),
+    ] {
+        let Some(Value::Array(resources)) = root.get_mut(resources_key) else {
+            continue;
+        };
+        for resource_entry in resources {
+            let Value::Object(res_obj) = resource_entry else {
+                continue;
+            };
+            if !res_obj.contains_key("schemaUrl") && !res_obj.contains_key("schema_url") {
+                res_obj.insert("schemaUrl".to_string(), Value::String(String::new()));
+                changed = true;
+            }
+            if let Some(Value::Object(resource)) = res_obj.get_mut("resource")
+                && let Some(Value::Array(entity_refs)) = resource.get_mut("entityRefs")
+            {
+                for entity_ref in entity_refs {
+                    if let Value::Object(entity_obj) = entity_ref
+                        && !entity_obj.contains_key("schemaUrl")
+                        && !entity_obj.contains_key("schema_url")
+                    {
+                        entity_obj.insert("schemaUrl".to_string(), Value::String(String::new()));
+                        changed = true;
+                    }
+                }
+            }
+            if let Some(Value::Array(scopes)) = res_obj.get_mut(scopes_key) {
+                for scope_entry in scopes {
+                    if let Value::Object(scope_obj) = scope_entry
+                        && !scope_obj.contains_key("schemaUrl")
+                        && !scope_obj.contains_key("schema_url")
+                    {
+                        scope_obj.insert("schemaUrl".to_string(), Value::String(String::new()));
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    changed
 }
 
 fn normalise_missing_otel_collection_values(value: &mut Value) -> bool {
@@ -267,7 +323,9 @@ pub fn convert_epoch_nano_to_timestamp(epoch_ns: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opentelemetry_proto::tonic::logs::v1::LogsData;
+    use opentelemetry_proto::tonic::{
+        logs::v1::LogsData, metrics::v1::MetricsData, trace::v1::TracesData,
+    };
 
     #[test]
     fn zero_epoch_uses_current_utc_time() {
@@ -342,5 +400,62 @@ mod tests {
                 .and_then(|value| value.value.as_ref()),
             Some(OtelValue::ArrayValue(ArrayValue { values })) if values.is_empty()
         ));
+    }
+
+    #[test]
+    fn otel_json_accepts_omitted_schema_url_across_signals_by_default() {
+        let metrics_json = serde_json::json!({
+            "resourceMetrics": [{
+                "resource": {
+                    "attributes": [],
+                    "entityRefs": [{
+                        "type": "service",
+                        "idKeys": [],
+                        "descriptionKeys": []
+                    }]
+                },
+                "scopeMetrics": [{
+                    "metrics": []
+                }]
+            }]
+        });
+        let metrics = deserialize_otel_json::<MetricsData>(metrics_json, false).expect(
+            "metrics without schemaUrl must deserialize even when normalise_on_failure is false",
+        );
+        assert_eq!(metrics.resource_metrics[0].schema_url, "");
+        assert_eq!(metrics.resource_metrics[0].scope_metrics[0].schema_url, "");
+        assert_eq!(
+            metrics.resource_metrics[0]
+                .resource
+                .as_ref()
+                .unwrap()
+                .entity_refs[0]
+                .schema_url,
+            ""
+        );
+
+        let traces_json = serde_json::json!({
+            "resourceSpans": [{
+                "scopeSpans": [{
+                    "spans": []
+                }]
+            }]
+        });
+        let traces = deserialize_otel_json::<TracesData>(traces_json, false)
+            .expect("traces without schemaUrl must deserialize");
+        assert_eq!(traces.resource_spans[0].schema_url, "");
+        assert_eq!(traces.resource_spans[0].scope_spans[0].schema_url, "");
+
+        let logs_json = serde_json::json!({
+            "resourceLogs": [{
+                "scopeLogs": [{
+                    "logRecords": []
+                }]
+            }]
+        });
+        let logs = deserialize_otel_json::<LogsData>(logs_json, false)
+            .expect("logs without schemaUrl must deserialize");
+        assert_eq!(logs.resource_logs[0].schema_url, "");
+        assert_eq!(logs.resource_logs[0].scope_logs[0].schema_url, "");
     }
 }
