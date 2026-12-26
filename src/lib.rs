@@ -1,10 +1,5 @@
-#![allow(clippy::double_must_use)]
-// `async_trait` currently expands async trait methods with a redundant
-// `must_use` marker under Rust 1.99. Keep the compatibility allowance scoped
-// to this lint until the upstream macro/compiler combination stops emitting it.
-
 /*
- * Parseable Server (C) 2022 - 2025 Parseable, Inc.
+ * Parseable Server (C) 2022 - 2026 Parseable, Inc.
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU Affero General Public License as
@@ -20,6 +15,11 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  *
  */
+
+#![allow(clippy::double_must_use)]
+// `async_trait` currently expands async trait methods with a redundant
+// `must_use` marker under Rust 1.99. Keep the compatibility allowance scoped
+// to this lint until the upstream macro/compiler combination stops emitting it.
 
 pub mod about;
 pub mod alerts;
