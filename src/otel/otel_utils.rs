@@ -34,14 +34,16 @@ pub fn deserialize_otel_json<T>(
 where
     T: DeserializeOwned,
 {
+    normalise_missing_otel_schema_urls(&mut json);
+
+    if !normalise_on_failure {
+        return serde_json::from_value(json);
+    }
+
     match T::deserialize(&json) {
         Ok(value) => Ok(value),
         Err(original_error) => {
-            let mut changed = normalise_missing_otel_schema_urls(&mut json);
-            if normalise_on_failure {
-                changed |= normalise_missing_otel_collection_values(&mut json);
-            }
-            if !changed {
+            if !normalise_missing_otel_collection_values(&mut json) {
                 return Err(original_error);
             }
 
