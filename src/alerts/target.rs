@@ -51,7 +51,7 @@ pub static TARGETS: Lazy<TargetConfigs> = Lazy::new(|| TargetConfigs {
 });
 
 #[async_trait]
-pub trait SlackAppNotificationSender: Send + Sync {
+pub trait AppNotificationSender: Send + Sync {
     async fn validate(
         &self,
         tenant_id: &Option<String>,
@@ -66,13 +66,12 @@ pub trait SlackAppNotificationSender: Send + Sync {
     ) -> Result<(), String>;
 }
 
-static SLACK_APP_NOTIFICATION_SENDER: OnceCell<Arc<dyn SlackAppNotificationSender>> =
-    OnceCell::new();
+static APP_NOTIFICATION_SENDER: OnceCell<Arc<dyn AppNotificationSender>> = OnceCell::new();
 
-pub fn register_slack_app_notification_sender(
-    sender: Arc<dyn SlackAppNotificationSender>,
-) -> Result<(), Arc<dyn SlackAppNotificationSender>> {
-    SLACK_APP_NOTIFICATION_SENDER.set(sender)
+pub fn register_app_notification_sender(
+    sender: Arc<dyn AppNotificationSender>,
+) -> Result<(), Arc<dyn AppNotificationSender>> {
+    APP_NOTIFICATION_SENDER.set(sender)
 }
 
 #[derive(Debug)]
@@ -266,7 +265,7 @@ impl Target {
                 }
             }
             TargetType::SlackApp(target) => {
-                let sender = SLACK_APP_NOTIFICATION_SENDER.get().ok_or_else(|| {
+                let sender = APP_NOTIFICATION_SENDER.get().ok_or_else(|| {
                     AlertError::CustomError(
                         "Slack Agent alert targets are unavailable in this server build".to_owned(),
                     )
@@ -569,7 +568,7 @@ pub struct SlackAppTarget {
 #[async_trait]
 impl CallableTarget for SlackAppTarget {
     async fn call(&self, tenant_id: &Option<String>, payload: &Context) {
-        let Some(sender) = SLACK_APP_NOTIFICATION_SENDER.get() else {
+        let Some(sender) = APP_NOTIFICATION_SENDER.get() else {
             warn!("Slack App alert target is unavailable in this server build");
             return;
         };
