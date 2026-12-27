@@ -1481,7 +1481,8 @@ mod tests {
     #[test]
     fn every_generated_trace_record_has_service_name() {
         let batch = build_batch(7);
-        let records = crate::otel::traces::flatten_otel_traces_protobuf(&batch.traces, "default");
+        let records =
+            crate::otel::traces::flatten_otel_traces_protobuf(&batch.traces, "default", false);
         assert!(!records.is_empty());
         assert!(records.iter().all(|record| {
             record

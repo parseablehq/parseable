@@ -106,6 +106,34 @@ pub fn flatten(
     Ok(())
 }
 
+/// Validates partition fields without flattening nested objects or arrays.
+pub fn validate_partitions(
+    value: &Value,
+    time_partition: Option<&String>,
+    time_partition_limit: Option<NonZeroU32>,
+    custom_partition: Option<&String>,
+) -> Result<(), JsonFlattenError> {
+    match value {
+        Value::Object(object) => {
+            validate_time_partition(object, time_partition, time_partition_limit)?;
+            validate_custom_partition(object, custom_partition)?;
+        }
+        Value::Array(records) => {
+            for record in records {
+                validate_partitions(
+                    record,
+                    time_partition,
+                    time_partition_limit,
+                    custom_partition,
+                )?;
+            }
+        }
+        _ => return Err(JsonFlattenError::CannotFlatten),
+    }
+
+    Ok(())
+}
+
 // Validates the presence and content of custom partition fields, that it is
 // not null, empty, an object , an array, or contain a `.` when serialized
 pub fn validate_custom_partition(

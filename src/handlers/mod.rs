@@ -25,6 +25,7 @@ use tracing::warn;
 use crate::event::format::LogSource;
 
 pub mod airplane;
+pub mod dataset_config;
 pub mod http;
 
 pub const STREAM_NAME_HEADER_KEY: &str = "x-p-stream";
@@ -42,6 +43,7 @@ pub const DATASET_TAG_KEY: &str = "x-p-dataset-tag";
 pub const DATASET_TAGS_KEY: &str = "x-p-dataset-tags";
 pub const DATASET_LABELS_KEY: &str = "x-p-dataset-labels";
 pub const INFER_TIMESTAMP_KEY: &str = "x-p-infer-timestamp";
+pub const PRESERVE_NESTED_JSON_HEADER: &str = "x-p-preserve-nested-json";
 pub const TENANT_ID: &str = "x-p-tenant";
 const COOKIE_AGE_DAYS: usize = 7;
 const SESSION_COOKIE_NAME: &str = "session";

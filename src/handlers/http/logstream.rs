@@ -20,6 +20,7 @@ use self::error::StreamError;
 use super::cluster::utils::{IngestionStats, QueriedStats, StorageStats};
 use super::query::update_schema_when_distributed;
 use crate::event::format::override_data_type;
+use crate::handlers::dataset_config::dataset_config;
 use crate::hottier::{CURRENT_HOT_TIER_VERSION, GLOBAL_HOTTIER, StreamHotTier};
 use crate::metadata::SchemaVersion;
 use crate::metrics::{EVENTS_INGESTED_DATE, EVENTS_INGESTED_SIZE_DATE, EVENTS_STORAGE_SIZE_DATE};
@@ -639,6 +640,7 @@ pub async fn get_stream_info(
         }
     };
 
+    let preserve_nested_json = dataset_config(&stream_name, &tenant_id).preserve_nested_json;
     let tenant_id = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
     let hash_map = PARSEABLE.streams.read().unwrap();
     let stream_meta = hash_map
@@ -650,8 +652,9 @@ pub async fn get_stream_info(
         .read()
         .expect(LOCK_EXPECT);
 
-    let stream_info =
+    let mut stream_info =
         StreamInfo::from_metadata(&stream_meta, stream_first_event_at, stream_latest_event_at);
+    stream_info.preserve_nested_json = preserve_nested_json;
 
     Ok((web::Json(stream_info), StatusCode::OK))
 }

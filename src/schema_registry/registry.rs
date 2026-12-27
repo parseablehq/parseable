@@ -36,10 +36,30 @@ pub fn normalize(data_type: &DataType) -> DataType {
 }
 
 pub fn compatible(registered: &DataType, proposed: &DataType) -> bool {
-    normalize(registered) == normalize(proposed)
+    merge_compatible_types(registered, proposed)
+        .is_some_and(|merged| normalize(&merged) == normalize(registered))
 }
 
-/// Authoritative name -> type map of one stream.
+/// Returns the common type for two compatible columns.
+///
+/// Nested structs and lists may be inferred with only part of their eventual shape on one
+/// ingestor. Arrow's field merge treats missing children and `Null` children as nullable, so
+/// `{id: Utf8, title: Null}` and `{id: Utf8, title: Utf8}` remain one column rather than a
+/// schema conflict. Scalar type changes still return `None` and use the normal rename path.
+fn merge_compatible_types(registered: &DataType, proposed: &DataType) -> Option<DataType> {
+    if normalize(registered) == normalize(proposed) {
+        return Some(registered.clone());
+    }
+
+    let mut merged = Field::new("nested", registered.clone(), true);
+    merged
+        .try_merge(&Field::new("nested", proposed.clone(), true))
+        .ok()?;
+    Some(merged.data_type().clone())
+}
+
+/// Authoritative name -> type map of one stream. Scalar types are write-once; nested types may
+/// widen when another ingestor contributes nullable or previously unseen children.
 #[derive(Debug, Default, Clone)]
 pub struct StreamRegistry {
     pub fields: HashMap<String, DataType>,
@@ -52,7 +72,7 @@ pub struct StreamRegistry {
 #[derive(Debug, Default)]
 pub struct Resolution {
     pub resolutions: Vec<FieldResolution>,
-    /// Names first registered by this request, in registration order.
+    /// Names first registered or widened by this request, in update order.
     pub registered: Vec<(String, DataType)>,
 }
 
@@ -86,59 +106,70 @@ impl StreamRegistry {
             let resolution = loop {
                 let taken_by_request = depth > 0
                     && (proposed_names.contains(name.as_str()) || granted.contains(&name));
-                match lookup(&name, &overlay) {
-                    None if !taken_by_request => {
-                        overlay.insert(name.clone(), proposed.clone());
-                        out.registered.push((name.clone(), proposed.clone()));
-                        break FieldResolution {
-                            original_name: original.clone(),
-                            proposed_type: proposed.clone(),
-                            resolved_name: name.clone(),
-                            data_type: proposed.clone(),
-                            registry_type: Some(if depth == 0 {
-                                proposed.clone()
-                            } else {
-                                registry_type.clone().expect("conflict implies registered")
-                            }),
-                            outcome: if depth == 0 {
-                                Outcome::Accepted
-                            } else {
-                                Outcome::Renamed
-                            },
-                        };
-                    }
-                    Some(existing) if !taken_by_request && compatible(&existing, proposed) => {
-                        break FieldResolution {
-                            original_name: original.clone(),
-                            proposed_type: proposed.clone(),
-                            resolved_name: name.clone(),
-                            data_type: existing,
-                            registry_type: registry_type.clone(),
-                            outcome: if depth == 0 {
-                                Outcome::Accepted
-                            } else {
-                                Outcome::AlreadyRenamed
-                            },
-                        };
-                    }
-                    // No depth limit: every step makes a longer name, and only finitely many
-                    // names are registered or proposed, so the chain always reaches a free one.
-                    // Types sharing a suffix (every list is `list`) chain one level per type.
-                    _ => {
-                        if self.reserved.contains(&original) {
-                            break FieldResolution {
-                                original_name: original.clone(),
-                                proposed_type: proposed.clone(),
-                                resolved_name: original.clone(),
-                                data_type: proposed.clone(),
-                                registry_type: registry_type.clone(),
-                                outcome: Outcome::Unresolvable,
-                            };
-                        }
-                        depth += 1;
-                        name = format!("{name}_{}", get_datatype_suffix(proposed));
-                    }
+                let existing = lookup(&name, &overlay);
+
+                if !taken_by_request && existing.is_none() {
+                    overlay.insert(name.clone(), proposed.clone());
+                    out.registered.push((name.clone(), proposed.clone()));
+                    break FieldResolution {
+                        original_name: original.clone(),
+                        proposed_type: proposed.clone(),
+                        resolved_name: name.clone(),
+                        data_type: proposed.clone(),
+                        registry_type: Some(if depth == 0 {
+                            proposed.clone()
+                        } else {
+                            registry_type.clone().expect("conflict implies registered")
+                        }),
+                        outcome: if depth == 0 {
+                            Outcome::Accepted
+                        } else {
+                            Outcome::Renamed
+                        },
+                    };
                 }
+
+                if !taken_by_request
+                    && let Some(existing) = &existing
+                    && let Some(merged) = merge_compatible_types(existing, proposed)
+                {
+                    if &merged != existing {
+                        overlay.insert(name.clone(), merged.clone());
+                        out.registered.push((name.clone(), merged.clone()));
+                    }
+                    break FieldResolution {
+                        original_name: original.clone(),
+                        proposed_type: proposed.clone(),
+                        resolved_name: name.clone(),
+                        data_type: merged.clone(),
+                        registry_type: Some(if depth == 0 {
+                            merged
+                        } else {
+                            registry_type.clone().expect("conflict implies registered")
+                        }),
+                        outcome: if depth == 0 {
+                            Outcome::Accepted
+                        } else {
+                            Outcome::AlreadyRenamed
+                        },
+                    };
+                }
+
+                // No depth limit: every step makes a longer name, and only finitely many
+                // names are registered or proposed, so the chain always reaches a free one.
+                // Types sharing a suffix (every list is `list`) chain one level per type.
+                if self.reserved.contains(&original) {
+                    break FieldResolution {
+                        original_name: original.clone(),
+                        proposed_type: proposed.clone(),
+                        resolved_name: original.clone(),
+                        data_type: proposed.clone(),
+                        registry_type: registry_type.clone(),
+                        outcome: Outcome::Unresolvable,
+                    };
+                }
+                depth += 1;
+                name = format!("{name}_{}", get_datatype_suffix(proposed));
             };
             if resolution.resolved_name != resolution.original_name {
                 granted.insert(resolution.resolved_name.clone());
@@ -148,14 +179,12 @@ impl StreamRegistry {
         out
     }
 
-    pub fn apply(&mut self, registered: &[(String, DataType)]) {
-        if registered.is_empty() {
+    pub fn apply(&mut self, updates: &[(String, DataType)]) {
+        if updates.is_empty() {
             return;
         }
-        for (name, data_type) in registered {
-            self.fields
-                .entry(name.clone())
-                .or_insert_with(|| data_type.clone());
+        for (name, data_type) in updates {
+            self.fields.insert(name.clone(), data_type.clone());
         }
         self.version += 1;
     }
@@ -176,12 +205,17 @@ impl StreamRegistry {
                     self.fields
                         .insert(field.name().clone(), field.data_type().clone());
                 }
-                Some(existing) if compatible(existing, field.data_type()) => {}
-                Some(existing) => conflicts.push((
-                    field.name().clone(),
-                    existing.clone(),
-                    field.data_type().clone(),
-                )),
+                Some(existing) => {
+                    if let Some(merged) = merge_compatible_types(existing, field.data_type()) {
+                        self.fields.insert(field.name().clone(), merged);
+                    } else {
+                        conflicts.push((
+                            field.name().clone(),
+                            existing.clone(),
+                            field.data_type().clone(),
+                        ));
+                    }
+                }
             }
         }
         conflicts
@@ -210,6 +244,51 @@ mod tests {
         }
     }
 
+    fn nested_type(with_values: bool) -> DataType {
+        let metadata = if with_values {
+            DataType::Struct(vec![f("owner", DataType::Utf8), f("team", DataType::Utf8)].into())
+        } else {
+            DataType::Null
+        };
+        DataType::Struct(
+            vec![
+                f("id", DataType::Utf8),
+                f(
+                    "title",
+                    if with_values {
+                        DataType::Utf8
+                    } else {
+                        DataType::Null
+                    },
+                ),
+                f("metadata", metadata),
+            ]
+            .into(),
+        )
+    }
+
+    fn nested_list_type(with_values: bool) -> DataType {
+        DataType::List(Arc::new(Field::new_list_field(
+            DataType::Struct(
+                vec![
+                    f("name", DataType::Utf8),
+                    f(
+                        "attributes",
+                        if with_values {
+                            DataType::Struct(
+                                vec![f("color", DataType::Utf8), f("size", DataType::Utf8)].into(),
+                            )
+                        } else {
+                            DataType::Null
+                        },
+                    ),
+                ]
+                .into(),
+            ),
+            true,
+        )))
+    }
+
     #[test]
     fn unknown_field_is_registered() {
         let r = reg(&[]);
@@ -225,6 +304,64 @@ mod tests {
         let res = r.resolve(&[f("a", DataType::Int64)]);
         assert_eq!(res.resolutions[0].outcome, Outcome::Accepted);
         assert!(res.registered.is_empty());
+    }
+
+    #[test]
+    fn partial_nested_type_uses_existing_full_column() {
+        // Ingestor 2 registered the populated shape first. Ingestor 1's empty children are
+        // adapted to that shape instead of being written to `repository_struct`.
+        let full = nested_type(true);
+        let partial = nested_type(false);
+        let r = reg(&[("repository", full.clone())]);
+        let res = r.resolve(&[f("repository", partial)]);
+
+        assert_eq!(res.resolutions[0].outcome, Outcome::Accepted);
+        assert_eq!(res.resolutions[0].resolved_name, "repository");
+        assert_eq!(res.resolutions[0].data_type, full);
+        assert!(res.registered.is_empty());
+    }
+
+    #[test]
+    fn full_nested_type_widens_existing_partial_column() {
+        // The reverse arrival order updates the canonical nested shape without creating a
+        // suffixed sibling. Applying the resolution makes the widened type durable.
+        let partial = nested_type(false);
+        let full = nested_type(true);
+        let mut r = reg(&[("repository", partial)]);
+        let res = r.resolve(&[f("repository", full.clone())]);
+
+        assert_eq!(res.resolutions[0].outcome, Outcome::Accepted);
+        assert_eq!(res.resolutions[0].resolved_name, "repository");
+        assert_eq!(res.resolutions[0].data_type, full);
+        assert_eq!(res.registered, vec![("repository".into(), full.clone())]);
+
+        r.apply(&res.registered);
+        assert_eq!(r.fields["repository"], full);
+        assert!(!r.fields.contains_key("repository_struct"));
+    }
+
+    #[test]
+    fn nested_list_children_widen_without_renaming_the_list() {
+        let partial = nested_list_type(false);
+        let full = nested_list_type(true);
+        let mut r = reg(&[("items", partial)]);
+        let res = r.resolve(&[f("items", full.clone())]);
+
+        assert_eq!(res.resolutions[0].outcome, Outcome::Accepted);
+        assert_eq!(res.resolutions[0].resolved_name, "items");
+        r.apply(&res.registered);
+        assert_eq!(r.fields["items"], full);
+        assert!(!r.fields.contains_key("items_list_struct"));
+    }
+
+    #[test]
+    fn seeding_merges_nested_types_from_multiple_ingestors() {
+        let partial = f("repository", nested_type(false));
+        let full = f("repository", nested_type(true));
+        let mut r = StreamRegistry::default();
+
+        assert!(r.seed([&partial, &full]).is_empty());
+        assert_eq!(r.fields["repository"], nested_type(true));
     }
 
     #[test]

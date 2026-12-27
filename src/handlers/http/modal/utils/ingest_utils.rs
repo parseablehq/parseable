@@ -43,6 +43,7 @@ use crate::{
     handlers::{
         CONTENT_TYPE_JSON, CONTENT_TYPE_PROTOBUF, EXTRACT_LOG_KEY, LOG_SOURCE_KEY,
         STREAM_NAME_HEADER_KEY, TelemetryType,
+        dataset_config::dataset_config,
         http::{
             ingest::PostError,
             kinesis::{Message, flatten_kinesis_logs},
@@ -185,6 +186,7 @@ fn handle_otel_ingestion(
         return Err(PostError::Invalid(anyhow::anyhow!(message)));
     };
     let tenant = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
+    let preserve_nested_json = dataset_config(&stream_name, &tenant_id).preserve_nested_json;
     let records = {
         let span = info_span!(
             "flatten_otel_payload",
@@ -206,6 +208,7 @@ fn handle_otel_ingestion(
                     &log_source,
                     tenant,
                     PARSEABLE.options.normalise_otel_payload,
+                    preserve_nested_json,
                 )
                 .map_err(|error| {
                     error!("Ingestion failed for stream {stream_name}: {error}");
@@ -222,15 +225,19 @@ fn handle_otel_ingestion(
                     error!("{message}");
                     return Err(PostError::Invalid(anyhow::anyhow!(message)));
                 }
-                decode_and_flatten_otel_protobuf(body.as_ref(), &log_source, tenant).map_err(
-                    |error| {
+                decode_and_flatten_otel_protobuf(
+                    body.as_ref(),
+                    &log_source,
+                    tenant,
+                    preserve_nested_json,
+                )
+                .map_err(|error| {
                         let message = format!(
                             "Ingestion failed for stream {stream_name}: Failed to decode protobuf message: {error}"
                         );
                         error!("{message}");
                         PostError::Invalid(anyhow::anyhow!(message))
-                    },
-                )?
+                    })?
             }
             _ => {
                 let message = format!(
@@ -264,19 +271,28 @@ fn decode_and_flatten_otel_json(
     log_source: &LogSource,
     tenant_id: &str,
     normalise: bool,
+    preserve_nested_json: bool,
 ) -> Result<Vec<Value>, PostError> {
     match log_source {
         LogSource::OtelLogs => {
             let message: LogsData = deserialize_otel_json(json, normalise)?;
-            Ok(flatten_otel_logs(&message, tenant_id))
+            Ok(flatten_otel_logs(&message, tenant_id, preserve_nested_json))
         }
         LogSource::OtelMetrics => {
             let message: MetricsData = deserialize_otel_json(json, normalise)?;
-            Ok(flatten_otel_metrics(message, tenant_id))
+            Ok(flatten_otel_metrics(
+                message,
+                tenant_id,
+                preserve_nested_json,
+            ))
         }
         LogSource::OtelTraces => {
             let message: TracesData = deserialize_otel_json(json, normalise)?;
-            Ok(flatten_otel_traces(&message, tenant_id))
+            Ok(flatten_otel_traces(
+                &message,
+                tenant_id,
+                preserve_nested_json,
+            ))
         }
         _ => Err(PostError::Invalid(anyhow::anyhow!(
             "JSON OTLP ingestion requires an OTLP log source"
@@ -288,19 +304,32 @@ fn decode_and_flatten_otel_protobuf(
     body: &[u8],
     log_source: &LogSource,
     tenant_id: &str,
+    preserve_nested_json: bool,
 ) -> anyhow::Result<Vec<Value>> {
     match log_source {
         LogSource::OtelLogs => {
             let message = ExportLogsServiceRequest::decode(body)?;
-            Ok(flatten_otel_logs_protobuf(&message, tenant_id))
+            Ok(flatten_otel_logs_protobuf(
+                &message,
+                tenant_id,
+                preserve_nested_json,
+            ))
         }
         LogSource::OtelMetrics => {
             let message = ExportMetricsServiceRequest::decode(body)?;
-            Ok(flatten_otel_metrics_protobuf(&message, tenant_id))
+            Ok(flatten_otel_metrics_protobuf(
+                &message,
+                tenant_id,
+                preserve_nested_json,
+            ))
         }
         LogSource::OtelTraces => {
             let message = ExportTraceServiceRequest::decode(body)?;
-            Ok(flatten_otel_traces_protobuf(&message, tenant_id))
+            Ok(flatten_otel_traces_protobuf(
+                &message,
+                tenant_id,
+                preserve_nested_json,
+            ))
         }
         _ => anyhow::bail!("protobuf OTLP ingestion requires an OTLP log source"),
     }
@@ -322,6 +351,7 @@ pub fn push_logs(
     telemetry_type: TelemetryType,
     tenant_id: &Option<String>,
 ) -> Result<(), PostError> {
+    let preserve_nested_json = dataset_config(stream_name, tenant_id).preserve_nested_json;
     let stream = PARSEABLE.get_stream(stream_name, tenant_id)?;
     // Hold one shared metadata snapshot while converting the request. This
     // avoids six lock acquisitions and an O(fields) HashMap/Arc clone on every
@@ -349,6 +379,7 @@ pub fn push_logs(
         custom_partition,
         schema_version,
         log_source,
+        preserve_nested_json,
     )?;
 
     if data.is_empty() {
@@ -369,6 +400,7 @@ pub fn push_logs(
         let (rb, is_first_event) = (json::Event {
             json: json_batch,
             p_timestamp,
+            preserve_nested_json,
         })
         .into_recordbatch(
             schema,
@@ -406,7 +438,12 @@ pub fn push_logs(
             .into_par_iter()
             .map(|json| {
                 let origin_size = json_byte_size(&json);
-                (json::Event { json, p_timestamp }).into_event(
+                (json::Event {
+                    json,
+                    p_timestamp,
+                    preserve_nested_json,
+                })
+                .into_event(
                     stream_name.to_owned(),
                     origin_size,
                     &schema,
@@ -630,9 +667,14 @@ mod tests {
             }]
         });
 
-        let records =
-            decode_and_flatten_otel_json(payload, &LogSource::OtelLogs, "test-tenant", false)
-                .unwrap();
+        let records = decode_and_flatten_otel_json(
+            payload,
+            &LogSource::OtelLogs,
+            "test-tenant",
+            false,
+            false,
+        )
+        .unwrap();
 
         assert_eq!(records.len(), 1);
     }
@@ -655,6 +697,7 @@ mod tests {
             &request.encode_to_vec(),
             &LogSource::OtelLogs,
             "test-tenant",
+            false,
         )
         .unwrap();
 
@@ -663,8 +706,8 @@ mod tests {
 
     #[test]
     fn protobuf_decode_rejects_non_otel_log_source() {
-        let error =
-            decode_and_flatten_otel_protobuf(&[], &LogSource::Json, "test-tenant").unwrap_err();
+        let error = decode_and_flatten_otel_protobuf(&[], &LogSource::Json, "test-tenant", false)
+            .unwrap_err();
         assert!(error.to_string().contains("requires an OTLP log source"));
     }
 
