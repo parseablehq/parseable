@@ -35,16 +35,24 @@ use tracing::{error, info_span};
 
 use super::EventFormat;
 use super::{detect_schema_conflicts, rename_conflicting_fields_in_json};
-use crate::{handlers::TelemetryType, metadata::SchemaVersion, storage::StreamType};
+use crate::{
+    handlers::TelemetryType, metadata::SchemaVersion, storage::StreamType,
+    utils::arrow::schema_without_empty_structs,
+};
 
 pub struct Event {
     pub json: Value,
     pub p_timestamp: DateTime<Utc>,
+    pub preserve_nested_json: bool,
 }
 
 impl Event {
-    pub fn new(json: Value, p_timestamp: DateTime<Utc>) -> Self {
-        Self { json, p_timestamp }
+    pub fn new(json: Value, p_timestamp: DateTime<Utc>, preserve_nested_json: bool) -> Self {
+        Self {
+            json,
+            p_timestamp,
+            preserve_nested_json,
+        }
     }
 }
 
@@ -68,6 +76,7 @@ impl EventFormat for Event {
         infer_timestamp: bool,
     ) -> Result<(Self::Data, Vec<Arc<Field>>, bool), anyhow::Error> {
         let stream_schema = schema;
+        let preserve_nested_json = self.preserve_nested_json;
 
         // incoming event may be a single json or a json array
         // but Data (type defined above) is a vector of json values
@@ -163,6 +172,44 @@ impl EventFormat for Event {
             derive_arrow_schema(stream_schema, fields)
         };
         let (value_arr, schema) = match res {
+            // `derive_arrow_schema` reuses an existing top-level struct as-is, so it cannot
+            // discover new children inside preserved nested JSON. Infer the full incoming
+            // schema and merge it with the stream schema to retain those nested fields.
+            // Static schemas deliberately skip this schema evolution.
+            Ok(schema) if preserve_nested_json && !static_schema_flag => {
+                let inferred_schema = infer_json_schema_from_iterator(value_arr.iter().map(Ok))
+                    .map_err(|err| {
+                        anyhow!("Could not infer schema for this event due to err {:?}", err)
+                    })?;
+                let inferred_schema = super::update_field_type_in_schema(
+                    Arc::new(inferred_schema),
+                    Some(stream_schema),
+                    time_partition,
+                    Some(&value_arr),
+                    schema_version,
+                    infer_timestamp,
+                );
+                let existing_schema = Schema::new(schema);
+                let merged_schema = Schema::try_merge(vec![
+                    existing_schema.clone(),
+                    inferred_schema.as_ref().clone(),
+                ])
+                .map_err(|err| {
+                    anyhow!(
+                        "Could not merge preserved nested JSON schema with the existing stream: {:?}",
+                        err
+                    )
+                })?;
+                is_first = merged_schema.fields() != existing_schema.fields();
+                let schema = merged_schema
+                    .fields()
+                    .iter()
+                    .filter(|field| !field.data_type().is_null())
+                    .cloned()
+                    .sorted_by(|a, b| a.name().cmp(b.name()))
+                    .collect();
+                (value_arr, schema)
+            }
             Ok(schema) => (value_arr, schema),
             Err(_) => {
                 let mut infer_schema = infer_json_schema_from_iterator(value_arr.iter().map(Ok))
@@ -192,6 +239,19 @@ impl EventFormat for Event {
                     .collect();
                 (value_arr, schema)
             }
+        };
+
+        // Empty JSON objects are inferred as zero-child Arrow structs, which Arrow can hold
+        // but Parquet cannot write. Remove only those unrepresentable nested fields before
+        // decoding preserved JSON; the regular flattened path cannot produce this shape.
+        let schema = if preserve_nested_json {
+            schema_without_empty_structs(&Schema::new(schema))
+                .fields()
+                .iter()
+                .cloned()
+                .collect()
+        } else {
+            schema
         };
 
         let schema_by_name: HashMap<&str, &Field> = schema
@@ -599,12 +659,61 @@ fn validate_struct(
 mod tests {
     use std::str::FromStr;
 
-    use arrow_array::UInt64Array;
+    use arrow_array::{Array, ListArray, StructArray, UInt64Array};
     use arrow_schema::TimeUnit;
     use serde_json::json;
 
     use super::*;
     use crate::otel::metrics::SERIES_HASH_COLUMN;
+
+    #[test]
+    fn preserved_nested_json_merges_new_struct_fields() {
+        let first = Event::new(json!([{"items": [{"a": "one"}]}]), Utc::now(), true);
+        let (first_batch, _) = first
+            .into_recordbatch(
+                &HashMap::new(),
+                false,
+                None,
+                SchemaVersion::V1,
+                &HashMap::new(),
+                false,
+            )
+            .unwrap();
+        let storage_schema = first_batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| (field.name().clone(), field.clone()))
+            .collect::<HashMap<_, _>>();
+
+        let second = Event::new(json!([{"items": [{"b": "two"}]}]), Utc::now(), true);
+        let (batch, schema_changed) = second
+            .into_recordbatch(
+                &storage_schema,
+                false,
+                None,
+                SchemaVersion::V1,
+                &HashMap::new(),
+                false,
+            )
+            .unwrap();
+
+        assert!(schema_changed);
+        assert!(batch.column_by_name("items_list_struct").is_none());
+        let items = batch
+            .column_by_name("items")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .unwrap();
+        let item_values = items
+            .values()
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        assert!(item_values.column_by_name("a").is_some());
+        assert!(item_values.column_by_name("b").is_some());
+    }
 
     #[test]
     fn selects_existing_schema_for_compatible_v1_primitives() {
@@ -656,7 +765,7 @@ mod tests {
     #[test]
     fn series_hash_is_decoded_as_uint64_without_precision_loss() {
         let hash = u64::MAX;
-        let event = Event::new(json!({ "__series_hash_u64": hash }), Utc::now());
+        let event = Event::new(json!({ "__series_hash_u64": hash }), Utc::now(), false);
 
         let (data, fields, _) = event
             .to_data(&HashMap::new(), None, SchemaVersion::V1, false, true)
@@ -717,7 +826,7 @@ mod tests {
             .iter()
             .map(|(n, t)| (n.to_string(), Arc::new(Field::new(*n, t.clone(), true))))
             .collect();
-        let (data, fields, _) = Event::new(body, Utc::now())
+        let (data, fields, _) = Event::new(body, Utc::now(), false)
             .to_data(&schema, None, schema_version, false, infer_timestamp)
             .unwrap();
         Event::decode(data, Arc::new(Schema::new(fields.clone()))).unwrap();

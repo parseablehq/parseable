@@ -20,6 +20,7 @@ use std::thread;
 
 use crate::analytics;
 use crate::handlers;
+use crate::handlers::dataset_config::load_all_dataset_configs;
 use crate::handlers::http::about;
 use crate::handlers::http::alerts;
 use crate::handlers::http::apikeys;
@@ -131,6 +132,7 @@ impl ParseableServer for Server {
         //deprecated support for deployments < v1.0.0
         let mut parseable_json = PARSEABLE.validate_storage().await?;
         migration::run_metadata_migration(&PARSEABLE, &mut parseable_json, &None).await?;
+        load_all_dataset_configs().await?;
 
         Ok(parseable_json)
     }

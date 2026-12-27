@@ -474,6 +474,8 @@ pub struct StreamInfo {
     pub infer_timestamp: bool,
     #[serde(default = "default_data_format_id")]
     pub data_format: String,
+    #[serde(default)]
+    pub preserve_nested_json: bool,
 }
 
 impl StreamInfo {
@@ -500,6 +502,7 @@ impl StreamInfo {
             dataset_labels: metadata.dataset_labels.clone(),
             infer_timestamp: metadata.infer_timestamp,
             data_format: metadata.data_format.clone(),
+            preserve_nested_json: false,
         }
     }
 }
