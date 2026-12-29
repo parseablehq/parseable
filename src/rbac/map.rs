@@ -19,7 +19,7 @@
 use crate::handlers::TENANT_ID;
 use crate::parseable::DEFAULT_TENANT;
 use crate::rbac::role::ParseableResourceType;
-use crate::rbac::role::model::Role;
+use crate::rbac::role::model::{RlsPolicy, Role};
 use crate::rbac::user::{User, UserGroup};
 use crate::{parseable::PARSEABLE, storage::StorageMetadata};
 use std::collections::HashMap;
@@ -40,9 +40,11 @@ use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
 
 pub type Roles = HashMap<String, HashMap<String, Role>>;
+pub type RlsPolicies = HashMap<String, HashMap<String, RlsPolicy>>;
 
 pub static USERS: OnceCell<RwLock<Users>> = OnceCell::new();
 pub static ROLES: OnceCell<RwLock<Roles>> = OnceCell::new();
+pub static RLS_POLICIES: OnceCell<RwLock<RlsPolicies>> = OnceCell::new();
 pub static DEFAULT_ROLE: Lazy<RwLock<HashMap<String, Option<String>>>> =
     Lazy::new(|| RwLock::new(HashMap::new()));
 pub static SESSIONS: OnceCell<RwLock<Sessions>> = OnceCell::new();
@@ -86,6 +88,14 @@ pub fn roles() -> RwLockReadGuard<'static, Roles> {
 pub fn mut_roles() -> RwLockWriteGuard<'static, Roles> {
     ROLES.get().expect("map is set").write()
     // .expect("not poisoned")
+}
+
+pub fn rls_policies() -> RwLockReadGuard<'static, RlsPolicies> {
+    RLS_POLICIES.get().expect("RLS policy map is set").read()
+}
+
+pub fn mut_rls_policies() -> RwLockWriteGuard<'static, RlsPolicies> {
+    RLS_POLICIES.get().expect("RLS policy map is set").write()
 }
 
 pub fn sessions() -> RwLockReadGuard<'static, Sessions> {
@@ -151,6 +161,11 @@ pub fn init(metadata: &StorageMetadata) {
     let mut map = HashMap::new();
     map.insert(DEFAULT_TENANT.to_owned(), roles);
     ROLES.set(RwLock::new(map)).expect("map is only set once");
+    let mut policies = HashMap::new();
+    policies.insert(DEFAULT_TENANT.to_owned(), metadata.rls_policies.clone());
+    RLS_POLICIES
+        .set(RwLock::new(policies))
+        .expect("map is only set once");
 
     // let all_users = Users::from(users.clone());
     // let basic_users = all_users.0.iter()
@@ -198,8 +213,7 @@ pub struct Sessions {
     // map session key to user, tenant, and their permission
     active_sessions: HashMap<SessionKey, (String, String, Vec<Permission>)>,
     // map (tenant, user) to one or more session
-    // this tracks session based on session id. Not basic auth
-    // Ulid time contains expiration datetime
+    // includes cookie and BasicAuth keys, with explicit expiration times
     user_sessions: HashMap<String, UserSessionMap>,
 }
 
@@ -234,13 +248,16 @@ impl Sessions {
         {
             session
         } else {
-            return false;
+            return true;
         };
 
-        session
+        match session
             .par_iter()
-            .find_first(|(sessionid, expiry)| sessionid.eq(key) && expiry < &Utc::now())
-            .is_some()
+            .find_first(|(sessionid, _)| sessionid.eq(key))
+        {
+            Some((_, expiry)) => expiry <= &Utc::now(),
+            None => true,
+        }
     }
 
     // track new session key
@@ -256,9 +273,16 @@ impl Sessions {
         let tenant_id = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
         self.remove_expired_session(&user, tenant_id);
 
-        let sessions = self.user_sessions.entry(tenant_id.to_owned()).or_default();
-        sessions.insert(user.clone(), vec![(key.clone(), expiry)]);
-        // sessions.push((key.clone(), expiry));
+        let sessions = self
+            .user_sessions
+            .entry(tenant_id.to_owned())
+            .or_default()
+            .entry(user.clone())
+            .or_default();
+
+        sessions.retain(|(existing_key, _)| existing_key != &key);
+        sessions.push((key.clone(), expiry));
+
         self.active_sessions
             .insert(key, (user, tenant_id.to_string(), permissions));
     }
@@ -320,7 +344,14 @@ impl Sessions {
         } else {
             return;
         };
-        sessions.retain(|(_, expiry)| expiry < &now);
+        sessions.retain(|(key, expiry)| {
+            if expiry <= &now {
+                self.active_sessions.remove(key);
+                false
+            } else {
+                true
+            }
+        });
     }
 
     // get permission related to this session
@@ -610,5 +641,132 @@ mod resource_scope_tests {
         assert!(!is_llm_resource_action(Action::Query));
         assert!(is_stream_resource_action(Action::Query));
         assert!(!is_stream_resource_action(Action::QueryLLM));
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use chrono::Duration;
+
+    fn cookie() -> SessionKey {
+        SessionKey::SessionId(ulid::Ulid::new())
+    }
+
+    fn track(sessions: &mut Sessions, key: &SessionKey, expiry: DateTime<Utc>) {
+        sessions.track_new(
+            "alice".to_owned(),
+            key.clone(),
+            expiry,
+            vec![Permission::Unit(Action::All)],
+            &None,
+        );
+    }
+
+    #[test]
+    fn all_logins_remain_tracked_and_are_revoked_together() {
+        let mut sessions = Sessions::default();
+        let keys = [
+            SessionKey::BasicAuth {
+                username: "alice".to_owned(),
+                password: "test-password".to_owned(),
+            },
+            cookie(),
+            cookie(),
+        ];
+        let expiry = Utc::now() + Duration::hours(1);
+        for key in &keys {
+            track(&mut sessions, key, expiry);
+        }
+        for key in &keys {
+            assert!(!sessions.is_session_expired(key));
+        }
+
+        sessions.refresh_user_permissions("alice", DEFAULT_TENANT, &[]);
+        for key in &keys {
+            assert!(sessions.get(key).unwrap().is_empty());
+        }
+        sessions.remove_user("alice", DEFAULT_TENANT);
+        for key in &keys {
+            assert!(sessions.get(key).is_none());
+            assert!(
+                sessions
+                    .check_auth(key, Action::Query, None, None)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn repeating_a_key_updates_expiry_without_duplicate_entries() {
+        let mut sessions = Sessions::default();
+        let key = cookie();
+        track(&mut sessions, &key, Utc::now() + Duration::hours(1));
+        let expiry = Utc::now() + Duration::hours(2);
+        track(&mut sessions, &key, expiry);
+
+        assert_eq!(
+            sessions.user_sessions[DEFAULT_TENANT]["alice"],
+            vec![(key, expiry)]
+        );
+        assert_eq!(sessions.active_sessions.len(), 1);
+    }
+
+    #[test]
+    fn cleanup_evicts_expired_keys_from_both_maps_and_keeps_valid_keys() {
+        let mut sessions = Sessions::default();
+        let expired = cookie();
+        track(&mut sessions, &expired, Utc::now());
+        assert!(sessions.is_session_expired(&expired));
+
+        let valid = cookie();
+        let newest = cookie();
+        let expiry = Utc::now() + Duration::hours(1);
+        track(&mut sessions, &valid, expiry);
+        track(&mut sessions, &newest, expiry);
+
+        assert!(sessions.get(&expired).is_none());
+        assert!(
+            sessions.user_sessions[DEFAULT_TENANT]["alice"]
+                .iter()
+                .all(|(key, _)| key != &expired)
+        );
+        for key in [&valid, &newest] {
+            assert!(sessions.get(key).is_some());
+            assert!(!sessions.is_session_expired(key));
+        }
+    }
+
+    #[test]
+    fn missing_tracking_entries_fail_closed() {
+        for missing_level in 0..3 {
+            let mut sessions = Sessions::default();
+            let key = cookie();
+            track(&mut sessions, &key, Utc::now() + Duration::hours(1));
+            match missing_level {
+                0 => {
+                    sessions.user_sessions.clear();
+                }
+                1 => {
+                    sessions
+                        .user_sessions
+                        .get_mut(DEFAULT_TENANT)
+                        .unwrap()
+                        .clear();
+                }
+                _ => {
+                    sessions
+                        .user_sessions
+                        .get_mut(DEFAULT_TENANT)
+                        .unwrap()
+                        .get_mut("alice")
+                        .unwrap()
+                        .clear();
+                }
+            }
+
+            assert!(sessions.get(&key).is_some());
+            assert!(sessions.is_session_expired(&key));
+        }
     }
 }

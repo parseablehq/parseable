@@ -236,13 +236,11 @@ where
 
         let key: Result<SessionKey, Error> = extract_session_key(&mut req);
 
-        // if action is ingestion, check if tenant is correct for basic auth user
         if self.action.eq(&Action::Ingest)
             && let Ok(key) = &key
-            && let SessionKey::BasicAuth { username, password } = &key
             && let Ok((_, tenant)) = &user_and_tenant_id
             && let Some(tenant) = tenant.as_ref()
-            && !Users.validate_basic_user_tenant_id(username, password, tenant)
+            && !validate_ingest_tenant(key, tenant)
         {
             header_error = Some(actix_web::Error::from(PostError::Header(
                 crate::utils::header_parsing::ParseHeaderError::InvalidTenantId,
@@ -390,6 +388,17 @@ fn find_api_key_user(api_key_value: &str, tenant_id: &Option<String>) -> Option<
             None
         }
     })
+}
+
+fn validate_ingest_tenant(key: &SessionKey, tenant: &str) -> bool {
+    match key {
+        SessionKey::BasicAuth { username, password } => {
+            Users.validate_basic_user_tenant_id(username, password, tenant)
+        }
+        SessionKey::SessionId(_) => sessions()
+            .get_user_and_tenant_id(key)
+            .is_some_and(|(_, session_tenant)| session_tenant == tenant),
+    }
 }
 
 #[inline]
@@ -606,8 +615,12 @@ pub fn auth_resource_context(
     } else if let Some(stream) = stream {
         creds.map(|key| Users.authorize(key, action, Some(stream), None))
     } else {
-        if let Some(stream_name) = req.headers().get(STREAM_NAME_HEADER_KEY) {
-            stream = Some(stream_name.to_str().unwrap());
+        if let Some(stream_name) = req
+            .headers()
+            .get(STREAM_NAME_HEADER_KEY)
+            .and_then(|value| value.to_str().ok())
+        {
+            stream = Some(stream_name);
         }
         creds.map(|key| Users.authorize(key, action, stream, None))
     }

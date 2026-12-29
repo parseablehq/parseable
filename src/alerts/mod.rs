@@ -47,7 +47,7 @@ pub mod target;
 
 pub use crate::alerts::alert_enums::{
     AggregateFunction, AlertOperator, AlertQueryType, AlertState, AlertTask, AlertType,
-    AlertVersion, EvalConfig, LogicalOperator, NotificationState, Severity, WhereConfigOperator,
+    AlertVersion, EvalConfig, NotificationState, Severity,
 };
 pub use crate::alerts::alert_structs::{
     AlertConfig, AlertInfo, AlertRequest, AlertStateEntry, Alerts, AlertsInfo, AlertsInfoByState,
@@ -60,14 +60,17 @@ use crate::alerts::target::{NotificationConfig, TARGETS};
 use crate::handlers::http::fetch_schema;
 use crate::metastore::MetastoreError;
 use crate::parseable::{DEFAULT_TENANT, PARSEABLE, StreamNotFound};
-use crate::query::{QUERY_SESSION, resolve_stream_names};
+use crate::query::{QUERY_SESSION, resolve_stream_names, verify_read_only_plan};
 use crate::rbac::Users;
 use crate::rbac::map::{SessionKey, sessions};
+use crate::rbac::policy::require_writer_access_for_session;
 use crate::sse::{SSE_HANDLER, SSEAlertInfo, SSEEvent};
 use crate::storage;
 use crate::storage::ObjectStorageError;
 use crate::sync::alert_runtime;
-use crate::utils::{get_tenant_id_from_key, user_auth_for_datasets, user_auth_for_query};
+use crate::utils::{
+    WhereConfigOperator, get_tenant_id_from_key, user_auth_for_datasets, user_auth_for_query,
+};
 
 // these types describe the scheduled task for an alert
 pub type ScheduledTaskHandlers = (JoinHandle<()>, Receiver<()>, Sender<()>);
@@ -193,6 +196,24 @@ pub async fn user_auth_for_alert_config(
             user_auth_for_datasets(&permissions, std::slice::from_ref(dataset), &tenant_id).await
         }
     }
+}
+
+/// Alert definitions may only be created or moved onto streams where the caller has
+/// Writer-or-higher access. Reader query access, including row-policy access, is insufficient.
+pub async fn user_writer_auth_for_alert_config(
+    session: &SessionKey,
+    alert: &AlertConfig,
+) -> Result<(), actix_web::Error> {
+    let datasets = match alert.query_type {
+        AlertQueryType::Builder | AlertQueryType::Code => resolve_stream_names(&alert.query)
+            .map_err(|error| {
+                actix_web::error::ErrorBadRequest(format!("Failed to extract table names: {error}"))
+            })?,
+        AlertQueryType::Promql => alert.datasets.clone(),
+    };
+    let tenant_id = get_tenant_id_from_key(session);
+    require_writer_access_for_session(session, &tenant_id, &datasets)
+        .map_err(actix_web::error::ErrorUnauthorized)
 }
 
 impl AlertConfig {
@@ -847,6 +868,7 @@ pub async fn get_number_of_agg_exprs(
         .create_logical_plan(query)
         .await
         .map_err(|err| AlertError::CustomError(format!("Failed to parse query: {err}")))?;
+    verify_read_only_plan(&logical_plan)?;
 
     // Check if the plan structure indicates an aggregate query
     let aggregate_count = get_number_of_agg_exprs_from_plan(&logical_plan)?;
@@ -983,6 +1005,7 @@ pub async fn get_aggregate_projection(
         .create_logical_plan(query)
         .await
         .map_err(|err| AlertError::CustomError(format!("Failed to parse query: {err}")))?;
+    verify_read_only_plan(&logical_plan)?;
 
     // Check if the plan structure indicates an aggregate query
     _get_aggregate_projection(&logical_plan)

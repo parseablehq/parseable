@@ -339,8 +339,8 @@ async fn get_trace_detail_with_target(
     let start_time = parse_timestamp(start_time)?;
     let end_time = parse_timestamp(end_time)?;
 
-    // Query ranges are minute-aligned internally. Include the minute containing
-    // the final span so traces contained in one minute are not truncated.
+    // Query end bounds are exclusive. Include the minute after the final span so
+    // single-span traces and spans sharing the final timestamp are not truncated.
     let records = execute_trace_query(
         "traces/detail",
         target,
@@ -513,6 +513,75 @@ fn build_trace_list_sql(
     let source_filter = build_trace_source_filter(context, conditions, "t");
     let result_filter = option.result_filter();
     let (sort_column, sort_direction) = sort_by.order_by();
+
+    if matches!(option, TraceListOption::Traces) {
+        return format!(
+            r#"WITH filtered_items AS (
+  SELECT
+    t."service.name",
+    t."span_name",
+    t."span_duration_ns",
+    t."span_trace_id",
+    t."span_span_id",
+    t."span_start_time_unix_nano",
+    t."span_start_time_unix_nano_epoch",
+    t."p_timestamp",
+    t."span_parent_span_id",
+    COUNT(DISTINCT t."span_span_id") OVER (
+      PARTITION BY t."span_trace_id"
+    ) AS total_span_count
+  FROM {table} t
+  WHERE {source_filter}
+),
+matched_traces AS (
+  SELECT *
+  FROM filtered_items
+  WHERE COALESCE("span_parent_span_id", '') = ''
+),
+paged_traces AS (
+  SELECT DISTINCT
+    "service.name",
+    "span_name",
+    "span_duration_ns",
+    "span_trace_id",
+    "span_span_id",
+    "span_start_time_unix_nano",
+    "span_start_time_unix_nano_epoch",
+    "p_timestamp",
+    total_span_count
+  FROM matched_traces
+  ORDER BY {sort_column} {sort_direction}, "span_start_time_unix_nano_epoch" DESC, "span_span_id" ASC
+  OFFSET {offset}
+  LIMIT {limit}
+),
+trace_errors AS (
+  SELECT
+    m."span_trace_id",
+    COUNT(DISTINCT CASE WHEN s."span_status_code" = 2 THEN s."span_span_id" END) AS error_count
+  FROM (
+    SELECT DISTINCT "span_trace_id"
+    FROM paged_traces
+  ) m
+  INNER JOIN {table} s ON s."span_trace_id" = m."span_trace_id"
+  GROUP BY m."span_trace_id"
+)
+SELECT DISTINCT
+  m."service.name",
+  m."span_name",
+  m."span_duration_ns",
+  m."span_trace_id",
+  m."span_span_id",
+  m."span_start_time_unix_nano",
+  m."span_start_time_unix_nano_epoch",
+  m."p_timestamp",
+  m.total_span_count,
+  e.error_count
+FROM paged_traces m
+INNER JOIN trace_errors e ON e."span_trace_id" = m."span_trace_id"
+ORDER BY {sort_column} {sort_direction}, "span_start_time_unix_nano_epoch" DESC, "span_span_id" ASC"#
+        );
+    }
+
     format!(
         r#"WITH trace_stats AS (
   SELECT
@@ -738,12 +807,13 @@ async fn execute_trace_query(
 
     match target {
         TraceQueryTarget::Local(credentials) => {
-            let (records, _) = get_records_and_fields(&request, &credentials, tenant_id)
-                .await
-                .map_err(|error| {
-                    error!("traces/{query_name} query failed: {error:?}");
-                    TraceError::Query(error)
-                })?;
+            let (records, _, _query_admission) =
+                get_records_and_fields(&request, &credentials, tenant_id)
+                    .await
+                    .map_err(|error| {
+                        error!("traces/{query_name} query failed: {error:?}");
+                        TraceError::Query(error)
+                    })?;
             let records = records.unwrap_or_default();
             let records = record_batches_to_json(&records)
                 .map_err(|error| TraceError::BadRequest(error.to_string()))?;
@@ -852,6 +922,126 @@ mod tests {
         assert!(sql.contains("error_count > 0 AND span_status_code = 2"));
         assert!(sql.contains("ORDER BY total_span_count DESC"));
         assert!(sql.contains("OFFSET 20\nLIMIT 10"));
+    }
+
+    #[test]
+    fn trace_list_preserves_sub_minute_bounds() {
+        let range =
+            TimeRange::parse_human_time("2026-12-17T09:50:40.123Z", "2026-12-17T09:50:50.456Z")
+                .unwrap();
+        let context = TraceSqlContext::new("traces", "p_timestamp", &range, None);
+
+        assert_eq!(
+            context.filter("t"),
+            "t.\"p_timestamp\" >= TIMESTAMP '2026-12-17T09:50:40.123+00:00' AND t.\"p_timestamp\" <= TIMESTAMP '2026-12-17T09:50:50.456+00:00'"
+        );
+    }
+
+    #[tokio::test]
+    async fn trace_list_calculates_errors_after_filtering_and_pagination() {
+        use std::sync::Arc;
+
+        use datafusion::{
+            arrow::{
+                array::{Int64Array, StringArray, TimestampMillisecondArray},
+                datatypes::{DataType, Field, Schema, TimeUnit},
+                record_batch::RecordBatch,
+            },
+            datasource::MemTable,
+            prelude::SessionContext,
+        };
+
+        let timestamp = DateTime::parse_from_rfc3339("2026-01-01T00:30:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("service.name", DataType::Utf8, false),
+            Field::new("span_name", DataType::Utf8, false),
+            Field::new("span_duration_ns", DataType::Int64, false),
+            Field::new("span_trace_id", DataType::Utf8, false),
+            Field::new("span_span_id", DataType::Utf8, false),
+            Field::new("span_start_time_unix_nano", DataType::Utf8, false),
+            Field::new("span_start_time_unix_nano_epoch", DataType::Int64, false),
+            Field::new(
+                "p_timestamp",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("span_status_code", DataType::Int64, false),
+            Field::new("span_parent_span_id", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["svc"; 5])),
+                Arc::new(StringArray::from(vec![
+                    "root-a", "child-a", "child-a", "root-b", "child-b",
+                ])),
+                Arc::new(Int64Array::from(vec![600, 100, 100, 700, 100])),
+                Arc::new(StringArray::from(vec![
+                    "trace-a", "trace-a", "trace-a", "trace-b", "trace-b",
+                ])),
+                Arc::new(StringArray::from(vec![
+                    "root-a", "error-a", "error-a", "root-b", "error-b",
+                ])),
+                Arc::new(StringArray::from(vec!["2026-01-01T00:30:00"; 5])),
+                Arc::new(Int64Array::from(vec![300, 301, 301, 200, 201])),
+                Arc::new(TimestampMillisecondArray::from(vec![timestamp; 5])),
+                Arc::new(Int64Array::from(vec![0, 2, 2, 0, 2])),
+                Arc::new(StringArray::from(vec![
+                    "", "root-a", "root-a", "", "root-b",
+                ])),
+            ],
+        )
+        .unwrap();
+        let table = MemTable::try_new(schema, vec![vec![batch]]).unwrap();
+        let query_context = SessionContext::new();
+        query_context
+            .register_table("traces", Arc::new(table))
+            .unwrap();
+
+        let condition = "\"span_duration_ns\" >= 500".to_string();
+        let sql = build_trace_list_sql(
+            &context(None),
+            &Some(condition.clone()),
+            TraceListOption::Traces,
+            TraceSortBy::MostRecent,
+            0,
+            1,
+        );
+        let batches = query_context
+            .sql(&sql)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        let result = batches.iter().find(|batch| batch.num_rows() > 0).unwrap();
+        let trace_ids = result
+            .column_by_name("span_trace_id")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let total_span_counts = result
+            .column_by_name("total_span_count")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let error_counts = result
+            .column_by_name("error_count")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+
+        assert_eq!(trace_ids.value(0), "trace-a");
+        assert_eq!(total_span_counts.value(0), 1);
+        assert_eq!(error_counts.value(0), 1);
+        assert!(sql.find("LIMIT 1").unwrap() < sql.find("trace_errors AS").unwrap());
+        assert_eq!(sql.matches(&condition).count(), 1);
     }
 
     #[test]

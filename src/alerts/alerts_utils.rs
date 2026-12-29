@@ -29,8 +29,8 @@ use tracing::trace;
 
 use crate::{
     alerts::{
-        AlertTrait, LogicalOperator, WhereConfigOperator,
-        alert_structs::{AlertQueryResult, ConditionConfig, Conditions, GroupResult},
+        AlertTrait,
+        alert_structs::{AlertQueryResult, GroupResult},
         resolve_alert_output_layout,
     },
     handlers::http::{
@@ -39,9 +39,10 @@ use crate::{
     },
     option::Mode,
     parseable::PARSEABLE,
-    query::{QUERY_SESSION, execute, resolve_stream_names},
+    query::{QUERY_SESSION, execute, resolve_stream_names, verify_read_only_plan},
     tenants::TENANT_METADATA,
     utils::time::TimeRange,
+    utils::{ConditionConfig, Conditions, LogicalOperator, WhereConfigOperator},
 };
 
 use super::{ALERTS, AlertError, AlertOperator, AlertState};
@@ -118,13 +119,15 @@ async fn execute_local_query(
         .map_err(|err| AlertError::CustomError(format!("Failed to create streams: {err}")))?;
 
     let raw_logical_plan = session_state.create_logical_plan(query).await?;
+    verify_read_only_plan(&raw_logical_plan)?;
     let query = crate::query::Query {
         raw_logical_plan: raw_logical_plan.clone(),
         time_range: time_range.clone(),
         filter_tag: None,
+        mandatory_filters: HashMap::new(),
     };
 
-    let (records, _) = execute(query, false, tenant_id)
+    let (records, _, _query_admission) = execute(query, false, tenant_id)
         .await
         .map_err(|err| AlertError::CustomError(format!("Failed to execute query: {err}")))?;
 
@@ -154,6 +157,7 @@ async fn execute_remote_query(
         .catalog
         .default_schema = tenant_id.as_deref().unwrap_or("public").to_owned();
     let raw_logical_plan = session_state.create_logical_plan(query).await?;
+    verify_read_only_plan(&raw_logical_plan)?;
 
     let query_request = Query {
         query: query.to_string(),
@@ -687,7 +691,7 @@ impl Display for ValueType {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::alerts::{WhereConfigOperator, resolve_alert_output_layout};
+    use crate::{alerts::resolve_alert_output_layout, utils::WhereConfigOperator};
     use datafusion::prelude::SessionContext;
 
     const WRAPPED_AGGREGATE_QUERY: &str = r#"

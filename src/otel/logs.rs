@@ -164,7 +164,10 @@ fn category_from_body(body_str: &str) -> &'static str {
 /// this function flattens the `LogRecord` object
 /// and returns a `Map` of the flattened json
 /// this function is called recursively for each log record object in the otel logs
-pub fn flatten_log_record(log_record: &LogRecord) -> Map<String, Value> {
+pub fn flatten_log_record(
+    log_record: &LogRecord,
+    preserve_nested_json: bool,
+) -> Map<String, Value> {
     let mut log_record_json = Map::from_iter([
         (
             "time_unix_nano".into(),
@@ -185,7 +188,7 @@ pub fn flatten_log_record(log_record: &LogRecord) -> Map<String, Value> {
 
     if log_record.body.is_some() {
         let body = &log_record.body;
-        let body_json = collect_json_from_values(body, "body");
+        let body_json = collect_json_from_values(body, "body", preserve_nested_json);
         for (key, value) in &body_json {
             // Always insert the original body field as is
             log_record_json.insert(key.clone(), value.clone());
@@ -221,7 +224,11 @@ pub fn flatten_log_record(log_record: &LogRecord) -> Map<String, Value> {
         }
     }
 
-    insert_attributes(&mut log_record_json, &log_record.attributes);
+    insert_attributes(
+        &mut log_record_json,
+        &log_record.attributes,
+        preserve_nested_json,
+    );
 
     // Insert after attributes so a client-sent "p_log_category" cannot override
     log_record_json.extend([
@@ -243,7 +250,11 @@ pub fn flatten_log_record(log_record: &LogRecord) -> Map<String, Value> {
 
 /// this function flattens the `ScopeLogs` object
 /// and returns a `Vec` of `Map` of the flattened json
-fn flatten_scope_log(scope_log: &ScopeLogs, tenant_id: &str) -> Vec<Map<String, Value>> {
+fn flatten_scope_log(
+    scope_log: &ScopeLogs,
+    tenant_id: &str,
+    preserve_nested_json: bool,
+) -> Vec<Map<String, Value>> {
     let mut vec_scope_log_json = Vec::new();
     let mut scope_log_json = Map::new();
     if let Some(scope) = &scope_log.scope {
@@ -252,7 +263,7 @@ fn flatten_scope_log(scope_log: &ScopeLogs, tenant_id: &str) -> Vec<Map<String, 
             "scope_version".to_string(),
             Value::String(scope.version.clone()),
         );
-        insert_attributes(&mut scope_log_json, &scope.attributes);
+        insert_attributes(&mut scope_log_json, &scope.attributes, preserve_nested_json);
         scope_log_json.insert(
             "scope_dropped_attributes_count".to_string(),
             Value::Number(scope.dropped_attributes_count.into()),
@@ -264,7 +275,7 @@ fn flatten_scope_log(scope_log: &ScopeLogs, tenant_id: &str) -> Vec<Map<String, 
     );
 
     for log_record in &scope_log.log_records {
-        let log_record_json = flatten_log_record(log_record);
+        let log_record_json = flatten_log_record(log_record, preserve_nested_json);
         let mut combined_json = scope_log_json.clone();
         combined_json.extend(log_record_json);
         vec_scope_log_json.push(combined_json);
@@ -283,6 +294,7 @@ fn process_resource_logs<T>(
     get_scope_logs: fn(&T) -> &[ScopeLogs],
     get_schema_url: fn(&T) -> &str,
     tenant_id: &str,
+    preserve_nested_json: bool,
 ) -> Vec<Value>
 where
     T: std::fmt::Debug,
@@ -294,7 +306,11 @@ where
 
         // Process resource attributes if present
         if let Some(resource) = get_resource(resource_log) {
-            insert_attributes(&mut resource_log_json, &resource.attributes);
+            insert_attributes(
+                &mut resource_log_json,
+                &resource.attributes,
+                preserve_nested_json,
+            );
             resource_log_json.insert(
                 "resource_dropped_attributes_count".to_string(),
                 Value::Number(resource.dropped_attributes_count.into()),
@@ -305,7 +321,11 @@ where
         let scope_logs = get_scope_logs(resource_log);
 
         for scope_log in scope_logs {
-            vec_resource_logs_json.extend(flatten_scope_log(scope_log, tenant_id));
+            vec_resource_logs_json.extend(flatten_scope_log(
+                scope_log,
+                tenant_id,
+                preserve_nested_json,
+            ));
         }
 
         resource_log_json.insert(
@@ -322,31 +342,43 @@ where
     vec_otel_json
 }
 
-pub fn flatten_otel_protobuf(message: &ExportLogsServiceRequest, tenant_id: &str) -> Vec<Value> {
+pub fn flatten_otel_protobuf(
+    message: &ExportLogsServiceRequest,
+    tenant_id: &str,
+    preserve_nested_json: bool,
+) -> Vec<Value> {
     process_resource_logs(
         &message.resource_logs,
         |record| record.resource.as_ref(),
         |record| &record.scope_logs,
         |record| &record.schema_url,
         tenant_id,
+        preserve_nested_json,
     )
 }
 
 /// this function performs the custom flattening of the otel logs
 /// and returns a `Vec` of `Value::Object` of the flattened json
-pub fn flatten_otel_logs(message: &LogsData, tenant_id: &str) -> Vec<Value> {
+pub fn flatten_otel_logs(
+    message: &LogsData,
+    tenant_id: &str,
+    preserve_nested_json: bool,
+) -> Vec<Value> {
     process_resource_logs(
         &message.resource_logs,
         |record| record.resource.as_ref(),
         |record| &record.scope_logs,
         |record| &record.schema_url,
         tenant_id,
+        preserve_nested_json,
     )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_severity;
+    use super::{flatten_otel_logs, normalize_severity};
+    use crate::parseable::DEFAULT_TENANT;
+    use opentelemetry_proto::tonic::logs::v1::LogsData;
 
     #[test]
     fn derives_severity_text_from_number_when_missing() {
@@ -381,5 +413,54 @@ mod tests {
     #[test]
     fn preserves_provided_severity_fields() {
         assert_eq!(normalize_severity(18, "error"), (18, "error".to_string()));
+    }
+
+    #[test]
+    fn preserves_nested_otel_log_attributes_only_when_enabled() {
+        let logs: LogsData = serde_json::from_value(serde_json::json!({
+            "resourceLogs": [{
+                "scopeLogs": [{
+                    "logRecords": [{
+                        "attributes": [
+                            {
+                                "key": "request",
+                                "value": {
+                                    "kvlistValue": {
+                                        "values": [{
+                                            "key": "method",
+                                            "value": {"stringValue": "GET"}
+                                        }]
+                                    }
+                                }
+                            },
+                            {
+                                "key": "tags",
+                                "value": {
+                                    "arrayValue": {
+                                        "values": [
+                                            {"stringValue": "one"},
+                                            {"stringValue": "two"}
+                                        ]
+                                    }
+                                }
+                            }
+                        ]
+                    }]
+                }]
+            }]
+        }))
+        .unwrap();
+
+        let preserved = flatten_otel_logs(&logs, DEFAULT_TENANT, true);
+        let legacy = flatten_otel_logs(&logs, DEFAULT_TENANT, false);
+
+        assert_eq!(
+            preserved[0]["request"],
+            serde_json::json!({"method": "GET"})
+        );
+        assert_eq!(preserved[0]["tags"], serde_json::json!(["one", "two"]));
+        assert_eq!(legacy[0]["method"], serde_json::json!("GET"));
+        assert_eq!(legacy[0]["tags"], serde_json::json!(r#"["one","two"]"#));
+        assert!(legacy[0].get("request").is_none());
     }
 }

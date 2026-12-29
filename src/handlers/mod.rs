@@ -25,8 +25,8 @@ use tracing::warn;
 use crate::event::format::LogSource;
 
 pub mod airplane;
+pub mod dataset_config;
 pub mod http;
-pub mod livetail;
 
 pub const STREAM_NAME_HEADER_KEY: &str = "x-p-stream";
 pub const LOG_SOURCE_KEY: &str = "x-p-log-source";
@@ -43,6 +43,7 @@ pub const DATASET_TAG_KEY: &str = "x-p-dataset-tag";
 pub const DATASET_TAGS_KEY: &str = "x-p-dataset-tags";
 pub const DATASET_LABELS_KEY: &str = "x-p-dataset-labels";
 pub const INFER_TIMESTAMP_KEY: &str = "x-p-infer-timestamp";
+pub const PRESERVE_NESTED_JSON_HEADER: &str = "x-p-preserve-nested-json";
 pub const TENANT_ID: &str = "x-p-tenant";
 const COOKIE_AGE_DAYS: usize = 7;
 const SESSION_COOKIE_NAME: &str = "session";
@@ -102,10 +103,10 @@ pub enum DatasetTag {
     ServiceMap,
 }
 
-impl TryFrom<&str> for DatasetTag {
-    type Error = &'static str;
+impl core::str::FromStr for DatasetTag {
+    type Err = &'static str;
 
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
             "agent-observability" => Ok(DatasetTag::AgentObservability),
             "k8s-observability" => Ok(DatasetTag::K8sObservability),
@@ -148,7 +149,7 @@ pub fn parse_dataset_tags(header_value: &str) -> Vec<DatasetTag> {
             if trimmed.is_empty() {
                 None
             } else {
-                match DatasetTag::try_from(trimmed) {
+                match trimmed.parse::<DatasetTag>() {
                     Ok(tag) => Some(tag),
                     Err(err) => {
                         warn!("Invalid dataset tag '{trimmed}': {err}");

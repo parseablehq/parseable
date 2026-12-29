@@ -29,7 +29,7 @@ use crate::{
         alert_traits::AlertTrait,
         alert_types::ThresholdAlert,
         target::Retry,
-        user_auth_for_alert_config,
+        user_auth_for_alert_config, user_writer_auth_for_alert_config,
     },
     metastore::metastore_traits::MetastoreObject,
     parseable::PARSEABLE,
@@ -305,6 +305,8 @@ pub async fn post_internal(
     };
 
     alert.notification_config.times = Retry::Finite(times);
+
+    user_writer_auth_for_alert_config(session_key, &alert).await?;
 
     let threshold_alert;
     let alert: &dyn AlertTrait = match &alert.alert_type {
@@ -637,13 +639,16 @@ pub async fn modify_alert_internal(
 
     // Validate and prepare the new alert
     let alert = alerts.get_alert_by_id(alert_id, tenant_id).await?;
-    user_auth_for_alert_config(session_key, &alert.to_alert_config()).await?;
+    let existing_config = alert.to_alert_config();
+    user_writer_auth_for_alert_config(session_key, &existing_config).await?;
+    user_auth_for_alert_config(session_key, &existing_config).await?;
 
     let mut new_config = alert_request.into(tenant_id.clone()).await?;
     if &new_config.alert_type != alert.get_alert_type() {
         return Err(AlertError::InvalidAlertModifyRequest);
     }
 
+    user_writer_auth_for_alert_config(session_key, &new_config).await?;
     user_auth_for_alert_config(session_key, &new_config).await?;
 
     // Calculate notification config

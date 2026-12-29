@@ -119,11 +119,10 @@ pub async fn ingest(
         .and_then(|h| h.to_str().ok())
         .map_or(TelemetryType::default(), TelemetryType::from);
 
-    let extract_log = req.headers().get(EXTRACT_LOG_KEY).and_then(|h| {
-        h.to_str()
-            .ok()
-            .map_or_else(|| None, |h| Some(h.to_string()))
-    });
+    let extract_log = req
+        .headers()
+        .get(EXTRACT_LOG_KEY)
+        .and_then(|h| h.to_str().ok().map(ToString::to_string));
 
     if matches!(
         log_source,
@@ -227,7 +226,7 @@ pub async fn ingest_internal_stream(
     p_custom_fields.insert(USER_AGENT_KEY.to_string(), "parseable".to_string());
     p_custom_fields.insert(FORMAT_KEY.to_string(), LogSource::Json.to_string());
     // For internal streams, use old schema
-    format::json::Event::new(json.into_inner(), Utc::now())
+    format::json::Event::new(json.into_inner(), Utc::now(), false)
         .into_event(
             stream_name,
             size as u64,
@@ -530,6 +529,7 @@ pub async fn post_event(
 pub async fn push_logs_unchecked(
     batches: RecordBatch,
     stream_name: &str,
+    tenant_id: &Option<String>,
 ) -> Result<event::Event, PostError> {
     let unchecked_event = event::Event {
         rb: batches,
@@ -542,7 +542,7 @@ pub async fn push_logs_unchecked(
         custom_partition_values: HashMap::new(), // should be an empty map for unchecked push
         stream_type: StreamType::UserDefined,
         telemetry_type: TelemetryType::Logs,
-        tenant_id: None,
+        tenant_id: tenant_id.clone(),
     };
     unchecked_event.process_unchecked()?;
 
@@ -817,7 +817,7 @@ mod tests {
             "b": "hello",
         });
 
-        let (rb, _) = json::Event::new(json, Utc::now())
+        let (rb, _) = json::Event::new(json, Utc::now(), false)
             .into_recordbatch(
                 &HashMap::default(),
                 false,
@@ -852,7 +852,7 @@ mod tests {
             "c": null
         });
 
-        let (rb, _) = json::Event::new(json, Utc::now())
+        let (rb, _) = json::Event::new(json, Utc::now(), false)
             .into_recordbatch(
                 &HashMap::default(),
                 false,
@@ -891,7 +891,7 @@ mod tests {
             .into_iter(),
         );
 
-        let (rb, _) = json::Event::new(json, Utc::now())
+        let (rb, _) = json::Event::new(json, Utc::now(), false)
             .into_recordbatch(
                 &schema,
                 false,
@@ -931,7 +931,7 @@ mod tests {
         );
 
         assert!(
-            json::Event::new(json, Utc::now())
+            json::Event::new(json, Utc::now(), false)
                 .into_recordbatch(
                     &schema,
                     false,
@@ -957,7 +957,7 @@ mod tests {
             .into_iter(),
         );
 
-        let (rb, _) = json::Event::new(json, Utc::now())
+        let (rb, _) = json::Event::new(json, Utc::now(), false)
             .into_recordbatch(
                 &schema,
                 false,
@@ -990,7 +990,7 @@ mod tests {
             },
         ]);
 
-        let (rb, _) = json::Event::new(json, Utc::now())
+        let (rb, _) = json::Event::new(json, Utc::now(), false)
             .into_recordbatch(
                 &HashMap::default(),
                 false,
@@ -1045,7 +1045,7 @@ mod tests {
             },
         ]);
 
-        let (rb, _) = json::Event::new(json, Utc::now())
+        let (rb, _) = json::Event::new(json, Utc::now(), false)
             .into_recordbatch(
                 &HashMap::default(),
                 false,
@@ -1101,7 +1101,7 @@ mod tests {
             .into_iter(),
         );
 
-        let (rb, _) = json::Event::new(json, Utc::now())
+        let (rb, _) = json::Event::new(json, Utc::now(), false)
             .into_recordbatch(
                 &schema,
                 false,
@@ -1148,7 +1148,7 @@ mod tests {
             .into_iter(),
         );
 
-        let (rb, _) = json::Event::new(json, Utc::now())
+        let (rb, _) = json::Event::new(json, Utc::now(), false)
             .into_recordbatch(
                 &schema,
                 false,
@@ -1189,7 +1189,7 @@ mod tests {
             },
         ]);
 
-        let (rb, _) = json::Event::new(json, Utc::now())
+        let (rb, _) = json::Event::new(json, Utc::now(), false)
             .into_recordbatch(
                 &HashMap::default(),
                 false,
@@ -1268,7 +1268,7 @@ mod tests {
             },
         ]);
 
-        let (rb, _) = json::Event::new(json, Utc::now())
+        let (rb, _) = json::Event::new(json, Utc::now(), false)
             .into_recordbatch(
                 &HashMap::default(),
                 false,

@@ -32,6 +32,9 @@ pub fn get_ssl_acceptor(
 ) -> anyhow::Result<Option<ServerConfig>> {
     match (tls_cert, tls_key) {
         (Some(cert), Some(key)) => {
+            // Keep this consistent with the process-wide Ring provider installed
+            // in main. Rustls has no non-deprecated Ring provider constructor.
+            #[allow(deprecated)]
             let provider = Arc::new(rustls::crypto::ring::default_provider());
             let server_config = ServerConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()?

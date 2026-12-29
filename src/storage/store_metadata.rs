@@ -24,6 +24,7 @@ use std::{
 
 use bytes::Bytes;
 use once_cell::sync::OnceCell;
+use relative_path::RelativePathBuf;
 use std::io;
 
 use crate::{
@@ -31,10 +32,10 @@ use crate::{
     option::Mode,
     parseable::{JOIN_COMMUNITY, PARSEABLE},
     rbac::{
-        role::model::Role,
+        role::model::{RlsPolicy, Role},
         user::{User, UserGroup},
     },
-    storage::{ObjectStorageError, object_storage::parseable_json_path},
+    storage::{ObjectStorageError, SETTINGS_ROOT_DIRECTORY, object_storage::parseable_json_path},
     tenants::Service,
     utils::uid,
 };
@@ -89,6 +90,8 @@ pub struct StorageMetadata {
     #[serde(default)]
     pub roles: HashMap<String, Role>,
     #[serde(default)]
+    pub rls_policies: HashMap<String, RlsPolicy>,
+    #[serde(default)]
     pub default_role: Option<String>,
     pub suspended_services: Option<HashSet<Service>>,
     pub global_query_auth: Option<String>,
@@ -121,6 +124,7 @@ impl Default for StorageMetadata {
             user_groups: Vec::new(),
             streams: Vec::new(),
             roles: HashMap::default(),
+            rls_policies: HashMap::default(),
             default_role: None,
             suspended_services: None,
             global_query_auth: None,
@@ -177,6 +181,7 @@ pub async fn resolve_parseable_metadata(
     let env_change = determine_environment(staging_metadata, remote_metadata);
 
     let (mut metadata, overwrite_staging, overwrite_remote) = process_env_change(env_change)?;
+    check_data_format(parseable_metadata.is_some()).await?;
 
     metadata.server_mode = PARSEABLE.options.mode;
 
@@ -188,6 +193,58 @@ pub async fn resolve_parseable_metadata(
     }
 
     Ok(metadata)
+}
+
+/// Path of the deployment's data format setting: `.settings/data_format.json`.
+pub fn data_format_settings_path() -> RelativePathBuf {
+    RelativePathBuf::from_iter([SETTINGS_ROOT_DIRECTORY, DATA_FORMAT_SETTINGS_FILE])
+}
+
+const DATA_FORMAT_SETTINGS_FILE: &str = "data_format.json";
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct DataFormatSettings {
+    data_format: String,
+}
+
+/// A deployment stores all its data in one format; changing `P_DATA_FORMAT` on
+/// an existing deployment is not supported. The format is recorded in
+/// `.settings/data_format.json` the first time a node starts; an existing
+/// deployment without that file was written in the default format.
+pub async fn check_data_format(existing_deployment: bool) -> Result<(), ObjectStorageError> {
+    let store = PARSEABLE.storage.get_object_store();
+    let path = data_format_settings_path();
+    let configured = crate::parseable::data_format::deployment_data_format();
+    let stored = match store.get_object(&path, &None).await {
+        Ok(bytes) => {
+            serde_json::from_slice::<DataFormatSettings>(&bytes)
+                .map_err(|e| ObjectStorageError::UnhandledError(Box::new(e)))?
+                .data_format
+        }
+        Err(ObjectStorageError::NoSuchKey(_)) => {
+            let data_format = if existing_deployment {
+                crate::parseable::data_format::default_data_format_id()
+            } else {
+                configured.clone()
+            };
+            let body = serde_json::to_vec(&DataFormatSettings {
+                data_format: data_format.clone(),
+            })
+            .map_err(|e| ObjectStorageError::UnhandledError(Box::new(e)))?;
+            store.put_object(&path, body.into(), &None).await?;
+            data_format
+        }
+        Err(e) => return Err(e),
+    };
+    if stored == configured {
+        return Ok(());
+    }
+    Err(ObjectStorageError::UnhandledError(
+        format!(
+            "Incorrect data format: this deployment stores data as '{stored}', but P_DATA_FORMAT is '{configured}'. Changing the data format of an existing deployment is not supported; set P_DATA_FORMAT={stored} and restart the server."
+        )
+        .into(),
+    ))
 }
 
 fn process_env_change(

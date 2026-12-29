@@ -20,8 +20,9 @@
 //!
 //! Ingestors infer types independently. Before converting arrow files to parquet they ask
 //! a single authority (the querier, or Prism) which type each new field has. The authority
-//! keeps a write-once name registry per stream; a later conflicting type is written under
-//! `<name>_<typesuffix>`, the same rule the ingest-time conflict path uses.
+//! keeps a registry per stream: scalar types are write-once, compatible nested shapes widen,
+//! and a genuinely conflicting type is written under `<name>_<typesuffix>`, the same rule the
+//! ingest-time conflict path uses.
 //! See `docs/schema-resolution/` for the design.
 
 pub mod authority;

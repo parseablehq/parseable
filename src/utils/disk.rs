@@ -19,6 +19,7 @@
 use std::path::Path;
 
 use sysinfo::Disks;
+use tracing::error;
 
 #[derive(Clone, Copy)]
 pub struct DiskUtil {
@@ -29,7 +30,13 @@ pub struct DiskUtil {
 
 pub fn disk_usage_for_path(path: &Path) -> Option<DiskUtil> {
     let path = path.canonicalize().ok()?;
-    let mut disks = Disks::new_with_refreshed_list();
+    let mut disks = match Disks::new_with_refreshed_list() {
+        Ok(d) => d,
+        Err(e) => {
+            error!("{e}");
+            return None;
+        }
+    };
     // Prefer the most specific mount point containing the requested path.
     disks.sort_by_key(|disk| disk.mount_point().as_os_str().len());
     disks.reverse();

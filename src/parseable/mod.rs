@@ -53,6 +53,7 @@ use crate::{
     },
     handlers::{
         DatasetTag, TelemetryType,
+        dataset_config::load_dataset_config,
         http::{
             ingest::PostError,
             logstream::error::{CreateStreamError, StreamError},
@@ -70,7 +71,7 @@ use crate::{
     option::Mode,
     rbac::{
         Users,
-        map::{mut_roles, mut_users, write_user_groups},
+        map::{mut_rls_policies, mut_roles, mut_users, write_user_groups},
     },
     static_schema::{StaticSchema, convert_static_schema_to_arrow_schema},
     storage::{
@@ -82,8 +83,9 @@ use crate::{
     validator,
 };
 
+pub mod data_format;
 mod staging;
-mod streams;
+pub mod streams;
 
 /// File extension for arrow files in staging
 const ARROW_FILE_EXTENSION: &str = "arrows";
@@ -96,6 +98,10 @@ const ARROW_PART_FILE_SUFFIX: &str = ".arrows.part";
 
 /// Filename suffix for incomplete Parquet files.
 const PARQUET_PART_FILE_SUFFIX: &str = ".parquet.part";
+
+/// Extension added to a staged data file once it is in the manifest. Queries and
+/// uploads skip it; it stays on disk only until its field stats are calculated.
+pub(crate) const UPLOADED_FILE_EXTENSION: &str = "uploaded";
 
 /// Name of a Stream
 /// NOTE: this used to be a struct, flattened out for simplicity
@@ -486,9 +492,10 @@ impl Parseable {
         if !streams.contains(stream_name) {
             return Ok(false);
         }
-        let (stream_metadata_bytes, schema_bytes) = try_join!(
+        let (stream_metadata_bytes, schema_bytes, _) = try_join!(
             storage.create_stream_from_ingestor(stream_name, tenant_id),
-            storage.create_schema_from_metastore(stream_name, tenant_id)
+            storage.create_schema_from_metastore(stream_name, tenant_id),
+            load_dataset_config(stream_name, tenant_id)
         )?;
         let stream_metadata = if stream_metadata_bytes.is_empty() {
             ObjectStoreFormat::default()
@@ -524,6 +531,12 @@ impl Parseable {
         let dataset_tags = stream_metadata.dataset_tags;
         let dataset_labels = stream_metadata.dataset_labels;
         let infer_timestamp = stream_metadata.infer_timestamp;
+        let data_format = stream_metadata.data_format;
+        // Fail loudly rather than write a dataset in a format it was not created with.
+        data_format::resolve(&data_format).map_err(|err| StreamError::Custom {
+            msg: format!("Cannot load dataset {stream_name}: {err}"),
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+        })?;
         let mut metadata = LogStreamMetadata::new(
             created_at,
             time_partition,
@@ -540,6 +553,7 @@ impl Parseable {
             infer_timestamp,
         );
 
+        metadata.data_format = data_format;
         // Set hot tier fields from the stored metadata
         metadata.hot_tier_enabled = hot_tier_enabled;
         metadata.hot_tier.clone_from(&hot_tier);
@@ -964,6 +978,7 @@ impl Parseable {
         if stream_type != StreamType::Internal {
             validator::stream_name(&stream_name, stream_type)?;
         }
+        let data_format = creation_data_format(stream_type);
         // Proceed to create log stream if it doesn't exist
         let storage = self.storage.get_object_store();
 
@@ -986,6 +1001,7 @@ impl Parseable {
             dataset_tags: dataset_tags.clone(),
             dataset_labels: dataset_labels.clone(),
             infer_timestamp,
+            data_format: data_format.clone(),
             ..Default::default()
         };
 
@@ -1004,7 +1020,7 @@ impl Parseable {
                     static_schema.insert(field_name, field);
                 }
 
-                let metadata = LogStreamMetadata::new(
+                let mut metadata = LogStreamMetadata::new(
                     created_at,
                     time_partition.to_owned(),
                     time_partition_limit,
@@ -1019,6 +1035,7 @@ impl Parseable {
                     dataset_labels,
                     infer_timestamp,
                 );
+                metadata.data_format = data_format;
                 let ingestor_id = INGESTOR_META
                     .get()
                     .map(|ingestor_metadata| ingestor_metadata.get_node_id());
@@ -1307,6 +1324,7 @@ impl Parseable {
 
         // delete roles
         mut_roles().remove(tenant_id);
+        mut_rls_policies().remove(tenant_id);
 
         // delete user group
         write_user_groups().remove(tenant_id);
@@ -1467,6 +1485,16 @@ pub fn validate_custom_partition(custom_partition: &str) -> Result<(), CreateStr
     }
 
     Ok(())
+}
+
+/// User datasets take the deployment's data format; internal datasets stay on the
+/// default so every build can read them.
+fn creation_data_format(stream_type: StreamType) -> String {
+    if stream_type == StreamType::Internal {
+        data_format::default_data_format_id()
+    } else {
+        data_format::deployment_data_format()
+    }
 }
 
 #[cfg(test)]
