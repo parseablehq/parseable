@@ -344,6 +344,12 @@ pub trait Metastore: std::fmt::Debug + Send + Sync {
         &self,
         tenant_id: &Option<String>,
     ) -> Result<HashSet<String>, MetastoreError>;
+    /// Whether `list_streams` would contain `stream_name`, without listing every stream
+    async fn stream_exists(
+        &self,
+        stream_name: &str,
+        tenant_id: &Option<String>,
+    ) -> Result<bool, MetastoreError>;
 }
 
 /// This trait allows a struct to get treated as a Metastore Object

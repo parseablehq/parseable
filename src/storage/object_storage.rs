@@ -927,13 +927,12 @@ pub trait ObjectStorage: Debug + Send + Sync + 'static {
 
         // The stream may have been deleted while this reload waited for the
         // authority lock. Do not recreate its schema after deletion.
-        if is_tombstoned(self, stream_name, tenant_id).await?
-            || !PARSEABLE
-                .metastore
-                .list_streams(tenant_id)
-                .await
-                .map_err(|e| ObjectStorageError::MetastoreError(Box::new(e.to_detail())))?
-                .contains(stream_name)
+        // stream_exists treats a tombstoned stream as absent.
+        if !PARSEABLE
+            .metastore
+            .stream_exists(stream_name, tenant_id)
+            .await
+            .map_err(|e| ObjectStorageError::MetastoreError(Box::new(e.to_detail())))?
         {
             return Err(StreamNotFound(stream_name.to_owned()).into());
         }
@@ -2110,6 +2109,39 @@ pub async fn is_tombstoned(
         }
         Err(e) => Err(e),
     }
+}
+
+/// Whether `stream_name` exists in storage: its `.stream` directory holds a
+/// `stream.json` and it has no deletion marker. Gives the same answer as
+/// `list_streams(..).contains(stream_name)` with a fixed number of calls,
+/// instead of one listing per stream in the tenant.
+pub async fn stream_exists_in_storage(
+    storage: &(impl ObjectStorage + ?Sized),
+    stream_name: &str,
+    tenant_id: &Option<String>,
+) -> Result<bool, ObjectStorageError> {
+    if is_tombstoned(storage, stream_name, tenant_id).await? {
+        return Ok(false);
+    }
+    // LocalFS does not implement list_with_delimiter
+    if PARSEABLE.storage.name() == "drive" {
+        return Ok(storage.list_streams().await?.contains(stream_name));
+    }
+    let stream_dir = match tenant_id {
+        Some(tenant) => object_store::path::Path::from_iter([
+            tenant.as_str(),
+            stream_name,
+            STREAM_ROOT_DIRECTORY,
+        ]),
+        None => object_store::path::Path::from_iter([stream_name, STREAM_ROOT_DIRECTORY]),
+    };
+    let resp = storage.list_with_delimiter(Some(stream_dir)).await?;
+    Ok(resp.objects.iter().any(|object| {
+        object
+            .location
+            .filename()
+            .is_some_and(|name| name.ends_with("stream.json"))
+    }))
 }
 
 /// Stream names with a deletion marker for the given tenant, discovered by
