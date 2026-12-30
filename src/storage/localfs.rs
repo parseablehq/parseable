@@ -719,14 +719,63 @@ impl ObjectStorage for LocalFS {
 
     async fn list_with_delimiter(
         &self,
-        _prefix: Option<object_store::path::Path>,
+        prefix: Option<object_store::path::Path>,
     ) -> Result<ListResult, ObjectStorageError> {
-        Err(ObjectStorageError::UnhandledError(Box::new(
-            std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "list_with_delimiter is not implemented for LocalFS",
-            ),
-        )))
+        let directory = prefix
+            .as_ref()
+            .map(|prefix| self.root.join(prefix.as_ref()))
+            .unwrap_or_else(|| self.root.clone());
+        let mut entries = match fs::read_dir(&directory).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ObjectStorageError::NoSuchKey(
+                    prefix.map_or_else(String::new, |prefix| prefix.to_string()),
+                ));
+            }
+            Err(error) => return Err(ObjectStorageError::IoError(error)),
+        };
+        let prefix = prefix.map_or_else(String::new, |prefix| prefix.to_string());
+        let mut objects = Vec::new();
+        let mut common_prefixes = Vec::new();
+        let mut files_scanned = 0;
+        while let Some(entry) = entries.next_entry().await? {
+            files_scanned += 1;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let location = object_store::path::Path::from(if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            });
+            let metadata = entry.metadata().await?;
+            if metadata.is_dir() {
+                common_prefixes.push(location);
+            } else if metadata.is_file() {
+                objects.push(ObjectMeta {
+                    location,
+                    last_modified: metadata
+                        .modified()
+                        .map_err(ObjectStorageError::IoError)?
+                        .into(),
+                    size: metadata.len(),
+                    e_tag: None,
+                    version: None,
+                });
+            }
+        }
+
+        let tenant = DEFAULT_TENANT;
+        increment_files_scanned_in_object_store_calls_by_date(
+            "LIST",
+            files_scanned,
+            &Utc::now().date_naive().to_string(),
+            tenant,
+        );
+        increment_object_store_calls_by_date("LIST", &Utc::now().date_naive().to_string(), tenant);
+        Ok(ListResult {
+            common_prefixes,
+            objects,
+            extensions: Default::default(),
+        })
     }
 
     fn get_bucket_name(&self) -> String {
@@ -737,6 +786,38 @@ impl ObjectStorage for LocalFS {
             .to_str()
             .expect("valid unicode")
             .to_string()
+    }
+}
+
+#[cfg(test)]
+mod delimiter_listing_tests {
+    use object_store::path::Path;
+    use temp_dir::TempDir;
+
+    use super::{LocalFS, ObjectStorage};
+
+    #[tokio::test]
+    async fn lists_manifest_objects_under_a_date_prefix() {
+        let root = TempDir::new().unwrap();
+        let date = root.path().join("logs/date=2026-12-26");
+        std::fs::create_dir_all(date.join("nested")).unwrap();
+        std::fs::write(date.join("node.manifest.json"), b"{}").unwrap();
+        std::fs::write(date.join("data.parquet"), b"parquet").unwrap();
+
+        let result = LocalFS::new(root.path().to_path_buf())
+            .list_with_delimiter(Some(Path::from("logs/date=2026-12-26")))
+            .await
+            .unwrap();
+
+        assert!(result.objects.iter().any(|object| {
+            object.location.as_ref() == "logs/date=2026-12-26/node.manifest.json"
+        }));
+        assert!(
+            result
+                .common_prefixes
+                .iter()
+                .any(|prefix| { prefix.as_ref() == "logs/date=2026-12-26/nested" })
+        );
     }
 }
 

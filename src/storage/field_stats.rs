@@ -22,6 +22,7 @@ use crate::event::format::LogSource;
 use crate::event::format::LogSourceEntry;
 use crate::event::format::json;
 use crate::handlers::TelemetryType;
+use crate::handlers::dataset_config::dataset_config;
 use crate::handlers::http::cluster::send_query_request;
 use crate::handlers::http::ingest::PostError;
 use crate::handlers::http::middleware::CLUSTER_SECRET;
@@ -50,15 +51,19 @@ use actix_web::http::header::HeaderName;
 use actix_web::http::header::HeaderValue;
 use actix_web::web::Json;
 use arrow_array::Array;
+use arrow_array::ArrayRef;
 use arrow_array::BinaryArray;
 use arrow_array::BinaryViewArray;
 use arrow_array::BooleanArray;
 use arrow_array::Date32Array;
 use arrow_array::Float64Array;
 use arrow_array::Int64Array;
+use arrow_array::LargeListArray;
+use arrow_array::ListArray;
 use arrow_array::RecordBatch;
 use arrow_array::StringArray;
 use arrow_array::StringViewArray;
+use arrow_array::StructArray;
 use arrow_array::TimestampMillisecondArray;
 use arrow_schema::DataType;
 use arrow_schema::Schema;
@@ -71,15 +76,19 @@ use once_cell::sync::Lazy;
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use regex::Regex;
+use relative_path::RelativePathBuf;
 use rustc_hash::FxHashMap;
 use serde::Deserialize;
 use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::fmt::Debug;
+use std::fmt::{Debug, Write as _};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, sync_channel};
+use std::thread::JoinHandle;
 use std::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
 pub const DATASET_STATS_STREAM_NAME: &str = "pstats";
@@ -105,13 +114,13 @@ static FIELD_STATS_RAYON_POOL: Lazy<ThreadPool> = Lazy::new(|| {
         .expect("field stats rayon pool should initialize")
 });
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize)]
 struct DistinctStat {
     distinct_value: String,
     count: i64,
 }
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize)]
 struct FieldStat {
     field_name: String,
     count: i64,
@@ -119,11 +128,304 @@ struct FieldStat {
     distinct_stats: Vec<DistinctStat>,
 }
 
-#[derive(Serialize, Debug)]
-struct DatasetStats {
+#[derive(Serialize)]
+pub(crate) struct DatasetStats {
     dataset_name: String,
     stats_id: String,
     field_stats: Vec<FieldStat>,
+}
+
+pub(crate) enum FieldStatsSource {
+    Local(std::path::PathBuf),
+    Object(RelativePathBuf),
+}
+
+struct PreparedFieldStatsSource {
+    path: std::path::PathBuf,
+    remove_after_read: bool,
+}
+
+/// Keeps at most one decoded batch ahead of the statistics consumer. Parquet
+/// decoding can therefore overlap field aggregation without buffering a whole
+/// source file in memory.
+struct PrefetchedFieldStatsBatches {
+    receiver: Option<Receiver<Result<RecordBatch, String>>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Iterator for PrefetchedFieldStatsBatches {
+    type Item = Result<RecordBatch, String>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.receiver.as_ref()?.recv().ok()
+    }
+}
+
+impl Drop for PrefetchedFieldStatsBatches {
+    fn drop(&mut self) {
+        // Closing the receiver releases a producer blocked on the one-batch channel.
+        self.receiver.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn prefetch_field_stats_batches(
+    reader: crate::parseable::data_format::FieldStatsReader,
+) -> Result<PrefetchedFieldStatsBatches, PostError> {
+    let (sender, receiver) = sync_channel(1);
+    let worker = std::thread::Builder::new()
+        .name("field-stats-decode".to_owned())
+        .spawn(move || {
+            for batch in reader {
+                if sender
+                    .send(batch.map_err(|error| error.to_string()))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .map_err(|error| {
+            PostError::Invalid(anyhow::anyhow!(
+                "Could not start field-stats decoder: {error}"
+            ))
+        })?;
+    Ok(PrefetchedFieldStatsBatches {
+        receiver: Some(receiver),
+        worker: Some(worker),
+    })
+}
+
+/// Calculates one aggregate statistics value from every data file belonging to
+/// an eligible dataset minute. At most one object-store file is staged ahead
+/// while the current file is consumed, so I/O and computation overlap without
+/// retaining a whole prefix in memory. Hot-tier files are read directly.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn calculate_field_stats_for_sources(
+    stream_name: &str,
+    stats_id: String,
+    sources: Vec<FieldStatsSource>,
+    schema: &Schema,
+    max_field_statistics: usize,
+    tenant_id: &Option<String>,
+    data_format: Arc<dyn DataFormat>,
+    cancellation: CancellationToken,
+) -> Result<Option<DatasetStats>, PostError> {
+    if sources.is_empty() {
+        return Ok(None);
+    }
+
+    let started_at = Instant::now();
+    let file_count = sources.len();
+    let object_store = PARSEABLE.storage().get_object_store();
+    let include_nested_fields = dataset_config(stream_name, tenant_id).preserve_nested_json;
+    let mut accumulator = FieldStatsAccumulator::new(
+        stream_name,
+        schema,
+        max_field_statistics,
+        include_nested_fields,
+    );
+    let temporary_directory = sources
+        .iter()
+        .any(|source| matches!(source, FieldStatsSource::Object(_)))
+        .then(|| {
+            tempfile::Builder::new()
+                .prefix("field-stats-")
+                .tempdir_in(PARSEABLE.options.staging_dir())
+        })
+        .transpose()
+        .map_err(|error| {
+            PostError::Invalid(anyhow::anyhow!(
+                "Could not create field-stats staging directory: {error}"
+            ))
+        })?;
+
+    let temporary_directory_path = temporary_directory
+        .as_ref()
+        .map(|directory| directory.path().to_owned());
+    let mut sources = sources.into_iter().enumerate();
+    let Some((first_index, first_source)) = sources.next() else {
+        return Ok(None);
+    };
+    let mut prepared = prepare_field_stats_source(
+        first_index,
+        first_source,
+        temporary_directory_path.as_deref(),
+        Arc::clone(&object_store),
+        tenant_id,
+        data_format.extension(),
+        &cancellation,
+    )
+    .await?;
+
+    loop {
+        let next_source = sources.next();
+        let process = process_field_stats_source(
+            accumulator,
+            prepared,
+            Arc::clone(&data_format),
+            cancellation.clone(),
+        );
+        let prepare_next = async {
+            match next_source {
+                Some((index, source)) => prepare_field_stats_source(
+                    index,
+                    source,
+                    temporary_directory_path.as_deref(),
+                    Arc::clone(&object_store),
+                    tenant_id,
+                    data_format.extension(),
+                    &cancellation,
+                )
+                .await
+                .map(Some),
+                None => Ok(None),
+            }
+        };
+        let (processed, next_prepared) = tokio::join!(process, prepare_next);
+        accumulator = processed?;
+        let Some(next_prepared) = next_prepared? else {
+            break;
+        };
+        prepared = next_prepared;
+    }
+
+    let field_stats = accumulator.finish();
+
+    debug!(
+        stream = %stream_name,
+        stats_id = %stats_id,
+        files = file_count,
+        elapsed_ms = started_at.elapsed().as_millis(),
+        "Dataset-stats minute calculation completed"
+    );
+    if field_stats.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(DatasetStats {
+        dataset_name: stream_name.to_owned(),
+        stats_id,
+        field_stats,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_field_stats_source(
+    index: usize,
+    source: FieldStatsSource,
+    temporary_directory: Option<&Path>,
+    object_store: Arc<dyn crate::storage::ObjectStorage>,
+    tenant_id: &Option<String>,
+    extension: &str,
+    cancellation: &CancellationToken,
+) -> Result<PreparedFieldStatsSource, PostError> {
+    if cancellation.is_cancelled() {
+        return Err(PostError::Invalid(anyhow::anyhow!(
+            "dataset-stats calculation cancelled"
+        )));
+    }
+    match source {
+        FieldStatsSource::Local(path) => Ok(PreparedFieldStatsSource {
+            path,
+            remove_after_read: false,
+        }),
+        FieldStatsSource::Object(object_path) => {
+            let directory = temporary_directory
+                .expect("a temporary directory is created when object-store sources are present");
+            let path = directory.join(format!("{index}.{extension}"));
+            tokio::select! {
+                result = object_store.parallel_chunked_download(
+                    &object_path,
+                    tenant_id,
+                    path.clone(),
+                ) => result?,
+                _ = cancellation.cancelled() => {
+                    return Err(PostError::Invalid(anyhow::anyhow!(
+                        "dataset-stats calculation cancelled"
+                    )));
+                }
+            }
+            Ok(PreparedFieldStatsSource {
+                path,
+                remove_after_read: true,
+            })
+        }
+    }
+}
+
+async fn process_field_stats_source(
+    mut accumulator: FieldStatsAccumulator,
+    source: PreparedFieldStatsSource,
+    data_format: Arc<dyn DataFormat>,
+    cancellation: CancellationToken,
+) -> Result<FieldStatsAccumulator, PostError> {
+    let source_path = source.path.clone();
+    let processing_path = source.path.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let reader = data_format
+            .field_stats_reader(&processing_path)
+            .map_err(PostError::Invalid)?;
+        let batches = prefetch_field_stats_batches(reader)?;
+        accumulator.consume_batches(&processing_path, batches, Some(&cancellation))?;
+        Ok::<_, PostError>(accumulator)
+    })
+    .await
+    .map_err(|error| PostError::Invalid(anyhow::anyhow!("Field stats task failed: {error}")))?;
+
+    if source.remove_after_read
+        && let Err(error) = tokio::fs::remove_file(&source_path).await
+    {
+        warn!(path = %source_path.display(), %error, "Could not remove staged field-stats file");
+    }
+    result
+}
+
+/// Writes a calculated minute payload to this node's pstats shard.
+pub(crate) async fn ingest_dataset_stats(
+    stats: DatasetStats,
+    p_timestamp: DateTime<Utc>,
+    tenant_id: &Option<String>,
+) -> Result<(), PostError> {
+    let stats_value =
+        serde_json::to_value(&stats).map_err(|e| ObjectStorageError::Invalid(e.into()))?;
+    ensure_dataset_stats_stream(tenant_id).await?;
+    let vec_json = apply_generic_flattening_for_partition(
+        stats_value,
+        None,
+        None,
+        Some(&DATASET_STATS_CUSTOM_PARTITION.to_string()),
+    )?;
+    let mut p_custom_fields = HashMap::new();
+    p_custom_fields.insert(USER_AGENT_KEY.to_string(), "parseable".to_string());
+    let schema = PARSEABLE
+        .get_stream(DATASET_STATS_STREAM_NAME, tenant_id)?
+        .get_schema_raw();
+    for json in vec_json {
+        let origin_size = crate::handlers::http::modal::utils::ingest_utils::json_byte_size(&json);
+        json::Event {
+            json,
+            p_timestamp,
+            preserve_nested_json: false,
+        }
+        .into_event(
+            DATASET_STATS_STREAM_NAME.to_string(),
+            origin_size,
+            &schema,
+            false,
+            Some(&DATASET_STATS_CUSTOM_PARTITION.to_string()),
+            None,
+            SchemaVersion::V1,
+            StreamType::Internal,
+            &p_custom_fields,
+            TelemetryType::Logs,
+            tenant_id,
+            false,
+        )?
+        .process()?;
+    }
+    Ok(())
 }
 
 /// Calculates field statistics for the stream and pushes them to the internal stats dataset.
@@ -248,7 +550,7 @@ fn log_stats_calculation_time(
     }
 }
 
-async fn ensure_dataset_stats_stream(tenant_id: &Option<String>) -> Result<(), PostError> {
+pub async fn ensure_dataset_stats_stream(tenant_id: &Option<String>) -> Result<(), PostError> {
     let log_source_entry = LogSourceEntry::new(LogSource::Json, HashSet::new());
     PARSEABLE
         .create_stream_if_not_exists(
@@ -287,10 +589,212 @@ async fn collect_all_field_stats(
             reader.map(|batch| batch.map_err(|err| err.to_string())),
             &schema,
             max_field_statistics,
+            false,
+            None,
         )
     })
     .await
     .map_err(|e| PostError::Invalid(anyhow::anyhow!("Field stats task failed: {}", e)))?
+}
+
+#[derive(Debug)]
+struct RootFieldStats {
+    name: String,
+    root_index: usize,
+    node: FieldStatsNode,
+    leaves: Vec<FieldLeafStats>,
+}
+
+#[derive(Debug)]
+enum FieldStatsNode {
+    Leaf(usize),
+    Struct(Vec<StructFieldStats>),
+    List(Box<FieldStatsNode>),
+}
+
+#[derive(Debug)]
+struct StructFieldStats {
+    name: String,
+    index: usize,
+    node: FieldStatsNode,
+}
+
+#[derive(Debug)]
+struct FieldLeafStats {
+    name: String,
+    total: FieldCountState,
+    batch: BatchFieldCountState,
+    format_buffer: String,
+}
+
+impl FieldLeafStats {
+    fn new(stream_name: &str, name: String, max_field_statistics: usize) -> Self {
+        Self {
+            total: FieldCountState::new(stream_name.to_owned(), name.clone(), max_field_statistics),
+            batch: BatchFieldCountState::new(max_field_statistics),
+            name,
+            format_buffer: String::new(),
+        }
+    }
+
+    fn record_str(&mut self, value: &str) {
+        if self.batch.record_value(value) {
+            // HyperLogLog is set based, so once per distinct value in a batch is sufficient.
+            self.total.hll.add(value);
+        }
+    }
+
+    fn finish_batch(&mut self) {
+        self.total.total_count += self.batch.total_count;
+        if self.batch.approximate {
+            self.total.mark_approximate();
+        }
+        for (value, count) in self.batch.counts.drain() {
+            self.total.track_value(Cow::Owned(value), count);
+        }
+        self.batch.reset();
+    }
+
+    fn into_field_stat(self, max_field_statistics: usize) -> Option<FieldStat> {
+        if self.total.total_count == 0 {
+            return None;
+        }
+        Some(FieldStat {
+            field_name: self.name,
+            count: self.total.total_count,
+            distinct_count: self.total.distinct_count(),
+            distinct_stats: self.total.into_distinct_stats(max_field_statistics),
+        })
+    }
+}
+
+#[derive(Debug)]
+struct BatchFieldCountState {
+    total_count: i64,
+    counts: FxHashMap<String, i64>,
+    max_tracked_values: usize,
+    approximate: bool,
+}
+
+impl BatchFieldCountState {
+    fn new(max_field_statistics: usize) -> Self {
+        Self {
+            total_count: 0,
+            counts: FxHashMap::default(),
+            max_tracked_values: tracked_distinct_value_limit(max_field_statistics),
+            approximate: false,
+        }
+    }
+
+    /// Records a value and returns whether it was newly observed in this batch.
+    fn record_value(&mut self, value: &str) -> bool {
+        self.total_count += 1;
+        if let Some(existing_count) = self.counts.get_mut(value) {
+            *existing_count += 1;
+            return false;
+        }
+        if self.counts.len() < self.max_tracked_values {
+            self.counts.insert(value.to_owned(), 1);
+            return true;
+        }
+
+        self.approximate = true;
+        // The value is not retained in the bounded batch map, but the global HLL must still see it.
+        true
+    }
+
+    fn reset(&mut self) {
+        self.total_count = 0;
+        self.approximate = false;
+    }
+}
+
+fn field_stats_roots(
+    stream_name: &str,
+    schema: &Schema,
+    max_field_statistics: usize,
+    include_nested_fields: bool,
+) -> Vec<RootFieldStats> {
+    schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(root_index, field)| {
+            let mut leaves = Vec::new();
+            let node = if include_nested_fields
+                && matches!(
+                    field.data_type(),
+                    DataType::Struct(_) | DataType::List(_) | DataType::LargeList(_)
+                ) {
+                build_field_stats_node(
+                    stream_name,
+                    field.data_type(),
+                    field.name().to_owned(),
+                    max_field_statistics,
+                    &mut leaves,
+                )
+            } else {
+                leaves.push(FieldLeafStats::new(
+                    stream_name,
+                    field.name().to_owned(),
+                    max_field_statistics,
+                ));
+                FieldStatsNode::Leaf(0)
+            };
+            RootFieldStats {
+                name: field.name().to_owned(),
+                root_index,
+                node,
+                leaves,
+            }
+        })
+        .collect()
+}
+
+fn build_field_stats_node(
+    stream_name: &str,
+    data_type: &DataType,
+    display_name: String,
+    max_field_statistics: usize,
+    leaves: &mut Vec<FieldLeafStats>,
+) -> FieldStatsNode {
+    match data_type {
+        DataType::Struct(fields) => FieldStatsNode::Struct(
+            fields
+                .iter()
+                .enumerate()
+                .map(|(index, field)| StructFieldStats {
+                    name: field.name().to_owned(),
+                    index,
+                    node: build_field_stats_node(
+                        stream_name,
+                        field.data_type(),
+                        format!("{display_name}/{}", field.name()),
+                        max_field_statistics,
+                        leaves,
+                    ),
+                })
+                .collect(),
+        ),
+        DataType::List(item) | DataType::LargeList(item) => {
+            FieldStatsNode::List(Box::new(build_field_stats_node(
+                stream_name,
+                item.data_type(),
+                format!("{display_name}[]"),
+                max_field_statistics,
+                leaves,
+            )))
+        }
+        _ => {
+            let index = leaves.len();
+            leaves.push(FieldLeafStats::new(
+                stream_name,
+                display_name,
+                max_field_statistics,
+            ));
+            FieldStatsNode::Leaf(index)
+        }
+    }
 }
 
 fn collect_field_stats_from_batches(
@@ -299,149 +803,382 @@ fn collect_field_stats_from_batches(
     batches: impl Iterator<Item = Result<RecordBatch, String>>,
     schema: &Schema,
     max_field_statistics: usize,
+    include_nested_fields: bool,
+    cancellation: Option<&CancellationToken>,
 ) -> Result<Vec<FieldStat>, PostError> {
-    let field_names: Vec<String> = schema
-        .fields()
-        .iter()
-        .map(|field| field.name().clone())
-        .collect();
-    let mut field_counts: HashMap<String, FieldCountState> = field_names
-        .iter()
-        .map(|field_name| {
-            (
-                field_name.clone(),
-                FieldCountState::new(
-                    stream_name.to_string(),
-                    field_name.clone(),
-                    max_field_statistics,
-                ),
-            )
-        })
-        .collect();
+    let mut accumulator = FieldStatsAccumulator::new(
+        stream_name,
+        schema,
+        max_field_statistics,
+        include_nested_fields,
+    );
+    accumulator.consume_batches(file_path, batches, cancellation)?;
+    Ok(accumulator.finish())
+}
 
-    for batch in batches {
-        let batch = match batch {
-            Ok(batch) => batch,
-            Err(e) => {
-                warn!(
-                    "Skipping undecodable batch while calculating field stats for {}: {}",
-                    file_path.display(),
-                    e
-                );
-                continue;
-            }
-        };
+/// Retains only mergeable statistics while batches from multiple source files
+/// are consumed. Source buffers and decoded record batches can therefore be
+/// dropped before the next file is opened.
+struct FieldStatsAccumulator {
+    roots: Vec<RootFieldStats>,
+    max_field_statistics: usize,
+}
 
-        let batch_field_counts = collect_batch_field_counts_parallel(
-            stream_name,
-            &batch,
-            &field_names,
+impl FieldStatsAccumulator {
+    fn new(
+        stream_name: &str,
+        schema: &Schema,
+        max_field_statistics: usize,
+        include_nested_fields: bool,
+    ) -> Self {
+        Self {
+            roots: field_stats_roots(
+                stream_name,
+                schema,
+                max_field_statistics,
+                include_nested_fields,
+            ),
             max_field_statistics,
-        );
-
-        for (field_name, batch_field_count) in batch_field_counts {
-            merge_field_counts(&mut field_counts, &field_name, batch_field_count);
         }
     }
 
-    Ok(field_names
-        .into_iter()
-        .filter_map(|field_name| {
-            let state = field_counts.remove(&field_name)?;
-            if state.total_count == 0 {
-                return None;
+    fn consume_batches(
+        &mut self,
+        file_path: &Path,
+        batches: impl Iterator<Item = Result<RecordBatch, String>>,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<(), PostError> {
+        for batch in batches {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                return Err(PostError::Invalid(anyhow::anyhow!(
+                    "dataset-stats calculation cancelled"
+                )));
             }
+            let batch = match batch {
+                Ok(batch) => batch,
+                Err(e) => {
+                    warn!(
+                        "Skipping undecodable batch while calculating field stats for {}: {}",
+                        file_path.display(),
+                        e
+                    );
+                    continue;
+                }
+            };
 
-            Some(FieldStat {
-                field_name,
-                count: state.total_count,
-                distinct_count: state.distinct_count(),
-                distinct_stats: state.into_distinct_stats(max_field_statistics),
-            })
-        })
-        .collect())
+            collect_batch_field_counts_parallel(&batch, &mut self.roots);
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Vec<FieldStat> {
+        self.roots
+            .into_iter()
+            .flat_map(|root| root.leaves)
+            .filter_map(|leaf| leaf.into_field_stat(self.max_field_statistics))
+            .collect()
+    }
 }
 
 fn collect_batch_field_counts_parallel(
-    stream_name: &str,
     batch: &arrow_array::RecordBatch,
-    field_names: &[String],
-    max_field_statistics: usize,
-) -> Vec<(String, FieldCountState)> {
+    roots: &mut [RootFieldStats],
+) {
     FIELD_STATS_RAYON_POOL.install(|| {
-        field_names
-            .par_iter()
-            .filter_map(|field_name| {
-                collect_field_counts(stream_name, batch, field_name, max_field_statistics)
-            })
-            .collect()
-    })
+        roots
+            .par_iter_mut()
+            .for_each(|root| collect_root_field_counts(batch, root));
+    });
 }
 
-fn collect_field_counts(
-    stream_name: &str,
-    batch: &arrow_array::RecordBatch,
-    field_name: &str,
-    max_field_statistics: usize,
-) -> Option<(String, FieldCountState)> {
-    let array = batch.column_by_name(field_name)?;
-    let mut field_count = FieldCountState::new_for_batch(
-        stream_name.to_string(),
-        field_name.to_string(),
-        max_field_statistics,
-    );
+fn collect_root_field_counts(batch: &arrow_array::RecordBatch, root: &mut RootFieldStats) {
+    let schema = batch.schema();
+    let cached_name_matches = schema
+        .fields()
+        .get(root.root_index)
+        .is_some_and(|field| field.name() == &root.name);
+    if !cached_name_matches {
+        let Ok(index) = schema.index_of(&root.name) else {
+            return;
+        };
+        root.root_index = index;
+    }
+    let array = batch.column(root.root_index);
+    let RootFieldStats { node, leaves, .. } = root;
+    if let FieldStatsNode::Leaf(0) = node {
+        collect_array_values(array, &mut leaves[0]);
+    } else {
+        resolve_nested_indices(array, node);
+        for row in 0..array.len() {
+            collect_nested_value(array, row, node, leaves);
+        }
+    }
+    for leaf in leaves {
+        leaf.finish_batch();
+    }
+}
 
-    // Fast paths for the string-like types that dominate log payloads. These read the value as a
-    // borrowed `&str` straight out of the Arrow buffer, so a `String` is only allocated when the
-    // value is actually inserted into the tracked-values map.
+/// Validates cached nested-field positions against the current batch schema.
+/// Schema evolution can reorder struct children between source files, so the
+/// cached index is reused only while it still points at the expected name.
+fn resolve_nested_indices(array: &ArrayRef, node: &mut FieldStatsNode) {
+    match node {
+        FieldStatsNode::Leaf(_) => {}
+        FieldStatsNode::Struct(children) => {
+            let Some(structure) = array.as_any().downcast_ref::<StructArray>() else {
+                return;
+            };
+            for child in children {
+                let cached_name_matches = structure
+                    .fields()
+                    .get(child.index)
+                    .is_some_and(|field| field.name() == &child.name);
+                if !cached_name_matches {
+                    let Some(index) = structure
+                        .fields()
+                        .iter()
+                        .position(|field| field.name() == &child.name)
+                    else {
+                        continue;
+                    };
+                    child.index = index;
+                }
+                resolve_nested_indices(structure.column(child.index), &mut child.node);
+            }
+        }
+        FieldStatsNode::List(child) => {
+            if let Some(values) = list_values(array) {
+                resolve_nested_indices(values, child);
+            }
+        }
+    }
+}
+
+fn collect_array_values(array: &ArrayRef, count: &mut FieldLeafStats) {
+    macro_rules! collect_display_values {
+        ($array_type:ty) => {{
+            if let Some(array) = array.as_any().downcast_ref::<$array_type>() {
+                let mut buffer = std::mem::take(&mut count.format_buffer);
+                for index in 0..array.len() {
+                    buffer.clear();
+                    if array.is_null(index) {
+                        buffer.push_str(NULL_VALUE);
+                    } else {
+                        let _ = write!(buffer, "{}", array.value(index));
+                    }
+                    count.record_str(&buffer);
+                }
+                count.format_buffer = buffer;
+                return;
+            }
+        }};
+    }
+
     match array.data_type() {
         DataType::Utf8 => {
-            if let Some(arr) = array.as_any().downcast_ref::<StringArray>() {
-                for row_index in 0..arr.len() {
-                    if arr.is_null(row_index) {
-                        field_count.record_value(Cow::Borrowed(NULL_VALUE));
+            if let Some(array) = array.as_any().downcast_ref::<StringArray>() {
+                for index in 0..array.len() {
+                    count.record_str(if array.is_null(index) {
+                        NULL_VALUE
                     } else {
-                        field_count.record_value(Cow::Borrowed(arr.value(row_index)));
-                    }
+                        array.value(index)
+                    });
                 }
-                return Some((field_name.to_string(), field_count));
+                return;
             }
         }
         DataType::Utf8View => {
-            if let Some(arr) = array.as_any().downcast_ref::<StringViewArray>() {
-                for row_index in 0..arr.len() {
-                    if arr.is_null(row_index) {
-                        field_count.record_value(Cow::Borrowed(NULL_VALUE));
+            if let Some(array) = array.as_any().downcast_ref::<StringViewArray>() {
+                for index in 0..array.len() {
+                    count.record_str(if array.is_null(index) {
+                        NULL_VALUE
                     } else {
-                        field_count.record_value(Cow::Borrowed(arr.value(row_index)));
+                        array.value(index)
+                    });
+                }
+                return;
+            }
+        }
+        DataType::Binary => {
+            if let Some(array) = array.as_any().downcast_ref::<BinaryArray>() {
+                for index in 0..array.len() {
+                    if array.is_null(index) {
+                        count.record_str(NULL_VALUE);
+                    } else {
+                        count.record_str(String::from_utf8_lossy(array.value(index)).as_ref());
                     }
                 }
-                return Some((field_name.to_string(), field_count));
+                return;
+            }
+        }
+        DataType::BinaryView => {
+            if let Some(array) = array.as_any().downcast_ref::<BinaryViewArray>() {
+                for index in 0..array.len() {
+                    if array.is_null(index) {
+                        count.record_str(NULL_VALUE);
+                    } else {
+                        count.record_str(String::from_utf8_lossy(array.value(index)).as_ref());
+                    }
+                }
+                return;
+            }
+        }
+        DataType::Boolean => {
+            if let Some(array) = array.as_any().downcast_ref::<BooleanArray>() {
+                for index in 0..array.len() {
+                    count.record_str(if array.is_null(index) {
+                        NULL_VALUE
+                    } else if array.value(index) {
+                        "true"
+                    } else {
+                        "false"
+                    });
+                }
+                return;
+            }
+        }
+        DataType::Int64 => collect_display_values!(Int64Array),
+        DataType::Int32 => collect_display_values!(arrow_array::Int32Array),
+        DataType::Int16 => collect_display_values!(arrow_array::Int16Array),
+        DataType::Int8 => collect_display_values!(arrow_array::Int8Array),
+        DataType::UInt64 => collect_display_values!(arrow_array::UInt64Array),
+        DataType::UInt32 => collect_display_values!(arrow_array::UInt32Array),
+        DataType::UInt16 => collect_display_values!(arrow_array::UInt16Array),
+        DataType::UInt8 => collect_display_values!(arrow_array::UInt8Array),
+        DataType::Float64 => collect_display_values!(Float64Array),
+        DataType::Float32 => collect_display_values!(arrow_array::Float32Array),
+        DataType::Date32 => collect_display_values!(Date32Array),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => {
+            if let Some(array) = array.as_any().downcast_ref::<TimestampMillisecondArray>() {
+                let mut buffer = std::mem::take(&mut count.format_buffer);
+                for index in 0..array.len() {
+                    buffer.clear();
+                    if array.is_null(index) {
+                        buffer.push_str(NULL_VALUE);
+                    } else if let Some(timestamp) =
+                        chrono::DateTime::from_timestamp_millis(array.value(index))
+                    {
+                        let _ = write!(
+                            buffer,
+                            "{}",
+                            timestamp.naive_utc().format("%Y-%m-%dT%H:%M:%S%.3f")
+                        );
+                    } else {
+                        buffer.push_str("INVALID_TIMESTAMP");
+                    }
+                    count.record_str(&buffer);
+                }
+                count.format_buffer = buffer;
+                return;
             }
         }
         _ => {}
     }
 
-    for row_index in 0..array.len() {
-        let value = format_arrow_value(array.as_ref(), row_index);
-        field_count.record_value(Cow::Owned(value));
+    // Reuse one buffer for numeric, temporal, and list values. The batch map allocates only when
+    // it observes a new distinct value instead of allocating one String per row.
+    let mut buffer = std::mem::take(&mut count.format_buffer);
+    for index in 0..array.len() {
+        buffer.clear();
+        format_arrow_value_into(array.as_ref(), index, &mut buffer);
+        count.record_str(&buffer);
     }
-
-    Some((field_name.to_string(), field_count))
+    count.format_buffer = buffer;
 }
 
-fn merge_field_counts(
-    field_counts: &mut HashMap<String, FieldCountState>,
-    field_name: &str,
-    batch_field_count: FieldCountState,
+fn collect_nested_value(
+    array: &ArrayRef,
+    index: usize,
+    node: &FieldStatsNode,
+    leaves: &mut [FieldLeafStats],
 ) {
-    let field_total = field_counts
-        .get_mut(field_name)
-        .expect("field_counts initialized for each field");
-
-    field_total.merge_state(batch_field_count);
+    if array.is_null(index) {
+        record_null_for_leaves(node, leaves);
+        return;
+    }
+    match node {
+        FieldStatsNode::Leaf(leaf_index) => {
+            record_array_value(&mut leaves[*leaf_index], array, index);
+        }
+        FieldStatsNode::Struct(children) => {
+            let Some(structure) = array.as_any().downcast_ref::<StructArray>() else {
+                return;
+            };
+            for child in children {
+                collect_nested_value(structure.column(child.index), index, &child.node, leaves);
+            }
+        }
+        FieldStatsNode::List(child) => {
+            let Some(values) = list_values(array) else {
+                return;
+            };
+            let Some((start, end)) = list_range(array, index) else {
+                return;
+            };
+            for child_index in start..end {
+                collect_nested_value(values, child_index, child, leaves);
+            }
+        }
+    }
 }
 
+fn record_null_for_leaves(node: &FieldStatsNode, leaves: &mut [FieldLeafStats]) {
+    match node {
+        FieldStatsNode::Leaf(index) => leaves[*index].record_str(NULL_VALUE),
+        FieldStatsNode::Struct(children) => {
+            for child in children {
+                record_null_for_leaves(&child.node, leaves);
+            }
+        }
+        FieldStatsNode::List(child) => record_null_for_leaves(child, leaves),
+    }
+}
+
+fn list_values(list: &ArrayRef) -> Option<&ArrayRef> {
+    list.as_any()
+        .downcast_ref::<ListArray>()
+        .map(ListArray::values)
+        .or_else(|| {
+            list.as_any()
+                .downcast_ref::<LargeListArray>()
+                .map(LargeListArray::values)
+        })
+}
+
+fn list_range(list: &ArrayRef, row: usize) -> Option<(usize, usize)> {
+    if let Some(list) = list.as_any().downcast_ref::<ListArray>() {
+        let offsets = list.value_offsets();
+        return Some((offsets[row] as usize, offsets[row + 1] as usize));
+    }
+    let list = list.as_any().downcast_ref::<LargeListArray>()?;
+    let offsets = list.value_offsets();
+    Some((offsets[row] as usize, offsets[row + 1] as usize))
+}
+
+fn record_array_value(count: &mut FieldLeafStats, array: &ArrayRef, index: usize) {
+    match array.data_type() {
+        DataType::Utf8 => {
+            if let Some(array) = array.as_any().downcast_ref::<StringArray>() {
+                count.record_str(array.value(index));
+                return;
+            }
+        }
+        DataType::Utf8View => {
+            if let Some(array) = array.as_any().downcast_ref::<StringViewArray>() {
+                count.record_str(array.value(index));
+                return;
+            }
+        }
+        _ => {}
+    }
+    let mut buffer = std::mem::take(&mut count.format_buffer);
+    buffer.clear();
+    format_arrow_value_into(array.as_ref(), index, &mut buffer);
+    count.record_str(&buffer);
+    count.format_buffer = buffer;
+}
+
+#[derive(Debug)]
 struct FieldCountState {
     stream_name: String,
     field_name: String,
@@ -460,10 +1197,6 @@ struct FieldCountState {
 impl FieldCountState {
     fn new(stream_name: String, field_name: String, max_field_statistics: usize) -> Self {
         Self::new_with_logging(stream_name, field_name, max_field_statistics, true)
-    }
-
-    fn new_for_batch(stream_name: String, field_name: String, max_field_statistics: usize) -> Self {
-        Self::new_with_logging(stream_name, field_name, max_field_statistics, false)
     }
 
     fn new_with_logging(
@@ -485,30 +1218,11 @@ impl FieldCountState {
         }
     }
 
-    fn record_value(&mut self, value: Cow<'_, str>) {
-        self.hll.add(value.as_ref());
-        self.total_count += 1;
-        self.track_value(value, 1);
-    }
-
     #[cfg(test)]
     fn merge_counts(&mut self, counts: HashMap<String, i64>) {
         for (value, count) in counts {
             self.hll.add(&value);
             self.total_count += count;
-            self.track_value(Cow::Owned(value), count);
-        }
-    }
-
-    fn merge_state(&mut self, state: FieldCountState) {
-        self.hll.merge(&state.hll);
-        self.total_count += state.total_count;
-
-        if state.approximate {
-            self.mark_approximate();
-        }
-
-        for (value, count) in state.counts {
             self.track_value(Cow::Owned(value), count);
         }
     }
@@ -585,13 +1299,21 @@ impl FieldCountState {
                 count,
             })
             .collect::<Vec<_>>();
-        distinct_stats.sort_by(|left, right| {
+        let compare = |left: &DistinctStat, right: &DistinctStat| {
             right
                 .count
                 .cmp(&left.count)
                 .then_with(|| left.distinct_value.cmp(&right.distinct_value))
-        });
-        distinct_stats.truncate(max_field_statistics);
+        };
+        if max_field_statistics < distinct_stats.len() {
+            if max_field_statistics == 0 {
+                distinct_stats.clear();
+                return distinct_stats;
+            }
+            distinct_stats.select_nth_unstable_by(max_field_statistics, compare);
+            distinct_stats.truncate(max_field_statistics);
+        }
+        distinct_stats.sort_by(compare);
         distinct_stats
     }
 }
@@ -603,6 +1325,7 @@ fn tracked_distinct_value_limit(max_field_statistics: usize) -> usize {
     )
 }
 
+#[derive(Debug)]
 struct HyperLogLog {
     registers: Vec<u8>,
 }
@@ -620,12 +1343,6 @@ impl HyperLogLog {
         let rank = ((hash << HLL_PRECISION_BITS).leading_zeros() + 1)
             .min(u64::BITS - HLL_PRECISION_BITS + 1) as u8;
         self.registers[register_index] = self.registers[register_index].max(rank);
-    }
-
-    fn merge(&mut self, other: &Self) {
-        for (register, other_register) in self.registers.iter_mut().zip(other.registers.iter()) {
-            *register = (*register).max(*other_register);
-        }
     }
 
     fn estimate(&self) -> f64 {
@@ -663,131 +1380,161 @@ fn hash_field_value(value: &str) -> u64 {
     xxhash_rust::xxh3::xxh3_64(value.as_bytes())
 }
 
-macro_rules! try_downcast {
-    ($ty:ty, $arr:expr, $body:expr) => {
-        if let Some(arr) = $arr.as_any().downcast_ref::<$ty>() {
-            $body(arr)
-        } else {
-            warn!(
-                "Expected {} for {:?}, but found {:?}",
-                stringify!($ty),
-                $arr.data_type(),
-                $arr.data_type()
-            );
-            "UNSUPPORTED".to_string()
-        }
-    };
-}
-
-/// Function to format an Arrow value at a given index into a string.
-/// Handles null values and different data types by downcasting the array to the appropriate type.
-fn format_arrow_value(array: &dyn Array, idx: usize) -> String {
+/// Appends one Arrow value to a reusable buffer.
+fn format_arrow_value_into(array: &dyn Array, idx: usize, output: &mut String) {
     if array.is_null(idx) {
-        return "NULL".to_string();
+        output.push_str(NULL_VALUE);
+        return;
+    }
+
+    macro_rules! write_downcast {
+        ($ty:ty, $body:expr) => {{
+            if let Some(array) = array.as_any().downcast_ref::<$ty>() {
+                $body(array);
+            } else {
+                warn!(
+                    "Expected {} for {:?}, but found {:?}",
+                    stringify!($ty),
+                    array.data_type(),
+                    array.data_type()
+                );
+                output.push_str("UNSUPPORTED");
+            }
+        }};
     }
 
     match array.data_type() {
-        DataType::Utf8 => try_downcast!(StringArray, array, |arr: &StringArray| arr
-            .value(idx)
-            .to_string()),
-        DataType::Utf8View => try_downcast!(StringViewArray, array, |arr: &StringViewArray| arr
-            .value(idx)
-            .to_string()),
-        DataType::Binary => try_downcast!(BinaryArray, array, |arr: &BinaryArray| {
-            String::from_utf8_lossy(arr.value(idx)).to_string()
+        DataType::Utf8 => write_downcast!(StringArray, |array: &StringArray| {
+            output.push_str(array.value(idx));
         }),
-        DataType::BinaryView => try_downcast!(BinaryViewArray, array, |arr: &BinaryViewArray| {
-            String::from_utf8_lossy(arr.value(idx)).to_string()
+        DataType::Utf8View => write_downcast!(StringViewArray, |array: &StringViewArray| {
+            output.push_str(array.value(idx));
         }),
-        DataType::Int64 => try_downcast!(Int64Array, array, |arr: &Int64Array| arr
-            .value(idx)
-            .to_string()),
-        DataType::Int32 => try_downcast!(
+        DataType::Binary => write_downcast!(BinaryArray, |array: &BinaryArray| {
+            output.push_str(String::from_utf8_lossy(array.value(idx)).as_ref());
+        }),
+        DataType::BinaryView => write_downcast!(BinaryViewArray, |array: &BinaryViewArray| {
+            output.push_str(String::from_utf8_lossy(array.value(idx)).as_ref());
+        }),
+        DataType::Int64 => write_downcast!(Int64Array, |array: &Int64Array| {
+            let _ = write!(output, "{}", array.value(idx));
+        }),
+        DataType::Int32 => write_downcast!(
             arrow_array::Int32Array,
-            array,
-            |arr: &arrow_array::Int32Array| arr.value(idx).to_string()
-        ),
-        DataType::Int16 => try_downcast!(
-            arrow_array::Int16Array,
-            array,
-            |arr: &arrow_array::Int16Array| arr.value(idx).to_string()
-        ),
-        DataType::Int8 => try_downcast!(
-            arrow_array::Int8Array,
-            array,
-            |arr: &arrow_array::Int8Array| arr.value(idx).to_string()
-        ),
-        DataType::UInt64 => try_downcast!(
-            arrow_array::UInt64Array,
-            array,
-            |arr: &arrow_array::UInt64Array| arr.value(idx).to_string()
-        ),
-        DataType::UInt32 => try_downcast!(
-            arrow_array::UInt32Array,
-            array,
-            |arr: &arrow_array::UInt32Array| arr.value(idx).to_string()
-        ),
-        DataType::UInt16 => try_downcast!(
-            arrow_array::UInt16Array,
-            array,
-            |arr: &arrow_array::UInt16Array| arr.value(idx).to_string()
-        ),
-        DataType::UInt8 => try_downcast!(
-            arrow_array::UInt8Array,
-            array,
-            |arr: &arrow_array::UInt8Array| arr.value(idx).to_string()
-        ),
-        DataType::Float64 => try_downcast!(Float64Array, array, |arr: &Float64Array| arr
-            .value(idx)
-            .to_string()),
-        DataType::Float32 => try_downcast!(
-            arrow_array::Float32Array,
-            array,
-            |arr: &arrow_array::Float32Array| arr.value(idx).to_string()
-        ),
-        DataType::Timestamp(TimeUnit::Millisecond, _) => try_downcast!(
-            TimestampMillisecondArray,
-            array,
-            |arr: &TimestampMillisecondArray| {
-                let timestamp = arr.value(idx);
-                chrono::DateTime::from_timestamp_millis(timestamp)
-                    .map(|dt| dt.naive_utc().format("%Y-%m-%dT%H:%M:%S%.3f").to_string())
-                    .unwrap_or_else(|| "INVALID_TIMESTAMP".to_string())
+            |array: &arrow_array::Int32Array| {
+                let _ = write!(output, "{}", array.value(idx));
             }
         ),
-        DataType::Date32 => try_downcast!(Date32Array, array, |arr: &Date32Array| arr
-            .value(idx)
-            .to_string()),
-        DataType::Boolean => try_downcast!(BooleanArray, array, |arr: &BooleanArray| if arr
-            .value(idx)
-        {
-            "true".to_string()
-        } else {
-            "false".to_string()
+        DataType::Int16 => write_downcast!(
+            arrow_array::Int16Array,
+            |array: &arrow_array::Int16Array| {
+                let _ = write!(output, "{}", array.value(idx));
+            }
+        ),
+        DataType::Int8 => {
+            write_downcast!(arrow_array::Int8Array, |array: &arrow_array::Int8Array| {
+                let _ = write!(output, "{}", array.value(idx));
+            })
+        }
+        DataType::UInt64 => write_downcast!(
+            arrow_array::UInt64Array,
+            |array: &arrow_array::UInt64Array| {
+                let _ = write!(output, "{}", array.value(idx));
+            }
+        ),
+        DataType::UInt32 => write_downcast!(
+            arrow_array::UInt32Array,
+            |array: &arrow_array::UInt32Array| {
+                let _ = write!(output, "{}", array.value(idx));
+            }
+        ),
+        DataType::UInt16 => write_downcast!(
+            arrow_array::UInt16Array,
+            |array: &arrow_array::UInt16Array| {
+                let _ = write!(output, "{}", array.value(idx));
+            }
+        ),
+        DataType::UInt8 => write_downcast!(
+            arrow_array::UInt8Array,
+            |array: &arrow_array::UInt8Array| {
+                let _ = write!(output, "{}", array.value(idx));
+            }
+        ),
+        DataType::Float64 => write_downcast!(Float64Array, |array: &Float64Array| {
+            let _ = write!(output, "{}", array.value(idx));
         }),
-        DataType::List(_field) => try_downcast!(
-            arrow_array::ListArray,
-            array,
-            |list_array: &arrow_array::ListArray| {
+        DataType::Float32 => write_downcast!(
+            arrow_array::Float32Array,
+            |array: &arrow_array::Float32Array| {
+                let _ = write!(output, "{}", array.value(idx));
+            }
+        ),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => {
+            write_downcast!(
+                TimestampMillisecondArray,
+                |array: &TimestampMillisecondArray| {
+                    if let Some(timestamp) =
+                        chrono::DateTime::from_timestamp_millis(array.value(idx))
+                    {
+                        let _ = write!(
+                            output,
+                            "{}",
+                            timestamp.naive_utc().format("%Y-%m-%dT%H:%M:%S%.3f")
+                        );
+                    } else {
+                        output.push_str("INVALID_TIMESTAMP");
+                    }
+                }
+            );
+        }
+        DataType::Date32 => write_downcast!(Date32Array, |array: &Date32Array| {
+            let _ = write!(output, "{}", array.value(idx));
+        }),
+        DataType::Boolean => write_downcast!(BooleanArray, |array: &BooleanArray| {
+            output.push_str(if array.value(idx) { "true" } else { "false" });
+        }),
+        DataType::List(_field) => {
+            write_downcast!(
+                arrow_array::ListArray,
+                |list_array: &arrow_array::ListArray| {
+                    let child_array = list_array.values();
+                    let offsets = list_array.value_offsets();
+                    let start = offsets[idx] as usize;
+                    let end = offsets[idx + 1] as usize;
+                    output.push('[');
+                    for index in start..end {
+                        if index > start {
+                            output.push_str(", ");
+                        }
+                        format_arrow_value_into(child_array.as_ref(), index, output);
+                    }
+                    output.push(']');
+                }
+            );
+        }
+        DataType::LargeList(_field) => {
+            write_downcast!(LargeListArray, |list_array: &LargeListArray| {
                 let child_array = list_array.values();
                 let offsets = list_array.value_offsets();
                 let start = offsets[idx] as usize;
                 let end = offsets[idx + 1] as usize;
-
-                let formatted_values: Vec<String> = (start..end)
-                    .map(|i| format_arrow_value(child_array.as_ref(), i))
-                    .collect();
-
-                format!("[{}]", formatted_values.join(", "))
-            }
-        ),
-        DataType::Null => "NULL".to_string(),
+                output.push('[');
+                for index in start..end {
+                    if index > start {
+                        output.push_str(", ");
+                    }
+                    format_arrow_value_into(child_array.as_ref(), index, output);
+                }
+                output.push(']');
+            });
+        }
+        DataType::Null => output.push_str(NULL_VALUE),
         _ => {
             warn!(
                 "Unsupported array type for statistics: {:?}",
                 array.data_type()
             );
-            "UNSUPPORTED".to_string()
+            output.push_str("UNSUPPORTED");
         }
     }
 }
@@ -1069,25 +1816,39 @@ pub fn build_stats_sql(
         "WITH
   ranked_values AS (
     SELECT
-      field_stats_field_name AS field_name,
-      field_stats_distinct_stats_distinct_value AS distinct_value,
-      SUM(field_stats_distinct_stats_count) AS distinct_value_count,
+      field_name,
+      distinct_value,
+      SUM(distinct_value_count) AS distinct_value_count,
       ROW_NUMBER() OVER (
         PARTITION BY
-          field_stats_field_name
+          field_name
         ORDER BY
-          SUM(field_stats_distinct_stats_count) DESC,
-          field_stats_distinct_stats_distinct_value ASC
+          SUM(distinct_value_count) DESC,
+          distinct_value ASC
       ) AS rn
     FROM
-      {DATASET_STATS_STREAM_NAME}
-    WHERE
-      dataset_name = '{dataset_name}'
-      AND field_stats_distinct_stats_distinct_value IS NOT NULL
-      {fields_filter}
+      (
+        SELECT
+          field_stats_field_name AS field_name,
+          field_stats_distinct_stats_distinct_value AS distinct_value,
+          stats_id,
+          p_timestamp,
+          MAX(field_stats_distinct_stats_count) AS distinct_value_count
+        FROM
+          {DATASET_STATS_STREAM_NAME}
+        WHERE
+          dataset_name = '{dataset_name}'
+          AND field_stats_distinct_stats_distinct_value IS NOT NULL
+          {fields_filter}
+        GROUP BY
+          field_stats_field_name,
+          field_stats_distinct_stats_distinct_value,
+          stats_id,
+          p_timestamp
+      ) deduplicated_values
     GROUP BY
-      field_stats_field_name,
-      field_stats_distinct_stats_distinct_value
+      field_name,
+      distinct_value
   ),
   top_values AS (
     SELECT
@@ -1148,22 +1909,158 @@ ORDER BY
 }
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, fs::OpenOptions, sync::Arc};
+    use std::{collections::HashMap, fs::OpenOptions, path::Path, sync::Arc};
 
     use arrow::buffer::OffsetBuffer;
+    use arrow_array::types::Int64Type;
     use arrow_array::{
         Array, BooleanArray, Float64Array, Int64Array, ListArray, RecordBatch, StringArray,
-        StringViewArray, TimestampMillisecondArray,
+        StringViewArray, StructArray, TimestampMillisecondArray,
     };
     use arrow_schema::{DataType, Field, Schema, TimeUnit};
     use parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
     use temp_dir::TempDir;
 
+    use crate::parseable::data_format::DataFormat;
     use crate::parseable::data_format::parquet_data_format::ParquetDataFormat;
     use crate::storage::field_stats::{
-        DATASET_STATS_QUERY_FIELDS, FieldCountState, NULL_VALUE, build_stats_sql,
-        collect_all_field_stats, collect_field_counts, is_dataset_stats_schema_ready,
+        DATASET_STATS_QUERY_FIELDS, FieldCountState, FieldLeafStats, FieldStatsAccumulator,
+        NULL_VALUE, build_stats_sql, collect_all_field_stats, collect_array_values,
+        field_stats_roots, is_dataset_stats_schema_ready,
     };
+
+    #[test]
+    fn preserved_nested_schema_exposes_scalar_leaf_targets() {
+        let attributes = DataType::Struct(
+            vec![
+                Arc::new(Field::new("server.address", DataType::Utf8, true)),
+                Arc::new(Field::new("server.port", DataType::Int64, true)),
+            ]
+            .into(),
+        );
+        let exemplars = DataType::List(Arc::new(Field::new(
+            "item",
+            DataType::Struct(vec![Arc::new(Field::new("trace_id", DataType::Utf8, true))].into()),
+            true,
+        )));
+        let schema = Schema::new(vec![
+            Field::new("attributes", attributes, true),
+            Field::new("exemplars", exemplars, true),
+        ]);
+
+        let names = field_stats_roots("test_stream", &schema, 10, true)
+            .into_iter()
+            .flat_map(|root| root.leaves.into_iter().map(|leaf| leaf.name))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            vec![
+                "attributes/server.address",
+                "attributes/server.port",
+                "exemplars[]/trace_id"
+            ]
+        );
+        assert_eq!(
+            field_stats_roots("test_stream", &schema, 10, false)
+                .into_iter()
+                .flat_map(|root| root.leaves)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn preserved_nested_schema_expands_lists_inside_structs() {
+        let edge = DataType::Struct(
+            vec![
+                Arc::new(Field::new("source", DataType::Utf8, true)),
+                Arc::new(Field::new("target", DataType::Utf8, true)),
+                Arc::new(Field::new("weight", DataType::Float64, true)),
+            ]
+            .into(),
+        );
+        let topology = DataType::Struct(
+            vec![Arc::new(Field::new(
+                "edges",
+                DataType::List(Arc::new(Field::new("item", edge, true))),
+                true,
+            ))]
+            .into(),
+        );
+        let schema = Schema::new(vec![Field::new(
+            "payload",
+            DataType::Struct(vec![Arc::new(Field::new("topology", topology, true))].into()),
+            true,
+        )]);
+
+        let names = field_stats_roots("test_stream", &schema, 10, true)
+            .into_iter()
+            .flat_map(|root| root.leaves.into_iter().map(|leaf| leaf.name))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            vec![
+                "payload/topology/edges[]/source",
+                "payload/topology/edges[]/target",
+                "payload/topology/edges[]/weight",
+            ]
+        );
+    }
+
+    #[test]
+    fn preserved_nested_values_share_traversal_and_keep_leaf_counts() {
+        let address_field = Arc::new(Field::new("server.address", DataType::Utf8, true));
+        let port_field = Arc::new(Field::new("server.port", DataType::Int64, true));
+        let attributes = StructArray::from(vec![
+            (
+                Arc::clone(&address_field),
+                Arc::new(StringArray::from(vec![Some("one"), Some("two"), None])) as Arc<dyn Array>,
+            ),
+            (
+                Arc::clone(&port_field),
+                Arc::new(Int64Array::from(vec![Some(1), Some(2), None])) as Arc<dyn Array>,
+            ),
+        ]);
+        let numbers = ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+            Some(vec![Some(1), Some(2)]),
+            None,
+            Some(Vec::<Option<i64>>::new()),
+        ]);
+        // Deliberately use different root and struct-child order in the target schema. Parquet
+        // files do not have to share the metastore schema's positional ordering.
+        let target_attributes = DataType::Struct(
+            vec![
+                Arc::new(Field::new("server.port", DataType::Int64, true)),
+                Arc::new(Field::new("server.address", DataType::Utf8, true)),
+            ]
+            .into(),
+        );
+        let target_schema = Schema::new(vec![
+            Field::new("attributes", target_attributes, true),
+            Field::new("numbers", numbers.data_type().clone(), true),
+        ]);
+        let batch_schema = Arc::new(Schema::new(vec![
+            Field::new("numbers", numbers.data_type().clone(), true),
+            Field::new("attributes", attributes.data_type().clone(), true),
+        ]));
+        let batch =
+            RecordBatch::try_new(batch_schema, vec![Arc::new(numbers), Arc::new(attributes)])
+                .expect("valid nested batch");
+        let mut accumulator = FieldStatsAccumulator::new("test_stream", &target_schema, 10, true);
+        accumulator
+            .consume_batches(Path::new("nested.parquet"), [Ok(batch)].into_iter(), None)
+            .expect("nested batch should be counted");
+
+        let stats = accumulator.finish();
+        let counts = stats
+            .into_iter()
+            .map(|stat| (stat.field_name, (stat.count, stat.distinct_count)))
+            .collect::<HashMap<_, _>>();
+        assert_eq!(counts["attributes/server.address"], (3, 3));
+        assert_eq!(counts["attributes/server.port"], (3, 3));
+        // Two list items plus one NULL list; an empty list contributes no value.
+        assert_eq!(counts["numbers[]"], (3, 3));
+    }
 
     async fn create_test_parquet_with_data() -> (TempDir, std::path::PathBuf) {
         let temp_dir = TempDir::new().unwrap();
@@ -1337,6 +2234,7 @@ mod tests {
         assert!(sql.contains("COUNT(*) AS total_distinct_count"));
         assert!(sql.contains("stats_id"));
         assert!(sql.contains("MAX(field_stats_count) AS field_count"));
+        assert!(sql.contains("MAX(field_stats_distinct_stats_count) AS distinct_value_count"));
         assert!(sql.contains("SUM(field_count) AS total_field_count"));
         assert!(sql.contains("AND field_stats_distinct_stats_distinct_value IS NOT NULL"));
         assert!(sql.contains("field_stats_field_name IN ('p_log_category')"));
@@ -1414,6 +2312,34 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn field_stats_accumulator_merges_sequential_files() {
+        let (_temp_dir, parquet_path) = create_test_parquet_with_data().await;
+        let schema = create_test_schema();
+        let mut accumulator = FieldStatsAccumulator::new("test_stream", &schema, 50, false);
+
+        for _ in 0..2 {
+            let reader = ParquetDataFormat.field_stats_reader(&parquet_path).unwrap();
+            accumulator
+                .consume_batches(
+                    &parquet_path,
+                    reader.map(|batch| batch.map_err(|error| error.to_string())),
+                    None,
+                )
+                .unwrap();
+        }
+
+        let field_stats = accumulator.finish();
+        let name_stats = field_stats
+            .iter()
+            .find(|stats| stats.field_name == "name")
+            .unwrap();
+        assert_eq!(name_stats.count, 20);
+        assert_eq!(name_stats.distinct_count, 7);
+        assert_eq!(name_stats.distinct_stats[0].distinct_value, "Alice");
+        assert_eq!(name_stats.distinct_stats[0].count, 6);
+    }
+
     #[test]
     fn test_field_count_state_caps_high_cardinality_values() {
         let mut state =
@@ -1486,23 +2412,19 @@ mod tests {
         assert_eq!(state.counts.len(), 3);
     }
 
-    /// The `Utf8`/`Utf8View` fast paths in `collect_field_counts` bypass `format_arrow_value`, so
+    /// The `Utf8`/`Utf8View` fast paths in `collect_array_values` bypass formatting, so
     /// they must agree with it on both real values and nulls.
     #[test]
-    fn test_collect_field_counts_string_fast_path_matches_generic_path() {
+    fn test_collect_array_values_string_fast_path_matches_generic_path() {
         let values = vec![Some("alpha"), Some("beta"), None, Some("alpha")];
         let utf8: Arc<dyn Array> = Arc::new(StringArray::from(values.clone()));
         let utf8_view: Arc<dyn Array> = Arc::new(StringViewArray::from(values));
 
         for (name, array) in [("utf8", utf8), ("utf8_view", utf8_view)] {
-            let schema = Arc::new(Schema::new(vec![Field::new(
-                name,
-                array.data_type().clone(),
-                true,
-            )]));
-            let batch = RecordBatch::try_new(schema, vec![array]).expect("valid batch");
-            let (_, state) =
-                collect_field_counts("test_stream", &batch, name, 10).expect("column exists");
+            let mut leaf = FieldLeafStats::new("test_stream", name.to_owned(), 10);
+            collect_array_values(&array, &mut leaf);
+            leaf.finish_batch();
+            let state = leaf.total;
 
             assert_eq!(state.total_count, 4, "{name}");
             assert_eq!(state.counts.get("alpha"), Some(&2), "{name}");

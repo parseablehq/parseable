@@ -87,6 +87,7 @@ impl ParseableServer for Server {
         config
             .service(
                 web::scope(&base_path())
+                    .service(Self::get_dataset_stats_internal_webscope())
                     .service(Self::get_query_factory())
                     .service(Self::get_query_context_factory())
                     .service(Self::get_ingest_factory().wrap(from_fn(
@@ -147,6 +148,7 @@ impl ParseableServer for Server {
 
         // load on init
         load_on_init().await?;
+        crate::storage::field_stats_scheduler::start_dataset_stats_scheduler();
 
         storage::retention::load_retention_from_global();
 
@@ -853,6 +855,22 @@ impl Server {
     pub fn get_dataset_stats_webscope() -> Resource {
         web::resource("/dataset_stats")
             .route(web::post().to(get_dataset_stats).authorize(Action::Query))
+    }
+
+    pub fn get_dataset_stats_internal_webscope() -> Scope {
+        web::scope("/internal/dataset-stats")
+            .route(
+                "/jobs",
+                web::post()
+                    .to(storage::field_stats_worker::start_job)
+                    .wrap(IntraClusterRequest),
+            )
+            .route(
+                "/jobs/{job_id}",
+                web::delete()
+                    .to(storage::field_stats_worker::cancel_job)
+                    .wrap(IntraClusterRequest),
+            )
     }
 
     // GET "/" ==> Serve the static frontend directory
