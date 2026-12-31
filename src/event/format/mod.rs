@@ -337,6 +337,15 @@ pub fn update_field_type_in_schema(
                 infer_timestamp,
             );
         }
+
+        if let Some(existing_schema) = existing_schema {
+            updated_schema = align_compatible_nested_types(
+                updated_schema,
+                existing_schema,
+                log_records,
+                schema_version,
+            );
+        }
     }
 
     let Some(time_partition) = time_partition else {
@@ -360,6 +369,102 @@ pub fn update_field_type_in_schema(
         })
         .collect();
     Arc::new(Schema::new(new_schema))
+}
+
+/// Reuses registered child types when incoming nested values can be stored in them.
+///
+/// Arrow infers nested fields independently for every request. For example, an integer
+/// is inferred as `Int64` even when the registered child is `Float64` and schema V1 can
+/// safely store that integer as a float. Aligning compatible children before schema merge
+/// prevents a valid nested record from being rejected solely due to that inference detail.
+fn align_compatible_nested_types(
+    inferred_schema: Arc<Schema>,
+    existing_schema: &HashMap<String, Arc<Field>>,
+    log_records: &[Value],
+    schema_version: SchemaVersion,
+) -> Arc<Schema> {
+    let fields = inferred_schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let Some(existing_field) = existing_schema.get(field.name()) else {
+                return field.clone();
+            };
+            let values = log_records
+                .iter()
+                .filter_map(|record| record.as_object()?.get(field.name()))
+                .collect::<Vec<_>>();
+            let data_type = match (field.data_type(), existing_field.data_type()) {
+                (DataType::Struct(_), DataType::Struct(_))
+                | (DataType::List(_), DataType::List(_)) => align_compatible_data_type(
+                    field.data_type(),
+                    existing_field.data_type(),
+                    &values,
+                    schema_version,
+                ),
+                _ => return field.clone(),
+            };
+            Arc::new(field.as_ref().clone().with_data_type(data_type))
+        })
+        .collect::<Vec<_>>();
+
+    Arc::new(Schema::new(fields))
+}
+
+fn align_compatible_data_type(
+    inferred: &DataType,
+    existing: &DataType,
+    values: &[&Value],
+    schema_version: SchemaVersion,
+) -> DataType {
+    match (inferred, existing) {
+        (DataType::Struct(inferred_fields), DataType::Struct(existing_fields)) => {
+            let fields = inferred_fields
+                .iter()
+                .map(|field| {
+                    let Some((_, existing_field)) = existing_fields.find(field.name()) else {
+                        return field.clone();
+                    };
+                    let child_values = values
+                        .iter()
+                        .filter_map(|value| value.as_object()?.get(field.name()))
+                        .collect::<Vec<_>>();
+                    let data_type = align_compatible_data_type(
+                        field.data_type(),
+                        existing_field.data_type(),
+                        &child_values,
+                        schema_version,
+                    );
+                    Arc::new(field.as_ref().clone().with_data_type(data_type))
+                })
+                .collect::<Vec<_>>();
+            DataType::Struct(fields.into())
+        }
+        (DataType::List(inferred_item), DataType::List(existing_item)) => {
+            let items = values
+                .iter()
+                .filter_map(|value| value.as_array())
+                .flatten()
+                .collect::<Vec<_>>();
+            let data_type = align_compatible_data_type(
+                inferred_item.data_type(),
+                existing_item.data_type(),
+                &items,
+                schema_version,
+            );
+            DataType::List(Arc::new(
+                inferred_item.as_ref().clone().with_data_type(data_type),
+            ))
+        }
+        _ if !values.is_empty()
+            && values
+                .iter()
+                .all(|value| value_fits_type(value, existing, schema_version)) =>
+        {
+            existing.clone()
+        }
+        _ => inferred.clone(),
+    }
 }
 
 // From Schema v1 onwards, convert json fields with name containig "date"/"time" and having
@@ -1335,6 +1440,64 @@ mod tests {
             false,
         );
         assert_eq!(without_flag.field(0).data_type(), &DataType::Utf8);
+    }
+
+    #[test]
+    fn update_field_type_aligns_compatible_nested_numbers() {
+        let first_records = vec![json!({"item": {"score": 1.5}})];
+        let first_schema =
+            arrow_json::reader::infer_json_schema_from_iterator(first_records.iter().map(Ok))
+                .unwrap();
+        let existing_field = Arc::new(first_schema.field_with_name("item").unwrap().clone());
+        let existing_schema = HashMap::from([("item".to_owned(), existing_field.clone())]);
+        let records = vec![json!({"item": {"score": 1}})];
+        let inferred =
+            arrow_json::reader::infer_json_schema_from_iterator(records.iter().map(Ok)).unwrap();
+
+        let nested_type = |schema: &Schema| {
+            let DataType::Struct(fields) = schema.field_with_name("item").unwrap().data_type()
+            else {
+                panic!("item should be a struct");
+            };
+            fields.find("score").unwrap().1.data_type().clone()
+        };
+        assert_eq!(nested_type(&first_schema), DataType::Float64);
+        assert_eq!(nested_type(&inferred), DataType::Int64);
+        assert!(
+            detect_schema_conflicts(
+                &inferred,
+                &existing_schema,
+                &records,
+                SchemaVersion::V1,
+                false,
+            )
+            .is_empty()
+        );
+        assert!(Schema::try_merge(vec![first_schema, inferred.clone()]).is_err());
+
+        let updated = update_field_type_in_schema(
+            Arc::new(inferred),
+            Some(&existing_schema),
+            None,
+            Some(&records),
+            SchemaVersion::V1,
+            false,
+        );
+
+        let DataType::Struct(fields) = updated.field(0).data_type() else {
+            panic!("item should remain a struct");
+        };
+        assert_eq!(
+            fields.find("score").unwrap().1.data_type(),
+            &DataType::Float64
+        );
+        assert!(
+            Schema::try_merge(vec![
+                Schema::new(vec![existing_field]),
+                updated.as_ref().clone()
+            ])
+            .is_ok()
+        );
     }
 
     #[test]
