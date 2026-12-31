@@ -29,8 +29,8 @@ use crate::{
 };
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(60);
-const SAFETY_DELAY_MINUTES: i64 = 3;
-const RECOVERY_LOOKBACK_MINUTES: i64 = 10;
+pub const DATASET_STATS_SAFETY_DELAY_MINUTES: i64 = 3;
+pub const DATASET_STATS_RECOVERY_LOOKBACK_MINUTES: i64 = 10;
 const JOB_LEASE: Duration = Duration::from_secs(5 * 60);
 const MAX_CONCURRENT_STREAM_SCANS: usize = 16;
 static SCAN_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -135,9 +135,10 @@ async fn is_elected_coordinator() -> anyhow::Result<bool> {
 }
 
 async fn scan_dataset(dataset: &str, tenant_id: &Option<String>) -> anyhow::Result<()> {
-    let end = minute_boundary(Utc::now()) - chrono::Duration::minutes(SAFETY_DELAY_MINUTES);
+    let end =
+        minute_boundary(Utc::now()) - chrono::Duration::minutes(DATASET_STATS_SAFETY_DELAY_MINUTES);
     let mut checkpoint = load_checkpoint(dataset, tenant_id).await?;
-    let start = end - chrono::Duration::minutes(RECOVERY_LOOKBACK_MINUTES - 1);
+    let start = checkpoint_scan_start(&checkpoint, end);
     let manifests = PARSEABLE
         .metastore
         .get_manifest_files_for_dates(dataset, tenant_id, &candidate_dates(start, end))
@@ -207,12 +208,31 @@ async fn scan_dataset(dataset: &str, tenant_id: &Option<String>) -> anyhow::Resu
                 .latest_processed_minute
                 .map_or(minute, |latest| latest.max(minute)),
         );
-        let oldest = minute_key(end - chrono::Duration::minutes(RECOVERY_LOOKBACK_MINUTES));
+        let oldest = minute_key(checkpoint_history_start(Utc::now()));
         checkpoint.minutes.retain(|minute, _| minute >= &oldest);
         save_checkpoint(dataset, tenant_id, &checkpoint).await?;
     }
     debug!(dataset, tenant = ?tenant_id, "Dataset-stats stream scan completed");
     Ok(())
+}
+
+/// Uses the recent recovery window during normal operation, but resumes just
+/// after the latest completed minute when the scheduler was offline longer.
+pub fn checkpoint_scan_start(checkpoint: &StreamCheckpoint, end: DateTime<Utc>) -> DateTime<Utc> {
+    let recent_start = end - chrono::Duration::minutes(DATASET_STATS_RECOVERY_LOOKBACK_MINUTES - 1);
+    checkpoint
+        .latest_processed_minute
+        .map(|latest| (latest + chrono::Duration::minutes(1)).min(recent_start))
+        .unwrap_or(recent_start)
+}
+
+/// Retains completed paths for every minute that a normal scan can still
+/// discover, including the settling delay.
+pub fn checkpoint_history_start(now: DateTime<Utc>) -> DateTime<Utc> {
+    minute_boundary(now)
+        - chrono::Duration::minutes(
+            DATASET_STATS_RECOVERY_LOOKBACK_MINUTES + DATASET_STATS_SAFETY_DELAY_MINUTES,
+        )
 }
 
 fn pending_job(
@@ -311,7 +331,10 @@ mod tests {
 
     use crate::storage::field_stats_worker::DatasetStatsFile;
 
-    use super::{candidate_dates, checkpoint_path, pending_job};
+    use super::{
+        StreamCheckpoint, candidate_dates, checkpoint_history_start, checkpoint_path,
+        checkpoint_scan_start, pending_job,
+    };
 
     #[test]
     fn date_scan_crosses_midnight_without_duplicates() {
@@ -370,5 +393,28 @@ mod tests {
         );
 
         assert_eq!(first.job_id, second.job_id);
+    }
+
+    #[test]
+    fn scan_start_catches_up_after_an_outage_without_deep_scanning_normally() {
+        let end = Utc.with_ymd_and_hms(2026, 12, 31, 10, 0, 0).unwrap();
+        let recent = StreamCheckpoint::default();
+        assert_eq!(
+            checkpoint_scan_start(&recent, end),
+            Utc.with_ymd_and_hms(2026, 12, 31, 9, 51, 0).unwrap()
+        );
+
+        let outage = StreamCheckpoint {
+            latest_processed_minute: Some(Utc.with_ymd_and_hms(2026, 12, 31, 8, 0, 0).unwrap()),
+            ..StreamCheckpoint::default()
+        };
+        assert_eq!(
+            checkpoint_scan_start(&outage, end),
+            Utc.with_ymd_and_hms(2026, 12, 31, 8, 1, 0).unwrap()
+        );
+        assert_eq!(
+            checkpoint_history_start(end),
+            Utc.with_ymd_and_hms(2026, 12, 31, 9, 47, 0).unwrap()
+        );
     }
 }

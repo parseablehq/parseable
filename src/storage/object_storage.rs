@@ -486,6 +486,11 @@ pub trait ObjectStorage: Debug + Send + Sync + 'static {
 
     fn query_prefixes(&self, prefixes: Vec<String>) -> Vec<ListingTableUrl>;
     fn absolute_url(&self, prefix: &RelativePath) -> object_store::path::Path;
+    /// Resolves a manifest location to a local file when the object store is
+    /// filesystem-backed. Other stores return `None` and are downloaded.
+    fn local_manifest_path(&self, _path: &RelativePath) -> Option<PathBuf> {
+        None
+    }
     fn store_url(&self) -> url::Url;
 
     async fn list_with_delimiter(

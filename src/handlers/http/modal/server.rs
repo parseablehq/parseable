@@ -28,7 +28,7 @@ use crate::handlers::http::base_path;
 use crate::handlers::http::demo_data::get_demo_data;
 use crate::handlers::http::health_check;
 use crate::handlers::http::max_event_payload_size;
-use crate::handlers::http::middleware::IntraClusterRequest;
+use crate::handlers::http::middleware::{CLUSTER_SECRET, IntraClusterRequest};
 use crate::handlers::http::otel_generator::{
     get_otel_generator_status, start_otel_generator, stop_otel_generator,
 };
@@ -858,7 +858,11 @@ impl Server {
     }
 
     pub fn get_dataset_stats_internal_webscope() -> Scope {
-        web::scope("/internal/dataset-stats")
+        let scope = web::scope("/internal/dataset-stats");
+        if CLUSTER_SECRET.get().is_none() {
+            return scope;
+        }
+        scope
             .route(
                 "/jobs",
                 web::post()

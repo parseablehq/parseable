@@ -102,16 +102,7 @@ impl LocalFS {
     }
 
     pub fn path_in_root(&self, path: &RelativePath) -> PathBuf {
-        let relative = path.to_path("");
-        let root_without_separator = self
-            .root
-            .strip_prefix(std::path::MAIN_SEPARATOR_STR)
-            .unwrap_or(&self.root);
-        if relative.starts_with(root_without_separator) {
-            Path::new(std::path::MAIN_SEPARATOR_STR).join(relative)
-        } else {
-            self.root.join(relative)
-        }
+        path.to_path(&self.root)
     }
 }
 
@@ -715,6 +706,11 @@ impl ObjectStorage for LocalFS {
         .unwrap()
     }
 
+    fn local_manifest_path(&self, path: &RelativePath) -> Option<PathBuf> {
+        let candidate = Path::new(std::path::MAIN_SEPARATOR_STR).join(path.as_str());
+        candidate.starts_with(&self.root).then_some(candidate)
+    }
+
     fn query_prefixes(&self, prefixes: Vec<String>) -> Vec<ListingTableUrl> {
         prefixes
             .into_iter()
@@ -831,14 +827,19 @@ mod delimiter_listing_tests {
     }
 
     #[test]
-    fn resolves_absolute_manifest_locations_without_repeating_the_root() {
-        let root = TempDir::new().unwrap();
-        let storage = LocalFS::new(root.path().to_path_buf());
+    fn resolves_manifest_locations_without_changing_relative_object_keys() {
+        let temporary = TempDir::new().unwrap();
+        let root = temporary.path().join("data");
+        let storage = LocalFS::new(root.clone());
         let location = storage.absolute_url(RelativePath::new("logs/data.parquet"));
 
         assert_eq!(
-            storage.path_in_root(RelativePath::new(location.as_ref())),
-            root.path().join("logs/data.parquet")
+            storage.local_manifest_path(RelativePath::new(location.as_ref())),
+            Some(root.join("logs/data.parquet"))
+        );
+        assert_eq!(
+            storage.path_in_root(RelativePath::new("data/.stream/.stream.json")),
+            root.join("data/.stream/.stream.json")
         );
     }
 }

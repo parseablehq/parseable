@@ -332,6 +332,12 @@ async fn prepare_field_stats_source(
             remove_after_read: false,
         }),
         FieldStatsSource::Object(object_path) => {
+            if let Some(path) = object_store.local_manifest_path(&object_path) {
+                return Ok(PreparedFieldStatsSource {
+                    path,
+                    remove_after_read: false,
+                });
+            }
             let directory = temporary_directory
                 .expect("a temporary directory is created when object-store sources are present");
             let path = directory.join(format!("{index}.{extension}"));
