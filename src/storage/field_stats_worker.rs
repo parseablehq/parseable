@@ -161,9 +161,12 @@ async fn run_job(job: DatasetStatsJob, token: CancellationToken) -> DatasetStats
         Ok(remaining) if !remaining.is_zero() => remaining,
         _ => return job_status(&job, DatasetStatsJobState::Cancelled, None),
     };
-    let calculation = tokio::select! {
+    let result = tokio::select! {
         _ = token.cancelled() => Err(anyhow::anyhow!("job cancelled")),
-        result = tokio::time::timeout(remaining, calculate_job(&job, &token)) => {
+        result = tokio::time::timeout(remaining, async {
+            let payload = calculate_job(&job, &token).await?;
+            publish_job(&job, payload, &token).await
+        }) => {
             match result {
                 Ok(result) => result,
                 Err(_) => {
@@ -172,11 +175,6 @@ async fn run_job(job: DatasetStatsJob, token: CancellationToken) -> DatasetStats
                 },
             }
         }
-    };
-
-    let result = match calculation {
-        Ok(payload) => publish_job(&job, payload).await,
-        Err(error) => Err(error),
     };
 
     match result {
@@ -284,6 +282,7 @@ fn ensure_stats_schema(dataset: &str, schema: &arrow_schema::Schema) -> anyhow::
 async fn publish_job(
     job: &DatasetStatsJob,
     stats: Option<crate::storage::field_stats::DatasetStats>,
+    token: &CancellationToken,
 ) -> anyhow::Result<()> {
     let stats = stats.ok_or_else(|| {
         anyhow::anyhow!(
@@ -292,13 +291,19 @@ async fn publish_job(
         )
     })?;
     let (tenant_key, publish_lock) = tenant_publish_lock(&job.tenant_id);
-    let publish_guard = publish_lock.lock().await;
+    let publish_guard = tokio::select! {
+        _ = token.cancelled() => anyhow::bail!("job cancelled before publication"),
+        guard = publish_lock.lock() => guard,
+    };
+    ensure_active(job, token)?;
     let result: anyhow::Result<()> = async {
         ingest_dataset_stats(stats, job.minute, &job.tenant_id).await?;
+        ensure_active(job, token)?;
         let pstats = PARSEABLE.get_stream(DATASET_STATS_STREAM_NAME, &job.tenant_id)?;
         let tenant = job.tenant_id.clone();
         tokio::task::spawn_blocking(move || pstats.flush_and_convert(false, true, &tenant))
             .await??;
+        ensure_active(job, token)?;
         PARSEABLE
             .storage()
             .get_object_store()
@@ -502,6 +507,10 @@ mod tests {
             lease_expires_at: Utc::now() + Duration::minutes(1),
             status_url: None,
         };
-        assert!(publish_job(&job, None).await.is_err());
+        assert!(
+            publish_job(&job, None, &CancellationToken::new())
+                .await
+                .is_err()
+        );
     }
 }

@@ -615,7 +615,9 @@ enum FieldStatsNode {
 #[derive(Debug)]
 struct StructFieldStats {
     name: String,
-    index: usize,
+    /// Position in the current batch's struct. A field can be absent from a
+    /// batch when schemas evolve, so this must not retain a stale position.
+    index: Option<usize>,
     node: FieldStatsNode,
 }
 
@@ -633,7 +635,7 @@ impl FieldLeafStats {
             total: FieldCountState::new(stream_name.to_owned(), name.clone(), max_field_statistics),
             batch: BatchFieldCountState::new(max_field_statistics),
             name,
-            format_buffer: String::new(),
+            format_buffer: String::default(),
         }
     }
 
@@ -765,7 +767,7 @@ fn build_field_stats_node(
                 .enumerate()
                 .map(|(index, field)| StructFieldStats {
                     name: field.name().to_owned(),
-                    index,
+                    index: Some(index),
                     node: build_field_stats_node(
                         stream_name,
                         field.data_type(),
@@ -905,7 +907,7 @@ fn collect_root_field_counts(batch: &arrow_array::RecordBatch, root: &mut RootFi
     }
     let array = batch.column(root.root_index);
     let RootFieldStats { node, leaves, .. } = root;
-    if let FieldStatsNode::Leaf(0) = node {
+    if matches!(node, FieldStatsNode::Leaf(0)) {
         collect_array_values(array, &mut leaves[0]);
     } else {
         resolve_nested_indices(array, node);
@@ -929,21 +931,19 @@ fn resolve_nested_indices(array: &ArrayRef, node: &mut FieldStatsNode) {
                 return;
             };
             for child in children {
-                let cached_name_matches = structure
-                    .fields()
-                    .get(child.index)
+                let cached_name_matches = child
+                    .index
+                    .and_then(|index| structure.fields().get(index))
                     .is_some_and(|field| field.name() == &child.name);
                 if !cached_name_matches {
-                    let Some(index) = structure
+                    child.index = structure
                         .fields()
                         .iter()
-                        .position(|field| field.name() == &child.name)
-                    else {
-                        continue;
-                    };
-                    child.index = index;
+                        .position(|field| field.name() == &child.name);
                 }
-                resolve_nested_indices(structure.column(child.index), &mut child.node);
+                if let Some(index) = child.index {
+                    resolve_nested_indices(structure.column(index), &mut child.node);
+                }
             }
         }
         FieldStatsNode::List(child) => {
@@ -955,124 +955,28 @@ fn resolve_nested_indices(array: &ArrayRef, node: &mut FieldStatsNode) {
 }
 
 fn collect_array_values(array: &ArrayRef, count: &mut FieldLeafStats) {
-    macro_rules! collect_display_values {
-        ($array_type:ty) => {{
-            if let Some(array) = array.as_any().downcast_ref::<$array_type>() {
-                let mut buffer = std::mem::take(&mut count.format_buffer);
-                for index in 0..array.len() {
-                    buffer.clear();
-                    if array.is_null(index) {
-                        buffer.push_str(NULL_VALUE);
-                    } else {
-                        let _ = write!(buffer, "{}", array.value(index));
-                    }
-                    count.record_str(&buffer);
-                }
-                count.format_buffer = buffer;
-                return;
-            }
-        }};
-    }
-
-    match array.data_type() {
-        DataType::Utf8 => {
-            if let Some(array) = array.as_any().downcast_ref::<StringArray>() {
-                for index in 0..array.len() {
-                    count.record_str(if array.is_null(index) {
-                        NULL_VALUE
-                    } else {
-                        array.value(index)
-                    });
-                }
-                return;
-            }
-        }
-        DataType::Utf8View => {
-            if let Some(array) = array.as_any().downcast_ref::<StringViewArray>() {
-                for index in 0..array.len() {
-                    count.record_str(if array.is_null(index) {
-                        NULL_VALUE
-                    } else {
-                        array.value(index)
-                    });
-                }
-                return;
-            }
-        }
-        DataType::Binary => {
-            if let Some(array) = array.as_any().downcast_ref::<BinaryArray>() {
-                for index in 0..array.len() {
-                    if array.is_null(index) {
-                        count.record_str(NULL_VALUE);
-                    } else {
-                        count.record_str(String::from_utf8_lossy(array.value(index)).as_ref());
-                    }
-                }
-                return;
-            }
-        }
-        DataType::BinaryView => {
-            if let Some(array) = array.as_any().downcast_ref::<BinaryViewArray>() {
-                for index in 0..array.len() {
-                    if array.is_null(index) {
-                        count.record_str(NULL_VALUE);
-                    } else {
-                        count.record_str(String::from_utf8_lossy(array.value(index)).as_ref());
-                    }
-                }
-                return;
-            }
-        }
-        DataType::Boolean => {
-            if let Some(array) = array.as_any().downcast_ref::<BooleanArray>() {
-                for index in 0..array.len() {
-                    count.record_str(if array.is_null(index) {
-                        NULL_VALUE
-                    } else if array.value(index) {
-                        "true"
-                    } else {
-                        "false"
-                    });
-                }
-                return;
-            }
-        }
-        DataType::Int64 => collect_display_values!(Int64Array),
-        DataType::Int32 => collect_display_values!(arrow_array::Int32Array),
-        DataType::Int16 => collect_display_values!(arrow_array::Int16Array),
-        DataType::Int8 => collect_display_values!(arrow_array::Int8Array),
-        DataType::UInt64 => collect_display_values!(arrow_array::UInt64Array),
-        DataType::UInt32 => collect_display_values!(arrow_array::UInt32Array),
-        DataType::UInt16 => collect_display_values!(arrow_array::UInt16Array),
-        DataType::UInt8 => collect_display_values!(arrow_array::UInt8Array),
-        DataType::Float64 => collect_display_values!(Float64Array),
-        DataType::Float32 => collect_display_values!(arrow_array::Float32Array),
-        DataType::Date32 => collect_display_values!(Date32Array),
-        DataType::Timestamp(TimeUnit::Millisecond, _) => {
-            if let Some(array) = array.as_any().downcast_ref::<TimestampMillisecondArray>() {
-                let mut buffer = std::mem::take(&mut count.format_buffer);
-                for index in 0..array.len() {
-                    buffer.clear();
-                    if array.is_null(index) {
-                        buffer.push_str(NULL_VALUE);
-                    } else if let Some(timestamp) =
-                        chrono::DateTime::from_timestamp_millis(array.value(index))
-                    {
-                        let _ = write!(
-                            buffer,
-                            "{}",
-                            timestamp.naive_utc().format("%Y-%m-%dT%H:%M:%S%.3f")
-                        );
-                    } else {
-                        buffer.push_str("INVALID_TIMESTAMP");
-                    }
-                    count.record_str(&buffer);
-                }
-                count.format_buffer = buffer;
-                return;
-            }
-        }
-        _ => {}
+    let collected = match array.data_type() {
+        DataType::Utf8 => collect_utf8_values(array, count),
+        DataType::Utf8View => collect_utf8_view_values(array, count),
+        DataType::Binary => collect_binary_values(array, count),
+        DataType::BinaryView => collect_binary_view_values(array, count),
+        DataType::Boolean => collect_boolean_values(array, count),
+        DataType::Int64 => collect_int64_values(array, count),
+        DataType::Int32 => collect_int32_values(array, count),
+        DataType::Int16 => collect_int16_values(array, count),
+        DataType::Int8 => collect_int8_values(array, count),
+        DataType::UInt64 => collect_uint64_values(array, count),
+        DataType::UInt32 => collect_uint32_values(array, count),
+        DataType::UInt16 => collect_uint16_values(array, count),
+        DataType::UInt8 => collect_uint8_values(array, count),
+        DataType::Float64 => collect_float64_values(array, count),
+        DataType::Float32 => collect_float32_values(array, count),
+        DataType::Date32 => collect_date32_values(array, count),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => collect_timestamp_values(array, count),
+        _ => false,
+    };
+    if collected {
+        return;
     }
 
     // Reuse one buffer for numeric, temporal, and list values. The batch map allocates only when
@@ -1084,6 +988,130 @@ fn collect_array_values(array: &ArrayRef, count: &mut FieldLeafStats) {
         count.record_str(&buffer);
     }
     count.format_buffer = buffer;
+}
+
+macro_rules! display_value_collector {
+    ($name:ident, $array_type:ty) => {
+        fn $name(array: &ArrayRef, count: &mut FieldLeafStats) -> bool {
+            let Some(array) = array.as_any().downcast_ref::<$array_type>() else {
+                return false;
+            };
+            let mut buffer = std::mem::take(&mut count.format_buffer);
+            for index in 0..array.len() {
+                buffer.clear();
+                if array.is_null(index) {
+                    buffer.push_str(NULL_VALUE);
+                } else {
+                    let _ = write!(buffer, "{}", array.value(index));
+                }
+                count.record_str(&buffer);
+            }
+            count.format_buffer = buffer;
+            true
+        }
+    };
+}
+
+display_value_collector!(collect_int64_values, Int64Array);
+display_value_collector!(collect_int32_values, arrow_array::Int32Array);
+display_value_collector!(collect_int16_values, arrow_array::Int16Array);
+display_value_collector!(collect_int8_values, arrow_array::Int8Array);
+display_value_collector!(collect_uint64_values, arrow_array::UInt64Array);
+display_value_collector!(collect_uint32_values, arrow_array::UInt32Array);
+display_value_collector!(collect_uint16_values, arrow_array::UInt16Array);
+display_value_collector!(collect_uint8_values, arrow_array::UInt8Array);
+display_value_collector!(collect_float64_values, Float64Array);
+display_value_collector!(collect_float32_values, arrow_array::Float32Array);
+display_value_collector!(collect_date32_values, Date32Array);
+
+fn collect_utf8_values(array: &ArrayRef, count: &mut FieldLeafStats) -> bool {
+    let Some(array) = array.as_any().downcast_ref::<StringArray>() else {
+        return false;
+    };
+    for index in 0..array.len() {
+        count.record_str(if array.is_null(index) {
+            NULL_VALUE
+        } else {
+            array.value(index)
+        });
+    }
+    true
+}
+
+fn collect_utf8_view_values(array: &ArrayRef, count: &mut FieldLeafStats) -> bool {
+    let Some(array) = array.as_any().downcast_ref::<StringViewArray>() else {
+        return false;
+    };
+    for index in 0..array.len() {
+        count.record_str(if array.is_null(index) {
+            NULL_VALUE
+        } else {
+            array.value(index)
+        });
+    }
+    true
+}
+
+macro_rules! binary_value_collector {
+    ($name:ident, $array_type:ty) => {
+        fn $name(array: &ArrayRef, count: &mut FieldLeafStats) -> bool {
+            let Some(array) = array.as_any().downcast_ref::<$array_type>() else {
+                return false;
+            };
+            for index in 0..array.len() {
+                if array.is_null(index) {
+                    count.record_str(NULL_VALUE);
+                } else {
+                    count.record_str(String::from_utf8_lossy(array.value(index)).as_ref());
+                }
+            }
+            true
+        }
+    };
+}
+
+binary_value_collector!(collect_binary_values, BinaryArray);
+binary_value_collector!(collect_binary_view_values, BinaryViewArray);
+
+fn collect_boolean_values(array: &ArrayRef, count: &mut FieldLeafStats) -> bool {
+    let Some(array) = array.as_any().downcast_ref::<BooleanArray>() else {
+        return false;
+    };
+    for index in 0..array.len() {
+        count.record_str(if array.is_null(index) {
+            NULL_VALUE
+        } else if array.value(index) {
+            "true"
+        } else {
+            "false"
+        });
+    }
+    true
+}
+
+fn collect_timestamp_values(array: &ArrayRef, count: &mut FieldLeafStats) -> bool {
+    let Some(array) = array.as_any().downcast_ref::<TimestampMillisecondArray>() else {
+        return false;
+    };
+    let mut buffer = std::mem::take(&mut count.format_buffer);
+    for index in 0..array.len() {
+        buffer.clear();
+        if array.is_null(index) {
+            buffer.push_str(NULL_VALUE);
+        } else if let Some(timestamp) = chrono::DateTime::from_timestamp_millis(array.value(index))
+        {
+            let _ = write!(
+                buffer,
+                "{}",
+                timestamp.naive_utc().format("%Y-%m-%dT%H:%M:%S%.3f")
+            );
+        } else {
+            buffer.push_str("INVALID_TIMESTAMP");
+        }
+        count.record_str(&buffer);
+    }
+    count.format_buffer = buffer;
+    true
 }
 
 fn collect_nested_value(
@@ -1105,7 +1133,9 @@ fn collect_nested_value(
                 return;
             };
             for child in children {
-                collect_nested_value(structure.column(child.index), index, &child.node, leaves);
+                if let Some(child_index) = child.index {
+                    collect_nested_value(structure.column(child_index), index, &child.node, leaves);
+                }
             }
         }
         FieldStatsNode::List(child) => {
@@ -1832,7 +1862,6 @@ pub fn build_stats_sql(
           field_stats_field_name AS field_name,
           field_stats_distinct_stats_distinct_value AS distinct_value,
           stats_id,
-          p_timestamp,
           MAX(field_stats_distinct_stats_count) AS distinct_value_count
         FROM
           {DATASET_STATS_STREAM_NAME}
@@ -1843,8 +1872,7 @@ pub fn build_stats_sql(
         GROUP BY
           field_stats_field_name,
           field_stats_distinct_stats_distinct_value,
-          stats_id,
-          p_timestamp
+          stats_id
       ) deduplicated_values
     GROUP BY
       field_name,
@@ -1877,7 +1905,6 @@ pub fn build_stats_sql(
         SELECT
           field_stats_field_name,
           stats_id,
-          p_timestamp,
           MAX(field_stats_count) AS field_count
         FROM
           {DATASET_STATS_STREAM_NAME}
@@ -1886,8 +1913,7 @@ pub fn build_stats_sql(
           {fields_filter}
         GROUP BY
           field_stats_field_name,
-          stats_id,
-          p_timestamp
+          stats_id
       ) field_file_totals
     GROUP BY
       field_stats_field_name
@@ -2060,6 +2086,70 @@ mod tests {
         assert_eq!(counts["attributes/server.port"], (3, 3));
         // Two list items plus one NULL list; an empty list contributes no value.
         assert_eq!(counts["numbers[]"], (3, 3));
+    }
+
+    #[test]
+    fn missing_nested_child_does_not_reuse_a_stale_position() {
+        let target_struct = DataType::Struct(
+            vec![
+                Arc::new(Field::new("a", DataType::Utf8, true)),
+                Arc::new(Field::new("b", DataType::Utf8, true)),
+            ]
+            .into(),
+        );
+        let target_schema = Schema::new(vec![Field::new("payload", target_struct, true)]);
+
+        let a = Arc::new(Field::new("a", DataType::Utf8, true));
+        let first_struct = StructArray::from(vec![(
+            Arc::clone(&a),
+            Arc::new(StringArray::from(vec![Some("first-a")])) as Arc<dyn Array>,
+        )]);
+        let first = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "payload",
+                first_struct.data_type().clone(),
+                true,
+            )])),
+            vec![Arc::new(first_struct)],
+        )
+        .unwrap();
+
+        let b = Arc::new(Field::new("b", DataType::Utf8, true));
+        let second_struct = StructArray::from(vec![
+            (
+                Arc::clone(&b),
+                Arc::new(StringArray::from(vec![Some("second-b")])) as Arc<dyn Array>,
+            ),
+            (
+                a,
+                Arc::new(StringArray::from(vec![Some("second-a")])) as Arc<dyn Array>,
+            ),
+        ]);
+        let second = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "payload",
+                second_struct.data_type().clone(),
+                true,
+            )])),
+            vec![Arc::new(second_struct)],
+        )
+        .unwrap();
+
+        let mut accumulator = FieldStatsAccumulator::new("test_stream", &target_schema, 10, true);
+        accumulator
+            .consume_batches(
+                Path::new("nested.parquet"),
+                [Ok(first), Ok(second)].into_iter(),
+                None,
+            )
+            .unwrap();
+        let counts = accumulator
+            .finish()
+            .into_iter()
+            .map(|stat| (stat.field_name, stat.count))
+            .collect::<HashMap<_, _>>();
+        assert_eq!(counts["payload/a"], 2);
+        assert_eq!(counts["payload/b"], 1);
     }
 
     async fn create_test_parquet_with_data() -> (TempDir, std::path::PathBuf) {
@@ -2239,6 +2329,7 @@ mod tests {
         assert!(sql.contains("AND field_stats_distinct_stats_distinct_value IS NOT NULL"));
         assert!(sql.contains("field_stats_field_name IN ('p_log_category')"));
         assert!(sql.contains("fd.total_distinct_count AS distinct_count"));
+        assert!(!sql.contains("stats_id,\n          p_timestamp"));
         assert!(!sql.contains("SUM(field_stats_distinct_stats_count) AS total_field_count"));
         assert!(!sql.contains("SUM(field_stats_distinct_count)"));
     }

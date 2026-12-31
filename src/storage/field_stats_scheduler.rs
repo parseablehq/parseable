@@ -40,6 +40,16 @@ static SCAN_RUNNING: AtomicBool = AtomicBool::new(false);
 struct StreamCheckpoint {
     latest_processed_minute: Option<DateTime<Utc>>,
     minutes: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default)]
+    pending: BTreeMap<String, PendingStatsJob>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingStatsJob {
+    job_id: String,
+    minute: DateTime<Utc>,
+    files: Vec<DatasetStatsFile>,
 }
 
 pub fn start_dataset_stats_scheduler() {
@@ -47,7 +57,7 @@ pub fn start_dataset_stats_scheduler() {
         return;
     }
     tokio::spawn(async {
-        tokio::time::sleep(SCAN_INTERVAL).await;
+        sleep_until_next_minute().await;
         let mut interval = tokio::time::interval(SCAN_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -61,6 +71,11 @@ pub fn start_dataset_stats_scheduler() {
             SCAN_RUNNING.store(false, Ordering::Release);
         }
     });
+}
+
+async fn sleep_until_next_minute() {
+    let seconds = 60 - u64::from(Utc::now().second());
+    tokio::time::sleep(Duration::from_secs(seconds)).await;
 }
 
 async fn scan() -> anyhow::Result<()> {
@@ -122,10 +137,7 @@ async fn is_elected_coordinator() -> anyhow::Result<bool> {
 async fn scan_dataset(dataset: &str, tenant_id: &Option<String>) -> anyhow::Result<()> {
     let end = minute_boundary(Utc::now()) - chrono::Duration::minutes(SAFETY_DELAY_MINUTES);
     let mut checkpoint = load_checkpoint(dataset, tenant_id).await?;
-    let start = checkpoint
-        .latest_processed_minute
-        .map(|latest| latest - chrono::Duration::minutes(RECOVERY_LOOKBACK_MINUTES - 1))
-        .unwrap_or(end - chrono::Duration::minutes(RECOVERY_LOOKBACK_MINUTES - 1));
+    let start = end - chrono::Duration::minutes(RECOVERY_LOOKBACK_MINUTES - 1);
     let manifests = PARSEABLE
         .metastore
         .get_manifest_files_for_dates(dataset, tenant_id, &candidate_dates(start, end))
@@ -142,39 +154,40 @@ async fn scan_dataset(dataset: &str, tenant_id: &Option<String>) -> anyhow::Resu
             }
         }
     }
+    for pending in checkpoint.pending.values() {
+        minutes.entry(pending.minute).or_default();
+    }
     for (minute, files) in minutes {
-        let processed = checkpoint.minutes.entry(minute_key(minute)).or_default();
-        let new_files = files
-            .into_iter()
-            .filter(|file| !processed.contains(&file.file_path))
-            .collect::<Vec<_>>();
-        if new_files.is_empty() {
-            continue;
-        }
-        let mut paths = new_files
-            .iter()
-            .map(|file| file.file_path.as_str())
-            .collect::<Vec<_>>();
-        paths.sort_unstable();
+        let key = minute_key(minute);
+        let pending = if let Some(pending) = checkpoint.pending.get(&key) {
+            pending.clone()
+        } else {
+            let processed = checkpoint.minutes.entry(key.clone()).or_default();
+            let new_files = files
+                .into_iter()
+                .filter(|file| !processed.contains(&file.file_path))
+                .map(|file| DatasetStatsFile {
+                    path: file.file_path,
+                    size: file.file_size,
+                })
+                .collect::<Vec<_>>();
+            if new_files.is_empty() {
+                continue;
+            }
+            let pending = pending_job(dataset, tenant_id, minute, new_files);
+            checkpoint.pending.insert(key.clone(), pending.clone());
+            // Persist the exact file set before publication. A retry therefore
+            // retains the same stats_id even if more files arrive meanwhile.
+            save_checkpoint(dataset, tenant_id, &checkpoint).await?;
+            pending
+        };
         let job = DatasetStatsJob {
-            job_id: get_hash(&format!(
-                "{}/{}/{}:{}",
-                tenant_id.as_deref().unwrap_or(DEFAULT_TENANT),
-                dataset,
-                minute_key(minute),
-                paths.join("\n")
-            )),
+            job_id: pending.job_id.clone(),
             lease_id: uuid::Uuid::new_v4().to_string(),
             tenant_id: tenant_id.clone(),
             dataset: dataset.to_owned(),
             minute,
-            files: new_files
-                .iter()
-                .map(|file| DatasetStatsFile {
-                    path: file.file_path.clone(),
-                    size: file.file_size,
-                })
-                .collect(),
+            files: pending.files.clone(),
             lease_expires_at: Utc::now() + chrono::Duration::from_std(JOB_LEASE)?,
             status_url: None,
         };
@@ -183,16 +196,47 @@ async fn scan_dataset(dataset: &str, tenant_id: &Option<String>) -> anyhow::Resu
             warn!(job_id = %status.job_id, error = ?status.error, "Dataset-stats local job failed");
             continue;
         }
-        processed.extend(new_files.into_iter().map(|file| file.file_path));
+        checkpoint
+            .minutes
+            .entry(key.clone())
+            .or_default()
+            .extend(pending.files.into_iter().map(|file| file.path));
+        checkpoint.pending.remove(&key);
         checkpoint.latest_processed_minute = Some(
             checkpoint
                 .latest_processed_minute
                 .map_or(minute, |latest| latest.max(minute)),
         );
+        let oldest = minute_key(end - chrono::Duration::minutes(RECOVERY_LOOKBACK_MINUTES));
+        checkpoint.minutes.retain(|minute, _| minute >= &oldest);
         save_checkpoint(dataset, tenant_id, &checkpoint).await?;
     }
     debug!(dataset, tenant = ?tenant_id, "Dataset-stats stream scan completed");
     Ok(())
+}
+
+fn pending_job(
+    dataset: &str,
+    tenant_id: &Option<String>,
+    minute: DateTime<Utc>,
+    files: Vec<DatasetStatsFile>,
+) -> PendingStatsJob {
+    let mut paths = files
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect::<Vec<_>>();
+    paths.sort_unstable();
+    PendingStatsJob {
+        job_id: get_hash(&format!(
+            "{}/{}/{}:{}",
+            tenant_id.as_deref().unwrap_or(DEFAULT_TENANT),
+            dataset,
+            minute_key(minute),
+            paths.join("\n")
+        )),
+        minute,
+        files,
+    }
 }
 
 async fn load_checkpoint(
@@ -265,7 +309,9 @@ fn candidate_dates(start: DateTime<Utc>, end: DateTime<Utc>) -> Vec<String> {
 mod tests {
     use chrono::{TimeZone, Utc};
 
-    use super::{candidate_dates, checkpoint_path};
+    use crate::storage::field_stats_worker::DatasetStatsFile;
+
+    use super::{candidate_dates, checkpoint_path, pending_job};
 
     #[test]
     fn date_scan_crosses_midnight_without_duplicates() {
@@ -287,5 +333,42 @@ mod tests {
             checkpoint_path("logs", &None).as_str(),
             "pstats/.stream/checkpoints/logs.json"
         );
+    }
+
+    #[test]
+    fn pending_job_identity_is_stable_for_the_same_file_set() {
+        let minute = Utc.with_ymd_and_hms(2026, 12, 25, 23, 58, 0).unwrap();
+        let first = pending_job(
+            "logs",
+            &None,
+            minute,
+            vec![
+                DatasetStatsFile {
+                    path: "b.parquet".into(),
+                    size: 2,
+                },
+                DatasetStatsFile {
+                    path: "a.parquet".into(),
+                    size: 1,
+                },
+            ],
+        );
+        let second = pending_job(
+            "logs",
+            &None,
+            minute,
+            vec![
+                DatasetStatsFile {
+                    path: "a.parquet".into(),
+                    size: 1,
+                },
+                DatasetStatsFile {
+                    path: "b.parquet".into(),
+                    size: 2,
+                },
+            ],
+        );
+
+        assert_eq!(first.job_id, second.job_id);
     }
 }

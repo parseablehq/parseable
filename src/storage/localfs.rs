@@ -28,7 +28,7 @@ use chrono::Utc;
 use datafusion::{datasource::listing::ListingTableUrl, execution::runtime_env::RuntimeEnvBuilder};
 use fs_extra::file::CopyOptions;
 use futures::{TryStreamExt, stream::FuturesUnordered};
-use object_store::{ListResult, ObjectMeta, buffered::BufReader};
+use object_store::{Extensions, ListResult, ObjectMeta, buffered::BufReader};
 use relative_path::{RelativePath, RelativePathBuf};
 use tokio::{
     fs::{self, DirEntry, OpenOptions},
@@ -102,7 +102,16 @@ impl LocalFS {
     }
 
     pub fn path_in_root(&self, path: &RelativePath) -> PathBuf {
-        path.to_path(&self.root)
+        let relative = path.to_path("");
+        let root_without_separator = self
+            .root
+            .strip_prefix(std::path::MAIN_SEPARATOR_STR)
+            .unwrap_or(&self.root);
+        if relative.starts_with(root_without_separator) {
+            Path::new(std::path::MAIN_SEPARATOR_STR).join(relative)
+        } else {
+            self.root.join(relative)
+        }
     }
 }
 
@@ -721,20 +730,20 @@ impl ObjectStorage for LocalFS {
         &self,
         prefix: Option<object_store::path::Path>,
     ) -> Result<ListResult, ObjectStorageError> {
-        let directory = prefix
-            .as_ref()
-            .map(|prefix| self.root.join(prefix.as_ref()))
-            .unwrap_or_else(|| self.root.clone());
+        let directory = prefix.as_ref().map_or_else(
+            || self.root.clone(),
+            |prefix| self.root.join(prefix.as_ref()),
+        );
         let mut entries = match fs::read_dir(&directory).await {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(ObjectStorageError::NoSuchKey(
-                    prefix.map_or_else(String::new, |prefix| prefix.to_string()),
+                    prefix.map_or_else(String::default, |prefix| prefix.to_string()),
                 ));
             }
             Err(error) => return Err(ObjectStorageError::IoError(error)),
         };
-        let prefix = prefix.map_or_else(String::new, |prefix| prefix.to_string());
+        let prefix = prefix.map_or_else(String::default, |prefix| prefix.to_string());
         let mut objects = Vec::new();
         let mut common_prefixes = Vec::new();
         let mut files_scanned = 0;
@@ -774,7 +783,7 @@ impl ObjectStorage for LocalFS {
         Ok(ListResult {
             common_prefixes,
             objects,
-            extensions: Default::default(),
+            extensions: Extensions::default(),
         })
     }
 
@@ -792,6 +801,7 @@ impl ObjectStorage for LocalFS {
 #[cfg(test)]
 mod delimiter_listing_tests {
     use object_store::path::Path;
+    use relative_path::RelativePath;
     use temp_dir::TempDir;
 
     use super::{LocalFS, ObjectStorage};
@@ -817,6 +827,18 @@ mod delimiter_listing_tests {
                 .common_prefixes
                 .iter()
                 .any(|prefix| { prefix.as_ref() == "logs/date=2026-12-26/nested" })
+        );
+    }
+
+    #[test]
+    fn resolves_absolute_manifest_locations_without_repeating_the_root() {
+        let root = TempDir::new().unwrap();
+        let storage = LocalFS::new(root.path().to_path_buf());
+        let location = storage.absolute_url(RelativePath::new("logs/data.parquet"));
+
+        assert_eq!(
+            storage.path_in_root(RelativePath::new(location.as_ref())),
+            root.path().join("logs/data.parquet")
         );
     }
 }
