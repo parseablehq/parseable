@@ -99,6 +99,7 @@ pub enum DatasetTag {
     AgentObservability,
     K8sObservability,
     DatabaseObservability,
+    GithubEvents,
     APM,
     ServiceMap,
 }
@@ -111,10 +112,11 @@ impl core::str::FromStr for DatasetTag {
             "agent-observability" => Ok(DatasetTag::AgentObservability),
             "k8s-observability" => Ok(DatasetTag::K8sObservability),
             "database-observability" => Ok(DatasetTag::DatabaseObservability),
+            "github-events" => Ok(DatasetTag::GithubEvents),
             "apm" => Ok(DatasetTag::APM),
             "service-map" => Ok(DatasetTag::ServiceMap),
             _ => Err(
-                "Invalid dataset tag. Supported values: agent-observability, k8s-observability, database-observability, apm, service-map",
+                "Invalid dataset tag. Supported values: agent-observability, k8s-observability, database-observability, github-events, apm, service-map",
             ),
         }
     }
@@ -126,6 +128,7 @@ impl Display for DatasetTag {
             DatasetTag::AgentObservability => "agent-observability",
             DatasetTag::K8sObservability => "k8s-observability",
             DatasetTag::DatabaseObservability => "database-observability",
+            DatasetTag::GithubEvents => "github-events",
             DatasetTag::APM => "apm",
             DatasetTag::ServiceMap => "service-map",
         })
@@ -171,4 +174,31 @@ pub fn parse_dataset_labels(header_value: &str) -> Vec<String> {
         .collect::<HashSet<_>>()
         .into_iter()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DatasetTag, parse_dataset_tags};
+
+    #[test]
+    fn github_events_dataset_tag_round_trips() {
+        let tag = "github-events".parse::<DatasetTag>().unwrap();
+
+        assert_eq!(tag, DatasetTag::GithubEvents);
+        assert_eq!(tag.to_string(), "github-events");
+        assert_eq!(serde_json::to_string(&tag).unwrap(), r#""github-events""#);
+        assert_eq!(
+            serde_json::from_str::<DatasetTag>(r#""github-events""#).unwrap(),
+            DatasetTag::GithubEvents
+        );
+    }
+
+    #[test]
+    fn dataset_tag_header_accepts_github_events() {
+        assert!(
+            parse_dataset_tags("github-events")
+                .into_iter()
+                .any(|tag| tag == DatasetTag::GithubEvents)
+        );
+    }
 }
