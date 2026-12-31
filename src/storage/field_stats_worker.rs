@@ -315,7 +315,7 @@ async fn publish_job(
     drop(publish_guard);
     release_tenant_publish_lock(&tenant_key, &publish_lock);
     result?;
-    warn!(
+    debug!(
         job_id = %job.job_id,
         dataset = %job.dataset,
         minute = %job.minute,
