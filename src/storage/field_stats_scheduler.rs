@@ -39,6 +39,8 @@ static SCAN_RUNNING: AtomicBool = AtomicBool::new(false);
 #[serde(rename_all = "camelCase")]
 pub struct StreamCheckpoint {
     pub latest_processed_minute: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub latest_scanned_minute: Option<DateTime<Utc>>,
     pub minutes: BTreeMap<String, BTreeSet<String>>,
     #[serde(default)]
     pub pending: BTreeMap<String, PendingStatsJob>,
@@ -208,22 +210,29 @@ async fn scan_dataset(dataset: &str, tenant_id: &Option<String>) -> anyhow::Resu
                 .latest_processed_minute
                 .map_or(minute, |latest| latest.max(minute)),
         );
-        let oldest = minute_key(checkpoint_history_start(Utc::now()));
-        checkpoint.minutes.retain(|minute, _| minute >= &oldest);
         save_checkpoint(dataset, tenant_id, &checkpoint).await?;
     }
+    checkpoint.latest_scanned_minute = Some(
+        checkpoint
+            .latest_scanned_minute
+            .map_or(end, |latest| latest.max(end)),
+    );
+    let oldest = minute_key(checkpoint_history_start(Utc::now()));
+    checkpoint.minutes.retain(|minute, _| minute >= &oldest);
+    save_checkpoint(dataset, tenant_id, &checkpoint).await?;
     debug!(dataset, tenant = ?tenant_id, "Dataset-stats stream scan completed");
     Ok(())
 }
 
-/// Uses the recent recovery window during normal operation, but resumes just
-/// after the latest completed minute when the scheduler was offline longer.
+/// Starts after the last successful scan, including scans that found no data.
+/// Existing checkpoints fall back to the last processed minute, while a new
+/// dataset starts with the bounded recovery window.
 pub fn checkpoint_scan_start(checkpoint: &StreamCheckpoint, end: DateTime<Utc>) -> DateTime<Utc> {
     let recent_start = end - chrono::Duration::minutes(DATASET_STATS_RECOVERY_LOOKBACK_MINUTES - 1);
     checkpoint
-        .latest_processed_minute
-        .map(|latest| (latest + chrono::Duration::minutes(1)).min(recent_start))
-        .unwrap_or(recent_start)
+        .latest_scanned_minute
+        .or(checkpoint.latest_processed_minute)
+        .map_or(recent_start, |latest| latest + chrono::Duration::minutes(1))
 }
 
 /// Retains completed paths for every minute that a normal scan can still
@@ -396,7 +405,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_start_catches_up_after_an_outage_without_deep_scanning_normally() {
+    fn scan_start_advances_after_empty_scans_and_catches_up_after_an_outage() {
         let end = Utc.with_ymd_and_hms(2026, 12, 31, 10, 0, 0).unwrap();
         let recent = StreamCheckpoint::default();
         assert_eq!(
@@ -412,6 +421,13 @@ mod tests {
             checkpoint_scan_start(&outage, end),
             Utc.with_ymd_and_hms(2026, 12, 31, 8, 1, 0).unwrap()
         );
+
+        let idle = StreamCheckpoint {
+            latest_processed_minute: Some(Utc.with_ymd_and_hms(2026, 12, 31, 8, 0, 0).unwrap()),
+            latest_scanned_minute: Some(Utc.with_ymd_and_hms(2026, 12, 31, 9, 59, 0).unwrap()),
+            ..StreamCheckpoint::default()
+        };
+        assert_eq!(checkpoint_scan_start(&idle, end), end);
         assert_eq!(
             checkpoint_history_start(end),
             Utc.with_ymd_and_hms(2026, 12, 31, 9, 47, 0).unwrap()
