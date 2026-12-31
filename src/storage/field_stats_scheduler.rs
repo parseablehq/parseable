@@ -37,19 +37,19 @@ static SCAN_RUNNING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct StreamCheckpoint {
-    latest_processed_minute: Option<DateTime<Utc>>,
-    minutes: BTreeMap<String, BTreeSet<String>>,
+pub struct StreamCheckpoint {
+    pub latest_processed_minute: Option<DateTime<Utc>>,
+    pub minutes: BTreeMap<String, BTreeSet<String>>,
     #[serde(default)]
-    pending: BTreeMap<String, PendingStatsJob>,
+    pub pending: BTreeMap<String, PendingStatsJob>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PendingStatsJob {
-    job_id: String,
-    minute: DateTime<Utc>,
-    files: Vec<DatasetStatsFile>,
+pub struct PendingStatsJob {
+    pub job_id: String,
+    pub minute: DateTime<Utc>,
+    pub files: Vec<DatasetStatsFile>,
 }
 
 pub fn start_dataset_stats_scheduler() {
