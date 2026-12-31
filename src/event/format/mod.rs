@@ -456,7 +456,8 @@ fn align_compatible_data_type(
                 inferred_item.as_ref().clone().with_data_type(data_type),
             ))
         }
-        _ if !values.is_empty()
+        _ if !existing.is_null()
+            && !values.is_empty()
             && values
                 .iter()
                 .all(|value| value_fits_type(value, existing, schema_version)) =>
@@ -1494,6 +1495,43 @@ mod tests {
         assert!(
             Schema::try_merge(vec![
                 Schema::new(vec![existing_field]),
+                updated.as_ref().clone()
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn update_field_type_replaces_nested_null_with_inferred_type() {
+        let first_records = vec![json!({"item": {"id": "a", "score": null}})];
+        let first_schema =
+            arrow_json::reader::infer_json_schema_from_iterator(first_records.iter().map(Ok))
+                .unwrap();
+        let existing_field = Arc::new(first_schema.field_with_name("item").unwrap().clone());
+        let existing_schema = HashMap::from([("item".to_owned(), existing_field)]);
+        let records = vec![json!({"item": {"id": "b", "score": 5}})];
+        let inferred =
+            arrow_json::reader::infer_json_schema_from_iterator(records.iter().map(Ok)).unwrap();
+
+        let updated = update_field_type_in_schema(
+            Arc::new(inferred),
+            Some(&existing_schema),
+            None,
+            Some(&records),
+            SchemaVersion::V1,
+            false,
+        );
+
+        let DataType::Struct(fields) = updated.field(0).data_type() else {
+            panic!("item should remain a struct");
+        };
+        assert_eq!(
+            fields.find("score").unwrap().1.data_type(),
+            &DataType::Int64
+        );
+        assert!(
+            Schema::try_merge(vec![
+                Schema::new(existing_schema.into_values().collect::<Vec<_>>()),
                 updated.as_ref().clone()
             ])
             .is_ok()
