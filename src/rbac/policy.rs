@@ -732,6 +732,10 @@ fn compile_condition(condition: &ConditionConfig, schema: &Schema) -> Result<Exp
                 Ok(column.is_not_null())
             }
         }
+        WhereConfigOperator::MatchesPattern => Err(
+            "operator 'matches pattern' is only available for query filters, not RLS policies"
+                .to_string(),
+        ),
         WhereConfigOperator::Contains
         | WhereConfigOperator::ILike
         | WhereConfigOperator::BeginsWith

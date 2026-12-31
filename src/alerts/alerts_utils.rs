@@ -616,6 +616,12 @@ fn scalar_condition_expr(
         WhereConfigOperator::DoesNotEndWith => {
             format!("NOT LIKE '%{}' ESCAPE '\\'", escape_like(value))
         }
+        WhereConfigOperator::MatchesPattern => {
+            return Ok(format!(
+                "regexp_match(COALESCE({column}, ''), '{}') IS NOT NULL",
+                value.replace('\'', "''")
+            ));
+        }
         _ => {
             let formatted = match column_type {
                 Some("bool") | Some("boolean") => value
@@ -1042,6 +1048,21 @@ mod tests {
         assert_eq!(
             list,
             "array_has_all(\"tags\"\" OR 1=1 --\", ARRAY['admin'])"
+        );
+    }
+
+    #[test]
+    fn pattern_matcher_builds_safe_regexp_condition() {
+        let result = scalar_condition_expr(
+            "body",
+            &WhereConfigOperator::MatchesPattern,
+            r"^Deleted\s+\S+$",
+            Some("text"),
+        )
+        .unwrap();
+        assert_eq!(
+            result,
+            r#"regexp_match(COALESCE("body", ''), '^Deleted\s+\S+$') IS NOT NULL"#
         );
     }
 }

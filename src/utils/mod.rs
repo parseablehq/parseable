@@ -98,6 +98,8 @@ pub enum WhereConfigOperator {
     DoesNotBeginWith,
     #[serde(rename = "does not end with")]
     DoesNotEndWith,
+    #[serde(rename = "matches pattern")]
+    MatchesPattern,
 }
 
 impl WhereConfigOperator {
@@ -118,6 +120,7 @@ impl WhereConfigOperator {
             Self::DoesNotContain => "does not contain",
             Self::DoesNotBeginWith => "does not begin with",
             Self::DoesNotEndWith => "does not end with",
+            Self::MatchesPattern => "matches pattern",
         }
     }
 }
