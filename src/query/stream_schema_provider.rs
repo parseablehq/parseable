@@ -3554,7 +3554,12 @@ mod tests {
         ));
 
         // Both files can match, but the first file alone has only one matching row.
-        let selected = super::limit_manifest_files(files.clone(), &[filter.clone()], Some(2), None);
+        let selected = super::limit_manifest_files(
+            files.clone(),
+            std::slice::from_ref(&filter),
+            Some(2),
+            None,
+        );
         assert_eq!(
             selected.len(),
             2,
@@ -3564,8 +3569,12 @@ mod tests {
         assert_eq!(selected[1].file_path, "matching.parquet");
 
         // A fully matching file can still cover a small limit on its own.
-        let selected =
-            super::limit_manifest_files(files[1..].to_vec(), &[filter.clone()], Some(1), None);
+        let selected = super::limit_manifest_files(
+            files[1..].to_vec(),
+            std::slice::from_ref(&filter),
+            Some(1),
+            None,
+        );
         assert_eq!(selected.len(), 1);
 
         // Legacy manifests omit null counts; explicit null counts still reduce the bound.
@@ -3573,12 +3582,14 @@ mod tests {
             let mut files = files[1..].to_vec();
             files[0].num_rows = 2;
             files[0].columns[0].null_count = null_count;
-            let selected = super::limit_manifest_files(files, &[filter.clone()], Some(2), None);
+            let selected =
+                super::limit_manifest_files(files, std::slice::from_ref(&filter), Some(2), None);
             assert_eq!(selected.len(), expected);
         }
         let mut unknown = files[1..].to_vec();
         unknown[0].columns[0].stats = None;
-        let selected = super::limit_manifest_files(unknown, &[filter.clone()], Some(1), None);
+        let selected =
+            super::limit_manifest_files(unknown, std::slice::from_ref(&filter), Some(1), None);
         assert_eq!(selected.len(), 2);
 
         // Every filter must be proven, including filters on other columns.
@@ -3704,7 +3715,7 @@ mod tests {
         let filter = filter(Operator::GtEq, 10);
         file.columns[0].null_count = None;
         assert_eq!(
-            super::matching_rows_lower_bound(&file, &[filter.clone()], None),
+            super::matching_rows_lower_bound(&file, std::slice::from_ref(&filter), None),
             4
         );
         file.columns[0].null_count = Some(2);
@@ -4368,8 +4379,8 @@ mod staging_arrow_tests {
             Operator::Gt,
             Arc::new(Literal::new(ScalarValue::Int64(Some(1)))),
         ));
-        let plan = staging_arrow_exec(files, table_schema(), Some(predicate), Some(&vec![1]), None)
-            .unwrap();
+        let plan =
+            staging_arrow_exec(files, table_schema(), Some(predicate), Some(&[1]), None).unwrap();
         let batches = collect(plan, ctx).await.unwrap();
         assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
         assert!(batches.iter().all(|b| b.num_columns() == 1));

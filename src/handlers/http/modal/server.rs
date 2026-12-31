@@ -125,6 +125,7 @@ impl ParseableServer for Server {
             .service(Self::get_ingest_otel_factory().wrap(from_fn(
                 resource_check::check_resource_utilization_middleware,
             )))
+            .service(crate::mcp::resource::<crate::mcp::OssTools>())
             .service(Self::get_generated());
     }
 

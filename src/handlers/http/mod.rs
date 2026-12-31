@@ -101,27 +101,6 @@ fn normalize_cors_origins(configured: &[url::Url]) -> Vec<String> {
     origins
 }
 
-#[cfg(test)]
-mod cors_tests {
-    use super::*;
-
-    #[test]
-    fn cdn_origin_is_always_allowed_in_addition_to_configured_origins() {
-        let configured = [
-            url::Url::parse("https://example.com/app").unwrap(),
-            url::Url::parse("https://cdn.parseable.com/duplicate").unwrap(),
-        ];
-
-        assert_eq!(
-            normalize_cors_origins(&configured),
-            vec![
-                "https://cdn.parseable.com".to_string(),
-                "https://example.com".to_string(),
-            ]
-        );
-    }
-}
-
 pub fn base_path_without_preceding_slash() -> String {
     format!("{API_BASE_PATH}/{API_VERSION}")
 }
@@ -199,4 +178,25 @@ pub async fn caching_removed() -> impl Responder {
 
 pub fn max_event_payload_size() -> usize {
     PARSEABLE.options.max_event_payload_size
+}
+
+#[cfg(test)]
+mod cors_tests {
+    use super::*;
+
+    #[test]
+    fn cdn_origin_is_always_allowed_in_addition_to_configured_origins() {
+        let configured = [
+            url::Url::parse("https://example.com/app").unwrap(),
+            url::Url::parse("https://cdn.parseable.com/duplicate").unwrap(),
+        ];
+
+        assert_eq!(
+            normalize_cors_origins(&configured),
+            vec![
+                "https://cdn.parseable.com".to_string(),
+                "https://example.com".to_string(),
+            ]
+        );
+    }
 }

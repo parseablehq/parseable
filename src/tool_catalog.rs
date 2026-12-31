@@ -858,7 +858,13 @@ pub fn tool_annotations(name: &str, effect: ToolEffect) -> Value {
 
 /// `GET /api/prism/v1/llm/tools/list`
 pub async fn list_tool_registry(request: HttpRequest) -> HttpResponse {
-    let tools = oss_tool_specs()
+    registry_http_response(&request, oss_tool_registry_json())
+}
+
+/// The OSS tool catalog as MCP `Tool` objects, shared by the tool REST API
+/// and the native `/mcp` endpoint.
+pub fn oss_tool_registry_json() -> Vec<Value> {
+    oss_tool_specs()
         .into_iter()
         .map(|tool| {
             json!({
@@ -869,9 +875,7 @@ pub async fn list_tool_registry(request: HttpRequest) -> HttpResponse {
                 "inputSchema": tool.input_schema,
             })
         })
-        .collect::<Vec<_>>();
-
-    registry_http_response(&request, tools)
+        .collect()
 }
 
 #[cfg(test)]

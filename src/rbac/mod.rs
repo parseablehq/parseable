@@ -526,23 +526,11 @@ mod system_role_tests {
             User::new_basic("group-query-user".to_string(), Some(tenant.clone()), false);
         user.user_groups.insert(group_name.clone());
 
-        map::ROLES
-            .set(parking_lot::RwLock::new(HashMap::from([(
-                tenant.clone(),
-                HashMap::new(),
-            )])))
-            .expect("roles map should be uninitialized");
-        map::USERS
-            .set(parking_lot::RwLock::new(map::Users::from(vec![
-                user.clone(),
-            ])))
-            .expect("users map should be uninitialized");
-        map::SESSIONS
-            .set(parking_lot::RwLock::new(map::Sessions::default()))
-            .expect("sessions map should be uninitialized");
-        map::USER_GROUPS
-            .set(parking_lot::RwLock::new(map::UserGroups::default()))
-            .expect("user groups map should be uninitialized");
+        map::ROLES.get_or_init(|| parking_lot::RwLock::new(HashMap::new()));
+        map::USERS.get_or_init(|| parking_lot::RwLock::new(map::Users::default()));
+        map::SESSIONS.get_or_init(|| parking_lot::RwLock::new(map::Sessions::default()));
+        map::USER_GROUPS.get_or_init(|| parking_lot::RwLock::new(map::UserGroups::default()));
+        Users.put_user(user.clone());
 
         map::write_user_groups().insert(
             user::UserGroup::new(
