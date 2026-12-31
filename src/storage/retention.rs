@@ -108,6 +108,17 @@ pub struct Retention {
     pub tasks: Vec<Task>,
 }
 
+impl Retention {
+    /// Days of data kept by the delete task, if one is set. Retention deletes
+    /// every `date=` prefix older than today minus this many days.
+    pub fn delete_days(&self) -> Option<u32> {
+        self.tasks
+            .iter()
+            .find(|task| task.action == Action::Delete)
+            .map(|task| task.days.get())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Task {
     description: String,

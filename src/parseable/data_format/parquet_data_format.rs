@@ -24,18 +24,15 @@ use datafusion::{
     catalog::Session, error::DataFusionError, execution::object_store::ObjectStoreUrl,
     physical_plan::PhysicalExpr,
 };
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::{ProjectionMask, arrow_reader::ParquetRecordBatchReaderBuilder};
 
 use crate::{
     catalog::{create_from_parquet_file, manifest},
-    parseable::{
-        StagingError,
-        streams::{ConversionRecordReader, Stream},
-    },
+    parseable::{StagingError, streams::Stream},
     query::stream_schema_provider::parquet_scan_components,
 };
 
-use super::{DataFormat, FieldStatsReader, ScanComponents, WriteContext};
+use super::{BatchIter, DataFormat, FieldStatsReader, ScanComponents, WriteContext};
 
 /// Default data format: Parquet.
 #[derive(Debug, Default)]
@@ -54,6 +51,25 @@ impl DataFormat for ParquetDataFormat {
         let file = std::fs::File::open(path)?;
         let reader = ParquetRecordBatchReaderBuilder::try_new(file)?.build()?;
         Ok(Box::new(reader))
+    }
+
+    fn projected_reader(
+        &self,
+        path: &Path,
+        columns: &[String],
+    ) -> anyhow::Result<FieldStatsReader> {
+        let file = std::fs::File::open(path)?;
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+        let roots: Vec<usize> = builder
+            .schema()
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| columns.contains(field.name()))
+            .map(|(i, _)| i)
+            .collect();
+        let mask = ProjectionMask::roots(builder.parquet_schema(), roots);
+        Ok(Box::new(builder.with_projection(mask).build()?))
     }
 
     fn scan_components(
@@ -79,12 +95,12 @@ impl DataFormat for ParquetDataFormat {
         create_from_parquet_file(object_store_path, fs_path)
     }
 
-    fn write_group(
+    fn write_batches(
         &self,
-        part_path: &Path,
-        reader: ConversionRecordReader,
+        path: &Path,
+        batches: BatchIter,
         ctx: &WriteContext<'_>,
     ) -> Result<bool, StagingError> {
-        ctx.stream.write_parquet_group(part_path, reader, ctx)
+        ctx.stream.write_parquet_batches(path, batches, ctx)
     }
 }
