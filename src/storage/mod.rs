@@ -52,6 +52,8 @@ use std::sync::Arc;
 
 mod azure_blob;
 pub mod field_stats;
+pub mod field_stats_scheduler;
+pub mod field_stats_worker;
 mod gcs;
 mod localfs;
 #[cfg(test)]

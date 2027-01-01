@@ -56,6 +56,14 @@ impl DataFormat for ParquetDataFormat {
         Ok(Box::new(reader))
     }
 
+    fn field_stats_reader_from_bytes(
+        &self,
+        bytes: bytes::Bytes,
+    ) -> anyhow::Result<FieldStatsReader> {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)?.build()?;
+        Ok(Box::new(reader))
+    }
+
     fn scan_components(
         &self,
         state: &dyn Session,

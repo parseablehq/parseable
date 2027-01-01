@@ -23,6 +23,7 @@ use crate::handlers::DatasetTag;
 use crate::handlers::http::fetch_schema;
 use crate::handlers::http::modal::ingest_server::INGESTOR_EXPECT;
 use crate::handlers::http::modal::ingest_server::INGESTOR_META;
+use crate::handlers::http::modal::query_server::QUERIER_META;
 use crate::handlers::http::users::{FILTER_DIR, USERS_ROOT_DIR};
 use crate::metrics::increment_parquets_stored_by_date;
 use crate::metrics::increment_parquets_stored_size_by_date;
@@ -35,8 +36,6 @@ use crate::stats;
 use crate::stats::FullStats;
 use crate::storage::SETTINGS_ROOT_DIRECTORY;
 use crate::storage::TARGETS_ROOT_DIRECTORY;
-use crate::storage::field_stats::DATASET_STATS_STREAM_NAME;
-use crate::storage::field_stats::calculate_field_stats;
 use crate::storage::field_stats::extract_datetime_from_parquet_path_regex;
 use crate::sync::{ACTIVE_OBJECT_STORE_SYNC_FILES, FLUSH_AND_CONVERT_RUNTIME};
 use crate::utils::arrow::schema_without_empty_structs;
@@ -133,18 +132,14 @@ use super::{
 pub(crate) struct UploadContext {
     stream: Arc<Stream>,
     custom_partition: Option<String>,
-    schema: Arc<Schema>,
 }
 
 impl UploadContext {
     fn new(stream: Arc<Stream>) -> Self {
         let custom_partition = stream.get_custom_partition();
-        let schema = stream.get_schema();
-
         Self {
             stream,
             custom_partition,
-            schema,
         }
     }
 }
@@ -295,35 +290,6 @@ fn update_storage_metrics(
     );
 
     Ok(())
-}
-
-/// Calculates field statistics if enabled and conditions are met
-async fn calculate_stats_if_enabled(
-    stream_name: &str,
-    path: &std::path::Path,
-    schema: &Arc<Schema>,
-    tenant_id: Option<String>,
-    data_format: Arc<dyn DataFormat>,
-) {
-    if stream_name != DATASET_STATS_STREAM_NAME {
-        let max_field_statistics = PARSEABLE.options.max_field_statistics;
-        if let Err(err) = calculate_field_stats(
-            stream_name,
-            path,
-            schema,
-            max_field_statistics,
-            &tenant_id,
-            data_format,
-        )
-        .await
-        {
-            tracing::trace!(
-                "Error calculating field stats for stream {}: {}",
-                stream_name,
-                err
-            );
-        }
-    }
 }
 
 /// Validates that a parquet file uploaded to object storage matches the staging file size
@@ -520,6 +486,11 @@ pub trait ObjectStorage: Debug + Send + Sync + 'static {
 
     fn query_prefixes(&self, prefixes: Vec<String>) -> Vec<ListingTableUrl>;
     fn absolute_url(&self, prefix: &RelativePath) -> object_store::path::Path;
+    /// Resolves a manifest location to a local file when the object store is
+    /// filesystem-backed. Other stores return `None` and are downloaded.
+    fn local_manifest_path(&self, _path: &RelativePath) -> Option<PathBuf> {
+        None
+    }
     fn store_url(&self) -> url::Url;
 
     async fn list_with_delimiter(
@@ -1165,15 +1136,6 @@ pub trait ObjectStorage: Debug + Send + Sync + 'static {
             rename_uploaded_staged_files(&mut uploaded_files);
         }
 
-        // Calculate stats after snapshot update so uploads are visible before stats work starts.
-        calculate_stats_for_uploaded_files(
-            &uploaded_files,
-            stream_name,
-            &upload_context,
-            &tenant_id,
-        )
-        .await;
-
         if !uploaded_files.is_empty() {
             let _cleanup = upload_context.stream.upload_cleanup.write().await;
             cleanup_uploaded_staged_files(uploaded_files).await;
@@ -1383,50 +1345,6 @@ fn rename_uploaded_staged_files(uploaded_files: &mut [UploadedParquetFile]) {
                 "Failed to rename uploaded staged file {}: {err}",
                 uploaded_file.file_path.display()
             ),
-        }
-    }
-}
-
-async fn calculate_stats_for_uploaded_files(
-    uploaded_files: &[UploadedParquetFile],
-    stream_name: &str,
-    upload_context: &UploadContext,
-    tenant_id: &Option<String>,
-) {
-    if !PARSEABLE.options.collect_dataset_stats {
-        return;
-    }
-
-    let data_format = match upload_context.stream.data_format() {
-        Ok(data_format) => data_format,
-        Err(err) => {
-            warn!("Skipping field stats for stream {stream_name}: {err}");
-            return;
-        }
-    };
-
-    let mut join_set = JoinSet::new();
-    let handle = FLUSH_AND_CONVERT_RUNTIME.handle();
-
-    for uploaded_file in uploaded_files {
-        let stream_name = stream_name.to_string();
-        let path = uploaded_file.file_path.clone();
-        let schema = upload_context.schema.clone();
-        let tenant_id = tenant_id.clone();
-        let data_format = data_format.clone();
-
-        join_set.spawn_on(
-            async move {
-                calculate_stats_if_enabled(&stream_name, &path, &schema, tenant_id, data_format)
-                    .await;
-            },
-            handle,
-        );
-    }
-
-    while let Some(result) = join_set.join_next().await {
-        if let Err(err) = result {
-            warn!("Field stats task join failed after parquet upload: {err}");
         }
     }
 }
@@ -2232,18 +2150,24 @@ pub fn manifest_path(prefix: &str) -> RelativePathBuf {
         .matches(|c: char| c.is_alphanumeric() || c == '-' || c == '_')
         .collect::<String>();
 
-    if PARSEABLE.options.mode == Mode::Ingest {
-        let id = INGESTOR_META
-            .get()
-            .unwrap_or_else(|| panic!("{}", INGESTOR_EXPECT))
-            .get_node_id();
-
-        let manifest_file_name = format!("ingestor.{hostname}.{id}.{MANIFEST_FILE}");
-        RelativePathBuf::from_iter([prefix, &manifest_file_name])
-    } else {
-        let manifest_file_name = format!("{hostname}.{MANIFEST_FILE}");
-        RelativePathBuf::from_iter([prefix, &manifest_file_name])
-    }
+    let manifest_file_name = match PARSEABLE.options.mode {
+        Mode::Ingest => {
+            let id = INGESTOR_META
+                .get()
+                .unwrap_or_else(|| panic!("{}", INGESTOR_EXPECT))
+                .get_node_id();
+            format!("ingestor.{hostname}.{id}.{MANIFEST_FILE}")
+        }
+        Mode::Query => {
+            let id = QUERIER_META
+                .get()
+                .expect("Querier metadata should be initialized before writing manifests")
+                .get_node_id();
+            format!("querier.{hostname}.{id}.{MANIFEST_FILE}")
+        }
+        _ => format!("{hostname}.{MANIFEST_FILE}"),
+    };
+    RelativePathBuf::from_iter([prefix, &manifest_file_name])
 }
 
 /// This node's own manifest file name (the final path segment), e.g. `host.manifest.json`
