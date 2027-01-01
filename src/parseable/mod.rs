@@ -1,5 +1,5 @@
 /*
- * Parseable Server (C) 2022 - 2025 Parseable, Inc.
+ * Parseable Server (C) 2022 - 2027 Parseable, Inc.
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU Affero General Public License as
@@ -484,12 +484,13 @@ impl Parseable {
         // Proceed to create log stream if it doesn't exist
         let storage = self.storage.get_object_store();
         // A deletion in progress (or left unfinished by a crashed node) must
-        // never be resurrected by a concurrent lazy reload.
-        if is_tombstoned(storage.as_ref(), stream_name, tenant_id).await? {
-            return Ok(false);
-        }
-        let streams = PARSEABLE.metastore.list_streams(tenant_id).await?;
-        if !streams.contains(stream_name) {
+        // never be resurrected by a concurrent lazy reload: stream_exists
+        // treats a tombstoned stream as absent.
+        if !PARSEABLE
+            .metastore
+            .stream_exists(stream_name, tenant_id)
+            .await?
+        {
             return Ok(false);
         }
         let (stream_metadata_bytes, schema_bytes, _) = try_join!(

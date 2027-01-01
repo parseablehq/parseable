@@ -1,5 +1,5 @@
 /*
- * Parseable Server (C) 2022 - 2025 Parseable, Inc.
+ * Parseable Server (C) 2022 - 2027 Parseable, Inc.
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU Affero General Public License as
@@ -59,7 +59,7 @@ use crate::{
         object_storage::{
             alert_json_path, alert_state_json_path, filter_path, list_tombstoned_streams,
             manifest_path, mttr_json_path, outbound_http_policy_json_path, parseable_json_path,
-            schema_path, stream_json_path, to_bytes,
+            schema_path, stream_exists_in_storage, stream_json_path, to_bytes,
         },
     },
     users::{
@@ -1443,6 +1443,14 @@ impl Metastore for ObjectStoreMetastore {
                 }
             }
         }
+    }
+
+    async fn stream_exists(
+        &self,
+        stream_name: &str,
+        tenant_id: &Option<String>,
+    ) -> Result<bool, MetastoreError> {
+        Ok(stream_exists_in_storage(self.storage.as_ref(), stream_name, tenant_id).await?)
     }
 
     async fn list_streams(
