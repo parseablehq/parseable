@@ -28,7 +28,7 @@ use crate::handlers::http::base_path;
 use crate::handlers::http::demo_data::get_demo_data;
 use crate::handlers::http::health_check;
 use crate::handlers::http::max_event_payload_size;
-use crate::handlers::http::middleware::IntraClusterRequest;
+use crate::handlers::http::middleware::{CLUSTER_SECRET, IntraClusterRequest};
 use crate::handlers::http::otel_generator::{
     get_otel_generator_status, start_otel_generator, stop_otel_generator,
 };
@@ -87,6 +87,7 @@ impl ParseableServer for Server {
         config
             .service(
                 web::scope(&base_path())
+                    .service(Self::get_dataset_stats_internal_webscope())
                     .service(Self::get_query_factory())
                     .service(Self::get_query_context_factory())
                     .service(Self::get_ingest_factory().wrap(from_fn(
@@ -147,6 +148,7 @@ impl ParseableServer for Server {
 
         // load on init
         load_on_init().await?;
+        crate::storage::field_stats_scheduler::start_dataset_stats_scheduler();
 
         storage::retention::load_retention_from_global();
 
@@ -853,6 +855,26 @@ impl Server {
     pub fn get_dataset_stats_webscope() -> Resource {
         web::resource("/dataset_stats")
             .route(web::post().to(get_dataset_stats).authorize(Action::Query))
+    }
+
+    pub fn get_dataset_stats_internal_webscope() -> Scope {
+        let scope = web::scope("/internal/dataset-stats");
+        if CLUSTER_SECRET.get().is_none() {
+            return scope;
+        }
+        scope
+            .route(
+                "/jobs",
+                web::post()
+                    .to(storage::field_stats_worker::start_job)
+                    .wrap(IntraClusterRequest),
+            )
+            .route(
+                "/jobs/{job_id}",
+                web::delete()
+                    .to(storage::field_stats_worker::cancel_job)
+                    .wrap(IntraClusterRequest),
+            )
     }
 
     // GET "/" ==> Serve the static frontend directory
