@@ -71,7 +71,7 @@ fn normalise_missing_otel_schema_urls(value: &mut Value) -> bool {
                 continue;
             };
             if !res_obj.contains_key("schemaUrl") && !res_obj.contains_key("schema_url") {
-                res_obj.insert("schemaUrl".to_string(), Value::String(String::new()));
+                res_obj.insert("schemaUrl".to_string(), Value::String(String::default()));
                 changed = true;
             }
             if let Some(Value::Object(resource)) = res_obj.get_mut("resource")
@@ -82,7 +82,8 @@ fn normalise_missing_otel_schema_urls(value: &mut Value) -> bool {
                         && !entity_obj.contains_key("schemaUrl")
                         && !entity_obj.contains_key("schema_url")
                     {
-                        entity_obj.insert("schemaUrl".to_string(), Value::String(String::new()));
+                        entity_obj
+                            .insert("schemaUrl".to_string(), Value::String(String::default()));
                         changed = true;
                     }
                 }
@@ -93,7 +94,7 @@ fn normalise_missing_otel_schema_urls(value: &mut Value) -> bool {
                         && !scope_obj.contains_key("schemaUrl")
                         && !scope_obj.contains_key("schema_url")
                     {
-                        scope_obj.insert("schemaUrl".to_string(), Value::String(String::new()));
+                        scope_obj.insert("schemaUrl".to_string(), Value::String(String::default()));
                         changed = true;
                     }
                 }
