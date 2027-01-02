@@ -221,6 +221,7 @@ pub struct Target {
     pub target: TargetType,
     #[serde(default = "Ulid::new")]
     pub id: Ulid,
+    #[serde(rename = "tenantId")]
     pub tenant: Option<String>,
 }
 
@@ -495,6 +496,7 @@ pub struct TargetVerifier {
     pub notification_config: Option<NotificationConfigVerifier>,
     #[serde(default = "Ulid::new")]
     pub id: Ulid,
+    #[serde(alias = "tenant")]
     pub tenant_id: Option<String>,
 }
 
@@ -951,6 +953,42 @@ mod tests {
                 "id": id,
             })
         );
+    }
+
+    #[test]
+    fn complete_slack_app_target_round_trips() {
+        let target = Target {
+            name: "Parseable Slack Agent".to_owned(),
+            id: Ulid::new(),
+            tenant: Some("tenant-1".to_owned()),
+            target: TargetType::SlackApp(SlackAppTarget {
+                channel_id: Some("C0123456789".to_owned()),
+            }),
+        };
+
+        let serialized = serde_json::to_value(&target).unwrap();
+        assert_eq!(serialized.get("tenantId"), Some(&json!("tenant-1")));
+        assert!(serialized.get("tenant").is_none());
+
+        let deserialized = serde_json::from_value::<Target>(serialized).unwrap();
+        assert_eq!(deserialized.name, target.name);
+        assert_eq!(deserialized.id, target.id);
+        assert_eq!(deserialized.tenant, target.tenant);
+        assert_eq!(deserialized.target, target.target);
+    }
+
+    #[test]
+    fn slack_app_target_accepts_legacy_tenant_field() {
+        let target = serde_json::from_value::<Target>(json!({
+            "name": "Parseable Slack Agent",
+            "type": "slackApp",
+            "id": Ulid::new(),
+            "tenant": "tenant-1",
+            "channelId": "C0123456789"
+        }))
+        .unwrap();
+
+        assert_eq!(target.tenant.as_deref(), Some("tenant-1"));
     }
 
     #[test]
